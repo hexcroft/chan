@@ -195,7 +195,6 @@ describe("a move's sources are leaving by this page's own move while its request
     ["got no answer in time, and the file is gone", () => new UncertainOutcomeError("POST", "/api/move", 10_000), false, true],
     ["got no answer in time, and the file is there", () => new UncertainOutcomeError("POST", "/api/move", 10_000), true, false],
     ["failed, and the file is gone", () => new Error("network down"), false, true],
-    ["was refused, and the file is there", () => new ApiError(409, "destination exists: notes/b.md"), true, false],
   ] as const)("a rename that %s: a tab with no live session left at the source is asked about at the files route", async (_what, failure, there, missing) => {
     open();
     vi.spyOn(api, "move").mockRejectedValue(failure());
@@ -208,6 +207,19 @@ describe("a move's sources are leaving by this page's own move while its request
 
     expect({ asked: read.mock.calls.map((call) => call[0]), path: readTab("doc")?.path, missing: readTab("doc")?.fileMissing != null,
       text: readTab("doc")?.content }).toEqual({ asked: ["notes/a.md"], path: "notes/a.md", missing, text: "hello" });
+  });
+
+  // The server refuses a move it cannot make before it renames anything, so a refusal says the file is where it was.
+  test("a rename that was refused, and the file is there: nothing moved, so the tab left at the source is not asked about", async () => {
+    open();
+    vi.spyOn(api, "move").mockRejectedValue(new ApiError(409, "destination exists: notes/b.md"));
+    const read = vi.spyOn(api, "read").mockImplementation(async (path) =>
+      ({ path, content: "hello", mtime: 1, mtime_ns: "1000000000", writable: true }) as Awaited<ReturnType<typeof api.read>>);
+    await fileOps.moveTo("notes/a.md", "notes/b.md");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ asked: read.mock.calls.map((call) => call[0]), path: readTab("doc")?.path, missing: readTab("doc")?.fileMissing != null,
+      text: readTab("doc")?.content }).toEqual({ asked: [], path: "notes/a.md", missing: false, text: "hello" });
   });
 
   test("a move of a folder that got no answer: the tabs under it are asked about, and no tab elsewhere", async () => {

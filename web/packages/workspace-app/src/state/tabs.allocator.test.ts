@@ -45,7 +45,7 @@ vi.mock("./tabDocs.svelte", async (importOriginal) => {
 });
 
 import "./docSyncReplica.svelte";
-import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
@@ -437,7 +437,7 @@ describe("Reload from disk over a missing file's unconfirmed edits", () => {
     await live();
     const first = clientOf();
     await edit("hello!\n");
-    lastDocSocket().deliver({ type: "removed" });
+    await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
     await settle();
     const ownKey = (key: string) => key.startsWith(RECOVERY_PREFIX) && parseCopyKey(key)?.id === first && parseCopyKey(key)?.gen === null;
     const removeItem = Storage.prototype.removeItem;
@@ -502,7 +502,7 @@ describe("Reload from disk over a missing file's edits that include a resumed co
     goLive(lastDocSocket(), 1);
     await settle();
     await edit("hello\ntyped\nmore\n");
-    lastDocSocket().deliver({ type: "removed" });
+    await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
     await settle();
     const own = clientOf();
     expect(queueOf(hubFor(TAB)!.replica()).map((u) => [u.client === own ? "own" : u.client, u.seq])).toEqual([[inherited, 1], ["own", 1]]);

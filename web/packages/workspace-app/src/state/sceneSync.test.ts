@@ -189,6 +189,7 @@ function snap(
     cursors: unknown[];
     appState: WireAppState;
     files: WireFiles;
+    client: string | undefined;
   }> = {},
 ): Record<string, unknown> {
   return {
@@ -205,6 +206,13 @@ function snap(
     ...(extra.conflicted === true ? { conflict_disk_mtime_ns: DISK_SIDE_MTIME, conflict_disk_side: DISK_SIDE_NAME } : {}),
     ...extra,
   };
+}
+
+/// The client id `sock` dialed with, which a server that takes a board's
+/// opt-in echoes on the socket's first snapshot; undefined where it dialed
+/// none.
+function dialedClient(sock: FakeSocket): string | undefined {
+  return new URL(sock.url).searchParams.get("client") ?? undefined;
 }
 
 class FakeBinding implements SceneCanvasBinding {
@@ -2216,7 +2224,7 @@ describe("an authority that holds no file, met at a socket's first snapshot", ()
   /// What chan-server answers an attach to a session whose file went: the
   /// scene it let go, clean, with no conflict and no file time. `removed`
   /// follows it.
-  const letGo = () => snap([elem("let-go")], { mtime_ns: null });
+  const letGo = (extra: Parameters<typeof snap>[1] = {}) => snap([elem("let-go")], { mtime_ns: null, ...extra });
   const handed = (binding: FakeBinding) => binding.snapshots.map((s) => s.elements.map((el) => el.id));
 
   test("a clean drawing: the board is handed nothing of the scene the session let go and the tab keeps its token, and the removed that follows leaves the tab missing its file with its own scene", () => {
@@ -2269,7 +2277,7 @@ describe("an authority that holds no file, met at a socket's first snapshot", ()
     vi.useFakeTimers();
     const [tab] = installTabs([edited()]);
     const { sock, binding } = greeted(tab, [elem("mine", 2)]);
-    sock.frame(letGo());
+    sock.frame(letGo({ client: dialedClient(sock) }));
     await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS - 1);
     const waiting = { handed: handed(binding), pushes: sock.frames("push").length };
     await vi.advanceTimersByTimeAsync(2);
@@ -2295,7 +2303,7 @@ describe("an authority that holds no file, met at a socket's first snapshot", ()
   test("a drawing that holds an element of its own: the board is handed nothing of the scene the session let go and pushes nothing, a stroke made meanwhile is not taken, and the removed that follows leaves the tab missing its file and unsaved, the element still the board's, with no push in doubt", () => {
     const [tab] = installTabs([edited()]);
     const { session, sock, binding } = greeted(tab, [elem("mine", 2)]);
-    sock.frame(letGo());
+    sock.frame(letGo({ client: dialedClient(sock) }));
     const waiting = { handed: handed(binding), pushes: sock.frames("push").length, state: tab.doc?.state,
       token: tab.savedMtimeNs ?? null, stroke: session.pushScene([elem("stroke")]) };
     sock.frame({ type: "removed" });
@@ -2311,8 +2319,8 @@ describe("an authority that holds no file, met at a socket's first snapshot", ()
   test("a drawing that holds an element of its own, whose next snapshot on that socket names the file: the board is handed that scene and pushes its element", () => {
     const [tab] = installTabs([edited()]);
     const { sock, binding } = greeted(tab, [elem("mine", 2)]);
-    sock.frame(letGo());
-    sock.frame(snap([elem("theirs")]));
+    sock.frame(letGo({ client: dialedClient(sock) }));
+    sock.frame(snap([elem("theirs")], { client: dialedClient(sock) }));
 
     expect({ handed: handed(binding), pushed: sock.frames("push").map((f) => (f.elements as WireElement[]).map((el) => el.id)),
       state: tab.doc?.state }).toEqual({ handed: [["theirs"]], pushed: [["mine"]], state: "attached" });
@@ -2657,7 +2665,7 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
     binding.pending = pending;
     session.bindCanvas(binding);
     sock.open();
-    sock.frame(scene(["e1"], 1, { conflicted: true }));
+    sock.frame({ ...scene(["e1"], 1, { conflicted: true }), path: tab.path });
     return { tab, session, sock, binding };
   }
 
@@ -4307,7 +4315,7 @@ describe("a push the authority never accepted", () => {
 
   test.each([
     ["inside the release's linger takes the claim", 0, true],
-    ["past the release's linger takes none", 300, false],
+    ["past the release's linger takes the claim too", 300, true],
   ])("a session its tab acquires %s", (_when, wait, taken) => {
     vi.useFakeTimers();
     const MINE = { viewBackgroundColor: "#111111" };
@@ -4464,7 +4472,7 @@ describe("a push the authority never accepted", () => {
     // A peer holds another value for that key, and a key this window did not
     // pick.
     const PEERS = { viewBackgroundColor: "#222222", gridModeEnabled: true };
-    sock.frame(snap([], { appState: PEERS }));
+    sock.frame(snap([], { appState: PEERS, client: dialedClient(sock) }));
     const handed = binding.snapshots.at(-1)?.appState;
     const pushed = sock.frames("push");
     const waiting = { state: tab!.doc?.state, unflushed: isDocUnflushed(tab!.id) };
@@ -5494,7 +5502,7 @@ describe("a drawing released at once with its push acked and the flush that writ
     expect(acquireSceneSession(tab!)).not.toBeNull();
     const sock = lastSocket();
     sock.open();
-    sock.frame(snap([elem("e1")]));
+    sock.frame(snap([elem("e1")], { client: dialedClient(sock) }));
     const offered = sock.frames("push").map((push) => (push.appState as WireAppState | undefined)?.viewBackgroundColor ?? null);
     sock.frame({ type: "push-ok", version: 1, changed: true });
     releaseSceneSession(tab!.id, { immediate: true, untilAnswered: true });

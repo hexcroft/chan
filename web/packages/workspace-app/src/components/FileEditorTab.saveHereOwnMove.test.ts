@@ -20,7 +20,7 @@ vi.mock("../state/caretIndex");
 import FileEditorTab from "./FileEditorTab.svelte";
 import { settleLocks } from "../__tests__/fakeLocks";
 import { storedCopies } from "../__tests__/recoveryStorage";
-import { answer, blank, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { answer, blank, goLive, installDocSockets, lastDocSocket, load, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { installEditorDom } from "../__tests__/wysiwyg";
 import { api } from "../api/client";
@@ -140,7 +140,8 @@ function heldMove(from: string, to: string): HeldMove {
     moving: fileOps.moveTo(from, to),
     answer: () => {
       moveOnServer(from, to);
-      answerNow({ renamed: [[from, to]], conflicts: [], rewritten: [] });
+      // The server names the item it moved with no intent recorded, which a pumped tab follows as a rename.
+      answerNow({ renamed: [[from, to]], conflicts: [], rewritten: [], items: [{ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null }] });
     },
     fail,
     skip: fail,
@@ -162,7 +163,8 @@ function heldTransfer(sources: string[], destDir: string): HeldMove {
     answer: () => {
       const moved = sources.map((from) => ({ from, to: landing(from) }));
       for (const { from, to } of moved) moveOnServer(from, to);
-      answerNow({ moved, skipped: [], conflicts: [] });
+      // Each item moved with no intent recorded, which a pumped tab follows as a rename.
+      answerNow({ moved, skipped: [], conflicts: [], items: moved.map(({ from, to }) => ({ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null })) });
     },
     fail: () => failNow(new ApiError(500, "the disk is full")),
     // The server moved the entry beside the tab's folder and left that folder where it was.
@@ -257,6 +259,8 @@ function held() {
 
 const QUIET = { banner: null, bannerActions: [], missingActions: null, editor: T };
 const STOPPED = { pump: true, pumpMissing: true, pageMissing: null, content: T, copies: [T] };
+/// While the move is out the pump's check of the file waits for its end: nothing says the file is gone, and the text and its copy are kept.
+const WAITING = { ...STOPPED, pumpMissing: false };
 
 /// Whether the tab offered Save here in any of the turns `moving` took to end.
 async function offeredUntil(moving: Promise<unknown>): Promise<boolean> {
@@ -282,20 +286,21 @@ describe("a pumped tab whose pump hears the file go while this page's own move t
     const asked = saveMissingReplicaHere(TAB);
     await settle();
     const creates = [...vi.mocked(api.create).mock.calls];
-
-    expect(during).toEqual({ shown: QUIET, held: { ...STOPPED, path: A } });
-    expect({ creates, result: await asked }).toEqual({ creates: [], result: { kind: "refused", why: "moving" } });
+    const result = await asked;
 
     move.answer();
     const offered = await offeredUntil(move.moving);
     await settle();
 
+    // Read once the move has ended, so no move is left out for the next test.
+    expect(during).toEqual({ shown: QUIET, held: { ...WAITING, path: A } });
+    expect({ creates, result }).toEqual({ creates: [], result: { kind: "refused", why: "moving" } });
     expect({ offered, creates: vi.mocked(api.create).mock.calls, loads: reads.length, shown: shown(), held: held() }).toEqual({
       offered: false,
       creates: [],
       loads: 0,
       shown: { banner: MOVED, bannerActions: ["Reload", "Save a copy", "Download"], missingActions: null, editor: T },
-      held: { ...STOPPED, path: move.landed },
+      held: { ...WAITING, path: move.landed },
     });
   });
 
@@ -306,8 +311,11 @@ describe("a pumped tab whose pump hears the file go while this page's own move t
     await removed();
     const during = { shown: shown(), held: held() };
 
-    end(move);
-    await move.moving;
+    // At the move's end the pump's check runs, and finds the file gone.
+    await proveGone(TAB, async () => {
+      end(move);
+      await move.moving;
+    }, settle);
     await settle();
     const after = { shown: shown(), held: held(), creates: [...vi.mocked(api.create).mock.calls] };
 
@@ -318,7 +326,7 @@ describe("a pumped tab whose pump hears the file go while this page's own move t
     await vi.advanceTimersByTimeAsync(2_000);
     await settle();
 
-    expect(during).toEqual({ shown: QUIET, held: { ...STOPPED, path: A } });
+    expect(during).toEqual({ shown: QUIET, held: { ...WAITING, path: A } });
     expect(after).toEqual({
       shown: { banner: GONE, bannerActions: ["Save here", "Find", "Save a copy", "Download", "Close"], missingActions: null, editor: T },
       held: { ...STOPPED, path: A },

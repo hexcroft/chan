@@ -55,7 +55,7 @@ import { ChangeSet, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import FileEditorTab from "./FileEditorTab.svelte";
 import { diskState, errorFrame, flushFrame, hello, peer, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
-import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { downloadBytes } from "../api/download";
@@ -120,9 +120,13 @@ const RECORD = "The server could not record your edits: quota. Retrying.";
 const FLUSH = "The server could not write the file: EIO.";
 const CONFLICT = "The file on disk changed outside the live document. Writing it is paused.";
 const SIZE = "This text is larger than the server keeps live. Shorten it, or save a copy.";
-const MOVED = `This file moved on the server. ${STILL}`;
+const UNVERIFIED = "The move could not be verified. Your edits are still in this tab. Save a copy or download them before reopening.";
+/// A read that names no version of the file: the pump's replica names no epoch.
+const NO_EPOCH: Partial<FileResponse> = { authority_version: undefined, authority_epoch: undefined };
+/// A redirect of the pumped file as the server's first answer, well formed for the path the pump dialed.
+const REDIRECT = { type: "moved", from: PATH, to: "notes/b.md", epoch: L1, intent_id: "1a".repeat(16), done: true };
 const MISSING = `This file is no longer on the server. ${STILL}`;
-const UNCHECKED = `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL}`;
+const UNCHECKED = `Checking whether this file is still on the server. ${STILL}`;
 const REFUSED = `The server refused this tab's edits (HTTP 422). ${STILL}`;
 const NUMBERING = `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL}`;
 const UNKNOWN_LINE = "Not saved: the server's answer was lost, so the outcome is unknown";
@@ -376,18 +380,16 @@ async function answerQuestions(yes: boolean): Promise<string[]> {
 describe("the banner of a pumped tab, by its reading", () => {
   test.each([
     ["older-server", "This server cannot keep live edits for this file.", () => deliver(hello(["durable-ack"]))],
-    ["moved", "This file moved on the server.", async () => {
-      goLive();
-      await deliver({ type: "moved" });
-    }],
+    // A replica that names no epoch has no history to follow: a redirect as its first answer stops it as a move does.
+    ["moved", "This file moved on the server.", () => deliver(hello(), REDIRECT), NO_EPOCH],
     ["version-overflow", "The server cannot record more edits for this file.", async () => {
       goLive();
       await deliver(errorFrame("version-overflow"));
     }],
     ["crlf", "This file has Windows line endings, which live editing does not keep.", () =>
       deliver(hello(), snapshot("a\r\nb\r\n", 3, "first", "unknown"))],
-  ] as const)("a stop (%s) says why, keeps the text and offers Reload, Save a copy and Download", async (reason, words, stop) => {
-    const target = await pumpedTab({ live: false });
+  ] as const)("a stop (%s) says why, keeps the text and offers Reload, Save a copy and Download", async (reason, words, stop, extra?: Partial<FileResponse>) => {
+    const target = await pumpedTab({ live: false, extra });
     await stop();
 
     expect({ stop: replicaReading(TAB)?.stop, banners: banners(target), line: saveLine(target) }).toEqual({
@@ -397,9 +399,20 @@ describe("the banner of a pumped tab, by its reading", () => {
     });
   });
 
+  test("a move it cannot follow stops it as unverified: the banner says the move could not be verified, keeps the text and offers Reload, Save a copy and Download", async () => {
+    const target = await pumpedTab();
+    await deliver({ type: "moved" });
+
+    expect({ stop: replicaReading(TAB)?.stop, banners: banners(target), line: saveLine(target) }).toEqual({
+      stop: "moved",
+      banners: [{ text: UNVERIFIED, role: "alert", buttons: ["Reload", "Save a copy", "Download"] }],
+      line: null,
+    });
+  });
+
   test("a file gone from the server offers Save here, Find, Save a copy, Download and Close", async () => {
     const target = await pumpedTab();
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
 
     expect({ banners: banners(target), line: saveLine(target) }).toEqual({
       banners: [{ text: MISSING, role: "alert", buttons: ["Save here", "Find", "Save a copy", "Download", "Close"] }],
@@ -413,6 +426,20 @@ describe("the banner of a pumped tab, by its reading", () => {
     await deliver(hello(), errorFrame("attach-failed"));
 
     expect({ unchecked: replicaReading(TAB)?.unchecked, banners: banners(target), line: saveLine(target) }).toEqual({
+      unchecked: true,
+      banners: [{ text: UNCHECKED, role: "alert", buttons: ["Download"] }],
+      line: null,
+    });
+  });
+
+  test("a file the server said was removed, while its check is out, says the file is being checked, offers Download and names no lost connection", async () => {
+    vi.spyOn(api, "probeFile").mockImplementation(() => new Promise(() => {}));
+    const target = await pumpedTab();
+    await deliver({ type: "removed" });
+
+    const r = replicaReading(TAB);
+    expect({ checking: r?.checking, unchecked: r?.unchecked, banners: banners(target), line: saveLine(target) }).toEqual({
+      checking: true,
       unchecked: true,
       banners: [{ text: UNCHECKED, role: "alert", buttons: ["Download"] }],
       line: null,
@@ -538,7 +565,7 @@ describe("one banner at a time, by rank", () => {
     await deliver({ type: "moved" });
     seen.push(shown(target));
 
-    expect(seen).toEqual([[CONFLICT], [FLUSH], [RECORD], [MOVED]]);
+    expect(seen).toEqual([[CONFLICT], [FLUSH], [RECORD], [UNVERIFIED]]);
   });
 
   test("each latch that clears shows the one ranked under it", async () => {
@@ -563,7 +590,7 @@ describe("one banner at a time, by rank", () => {
   test("a file gone from the server outranks a record failure", async () => {
     const target = await pumpedTab();
     await recordFailed();
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
 
     expect(shown(target)).toEqual([MISSING]);
   });
@@ -972,7 +999,7 @@ describe("Close of a tab whose file is gone", () => {
   async function closeGone(): Promise<{ pressed: boolean; asked: boolean; target: HTMLElement }> {
     const target = await pumpedTab();
     await edit("hello!\n");
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
     const pressed = await press(target, "Close");
     for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open && notes.length === 0; i += 1) await vi.advanceTimersByTimeAsync(100);
     return { pressed, asked: confirmState.open, target };
@@ -989,7 +1016,7 @@ describe("Close of a tab whose file is gone", () => {
   test("from the page's own missing-file state asks nothing either, and keeps the text", async () => {
     const target = await pumpedTab();
     await edit("hello!\n");
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
     readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
     await settle();
     [...target.querySelectorAll<HTMLButtonElement>(".missing-actions button")].find((b) => b.textContent?.trim() === "Close")?.click();
@@ -1000,25 +1027,26 @@ describe("Close of a tab whose file is gone", () => {
     });
   });
 
-  test("from the page's own missing-file state of a reload that found no file, asks nothing either, and keeps the text", async () => {
+  test("from the banner, once the pump's check proves the file gone after a reload found none, asks nothing either, and keeps the text", async () => {
     const target = await pumpedTab();
     await edit("hello!\n");
     vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
-    await reloadTabFromDisk(TAB);
+    // The reload's read marks nothing: the pump checks, and its proof is the missing state the tab shows.
+    await proveGone(TAB, () => reloadTabFromDisk(TAB), settle);
     await settle();
     const before = { panel: target.querySelector(".missing-file-state") !== null, pumpSaw: replicaReading(TAB)?.missing };
-    [...target.querySelectorAll<HTMLButtonElement>(".missing-actions button")].find((b) => b.textContent?.trim() === "Close")?.click();
+    [...target.querySelectorAll<HTMLButtonElement>(".recovery-banner button")].find((b) => b.textContent?.trim() === "Close")?.click();
     for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open; i += 1) await vi.advanceTimersByTimeAsync(100);
 
     expect({ before, asked: confirmState.open, open: readTab(TAB) !== undefined, kept: keptTexts().includes("hello!\n") }).toEqual({
-      before: { panel: true, pumpSaw: false }, asked: false, open: false, kept: true,
+      before: { panel: false, pumpSaw: true }, asked: false, open: false, kept: true,
     });
   });
 
   test.each([".recovery-banner", ".missing-actions"])("pressed twice in %s refuses the second press and shows it busy while the close runs", async (where) => {
     const target = await pumpedTab();
     await edit("hello!\n");
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
     readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
     await settle();
     const button = () => [...target.querySelectorAll<HTMLButtonElement>(`${where} button`)].find((b) => b.textContent?.trim() === "Close");
@@ -1474,7 +1502,7 @@ describe("the question of a pumped tab", () => {
   test("ranks under a file gone from the server", async () => {
     const target = await pumpedTab();
     await askAfterLostAnswer();
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
 
     expect(shown(target)).toEqual([MISSING]);
   });
@@ -1486,7 +1514,7 @@ describe("a pumped tab whose file is gone", () => {
   async function gone(text = "hello!\n"): Promise<HTMLElement> {
     const target = await pumpedTab();
     await edit(text);
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
     return target;
   }
 

@@ -19,7 +19,7 @@ vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { installRecovery, storedCopies } from "../__tests__/recoveryStorage";
-import { blank, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { blank, goLive, installDocSockets, lastDocSocket, load, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -138,8 +138,16 @@ describe("a pumped tab whose pump heard the file go, at a path this page's own m
     };
   }
   const KEPT = { pump: true, pumpMissing: true, pageMissing: null, content: T, copies: [T] };
+  /// While the move is out the pump's check of the file waits for its end: nothing says the file is gone yet, and the text and its copy are kept.
+  const WAITING = { ...KEPT, pumpMissing: false };
 
-  test.each(SOURCES)("a move of %s: Save here creates nothing and says the move is under way, and the pump stays stopped with its text kept", async (_what, sources) => {
+  /// The server says the file is gone and the pump's check proves it.
+  async function gone(): Promise<void> {
+    await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
+    await settle();
+  }
+
+  test.each(SOURCES)("a move of %s: Save here creates nothing and says the move is under way, and the pump's check waits while the move is out, with its text and copy kept", async (_what, sources) => {
     await pumped();
     const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
     const stream = vi.spyOn(api, "readStream").mockImplementation(() => new Promise(() => {}));
@@ -152,12 +160,12 @@ describe("a pumped tab whose pump heard the file go, at a path this page's own m
     await settle();
 
     expect({ creates: create.mock.calls, loads: stream.mock.calls.length - loads }).toEqual({ creates: [], loads: 0 });
-    expect({ before, result: await saving, after: kept() }).toEqual({ before: KEPT, result: { kind: "refused", why: "moving" }, after: KEPT });
+    expect({ before, result: await saving, after: kept() }).toEqual({ before: WAITING, result: { kind: "refused", why: "moving" }, after: WAITING });
   });
 
   test("a move that began while its create waited on the desktop's token: the create is not sent, and it says the move is under way", async () => {
     await pumped();
-    await removed();
+    await gone();
     let granted: (token: string) => void = () => {};
     setGatewayCsrfTokenReader(() => new Promise<string>((resolve) => (granted = resolve)));
     const sent: string[] = [];
@@ -185,7 +193,7 @@ describe("a pumped tab whose pump heard the file go, at a path this page's own m
     const moving = [...sources];
     moveOut(moving);
     await removed();
-    moveEnded(moving);
+    await proveGone(TAB, () => moveEnded(moving), settle);
 
     void saveMissingReplicaHere(TAB);
     await settle();

@@ -18,7 +18,7 @@ vi.mock("../state/caretIndex");
 
 import FileEditorTab from "./FileEditorTab.svelte";
 import { settleLocks } from "../__tests__/fakeLocks";
-import { answer, blank, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { answer, blank, goLive, installDocSockets, lastDocSocket, load, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { installEditorDom } from "../__tests__/wysiwyg";
 import { api } from "../api/client";
@@ -134,7 +134,8 @@ async function heldFolderMove(heard = true) {
   return {
     async answer(): Promise<void> {
       files = files.map((p) => (p.startsWith(`${FOLDER}/`) ? `${MOVED_TO}${p.slice(FOLDER.length)}` : p));
-      answerNow({ renamed: [[FOLDER, MOVED_TO]], conflicts: [], rewritten: [] });
+      // The server names the item it moved with no intent recorded, which a pumped tab follows as a rename.
+      answerNow({ renamed: [[FOLDER, MOVED_TO]], conflicts: [], rewritten: [], items: [{ from: { root: "workspace", path: FOLDER }, to: { root: "workspace", path: MOVED_TO }, intent_id: null }] });
       await moving;
       await settle();
     },
@@ -177,10 +178,11 @@ describe("a pumped tab the page holds missing its file, whose pump hears the fil
     const move = await heldFolderMove();
     const during = { actions: missingActions(), banner: banner(), held: held() };
 
-    await move.fail();
+    // At the move's end the pump's check runs, and finds the file gone.
+    await proveGone(TAB, () => move.fail(), settle);
 
     expect(before).toEqual(OFFERED);
-    expect(during).toEqual({ actions: HELD, banner: null, held: { path: A, pumpMissing: true, pageMissing: A, content: T } });
+    expect(during).toEqual({ actions: HELD, banner: null, held: { path: A, pumpMissing: false, pageMissing: A, content: T } });
     expect({ actions: missingActions(), banner: banner(), held: held(), creates: vi.mocked(api.create).mock.calls }).toEqual({
       actions: OFFERED, banner: GONE, held: { path: A, pumpMissing: true, pageMissing: A, content: T }, creates: [],
     });
@@ -196,7 +198,7 @@ describe("a pumped tab the page holds missing its file, whose pump hears the fil
     // The page's own mark follows the tab to where the move put it (`clearMovedTabMissing`), where nothing holds its actions any more.
     expect(during).toEqual(HELD);
     expect({ actions: missingActions(), banner: banner(), held: held(), creates: vi.mocked(api.create).mock.calls }).toEqual({
-      actions: OFFERED, banner: MOVED, held: { path: LANDED, pumpMissing: true, pageMissing: LANDED, content: T }, creates: [],
+      actions: OFFERED, banner: MOVED, held: { path: LANDED, pumpMissing: false, pageMissing: LANDED, content: T }, creates: [],
     });
   });
 });

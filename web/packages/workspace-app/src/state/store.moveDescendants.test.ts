@@ -83,12 +83,13 @@ beforeEach(async () => {
   vi.spyOn(api, "list").mockImplementation(async (dir) => listing(dir));
   vi.spyOn(api, "move").mockImplementation(async (from, to) => {
     moveOnServer(from, to);
-    return { renamed: [[from, to]], conflicts: [], rewritten: [] };
+    // The server names the item it moved with no intent recorded, which a pumped tab follows as a rename.
+    return { renamed: [[from, to]], conflicts: [], rewritten: [], items: [{ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null }] };
   });
   vi.spyOn(api, "fsTransfer").mockImplementation(async (_op, sources, destDir) => {
     const moved = sources.map((from) => ({ from, to: `${destDir}/${from.split("/").at(-1)}` }));
     for (const { from, to } of moved) moveOnServer(from, to);
-    return { moved, skipped: [], conflicts: [] };
+    return { moved, skipped: [], conflicts: [], items: moved.map(({ from, to }) => ({ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null })) };
   });
   // The file browser has listed the root.
   await reconcileWorkspaceRootAvailability();

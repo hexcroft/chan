@@ -20,7 +20,7 @@ import { settleLocks } from "../__tests__/fakeLocks";
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
-import { blank, goLive, installDocSockets, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { blank, goLive, installDocSockets, lastDocSocket, load, PATH, proveGone, turns } from "../__tests__/replicaSync";
 import { installRecovery, storedCopies } from "../__tests__/recoveryStorage";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { setSocketFactory } from "../api/transport";
@@ -95,7 +95,7 @@ async function missing(): Promise<{ lifetime: string; id: string }> {
   await settle();
   expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
   await settle();
-  lastDocSocket().deliver({ type: "removed" });
+  await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
   await settle();
   const tab = readTab(TAB)!;
   expect(replicaReadingOf(tab)?.missing).toBe(true);

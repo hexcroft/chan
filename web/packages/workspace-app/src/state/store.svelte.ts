@@ -40,6 +40,7 @@ import {
   type WatchSubscription,
   type WsStatus,
 } from "../api/client";
+import { readMoveAnswer, readMoveRefusal, readTransferAnswer } from "../api/moveEvidence";
 import {
   apiErrorCode,
   errorText,
@@ -192,20 +193,19 @@ import { setNotifyHandler, setStatusReader } from "./notify.svelte";
 import { applyGraphColorPrefs } from "./graphPalette.svelte";
 import {
   allTerminalTabs,
+  answerOwnMove,
   applyFsWritable,
   applyTerminalRoster,
   bumpTabFocusPulse,
-  clearMovedTabMissing,
+  endOwnMove,
   findTeamWorkPendingLead,
   flagExternalChange,
   followPromotedDraft,
   hasWorkspaceDraftTab,
-  isAtOrUnder,
+  issueOwnMove,
   openFileTabs,
-  ownMoveIsOut,
   refreshTabFromDisk,
   type RefreshEnd,
-  rekeyTabsForRename,
   setTerminalBroadcastBySession,
   tabsForPath,
   type MovedOutTerminal,
@@ -233,7 +233,7 @@ import {
 import { cancelPageWidthPersist, hydratePageWidthFromPrefs } from "./pageWidth.svelte";
 import { fbWatchResyncAll } from "./fbWatch.svelte";
 import { drafts, noteDraftBorn, onDraftsListed, refreshDrafts } from "./drafts.svelte";
-import { reportUncertainOutcome, uncertainOutcomeText } from "./mutationReport";
+import { reportUncertainOutcome, runRefresh, uncertainOutcomeText, unreadMoveText } from "./mutationReport";
 // `workspace` + the draft-path helpers live in a side-effect-free leaf
 // module so `tabs.svelte.ts` can read `draftsDir()` without dragging in
 // store's eager draft-promotion-sink registration (init-order cycle).
@@ -1129,7 +1129,7 @@ export function watchSubscription(): WatchSubscription | null {
 
 /// Paths currently mid-rename. The watcher fires "Renamed" events
 /// while `api.move` is still awaiting, which races with our own
-/// `rekeyTabsForRename` call: `tabsForPath(oldPath)` still matches
+/// `answerOwnMove` call: `tabsForPath(oldPath)` still matches
 /// (tabs haven't been rekeyed yet), the resulting `refreshTabFromDisk`
 /// tries to load the now-gone old path and stamps a stale "io error:
 /// No such file" onto the tab. Adding both endpoints to this Set
@@ -7224,10 +7224,16 @@ async function performMove(
   // The server's session at the path the file leaves says `removed` once the
   // rename is done, before this request is answered: until the tabs have
   // followed the answer, or its failure is heard, that word marks none of
-  // them missing (`ownMoveIsOut`).
-  ownMoveIsOut([path], true);
+  // them missing. The tabs at or under the path now are the ones the move
+  // is about, and the only ones its answer moves (`issueOwnMove`).
+  const move = issueOwnMove([path]);
+  // Whether the tabs have acted on the answer: a failure after that is not the request's, and acts on no tab again.
+  let answered = false;
+  // Whether a failure that may have moved the file asks for the tree to be listed once the move has ended.
+  let relist = false;
   try {
     const resp = await api.move(path, target);
+    const evidence = readMoveAnswer(path, target, resp);
     forgetLinkKinds();
     // The server made the move. A listing that fails from here leaves a stale
     // view, not a failed move, and must not be reported as one or keep the
@@ -7238,16 +7244,14 @@ async function performMove(
     } catch {
       // Read from `tree.error`, where refreshTree put it.
     }
-    rekeyTabsForRename(path, target);
     // A word that the file went, heard from the path it left while the
     // move was on its way (a watcher event that slipped past `movingPaths`,
-    // a read of that path), is not of the file the tab went with. A load's
-    // error is the tab's own and stays (`clearMovedTabMissing`).
-    //
-    // A moved folder took the tabs under it along (`rekeyTabsForRename`), and each is the same case as a tab of a moved file.
-    for (const t of openFileTabs()) {
-      if (isAtOrUnder(t.path, target)) clearMovedTabMissing(t.id);
-    }
+    // a read of that path), is not of the file the tab went with, and ends
+    // as the tab follows; a moved folder takes the tabs under it along, each
+    // the same case. What the answer says moved decides which tabs follow it
+    // and how (`answerOwnMove`).
+    answered = true;
+    answerOwnMove(move, path, evidence);
     revealAndSelect(target, selection);
     // Nudge open tabs to re-check their underlying file. Server-side
     // self_writes dedupe suppresses the watcher echo for our own
@@ -7273,7 +7277,10 @@ async function performMove(
       linkBits.length > 0
         ? `Moved '${target}' (${linkBits.join(", ")})`
         : null;
-    if (moveMsg) {
+    if (evidence.kind === "unknown") {
+      // The tabs stayed where they were, so the line says the move may have been made and stays, as a failure's does.
+      ui.status = [unreadMoveText(action), ...(resp.conflicts.length > 0 ? [conflictSummary(resp.conflicts)] : [])].join("; ");
+    } else if (moveMsg) {
       setTransientStatus(moveMsg);
     } else {
       // No link updates worth surfacing - clear any prior
@@ -7281,14 +7288,24 @@ async function performMove(
       ui.status = null;
     }
   } catch (e) {
+    // A refusal the server answers before any rename moved nothing; any other failure may have come after it.
+    if (!answered) {
+      const refusal = readMoveRefusal(e);
+      answerOwnMove(move, path, refusal);
+      // The rename may have landed with no answer to say so, or none within the deadline: the tree is listed once, to show what the server holds.
+      relist = refusal.kind === "unknown";
+    }
+    // The deadline's sentence, with no listing of its own: the one listing goes out once the move has ended.
     ui.status =
-      reportUncertainOutcome(action, e, settleChanged) ?? `${failed}: ${(e as Error).message}`;
+      reportUncertainOutcome(action, e, null) ?? `${failed}: ${(e as Error).message}`;
   } finally {
     if (movingTimer) clearTimeout(movingTimer);
     if (ui.status === "Moving...") ui.status = null;
     movingPaths.delete(path);
     movingPaths.delete(target);
-    ownMoveIsOut([path], false);
+    endOwnMove(move);
+    // The listing goes out once the move has ended, so it and all it starts see neither path still leaving by this move.
+    if (relist) runRefresh(settleChanged);
   }
 }
 
@@ -7392,16 +7409,24 @@ async function performTransferInto(
     ? sources.filter((source) => parentDir(source) !== destDir)
     : [];
   for (const source of movingSources) movingPaths.add(source);
-  ownMoveIsOut(movingSources, true);
+  const move = issueOwnMove(movingSources);
+  // Whether a failure that may have moved or copied items asks for the tree to be listed once the transfer has ended.
+  let relist = false;
   try {
     let resp: TransferResponse;
     try {
       resp = await api.fsTransfer(op, sources, destDir);
     } catch (err) {
+      // A transfer that failed may have moved the items before the one that failed, and its answer names none.
+      for (const source of movingSources) answerOwnMove(move, source, { kind: "unknown" });
+      // Items may have moved with no answer to say which, and a copy with no answer within the deadline may have landed: the tree is listed once, to show what the server holds.
+      relist = op === "move" || isUncertainOutcome(err);
+      // The deadline's sentence, with no listing of its own: the one listing goes out once the transfer has ended.
       ui.status =
-        reportUncertainOutcome(action, err, settleChanged) ?? `${label}: ${(err as Error).message}`;
+        reportUncertainOutcome(action, err, null) ?? `${label}: ${(err as Error).message}`;
       return [];
     }
+    const evidence = op === "move" ? readTransferAnswer(sources, destDir, resp) : null;
     // A transfer frame may miss this window while its socket is down, and
     // a pill may name a path the transfer vacated or filled.
     if (resp.moved.length > 0) forgetLinkKinds();
@@ -7414,14 +7439,8 @@ async function performTransferInto(
     } catch {
       // Read from `tree.error`, where refreshTree put it.
     }
-    if (op === "move") {
-      for (const { from, to } of resp.moved) {
-        rekeyTabsForRename(from, to);
-        // A moved folder took the tabs under it along, as a single move's does.
-        for (const t of openFileTabs()) {
-          if (isAtOrUnder(t.path, to)) clearMovedTabMissing(t.id);
-        }
-      }
+    if (evidence !== null) {
+      for (const source of movingSources) answerOwnMove(move, source, evidence.get(source) ?? { kind: "unknown" });
     }
     // What the server did that the caller did not ask for. `moved[].to` is the
     // final destination after collision suffixing, so a `to` that is not the
@@ -7433,7 +7452,11 @@ async function performTransferInto(
     // workspace, and the two are one field on the wire, so it is named rather
     // than explained.
     const notices: string[] = [];
-    if (op === "move") {
+    // An answer none of whose sources can be read as moved or not says nothing the line can name of where they went: the move may have been made.
+    const unread = movingSources.length > 0 && movingSources.every((source) => evidence?.get(source)?.kind === "unknown");
+    if (unread) {
+      notices.push(unreadMoveText(action));
+    } else if (op === "move") {
       const resolved = resp.moved.filter(
         ({ from, to }) => to !== transferLandingPath(from, destDir),
       );
@@ -7448,7 +7471,7 @@ async function performTransferInto(
         );
       }
     }
-    if (resp.skipped.length > 0) {
+    if (!unread && resp.skipped.length > 0) {
       notices.push(
         boundedNotice(
           `${resp.skipped.length} not moved`,
@@ -7461,7 +7484,9 @@ async function performTransferInto(
     return resp.moved.map((m) => m.to);
   } finally {
     for (const source of movingSources) movingPaths.delete(source);
-    ownMoveIsOut(movingSources, false);
+    endOwnMove(move);
+    // The listing goes out once the move has ended, so it and all it starts see no source still leaving by this move.
+    if (relist) runRefresh(settleChanged);
   }
 }
 

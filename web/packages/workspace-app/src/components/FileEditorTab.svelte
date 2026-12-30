@@ -739,6 +739,8 @@
     "version-overflow": "The server cannot record more edits for this file.",
     crlf: "This file has Windows line endings, which live editing does not keep.",
   };
+  /// A stop because a move could not be verified, in place of the moved stop's words: nothing proves where the file went.
+  const UNVERIFIED_MOVE_TEXT = "The move could not be verified. Your edits are still in this tab. Save a copy or download them before reopening.";
 
   /// Why the tab asks which text to keep, by the engine's reason, in words of what differs. The choice itself is one sentence for every reason (`QUESTION_CHOICE`), matching the buttons.
   const QUESTION_TEXT: Record<AskWhy, string> = {
@@ -765,6 +767,8 @@
   const AWAITING_TEXT = `Sending this tab's edits waits until another window of this browser lets go of them. ${STILL_IN_TAB}`;
   const NO_ALLOCATOR_TEXT = `Your newest edits are past the numbering limit, and this page could not start a new count to send them. ${STILL_IN_TAB}`;
   const VERIFYING_TEXT = `Checking that the file on the server holds this tab's text. ${STILL_IN_TAB}`;
+  /// What a pumped tab says while its pump checks whether its file is gone, whatever started the check: a refused attach, a removed frame, the watcher, a Reload that found no file, the end of the page's own move.
+  const CHECKING_TEXT = `Checking whether this file is still on the server. ${STILL_IN_TAB}`;
 
   type ReplicaBanner = {
     text: string;
@@ -791,15 +795,19 @@
     const r = replicaReading;
     if (r === null) return null;
     const copyOffered: { copy?: true } = replicaCopyGrounds(r).length > 0 ? { copy: true } : {};
-    if (r.stop !== null) return { text: `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`, reload: true, copy: true, download: true };
+    if (r.stop !== null) {
+      const text = r.unverified === true ? UNVERIFIED_MOVE_TEXT : `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`;
+      return { text, reload: true, copy: true, download: true };
+    }
     if (r.missing) {
       // The pump has stopped and the text is kept, as for any file that went; what the tab says and offers waits for the move's end.
       if (leavingByOwnMove) return null;
       return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, saveHere: true, find: true, copy: true, download: true, close: true };
     }
     if (r.unchecked) {
-      const text = `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL_IN_TAB}`;
-      return { text, ...copyOffered, download: true };
+      // A check that waits for the page's own move to end says nothing until it does, as a missing file says nothing then.
+      if (leavingByOwnMove) return null;
+      return { text: CHECKING_TEXT, ...copyOffered, download: true };
     }
     const q = shownQuestion;
     if (q !== null) return { text: questionText(q.question), question: q, ...copyOffered, download: true };

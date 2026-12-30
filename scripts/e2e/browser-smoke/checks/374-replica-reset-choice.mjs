@@ -559,6 +559,34 @@ async function useTheirs({ leg, doc, file, aTab, theirs, mineE, answeredAt }) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha = (text) => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
 
+/// Hold the first push of `path` on its `connection`th socket, and keep that
+/// frame as the relay took it, with the socket it came on. The page's own
+/// record of a sent frame comes through devtools and can trail the hold, the
+/// more so once the page is paused.
+export function holdPush(proxy, { id, path, connection, deadlineMs }) {
+  let taken = null;
+  const arm = proxy.armFrame({
+    id, path, direction: C2S, type: "push", connection, action: "hold", deadlineMs,
+    // Asked of every push on that socket; the first one accepted is the one held.
+    match: (frame, meta) => {
+      taken ??= { connection: meta.pathConnection, frame };
+      return true;
+    },
+  });
+  return { arm, taken: () => taken };
+}
+
+/// Why `taken` is not A's push on its redial (its second socket) carrying
+/// exactly its allocator `id`'s numbers 1, 2 and 3, which it gave X, P and
+/// Q. Null when it is.
+export function redialRunFailure(taken, id) {
+  if (taken === null) return "the relay held no push";
+  const run = entriesOf(taken.frame).map((e) => ({ client: e.client === id ? "c1" : "other", seq: e.seq }));
+  if (taken.connection !== 2) return `it came on socket ${taken.connection}: ${JSON.stringify(run)}`;
+  if (JSON.stringify(run) !== JSON.stringify([1, 2, 3].map((seq) => ({ client: "c1", seq })))) return JSON.stringify(run);
+  return null;
+}
+
 /// Attempts at making the stale copy, each over a file and pages of its own;
 /// another is made only when the copy was written again before A's renderer
 /// was paused.
@@ -610,7 +638,7 @@ async function makeStaleCopy(ctx, leg, dir, attempt) {
   // so does the push that redial carries.
   const cut = proxy.armFrame({ id: `cut-x-push-${attempt}`, path: doc, direction: C2S, type: "push", connection: 1, action: "disconnect", deadlineMs: ARM_DEADLINE });
   const redial = proxy.armFrame({ id: `hold-redial-${attempt}`, path: doc, direction: S2C, type: "hello", connection: 2, action: "hold", deadlineMs: ARM_DEADLINE });
-  const landing = proxy.armFrame({ id: `hold-landing-push-${attempt}`, path: doc, direction: C2S, type: "push", connection: 2, action: "hold", deadlineMs: ARM_DEADLINE });
+  const { arm: landing, taken: landed } = holdPush(proxy, { id: `hold-landing-push-${attempt}`, path: doc, connection: 2, deadlineMs: ARM_DEADLINE });
   await insertAt(aPage, doc, 1, markX);
   await cut.waitForHit(1, 10_000).catch(() => { throw new Error("A sent no push for X"); });
   const copy = await until("A's replica copy holding X alone as its allocator's first number", 15_000, async () => {
@@ -649,14 +677,14 @@ async function makeStaleCopy(ctx, leg, dir, attempt) {
   const heldAt = Date.now();
   await debug.send("Debugger.pause");
   const pausedAt = Date.now();
-  const landedPush = aWire.sent(doc, "push").at(-1);
-  const landedEntries = entriesOf(landedPush?.frame);
+  // The push the relay holds, not the page's record of it, which may still end at X's cut push.
+  const landedPush = landed();
   facts.crash = {
-    typedToHeldMs: heldAt - typed.at, typedToPauseMs: pausedAt - typed.at,
-    landedPush: landedEntries.map((e) => ({ client: e.client === copyId ? "c1" : "other", seq: e.seq })),
+    typedToHeldMs: heldAt - typed.at, typedToPauseMs: pausedAt - typed.at, landedOn: landedPush?.connection ?? null,
+    landedPush: entriesOf(landedPush?.frame).map((e) => ({ client: e.client === copyId ? "c1" : "other", seq: e.seq })),
   };
-  check(landedEntries.length >= 2 && landedEntries.every((e) => e.client === copyId) && landedEntries[0].seq === 1,
-    `A's push on its redial was not its allocator's run from 1: ${JSON.stringify(facts.crash.landedPush)}`);
+  const wrongRun = redialRunFailure(landedPush, copyId);
+  check(wrongRun === null, `A's push on its redial was not its allocator's run 1 to 3: ${wrongRun}`);
 
   // The push lands while A is paused: the server holds X, P and Q before A
   // is crashed and before any page reads the copy again.

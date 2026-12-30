@@ -21,6 +21,7 @@ import {
   type ConflictDisk,
 } from "../api/client";
 import { ApiError, apiErrorCode, errorText, UncertainOutcomeError } from "../api/errors";
+import type { SourceEvidence } from "../api/moveEvidence";
 import {
   clientPathOf,
   displayPath,
@@ -81,8 +82,10 @@ import { isDraftPath } from "./workspace.svelte";
 import { decidingStale, DraftGoneError, draftGone, noteDraftBorn, onDraftsListed, refreshDrafts } from "./drafts.svelte";
 import { reportUncertainOutcome } from "./mutationReport";
 import {
+  boundPumps,
   configureTabDocs,
   hubFor,
+  installColdTabDoc,
   installTabDoc,
   liveSyncOptedOut,
   loadMayBePumped,
@@ -101,9 +104,10 @@ import {
   startReplicaSync,
   unconfirmedInherited,
   unconfirmedUnderAllocator,
+  type PumpBinding,
   type ReplicaRisk,
 } from "./tabDocs.svelte";
-import { beginLoadSlot, endLoadSlot, sweepAtInstall, type InstallSweep, type LoadSlot } from "./recoveryOffers.svelte";
+import { beginLoadSlot, claimColdCopy, endLoadSlot, sweepAtInstall, type ColdClaim, type InstallSweep, type LoadSlot } from "./recoveryOffers.svelte";
 import type { Mirror } from "./replica/mirror";
 import {
   lineageOf,
@@ -1874,6 +1878,19 @@ function tabForReopen(src: Tab): Tab {
     // something else recreated. A reopened tab whose load had not finished
     // loads again, and that load sets the marker from what it finds.
     tab.openedEmpty = undefined;
+    // The stop's line says to reopen the tab to edit it live again, and the
+    // reopened tab is a new life no stop holds, so the line goes. So does a
+    // follow's line: no follow carries on into the new life, so nothing
+    // would take it off once the board is live again. A push the closed
+    // life left in doubt is still in doubt, and the line says so, as
+    // `withholdUnresolvedLiveSave` writes it on a tab no stop holds. Any
+    // other line states what still holds of the file or the text, and stays.
+    if (tab.saveError === BOARD_STOPPED_REASON) {
+      tab.saveError = tab.unresolvedLivePush === true ? UNRESOLVED_LIVE_PUSH_REASON : null;
+    }
+    if (tab.saveError === BOARD_FOLLOW_REASON) {
+      tab.saveError = tab.unresolvedLivePush === true ? UNRESOLVED_LIVE_PUSH_REASON : null;
+    }
     // `loading` stays as the close found it. A finished load's buffer is
     // replayed as it is; a load that never finished left only the bytes that
     // had arrived, which are not the file, so `reopenClosedTab` loads the
@@ -3828,10 +3845,17 @@ function classicSaveFailure(error: unknown): string {
   return `${CLASSIC_SAVE_FAILURE_PREFIX}${(error as Error).message})`;
 }
 
-/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it.
+/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it. Nor on a board stopped for its life (`boardStopStands`), which holds every write asked once it stopped, so the failure is of a write admitted before the stop, whose line it keeps. The line is the unflushed write's own only where `error` is that write's failure (`unflushedWriteLines`); any other failure said here takes the line from it, in the same words or not. That takes only a line of `live`'s own life: a caller that finds the layout holds no tab of the write's life says the failure on its closed copy, and a tab reopened under the id keeps its own write's entry for its own flush.
 function sayClassicSaveFailure(live: FileTab, error: unknown): void {
-  if (!pumpedLoad(live)) live.saveError = classicSaveFailure(error);
+  if (pumpedLoad(live) || boardStopStands(live)) return;
+  live.saveError = classicSaveFailure(error);
+  const unflushed = unflushedWriteLines.get(live.id);
+  if (unflushed !== undefined && unflushed.error === error && unflushed.lifetime === live.tabLifetimeId) unflushed.line = live.saveError;
+  else if (unflushed?.lifetime === live.tabLifetimeId) unflushedWriteLines.delete(live.id);
 }
+
+/// The classic write of each tab's text that a live session took and could not write to the file, naming the version it holds the text at (the accepted `write_unflushed` refusal), by tab id: the life it was of, its failure, and the save line that failure put on the tab (`sayClassicSaveFailure`), null until said. The session holds the sent text, so the flush that ends the tab's unsaved mark writes it, and that line goes with the mark (`endUnsavedMark`). A failure said since, of another write and in the same words or not, holds the line in its stead, and a line anything else wrote since is not that write's: either stays.
+const unflushedWriteLines = new Map<string, { lifetime: string; error: unknown; line: string | null }>();
 
 /// What the save line says of a close's save attempt that met the write
 /// conflict, which opens no dialog. It reads as a failed save, so the next
@@ -3952,8 +3976,19 @@ async function confirmCloseTabs(
 /// touches the tab: in Svelte 5, mutations through the original
 /// object literal don't propagate to the array element.
 const tabLoadVersions = new Map<string, number>();
+
+/// The generation of the last load begun for tab `tabId` (`tabLoadVersions`), undefined before its first. A read of the tab's file asked under one generation says nothing of the text a load begun since read or installed, as a file check's read is bound.
+export function tabLoadOf(tabId: string): number | undefined {
+  return tabLoadVersions.get(tabId);
+}
+
 /// The load whose text each tab holds, by tab id: the generation (`tabLoadVersions`) of the last load that installed into it. A read that fails, is cut off or is superseded installs nothing and leaves this as it was, so a classic write built over the buffer such a read left is still that buffer's write (`classicWriteAdmitted`).
 const tabInstalledLoads = new Map<string, number>();
+
+/// The load whose text tab `tabId` holds (`tabInstalledLoads`), undefined before any installed. A read of the tab's file asked while a load was already reading says nothing of the text that load installs once it is answered, which `tabLoadOf` alone, counted as the load began, does not tell.
+export function tabInstalledLoadOf(tabId: string): number | undefined {
+  return tabInstalledLoads.get(tabId);
+}
 const tabLoadControllers = new Map<string, AbortController>();
 /// Tabs whose last read failed for a reason other than a missing file while
 /// they held no buffer, as a first open does. Such a tab's buffer is not the
@@ -4002,7 +4037,7 @@ function fileTextOf(t: FileTab): string | null | undefined {
   return synced === undefined ? t.saved : synced;
 }
 
-/// How a load ended: it installed the file's text, found the file gone, failed another way with the tab left as it was, found the tab's text edited while it read and installed nothing, kept the tab's text (a file back at the path of a missing tab whose text may be its only copy, with other text in it, `fileBackUnderText`; or text the person was told stays available as a recovery copy, which could not be kept), was ended by a newer load or the tab's close, or, for a load reserved to verify a saved file alone, read a file no pump could hold the tab's text over and left the tab as it was ("ineligible").
+/// How a load ended: it installed the file's text (or, where it found no file at a tab that had nothing of its own, a closed page's copy of that text whose pump looks the file up, `followFromCopy`), found the file gone, failed another way with the tab left as it was, found the tab's text edited while it read and installed nothing, kept the tab's text (a file back at the path of a missing tab whose text may be its only copy, with other text in it, `fileBackUnderText`; or text the person was told stays available as a recovery copy, which could not be kept), was ended by a newer load or the tab's close, or, for a load reserved to verify a saved file alone, read a file no pump could hold the tab's text over and left the tab as it was ("ineligible").
 export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "kept" | "ended" | "ineligible";
 
 /// A load reserved to verify the file at a Save here's path (`loadTabContent`'s `verify`). `read` hears, once the load has read the file, whether the file holds T, the text the tab's hub holds as the load installs. `failed` hears why a read that found neither a file nor its absence failed, in place of the status line: what the Save here says of its outcome names it.
@@ -4109,7 +4144,7 @@ function fileBackUnderText(t: FileTab, path: string): void {
 /// marks nothing, and nothing of the tab is touched, neither its session nor
 /// a load that is reading the tab's own path.
 ///
-/// A read is of the file at the path as the load began. A rename the tab follows while it reads as loading ends the load or starts a newer one (`followRenameWhileLoading`). One it follows after it stopped reading as loading with the read still out (a word that its file is gone ends that state, and a load that began over input in progress never starts it) ends nothing where the tab holds a buffer of its own (one that holds none is read again where the file now is, `rekeyTabsForRename`), and a second one can bring the tab back to the path, where it is at the file that rename moved there. So a load whose tab has followed a rename since it began (`renamesFollowed`) ends once its read answers, whatever the answer: nothing is installed, marked missing, told to `verify` or said, the tab keeps its text, saved text, tokens, missing state, hub, pump and copy, and the load lets go of its turn at the path and its controller as any load that ends does. At that point it holds no allocator lease and no retained copy: both are taken later, on the way to the install.
+/// A read is of the file at the path as the load began. A rename the tab follows while it reads as loading ends the load or starts a newer one (`followRenameWhileLoading`). One it follows after it stopped reading as loading with the read still out (a word that its file is gone ends that state, and a load that began over input in progress never starts it) ends nothing where the tab holds a buffer of its own (one that holds none is read again where the file now is, `rekeyEntry`), and a second one can bring the tab back to the path, where it is at the file that rename moved there. So a load whose tab has followed a rename since it began (`renamesFollowed`) ends once its read answers, whatever the answer: nothing is installed, marked missing, told to `verify` or said, the tab keeps its text, saved text, tokens, missing state, hub, pump and copy, and the load lets go of its turn at the path and its controller as any load that ends does. At that point it holds no allocator lease and no retained copy: both are taken later, on the way to the install.
 ///
 /// `keepsReplaced` says the person was told the text this load replaces stays available as a recovery copy. The tab's own copy belongs to its lifetime, which removes it once the tab holds the file's text, so the install waits on a copy no lifetime owns (`retainCopy`), proved stored just before it. Where none can be proved the load installs nothing and the tab keeps its text ("kept").
 ///
@@ -4122,6 +4157,10 @@ function fileBackUnderText(t: FileTab, path: string): void {
 /// `verify` reserves the load to verify the file at a Save here's path: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran, and tells `verify.read` whether the file it read holds T. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it. It installs a pumped hub or nothing: where the file it read is not editable, T is over that file's budget, or no pump would hold the install (`installTabDoc`'s "ineligible"), it ends "ineligible" and the tab keeps its text, saved text, missing state, unsaved mark, hub, pump and copy. Its read is the one read of the path a Save here makes, on a tab already missing its file: one that finds no file ends "missing" with nothing marked, and one that fails tells `verify.failed` why and says nothing on the status line.
 ///
 /// A replacement the person chose throws away what the pump before had not confirmed. The lease's commit is told of it (`AllocatorLease.commit`): its own allocator's numbers, proved spent where its copy cannot be removed, and the runs it carried under other ids (a resumed copy's), whose spent records are proved under the names the lifetime holds, and owed, with each name kept, until storage takes them.
+///
+/// `check` is the watcher's check of the file that this load answers (`resolveMissingFileCheck`). The load acts on its read only while that check is still the tab's latest (`ownsFileCheck`): one answered or taken over while the load read (the watcher's word that the file is back, a later word or check) may be newer than the read. A read that finds the file then installs nothing, and leaves the tab's text, banner and missing state as they are; a 404 marks nothing and follows no copy, and one whose claim of a copy was waiting as the check ended binds none and marks nothing; and a read that fails says nothing where the tab held a buffer (a tab with none shows the failure, having nothing else to show). A tab told since the check began that its file is gone (`markedMissingSince`) keeps that word, which may be newer than the read: nothing is installed, marked or said over it. A pump or a live session that took the tab while the load read speaks for its path: the word passes to it (`wordPassesToLiveWriter`), and the check ends with nothing installed, marked or said.
+///
+/// A load that may be pumped whose read finds no file, at a tab that had no hub, no bound pump and no buffer as it began (a first open, a restored layout), may have a closed page's copy of the file to follow it from: the file may have moved while no page held it. Where every other way a 404 is read has declined (a re-open, the page's own move, a verifying load, a pump before, a watcher's check taken over), the one such copy at the path is claimed and bound into a hub of the tab's own, and its pump looks the file up before anything else (`followFromCopy`); the load ends "installed", with no file token and the saved text it had. Where none can be, the tab reads missing as for any 404.
 async function loadTabContent(
   tabId: string,
   path: string,
@@ -4132,12 +4171,15 @@ async function loadTabContent(
   keepsReplaced = false,
   chosen = false,
   verify: VerifyingLoad | null = null,
+  check: FileCheck | null = null,
 ): Promise<LoadEnd> {
   const at = liveFileTabById(tabId);
   if (!at || (!reopen && at.path !== path)) return "ended";
   const choice = beginDiskChoice(at, byOp, at.loading && !holdsBuffer(at));
   // The renames the tab had followed as the load began: its read is of the file that was at the path then.
   const renames = renamesFollowed(tabId);
+  // The pump that held the tab's text as the load began, which a read finding no file leaves to speak for it.
+  const prior = pumpBindingOf(at) === null ? undefined : pumpFor(tabId);
   const loadVersion = (tabLoadVersions.get(tabId) ?? 0) + 1;
   tabLoadVersions.set(tabId, loadVersion);
   const optedOut = liveSyncOptedOut();
@@ -4146,6 +4188,8 @@ async function loadTabContent(
   tabLoadControllers.get(tabId)?.abort();
   const controller = new AbortController();
   tabLoadControllers.set(tabId, controller);
+  // Whether the tab's last read failed while it held no buffer, which a watcher's reload whose check ends while it reads gives back (`showAsBefore`).
+  const failedBefore = tabLoadFailures.has(tabId);
   tabLoadFailures.delete(tabId);
   if (reopen) tabLoadReopens.set(tabId, path);
   else tabLoadReopens.delete(tabId);
@@ -4171,6 +4215,17 @@ async function loadTabContent(
   // complete then leaves it and says so, where a tab with none shows the
   // error in place of the editor.
   let kept = false;
+  // What a tab with no buffer showed as the load began: its error, and whether its last read failed (`tabLoadFailures`). A watcher's reload whose check was answered or taken over by the time its read answers installs nothing and marks nothing, so such a tab shows that again (`showAsBefore`), not an empty editor. A load begun since ended this one before its read's answer is taken, and decides what the tab shows.
+  let shown: { error: string | null; failed: boolean } | null = null;
+  const showAsBefore = (t: FileTab): void => {
+    if (shown === null) return;
+    t.error = shown.error;
+    if (shown.failed) tabLoadFailures.add(tabId);
+  };
+  // Where the tab had no hub, no bound pump and no buffer as the load began: its text then and its lifetime's count of the person's edits, which a read finding no file must find unchanged before a closed page's copy of the file goes in (`followFromCopy`). Null for any other tab, whose 404 takes the paths it always took.
+  let cold: ColdStart | null = null;
+  // A copy this load bound after a 404 did not end adopted and stored with the load still standing (the load changed once its lease was committed, or the follow threw): the pump it bound is not started.
+  let startsNothing = false;
   // The text the load was asked over: the tab's when the load began, or the
   // earlier text its caller names.
   let began: string | undefined;
@@ -4209,7 +4264,9 @@ async function loadTabContent(
       // Every live kind is told that a text tab's load starts. A pump lets go only when its hub does, so nothing of it ends here. A drawing's session is released by its mount, with the linger.
       if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
       kept = holdsBuffer(start);
+      if (!kept) shown = { error: start.error, failed: failedBefore };
       began = askedOver ?? start.content;
+      if (!kept && hubFor(tabId) === undefined && pumpBindingOf(start) === null) cold = { content: start.content, edits: localEditRevision(start.tabLifetimeId) };
       // The read-only state the load starts updates the hub's views, which
       // throws away the input CodeMirror has not read yet (on Android a
       // composition's commit waits for the next frame), so the views read it
@@ -4260,6 +4317,20 @@ async function loadTabContent(
     if (!t) return "ended";
     // A tab that followed a rename while the load read, back to this path included, is at the file that rename moved here, which the read is not of. Nothing after this line waits before the install, so nothing is installed, told to `verify` or said.
     if (renamesFollowed(t.id) !== renames) return "ended";
+    // A watcher's reload of a board stopped for its life installs nothing, which would end the stop with the buffer: the stop keeps the board's claims, its line and the tab's unsaved mark until the person's own Reload, and the check ends.
+    if (check !== null && boardStopStands(t)) return "ended";
+    // The watcher's check this load answers was answered or taken over while it read: what ended it may be newer than the read, so nothing is installed, flagged or said, and a tab with no buffer shows what it showed before.
+    if (check !== null && !ownsFileCheck(check)) {
+      showAsBefore(t);
+      return "ended";
+    }
+    // Nor where the tab was told since the check began that its file is gone: that word may be newer than the read, so the tab stays missing, whether the read found other text or its own.
+    if (check !== null && markedMissingSince(check)) return "ended";
+    // A pump or a live session that took the tab while the read was out speaks for its path: the word passes to it, and the check ends with nothing installed.
+    if (check !== null && wordPassesToLiveWriter(t, check.path)) {
+      fileCheckAnswered(tabId);
+      return "ended";
+    }
     // A load that verifies a saved file keeps T, read as it installs: what the person typed while it read is T too.
     let verifies: string | null = null;
     if (verify) {
@@ -4368,6 +4439,8 @@ async function loadTabContent(
     t.refusedUnwritten = false;
     t.unresolvedLivePush = false;
     noteBufferEnded(t.id);
+    // Before the load's end lets a live session be taken for the tab again.
+    noteBufferReplaced(t);
     // A read that names the file's time gives the tab a token, so a Save
     // here's create only ends, on the tab's own path or a re-open's.
     if (namesFileTime(r)) t.createOnly = false;
@@ -4417,28 +4490,78 @@ async function loadTabContent(
       if (reopen) {
         t.error = null;
         notify(`Re-open of ${path} failed: not found. The tab keeps the text it had.`);
-      } else if (leavesByOwnMove(path)) {
+      } else if (cutByOwnMove(t, loadVersion)) {
         // The page's own move took the file from this path before the read
-        // reached the server: the file is where the move put it. Nothing is
-        // marked, and the tab is read there once the page has followed the
-        // move's answer (`rekeyTabsForRename`), or asked about here where
-        // the move ends without taking it (`ownMoveIsOut`).
+        // reached the server, and the move captured this load as it was
+        // sent: the file is where the move put it. Nothing is marked, and
+        // the tab is read there once the page has followed the move's answer
+        // (`rekeyEntry`), or taken up here once the move ends without taking
+        // it (`releaseEntries`). A load begun after the send is not one the
+        // move was about, and what it finds is the path's.
         t.error = null;
-        loadsCutByOwnMove.add(tabId);
         return "ended";
       } else if (verify !== null) {
         // A load that verifies began on a tab missing its file already, by its pump's word or the page's: that state stays as it was, with what it suggests. Only a save's word that the file is still loading ends with the read.
         t.error = null;
+      } else if (prior !== undefined && pumpFor(t.id) === prior && pumpSpeaksForFile(t)) {
+        // A reload over a pumped load: the pump still holding the tab's text proves the file gone before the tab reads missing, as for any word of it.
+        t.error = null;
+        prior.absenceHint();
+      } else if (prior !== undefined && pumpFor(t.id) === prior && pumpStoppedByMove(t)) {
+        // A pump a move stopped says nothing of whether the file is at the tab's path: the move may have taken it. A mark here would open Save here, whose create can put a second file at this path, so nothing is marked and the stop keeps T, its copy and its offers.
+        t.error = null;
+      } else if (check !== null && !ownsFileCheck(check)) {
+        // The watcher's check this load answers was answered or taken over while it read: what ended it may be newer than this 404, so nothing is marked, and a save's word that the file is still loading ends with the read. A tab with no buffer shows what it showed before.
+        t.error = null;
+        showAsBefore(t);
       } else {
-        markFileMissing(t);
+        let gone: FileTab | null = t;
+        if (cold !== null && slot !== null) {
+          // The read is over: its stall bound has nothing left to cut.
+          clearTimeout(stallTimer);
+          // The load's end starts the pump this follow binds only once the follow answers that its copy is adopted and stored: one that gives the copy back, or throws, starts nothing.
+          startsNothing = true;
+          // The watcher's check this load answers stands for the load across the claim: one answered or taken over while the claim waits binds no copy.
+          const liveForCheck = (): FileTab | null => (check === null || ownsFileCheck(check) ? live() : null);
+          const followed = await followFromCopy(slot, path, loadVersion, renames, cold, liveForCheck, byOp);
+          if (followed === "bound") {
+            startsNothing = false;
+            return live() === null ? "ended" : "installed";
+          }
+          if (followed === "given-back") return "ended";
+          startsNothing = false;
+          // Nor does it mark the tab missing: what ended it while the claim waited may be newer than this 404.
+          if (check !== null && !ownsFileCheck(check)) return "ended";
+          gone = choice.current();
+          if (gone === null || renamesFollowed(gone.id) !== renames) return "ended";
+        }
+        // A tab told since the check began that its file is gone, before the read answered or while a claim waited, keeps that word as it was said: nothing is marked over it.
+        if (check !== null && markedMissingSince(check)) return "ended";
+        // A pump or a live session that took the tab meanwhile speaks for its path: the word passes to it, and the check ends with nothing marked.
+        if (check !== null && wordPassesToLiveWriter(gone, check.path)) {
+          fileCheckAnswered(tabId);
+          return "ended";
+        }
+        markFileMissing(gone);
         // A Reload whose session let go of the file found no disk copy
         // either. Keep its only text under the same check as the read.
         if (askedOver !== undefined) {
-          t.diskConflicted = false;
-          withholdLiveSave(t, FILE_GONE_REASON);
+          gone.diskConflicted = false;
+          withholdLiveSave(gone, FILE_GONE_REASON);
         }
       }
       return "missing";
+    }
+    // The watcher's check this load answers was answered or taken over while it read: what ended it may be newer than the failure, so a tab that held a buffer hears nothing of it, and its error stays as it was. A tab with none shows the failure, having nothing else to show.
+    if (check !== null && !ownsFileCheck(check)) {
+      if (kept) return "ended";
+    } else if (check !== null && markedMissingSince(check)) {
+      // Nor does a tab told since the check began that its file is gone: it shows that word.
+      return "ended";
+    } else if (check !== null && wordPassesToLiveWriter(t, check.path)) {
+      // A pump or a live session that took the tab while the read was out speaks for its path: the word passes to it, and the check ends with nothing said.
+      fileCheckAnswered(tabId);
+      return "ended";
     }
     const reason = (e as Error).message;
     if (verify !== null) {
@@ -4474,7 +4597,7 @@ async function loadTabContent(
           // The pump bound to the tab's hub starts once its loading has ended: this load's, or, where this load installed nothing, the one a load it superseded while that load swept the copies bound and never started. Never before the sweep of the load that bound it has ended: one still running starts it as it ends.
           const bound = pumpBindingOf(t);
           if (bound !== null && sweepsRunning.get(tabId) === bound.version) startsAfterSweep.set(tabId, bound.version);
-          else startReplicaSync(t.id);
+          else if (!startsNothing) startReplicaSync(t.id);
         }
       }
     } finally {
@@ -4516,6 +4639,58 @@ async function sweepCopiesAtInstall(slot: LoadSlot, loaded: string, live: () => 
   } catch (err) {
     console.error("[chan] sweeping the recovery copies at a load failed", err);
   }
+}
+
+/// A tab with no hub, no bound pump and no buffer as its load began: its text then and its lifetime's count of the person's edits.
+interface ColdStart {
+  readonly content: string;
+  readonly edits: number;
+}
+
+/// A load whose read of `path` found no file, where its tab had no hub, pump or buffer as it began (`cold`), has no pump to follow the file with: one a closed page left a copy of, with edits queued, may have moved while no page held it. The one copy at the path that may say where it went is claimed (`claimColdCopy`), restored under an allocator this load leases, never under the copy's own id, with the copy's lineage, into a hub of the tab's own whose budget is the server's write limit (`installColdTabDoc`), and the lease committed where the load's binding stands, as an install commits it, with what the commit sets going held until the claim has adopted the copy (`ColdClaim.bind`). The pump bound there looks the file up at `path` from the copy's history before anything else (`PumpBinding.cold`), and the load's end starts it. "bound": it stands, adopted and stored; "given-back": it was bound but the load no longer stood once the lease was committed, so the copy went back to the offers, or once the copy was adopted, which the tab's lifetime keeps, and the pump is not started; "none": nothing was bound, and the tab reads missing as for any 404.
+///
+/// The load stands while it is the tab's latest, of the same life, at `path` with no rename followed since it began, still loading, untouched (the text it began with until a hub holds the tab's text, and no edit of the person's counted), and no close holds the tab's writes (its barrier, or a discard of its copies).
+async function followFromCopy(
+  slot: LoadSlot, path: string, version: number, renames: number, cold: ColdStart, live: () => FileTab | null, byOp?: string,
+): Promise<"bound" | "given-back" | "none"> {
+  let bound = false;
+  const standing = (): FileTab | null => {
+    const t = live();
+    if (t === null || t.path !== path || renamesFollowed(t.id) !== renames || !t.loading) return null;
+    // Untouched: a person's edit moves the count, and any other write of a hub-less tab its text.
+    if (localEditRevision(t.tabLifetimeId) !== cold.edits || (!bound && t.content !== cold.content)) return null;
+    if (bound && pumpBindingOf(t)?.version !== version) return null;
+    if (closeRefusesWrite(t, byOp)) return null;
+    return t;
+  };
+  const claim: ColdClaim = {
+    slot,
+    current: () => standing() !== null,
+    bind: (copy, envelope) => {
+      const t = standing();
+      if (t === null) return "busy";
+      const lease = leaseAllocator(t.tabLifetimeId);
+      let made: "created" | "ineligible" | "busy" = "busy";
+      let tail: (() => void) | null = null;
+      try {
+        made = installColdTabDoc(t, restoreFromRecovery(copy, lease.id, envelope.lineage), version);
+      } catch (err) {
+        console.error("[chan] a recovery copy could not be rebuilt", err);
+      } finally {
+        // The commit's tail, its write trigger among it, waits for the claim's adoption of the copy, which runs it.
+        if (made === "created" && pumpBindingOf(t)?.version === version) tail = lease.commit(null, [], { holdTail: true });
+        else lease.cancel();
+      }
+      if (made !== "created") return "busy";
+      bound = true;
+      tabInstalledLoads.set(t.id, version);
+      // A save asked for during the read ("file is still loading") left nothing to say once the load ends.
+      t.error = null;
+      return tail ?? "busy";
+    },
+  };
+  if (await claimColdCopy(claim)) return "bound";
+  return bound ? "given-back" : "none";
 }
 
 /// Whether a freshly loaded replica is still only the load: live from the file's text, its allocator unused, with nothing queued, held, retired, asked or stopped. A copy resumes only into such a one, which it replaces whole.
@@ -6078,6 +6253,7 @@ function unsavedReason(held: SaveHold): string {
   if (held === "paused") return "the connection to the server is down";
   if (held === "held") return "a close holds its writes while it decides";
   if (held === "unsettled") return "the server did not confirm that the file holds it";
+  if (held === "moving") return SAVE_HERE_MOVING_REASON;
   return "its save did not finish";
 }
 
@@ -8606,8 +8782,8 @@ const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /// is another life: its save is its own, and never the closed life's, whose
 /// write may still be out. Reactive, for `saveInFlightOrFailed`.
 const savingTabs = new SvelteMap<string, Promise<SaveHold>>();
-/// The tab as the running classic save's current pass found it when the pass began: its path, the load whose text it held (`tabInstalledLoads`) and the count of its buffer replacements (`tabBufferReplacements`). Each pass writes the tab as it then is, so a failure is that pass's, whatever a call that joined the save found; a person's Save judges a failure by it (`saveTabByPerson`). One object per running save, by the tab's lifetime, updated as each pass begins (`runSave`).
-type ClassicSaveIssue = { path: string; installed: number | undefined; replaced: number | undefined };
+/// The tab as the running classic save's current pass found it when the pass began: its path, the renames it had followed (`renamesFollowed`), the load whose text it held (`tabInstalledLoads`) and the count of its buffer replacements (`tabBufferReplacements`). Each pass writes the tab as it then is, so a failure is that pass's, whatever a call that joined the save found; a person's Save and an autosave judge a failure by it (`saveTabByPerson`, `scheduleAutosave`). One object per running save, by the tab's lifetime, updated as each pass begins (`runSave`).
+type ClassicSaveIssue = { path: string; renames: number; installed: number | undefined; replaced: number | undefined };
 const classicSaveIssues = new Map<string, ClassicSaveIssue>();
 const savingTabActivity = $state<Record<string, boolean>>({});
 /// The lifetimes whose running save is with the tab's live session: the
@@ -8796,13 +8972,14 @@ export function releaseClassicWrites(opId: string): void {
 /// where the token and the loaded text agree again or the user is asked
 /// again: at an accepted write of the tab, at a conflict answered to a write
 /// built under it, at a write a live session took and could not write to the
-/// file (503 `write_unflushed`) whose text and version the tab names, at a
-/// write built under it that was taken (accepted, or held unwritten by a
-/// session) while a rename moved the tab off its path, and at a load, where
-/// it starts and where it ends, so a click made while the tab loads marks
-/// nothing past that load. Past its end the next save names the tab's base,
-/// its hash included. A write that meets no answer and a save that builds no
-/// write leave it, or the next save would name the hash the user chose to
+/// file (503 `write_unflushed`) whose text and version the tab names, at
+/// any outcome of a write built under it that went out while a rename moved
+/// the tab off its path, back to it included (taken, refused, failed or
+/// unanswered), and at a load, where it starts and where it ends, so a click
+/// made while the tab loads marks nothing past that load. Past its end the
+/// next save names the tab's base, its hash included. A write that meets no
+/// answer or fails where the tab still stands, and a save that builds no
+/// write, leave it, or the next save would name the hash the user chose to
 /// write over and be refused for a file nobody changed since the click. It
 /// goes with the adopted token and so outlives a close: a reopened tab
 /// replays that token. An answer to a write built under it ends it also
@@ -9015,6 +9192,18 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
     live.authorityEpoch = response.authority_epoch ?? null;
     live.refusedUnwritten = false;
     live.unresolvedLivePush = false;
+    // A Reload's answer replaces the buffer as a load's install does: the
+    // live kinds end what they held for the buffer that went, a board stopped
+    // for the tab's life included, which edits live again from here. Its
+    // halted session goes, and the tab's host is told to take a session
+    // again at once (`sessionRetakes`): unlike a load, which moves
+    // `loading`, the answer moves nothing the host's eligibility reads.
+    if (took === "disk") {
+      const wasStopped = boardStopStands(live);
+      noteBufferEnded(live.id);
+      noteBufferReplaced(live);
+      if (wasStopped) noteSessionRetake(live.id);
+    }
     endUnsavedMark(live, "chosen");
     // An answer that names the file's time gives the tab a token. One that
     // names none (the file went) leaves create only standing.
@@ -9459,14 +9648,20 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
     // writes after it create only until an answer names a time.
     if (namesFileTime({ mtime: currentMtime, mtime_ns: currentMtimeNs })) found.tab.createOnly = false;
   }
+  // The pass the click's save runs or joins, read in the turn it starts, as a person's Save reads it (`saveTabByPerson`).
+  const own = classicSaveIssue(found.tab);
+  const saving = performSave(found.tab, byOp);
+  const issue = classicSaveIssues.get(found.tab.tabLifetimeId) ?? own;
   try {
-    await performSave(found.tab, byOp);
+    await saving;
   } catch (e) {
     // The modal awaits nothing of the click, so a failed write is said on
     // the tab's save line, as a failed autosave is. The write took a turn
-    // or more: the layout may hold another object for the tab by then.
-    const live = tabOfLife(found.tab) ?? found.tab;
-    sayClassicSaveFailure(live, e);
+    // or more, and its failure is said only to the tab whose text it
+    // carried (`tabOfFailedIssue`): a tab moved meanwhile, back to the same
+    // path included, reloaded or closed is told nothing of it.
+    const live = tabOfFailedIssue(found.tab, issue);
+    if (live !== null) sayClassicSaveFailure(live, e);
   }
 }
 
@@ -9483,29 +9678,59 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
 /// A pump answers "saved", "unproved" or "held" for the tab it holds, and "classic" for any other; it never hands a save to the PUT path. A drawing's session answers "degraded" and "unresolved" for a save its flush could not complete.
 ///
 /// `beforeSave` is the caller's step for the turn a pump takes the Save: a pump's delegate runs it just before it hands the Save to its pump, so an edit it makes goes out in that Save's own exchange and not by a push ahead of it. Every other delegate ignores it.
+///
+/// `saveHere` says the save is the person's Save here of the tab (`savesHere`), which a hold on the tab's automatic writes may let through (`LiveSessionKind.holdsClassicWrite`).
 export type DocSaveDelegate = (
   t: FileTab,
   beforeSave?: () => void,
+  saveHere?: boolean,
 ) => Promise<"saved" | "unproved" | "degraded" | "classic" | "unresolved" | "refused" | "held">;
 
 export type PushSettlement = "settled" | "unresolved";
 
 export const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been confirmed";
 
-/// Preserve a save refusal on the tab object the layout holds now. A move
-/// can replace it while the flush and settle bounds are running. With no
-/// session mirrored on the tab, a line its session's end settled about the
-/// push stays: it says more than the bare fallback.
+/// The save line of a board stopped for its tab's life (`boardStopStands`).
+/// It names a reopen as the way back to editing live, and a reopened tab is
+/// a new life no stop holds, so the reopen takes it off (`tabForReopen`).
+export const BOARD_STOPPED_REASON =
+  "the server could not confirm this drawing's live session, so its edits stay in this tab; close and reopen it to edit it live again";
+
+/// The save line of a write a board's follow of a move holds
+/// (`boardRefusesClassicWrite`), until the follow proves where the file is.
+/// A reopened tab is a new life no follow carries on into, so the reopen
+/// takes it off (`tabForReopen`).
+export const BOARD_FOLLOW_REASON = "this drawing's file is moving, so its edits stay in this tab until the server says where it is";
+
+/// The object the layout holds now for `t`'s tab, which a move may have
+/// put in the place of `t`, or `t` itself once the layout holds no tab of
+/// its life. A tab reopened under the same id is another life, and what a
+/// session of the closed life marks as it ends (a push in doubt, an unsaved
+/// mark, the line saying why) is not of that tab.
+function layoutTabOfLife(t: FileTab): FileTab {
+  const live = liveFileTabById(t.id);
+  return live !== null && live.tabLifetimeId === t.tabLifetimeId ? live : t;
+}
+
+/// Preserve a save refusal on the tab object the layout holds now for the
+/// tab's life (`layoutTabOfLife`). A move can replace it while the flush
+/// and settle bounds are running. With no session mirrored on the tab, a
+/// line its session's end settled about the push stays: it says more than
+/// the bare fallback. So does the line of a board stopped for the tab's
+/// life (`boardStopStands`): it says why nothing of the board is written,
+/// and holds until the person's Reload or a reopen, while a push in doubt
+/// is only part of what it keeps.
 export function withholdUnresolvedLiveSave(t: FileTab): void {
-  const live = liveFileTabById(t.id) ?? t;
+  const live = layoutTabOfLife(t);
   live.unresolvedLivePush = true;
   live.unresolvedLiveSave = true;
-  live.saveError = live.saveError?.startsWith("Save unconfirmed:") ? live.saveError : UNRESOLVED_LIVE_PUSH_REASON;
+  const keeps = live.saveError?.startsWith("Save unconfirmed:") || (live.saveError != null && boardStopStands(live));
+  live.saveError = keeps ? live.saveError : UNRESOLVED_LIVE_PUSH_REASON;
 }
 
 /// Mark a tab whose text the live session cannot say is written (a save it keeps and could not complete, a write error the server reported): the tab reads unsaved and its save line says why, until `endUnsavedMark`. No push is marked unanswered: that mark holds the classic save past the session's end, and a held save alone says nothing of any push.
 export function withholdLiveSave(t: FileTab, reason: string): void {
-  const live = liveFileTabById(t.id) ?? t;
+  const live = layoutTabOfLife(t);
   live.unresolvedLiveSave = true;
   live.saveError = reason;
 }
@@ -9528,10 +9753,17 @@ export type UnsavedMarkEnd = "written" | "chosen" | "classic-save";
 /// write the live session confirmed ends what the save line said of the
 /// channel, and on a document tab a failure of an earlier classic save too:
 /// the text that save did not write is written now. A line about a state
-/// that still holds stays, and a drawing keeps its line as it is. A chosen
-/// text or an accepted save leaves nothing to say.
+/// that still holds stays, and a drawing keeps its line as it is, but for
+/// the failure of a write its session took unflushed, still on the line as
+/// that write's own (`unflushedWriteLines`): the flush wrote that text. A
+/// chosen text or an accepted save leaves nothing to say. That write's
+/// entry goes only with the mark of its own life: a closed life's session
+/// ends the mark on its closed copy of the tab (`layoutTabOfLife`), and a
+/// tab reopened under the id keeps its write's entry for its own flush.
 function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
   t.unresolvedLiveSave = false;
+  const unflushed = unflushedWriteLines.get(t.id);
+  if (unflushed?.lifetime === t.tabLifetimeId) unflushedWriteLines.delete(t.id);
   if (cause !== "written") {
     t.saveError = null;
     return;
@@ -9539,11 +9771,12 @@ function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
   if (t.saveError === UNRESOLVED_LIVE_PUSH_REASON || t.saveError === DOC_SAVE_SENTENCES.diskConflict ||
       t.saveError?.startsWith("Save unconfirmed:") ||
       (!isExcalidraw(t.path) && t.saveError?.startsWith(CLASSIC_SAVE_FAILURE_PREFIX))) t.saveError = null;
+  else if (unflushed?.lifetime === t.tabLifetimeId && unflushed.line !== null && t.saveError === unflushed.line) t.saveError = null;
 }
 
-/// A live flush or clean fresh-snapshot reconciliation confirms the uncertain push and saved buffer.
+/// A live flush or clean fresh-snapshot reconciliation confirms the uncertain push and saved buffer of the tab of `t`'s life (`layoutTabOfLife`). A session of a closed life confirms nothing of a tab reopened under its id: that tab's own write is confirmed by its own session or its own save.
 export function clearUnresolvedLiveSave(t: FileTab): void {
-  const live = liveFileTabById(t.id) ?? t;
+  const live = layoutTabOfLife(t);
   live.unresolvedLivePush = false;
   endUnsavedMark(live, "written");
 }
@@ -9570,7 +9803,7 @@ export type LiveSessionKind = {
   resolving?: (path: string, out: boolean) => void;
   /// A move this page asked for, which was taking `source` (a file, or a
   /// folder with what is under it) away, has ended: followed, refused or
-  /// failed (`ownMoveIsOut`). A kind whose session held the server's word
+  /// failed (`endOwnMove`). A kind whose session held the server's word
   /// that its file went while that move was on its way asks the server again
   /// where the session is still at a path under `source`.
   ownMoveEnded?: (source: string) => void;
@@ -9613,7 +9846,7 @@ export type LiveSessionKind = {
   /// either kind, what a released session of the tab kept for a push of its
   /// own that the server had not written ends: the file holds the tab's text.
   fallbackSaved: (tabId: string) => void;
-  /// `tabId` took the disk's content through a conflict's resolution, which runs no load: its buffer is the answer's, and the user discarded with it whatever of this window's the session still held for the buffer that went. A pump attaches again for the server's text. A drawing's session ends its appState claim and drops the push it had queued. A load tells a session the same by releasing it while the tab loads.
+  /// `tabId` took the disk's content through a conflict's resolution, which runs no load: its buffer is the answer's, and the user discarded with it whatever of this window's the session still held for the buffer that went. A pump attaches again for the server's text. A drawing's session ends its appState claim and drops the push it had queued and the elements and files it holds for no board; with no session, the record of the tab's life retires the claims it holds. A load tells a kind the same at its install, and so does this answer as it installs (`bufferReplaced`).
   tookDisk: (tabId: string) => void;
   /// A Reload `tabId` asked for was answered with a version older than a
   /// later writer's change its session heard, and the person made no edit
@@ -9633,12 +9866,65 @@ export type LiveSessionKind = {
   /// scene, and keeps the scene and the conflict with the disk as its frames
   /// said them. An answer of false leaves the classic adoption standing.
   tookResolution: (tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean;
-  /// `tabId`'s buffer ended: a load put the file's text in it, or the tab
-  /// closed. What a released session of the tab kept for a push of its own
-  /// that the server had not written protects that buffer, and ends with it
-  /// (`localUnflushed`).
+  /// `tabId`'s buffer ended: a load or a Reload's answer from the resolve
+  /// route put the file's text in it, or the tab closed. What a released
+  /// session of the tab kept for a push of its own that the server had not
+  /// written protects that buffer, and ends with it (`localUnflushed`).
   bufferEnded?: (tabId: string) => void;
+  /// A load's accepted install, or a Reload's answer the resolve route
+  /// installed, put the file's text in tab `tabId`'s buffer, of life
+  /// `lifetime`, in place of the one it held: the person's choice of the
+  /// file's text. Only there: a load that installs nothing, a close, an
+  /// Overwrite's answer and an answer that installs nothing call nothing. A
+  /// drawing's record of that life, and of no other life under the tab's id,
+  /// retires the claims picked on the buffer that went.
+  bufferReplaced?: (tabId: string, lifetime: string) => void;
+  /// Does the kind hold the classic write of tab `tabId`'s life `lifetime`
+  /// asked for now, whether or not a session of it lives? `saveHere` says the
+  /// write is the person's Save here of the tab (`saveMissingTabHere`). A
+  /// drawing's answers true while its board follows a move of its file, whose
+  /// destination nothing has proved yet, and once the server could not bind
+  /// the board for the life: a write of the tab's text would go to a path the
+  /// file may have left. Where the board's follow found the file gone from
+  /// the tab's path, it answers true for every write but the person's Save
+  /// here, which writes the file again, while the tab stays missing it there
+  /// in the spell that finding marked (`missingSpellOf`). A kind that holds a
+  /// write says why on the tab's save line. A life the kind keeps nothing for
+  /// answers false.
+  holdsClassicWrite?: (tabId: string, lifetime: string, saveHere: boolean) => boolean;
+  /// A classic write of tab `tabId`'s text, of life `lifetime`, goes out now,
+  /// once per request sent. The kind answers a token of its own, opaque here,
+  /// that the write's answer hands back to it alone (`sourceWriteTaken`), or
+  /// null for a life it keeps nothing for. A drawing's fences the write with
+  /// the claim revision of the life's board.
+  sourceWriteSent?: (tabId: string, lifetime: string) => unknown;
+  /// The write `token` fenced reached the tab of its life at the address and
+  /// renames it was sent over, holding the text of the load it held then: it
+  /// landed (`written`), or a live session took it and could not write the
+  /// file, naming the version it holds the text at (`unflushed`). Any other
+  /// answer, and one the tab no longer stands for, calls nothing. A drawing's
+  /// record retires the claims the sent text covers.
+  sourceWriteTaken?: (token: unknown, outcome: SourceWriteOutcome) => void;
+  /// What holds tab `tabId`'s board now, as a move this page asked for captures it at its send and checks it at each effect (`OwnMoveEntry.board`), or null for a tab whose life the kind keeps nothing for. A drawing's names its registered session or none, its client id, and whether its life opts in to move frames.
+  moveHandle?: (tabId: string) => BoardMoveHandle | null;
+  /// Whether the board of tab `tabId`'s life `lifetime` stopped for that life: nothing proved where its file went, and no later answer of a move moves it (`stoppedUnverified`).
+  boardStopped?: (tabId: string, lifetime: string) => boolean;
+  /// The answer of a move this page asked for that captured tab `tabId`'s opted-in board as `handle` may have moved its file, with `evidence` the answer's word of it: the board looks its file up at the path it is at, with its id, on the session `handle` names or, with none, on its life's own socket. `binds` says whether the server that answered may hold the board's id bound: false for a server whose answer names no items, which binds no id. The kind answers true where the board's lookup runs from here, begun now or already under way, which then says whether the file is still there.
+  moveHinted?: (tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none", binds: boolean) => boolean;
+  /// The answer of a move this page asked for takes tab `tabId`, whose opted-in board it captured as `handle`, to the destination by the legacy rekey, which keeps the board's id: every later dial of the board's life resumes that id.
+  boardRekeyed?: (tabId: string, handle: BoardMoveHandle) => void;
+  /// The entry of a move this page asked for that captured tab `tabId`'s board as `handle` is released with the tab where it was (`releaseEntries`): a word that the board's file went, held for that move by the session `handle` names or by the board's record (`heldByOwnMoveWith`), is asked again. The kind answers true where the board itself goes on asking about its file: its lookup still runs, or the session dialed again.
+  entryReleased?: (tabId: string, handle: BoardMoveHandle) => boolean;
 };
+
+/// What holds a drawing tab's board, as a move this page asked for captures it (`LiveSessionKind.moveHandle`): its live session, opaque here, or null with none; the client id the board dials with, null before its first dial; and whether the board's life opts in to move frames (an id minted, and the life no legacy board). `ofLoad` says whether the handle is the one the tab's current load led to: its session the first the life took under that load, or no session where the life took none under it. A load reading at a move's send adopts only such a handle (`entryTab`).
+export type BoardMoveHandle = { readonly session: object | null; readonly client: string | null; readonly opted: boolean; readonly ofLoad?: boolean };
+
+/// A board as a word that its file went names it (`heldByOwnMoveWith`, `checkFileAfterRefusedAttach`): the session that heard it, or, for the board's record, the session still registered for the tab or null with none; and the board's client id.
+export type BoardHolder = Pick<BoardMoveHandle, "session" | "client">;
+
+/// How a fenced classic write was taken (`LiveSessionKind.sourceWriteTaken`).
+export type SourceWriteOutcome = "written" | "unflushed";
 
 const docSaveDelegates: DocSaveDelegate[] = [];
 const docReleaseHooks: ((tabId: string, immediate: boolean, leavingPath?: boolean) => void)[] = [];
@@ -9654,11 +9940,72 @@ const diskConflictQueries: ((tabId: string) => ConflictDisk | undefined)[] = [];
 const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const bufferEndedHooks: ((tabId: string) => void)[] = [];
+const bufferReplacedHooks: ((tabId: string, lifetime: string) => void)[] = [];
+const classicWriteHolds: ((tabId: string, lifetime: string, saveHere: boolean) => boolean)[] = [];
+/// Each kind's fence of a classic write, its two members kept as one pair, so a token goes back to the kind that made it.
+const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; taken: (token: unknown, outcome: SourceWriteOutcome) => void }[] = [];
+const moveHandleQueries: ((tabId: string) => BoardMoveHandle | null)[] = [];
+const boardStopQueries: ((tabId: string, lifetime: string) => boolean)[] = [];
+const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none", binds: boolean) => boolean)[] = [];
+const boardRekeyHooks: ((tabId: string, handle: BoardMoveHandle) => void)[] = [];
+const entryReleasedHooks: ((tabId: string, handle: BoardMoveHandle) => boolean)[] = [];
+
+/// What holds tab `tabId`'s board now (`LiveSessionKind.moveHandle`), null for a tab no kind keeps a board for.
+function boardHandleOf(tabId: string): BoardMoveHandle | null {
+  for (const query of moveHandleQueries) {
+    const handle = query(tabId);
+    if (handle !== null) return handle;
+  }
+  return null;
+}
+
+/// Whether two board handles name the same board: the same session object, or none, and the same client id; or no board at all.
+function sameBoard(a: BoardMoveHandle | null, b: BoardMoveHandle | null): boolean {
+  return a === b || (a !== null && b !== null && a.session === b.session && a.client === b.client);
+}
+
+/// The tokens the kinds fence a classic write with, each beside its kind's fence.
+type SourceWriteTokens = { taken: (token: unknown, outcome: SourceWriteOutcome) => void; token: unknown }[];
+
+/// Fence a classic write of `t`'s text as its request goes out (`LiveSessionKind.sourceWriteSent`).
+function fenceSourceWrite(t: FileTab): SourceWriteTokens {
+  const tokens: SourceWriteTokens = [];
+  for (const fence of sourceWriteFences) {
+    const token = fence.sent(t.id, t.tabLifetimeId);
+    if (token !== null) tokens.push({ taken: fence.taken, token });
+  }
+  return tokens;
+}
+
+/// The answer `outcome` of a classic write fenced with `tokens` reached `now`, the tab of the write's life at the address and renames it went to (`tabOfWrite`) holding what it was sent over: each kind is told where no load installed into the tab since the write was built, the token the classic write's own fence keeps (`classicWriteRefusal`). A load that began and installed nothing (a failed read, or one that ended with the tab's text kept) leaves the tab taking the answer over the same buffer, so the answer is told; one that installed already gave up what the kinds held for the buffer it replaced (`LiveSessionKind.bufferReplaced`), and `holdsWhatWasSentOver` passes it where it left the same tokens.
+function sourceWriteTaken(tokens: SourceWriteTokens, now: FileTab, sent: SentOver, outcome: SourceWriteOutcome): void {
+  if (tabInstalledLoads.get(now.id) !== sent.installed) return;
+  for (const { taken, token } of tokens) taken(token, outcome);
+}
+
+/// The lives whose person's Save here is writing their tab, each with the number of such Saves: from the Save's own write until its save ends, a pass it joined or queued included (`saveMissingTabHere`).
+const savesHere = new Map<string, number>();
+
+/// Whether a live-session kind holds the classic write of `t`'s life asked for now (`LiveSessionKind.holdsClassicWrite`), told whether the person's Save here is writing it.
+function liveSessionHoldsClassicWrite(t: FileTab): boolean {
+  const saveHere = savesHere.has(t.tabLifetimeId);
+  return classicWriteHolds.some((holds) => holds(t.id, t.tabLifetimeId, saveHere));
+}
 
 /// Tell the live-session kinds that `tabId`'s buffer ended
 /// (`LiveSessionKind.bufferEnded`).
 function noteBufferEnded(tabId: string): void {
   for (const hook of bufferEndedHooks) hook(tabId);
+  // A board's refused attach was of the buffer that ended: its check keeps no holder past it, and the count of the sessions that took the board goes with the checks it is compared against.
+  boardFileChecks.delete(tabId);
+  boardTakes.delete(tabId);
+  // The write a session took unflushed was of that buffer too, and its line goes with it.
+  unflushedWriteLines.delete(tabId);
+}
+
+/// Tell the live-session kinds that a load's install, or a Reload's answer, replaced the buffer of `t`'s life (`LiveSessionKind.bufferReplaced`).
+function noteBufferReplaced(t: FileTab): void {
+  for (const hook of bufferReplacedHooks) hook(t.id, t.tabLifetimeId);
 }
 
 /// Register a live-session kind, once per sync module at ITS module load.
@@ -9679,6 +10026,14 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.readConflictDisk) readConflictDiskHooks.push(kind.readConflictDisk);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
+  if (kind.bufferReplaced) bufferReplacedHooks.push(kind.bufferReplaced);
+  if (kind.holdsClassicWrite) classicWriteHolds.push(kind.holdsClassicWrite);
+  if (kind.sourceWriteSent && kind.sourceWriteTaken) sourceWriteFences.push({ sent: kind.sourceWriteSent, taken: kind.sourceWriteTaken });
+  if (kind.moveHandle) moveHandleQueries.push(kind.moveHandle);
+  if (kind.boardStopped) boardStopQueries.push(kind.boardStopped);
+  if (kind.moveHinted) moveHintHooks.push(kind.moveHinted);
+  if (kind.boardRekeyed) boardRekeyHooks.push(kind.boardRekeyed);
+  if (kind.entryReleased) entryReleasedHooks.push(kind.entryReleased);
 }
 
 /// Receives a file's modified time (a nanosecond token) and, when known, its
@@ -9755,10 +10110,12 @@ export function releaseDocSessionForTab(tabId: string, immediate = false, leavin
 }
 
 /// How many times a resolution let go of each tab's live session for the tab
-/// to take a file no session holds, by tab id. A load does the same through
-/// `loading`, which a mounted tab's host reads to let go of its session and
-/// to take another once the load ends. Such a resolution changes nothing the
-/// host's eligibility reads, so the host reads this count beside it.
+/// to take a file no session holds, or a Reload's answer ended a board's
+/// stop, letting go of any session the stop halted, by tab id. A load does
+/// the same through `loading`, which a mounted tab's host reads to let go of
+/// its session and to take another once the load ends. Such a resolution
+/// changes nothing the host's eligibility reads, so the host reads this
+/// count beside it.
 const sessionRetakeCounts = $state<Record<string, number>>({});
 
 /// The count above for `tabId`. Read in an effect, it re-runs the effect at
@@ -9833,6 +10190,9 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
 /// While a close refuses the tab's writes (`closeRefusesWrite`) nothing is
 /// written: a save asked for then does not run, and a pass queued behind a
 /// running save writes nothing when its turn comes (`performSaveOnce`).
+/// Nor is anything written while a move this page asked for takes the tab's
+/// path away: the pass holds, and the autosave armed once the move ends or
+/// its answer takes the tab writes the text (`ownMoveHoldsWrite`).
 ///
 /// A tab whose load bound a pump saves through that pump alone, found by the tab's life and the load that bound it (`pumpBindingOf`) before the running save of that life is read: a classic save still running for an earlier load of the same life is that load's, and a Save of the pumped load never joins it or waits on it. Every Save asked for reaches the pump, which runs or joins its own exchanges (`savePumped`), with `beforePumpedSave` run in the turn the pump takes it.
 function performSave(t: FileTab, byOp?: string, beforePumpedSave?: (t: FileTab) => void): Promise<SaveHold> {
@@ -9863,9 +10223,18 @@ function performSave(t: FileTab, byOp?: string, beforePumpedSave?: (t: FileTab) 
 function classicSaveIssue(t: FileTab): ClassicSaveIssue {
   return untrack(() => ({
     path: (tabOfLife(t) ?? t).path,
+    renames: renamesFollowed(t.id),
     installed: tabInstalledLoads.get(t.id),
     replaced: tabBufferReplacements.get(t.id),
   }));
+}
+
+/// The tab of `t`'s life where it still stands where the classic save's pass `issue` found it: at the same path, with no rename followed since. A failure of that pass's write is said on this tab's save line alone. A tab closed or reopened under its id, or one a move took elsewhere, back to the same path included, holds text at another file than the one the write went to, and is told nothing of it.
+function tabOfIssue(t: FileTab, issue: ClassicSaveIssue): FileTab | null {
+  const live = tabOfLife(t);
+  if (live === null || live.path !== issue.path) return null;
+  if (renamesFollowed(live.id) !== issue.renames) return null;
+  return live;
 }
 
 /// Whether a close refuses a classic write of `t`'s text now: one holds the
@@ -9895,8 +10264,8 @@ function tabOfLife(t: FileTab): FileTab | null {
   return now !== null && now.tabLifetimeId === t.tabLifetimeId ? now : null;
 }
 
-/// Why a save's last pass left the buffer unwritten without a reason on the tab's save line: a live session refused the buffer, the session's connection outage paused the save, or a close holds the tab's writes. "unsettled": a pump did not answer its Save as saved, whatever its reading says of the text; the session says why on the save line.
-type SaveHold = "refused" | "paused" | "held" | "unsettled" | "unproved" | null;
+/// Why a save's last pass left the buffer unwritten without a reason on the tab's save line: a live session refused the buffer, the session's connection outage paused the save, a close holds the tab's writes, or a move this page asked for is taking the tab's path away (`ownMoveHoldsWrite`). "unsettled": a pump did not answer its Save as saved, whatever its reading says of the text; the session says why on the save line.
+type SaveHold = "refused" | "paused" | "held" | "moving" | "unsettled" | "unproved" | null;
 
 async function runSave(t: FileTab, issue: ClassicSaveIssue, byOp?: string): Promise<SaveHold> {
   const lifetime = t.tabLifetimeId;
@@ -9979,9 +10348,10 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   if (t.doc !== undefined || docSavePausedQueries.some((q) => q(t.id))) {
     // Until the session answers, the save is the session's.
     savesWithSession.add(t.tabLifetimeId);
+    const saveHere = savesHere.has(t.tabLifetimeId);
     try {
       for (const delegate of docSaveDelegates) {
-        const r = await delegate(t);
+        const r = await delegate(t, undefined, saveHere);
         if (r === "classic") continue;
         // The delegate can wait for seconds. Its answer is the tab's only
         // while the life it was asked for is open: a tab closed meanwhile, or
@@ -10024,6 +10394,10 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   if (live.loading) return null;
   // A save asked for before a close began refusing the tab's writes writes nothing once it refuses them. The request below is checked once more after its base is hashed, just before it goes out (`classicWriteAdmitted`).
   if (closeRefusesWrite(live, byOp)) return "held";
+  // A move this page asked for is taking the tab's path away: nothing is hashed, sent or marked, the tab keeps its text unsaved, and its text is written once the move ends or its answer takes the tab (`ownMoveHoldsWrite`).
+  if (ownMoveHoldsWrite(live)) return "moving";
+  // A live-session kind holds every classic write of the tab's life, with a session or none: nothing is hashed, sent or marked, and the tab keeps its text unsaved.
+  if (liveSessionHoldsClassicWrite(live)) return "refused";
   // The gate every classic write of a tab's text passes. A drawing's session holds it while a dead-server outage is still being retried: a classic PUT would hit the same unreachable server, and the edits live in the buffer (and editorBuffer) for the reattach diff-push; a reachable degraded drawing may PUT only after its prior push has a known outcome. A push a session that ended left with no answer holds it too.
   //
   // A push in doubt says why on the save line and leaves the tab unsaved. An outage's pause says nothing here.
@@ -10104,6 +10478,9 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   // What the tab holds as the request goes out. The answer is the tab's to
   // take only while the tab still holds it (`holdsWhatWasSentOver`).
   const sentOver: SentOver = {
+    lifetime: live.tabLifetimeId,
+    path,
+    renames: renamesFollowed(live.id),
     saved: live.saved,
     mtimeNs: expectedMtimeNs,
     mtime: expectedMtime,
@@ -10120,6 +10497,10 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   classicWritesOut[path] = (untrack(() => classicWritesOut[path]) ?? 0) + 1;
   let out = true;
   let sent = false;
+  // Why the request was last refused as it was about to go out, set by `admitted` below.
+  let refusal = null as ClassicWriteRefusal;
+  // The kinds' fences of the request last sent, set by `admitted` below.
+  let fenced: SourceWriteTokens = [];
   const writeAnswered = (): void => {
     if (!out) return;
     out = false;
@@ -10142,9 +10523,13 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     //
     // Each request goes out only while it is still the tab's classic write of the load it was built over, checked once its base is hashed, just before it is sent (`classicWriteAdmitted`).
     const admitted = (): boolean => {
-      if (!classicWriteAdmitted(live, path, sentOver, byOp)) return false;
+      refusal = classicWriteRefusal(live, path, sentOver, byOp);
+      if (refusal !== null) return false;
       sent = true;
       classicRequestsSent.add(live.tabLifetimeId);
+      // Fenced in the turn that sends it, once per request: a draft's retry
+      // is fenced again, and its answer is the retry's.
+      fenced = fenceSourceWrite(live);
       return true;
     };
     const r = await decidingStale(path, () => admittedWrite(admitted, () =>
@@ -10161,36 +10546,41 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       },
     );
     writeAnswered();
-    // Resolved again: the write is the second await a move can land in. A
-    // tab closed meanwhile, or reopened under the same id as a new life,
-    // takes nothing of an answer to its old life's write.
-    const done = liveFileTabById(t.id) ?? live;
-    if (!answerOverwrite(overwriting) || done.tabLifetimeId !== live.tabLifetimeId || liveFileTabById(t.id) === null) {
-      noteSavedStat(
-        path,
-        r.mtime_ns,
-        r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
-      );
+    // Resolved again: the write is the second await a move can land in. The
+    // answer is of the file at the path the write went to, and only the tab
+    // of the write's life that still stands there takes any of it
+    // (`tabOfWrite`). A tab closed meanwhile, reopened under the same id as a
+    // new life, or that a rename or a promotion moved off that path, back to
+    // it included, takes none of it, since what it names (the saved text, the
+    // token, the end of the mark) is of that path's file as the write found
+    // it and says nothing of the one the tab holds text for now: the tab
+    // keeps its text, base and mark, reads unsaved, and its next save writes
+    // its own path. Nor is the answer handed on: no other tab at the path
+    // takes the sent text, and the tree takes no time from it, since the file
+    // at that path may since have moved with the tab or be another one put
+    // there, and a write of a tab that no longer stands there settles only
+    // its own bookkeeping.
+    const done = tabOfWrite(live.id, sentOver);
+    if (done === null) {
+      // An Overwrite's choice this write was made under is answered, and the
+      // tab goes on naming the base its text descends from: its next save
+      // names that base at its own path, and the file there decides it, never
+      // the choice's token alone. A tab of the same life that left the path
+      // is told where the save went; one closed, reopened, or back at the
+      // path by a later move is told nothing, as a failure tells it nothing.
+      const moved = tabOfLife(live);
+      if (answerOverwrite(overwriting) && moved !== null && moved.path !== path) {
+        notify(`The save went to ${path}, which the tab left for ${moved.path} while it saved. The tab keeps its text, unsaved at ${moved.path}.`);
+      }
       return null;
     }
-    // The answer is of the path the write went to. A tab a rename or a
-    // promotion moved off that path while the write was on the wire takes
-    // none of it, since what it names (the saved text, the token, the end of
-    // the mark) is of that path's file and says nothing of the one the tab
-    // is on now: the tab keeps its text, base and mark, reads unsaved, and
-    // its next save writes its own path.
-    if (done.path !== path) {
-      // An Overwrite's choice this write was made under is answered, and the
-      // tab, which takes none of the answer, goes on naming the base its text
-      // descends from: its next save names that base at its own path, and the
-      // file there decides it, never the choice's token alone.
-      mirrorToSiblings(path, content, done.id);
+    // A newer Overwrite's choice owns the tab's next write, and the tab takes nothing of an answer to an older one. The write did reach the tab's file, so the file's entry in the tree takes its time.
+    if (!answerOverwrite(overwriting)) {
       noteSavedStat(
         path,
         r.mtime_ns,
         r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
       );
-      notify(`The save went to ${path}, which the tab left for ${done.path} while it saved. The tab keeps its text, unsaved at ${done.path}.`);
       return null;
     }
     // The answer is of the buffer the write was sent over. A tab that holds
@@ -10223,7 +10613,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     done.error = null;
     done.refusedUnwritten = false;
     done.unresolvedLivePush = false;
-    endUnsavedMark(done, "classic-save");
+    // A board stopped for its life since the write was admitted keeps the stop's line and the tab's unsaved mark: the stop is newer than the write's admission, and only the person's Reload or a reopen ends it.
+    if (!boardStopStands(done)) endUnsavedMark(done, "classic-save");
     done.fileMissing = null;
     // The saved text is the file's again, whichever write this is.
     overwritePending.delete(done.tabLifetimeId);
@@ -10242,23 +10633,27 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       r.mtime_ns,
       r.authority_version == null ? new TextEncoder().encode(content).byteLength : undefined,
     );
+    // In this turn, before the save's end lets a live session be taken for the tab again.
+    sourceWriteTaken(fenced, done, sentOver, "written");
     for (const hook of docFallbackSavedHooks) hook(done.id);
     return null;
   } catch (e) {
     writeAnswered();
-    // Nothing was sent, and the tab is another writer's or another load's now: it is left as it is.
-    if (e instanceof WriteNotAdmittedError) return null;
+    // The tab a refusal of the write is of, as for its answer: only the tab of the write's life that still stands at the path it went to (`tabOfWrite`). Any other tab, or none, takes nothing of it but the end of the Overwrite's choice it answered: no prompt, mark, base or save line.
+    const current = tabOfWrite(live.id, sentOver);
+    // Nothing was sent, and the tab is another writer's or another load's now, or a move this page asked for is taking its path away, which writes the text once it ends (`ownMoveHoldsWrite`): it is left as it is.
+    if (e instanceof WriteNotAdmittedError) return refusal === "moving" ? "moving" : null;
+    // A request that went out for a tab that no longer stands where it went settles the Overwrite's choice it carried, whatever its outcome: a refusal, a plain failure, a session's unflushed write naming no version, or no answer. That tab's next save names the base its text descends from, at the path it is at now, and the file there decides it, never the choice's token alone.
+    if (current === null) answerOverwrite(overwriting);
     if (
       e instanceof ApiError &&
       (e.status === 409 || e.status === 428) &&
       apiErrorCode(e) === "write_conflict"
     ) {
-      const current = liveFileTabById(t.id) ?? live;
-      // A tab closed or reopened as a new life meanwhile is asked nothing,
-      // and takes no Overwrite's choice this refusal answered.
-      if (!answerOverwrite(overwriting) || current.tabLifetimeId !== live.tabLifetimeId || liveFileTabById(t.id) === null) {
-        return null;
-      }
+      // A tab closed or reopened as a new life meanwhile, or moved off the
+      // path, is asked nothing, and takes no Overwrite's choice this refusal
+      // answered.
+      if (!answerOverwrite(overwriting) || current === null) return null;
       // The refusal is of the buffer the write was sent over. A tab that
       // holds another when it arrives is asked nothing and marked by nothing
       // of it: its next save names what it holds, and the file decides that
@@ -10278,7 +10673,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       // A refusal for a file that is gone is not an external edit: the tab
       // says the file was moved or deleted and keeps the buffer, and no
       // prompt asks to reload a file that has nothing to read.
-      const renames = renamesFollowed(t.id);
+      const askedGone = fileAsked(current, path);
       const fileGone = await writeMetFileGone(path, data);
       // The read took a round trip: a tab closed in it, or reopened under the same id, is marked by nothing of the refusal and asked nothing, and so is one that left the path, took another load or a pump as its writer, or that a close froze (`classicWriteAdmitted`): the refusal is of a write that tab would not send now.
       const asked = tabOfLife(live);
@@ -10286,7 +10681,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       if (fileGone) {
         // The read was of the path the write went to: a tab a move took from
         // it meanwhile is not missing the file it went with.
-        if (noFileReadSaysGone(asked.id, path, renames) && !asked.fileMissing) markTabFileMissing(asked.id);
+        if (noFileReadSaysGone(askedGone) && !asked.fileMissing) markTabFileMissing(asked.id);
         return null;
       }
       // A create only refused: a file took the name. The tab is no longer
@@ -10296,6 +10691,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       // conflict on its save line, and the close's question names it.
       if (byOp !== undefined) {
         asked.saveError = WRITE_CONFLICT_ON_CLOSE;
+        unflushedWriteLines.delete(asked.id);
         return null;
       }
       showConflict({
@@ -10322,15 +10718,12 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     // names nothing of the answer.
     if (e instanceof ApiError && e.status === 503 && apiErrorCode(e) === "write_unflushed") {
       const data = e.data as { authority_version?: number | null; authority_epoch?: string | null } | null;
-      // Without a version the tab has no new base and the choice still
-      // applies to its retry.
+      // Without a version the tab has no new base, and where the tab still
+      // stands where the write went the choice applies to its retry.
       if (typeof data?.authority_version !== "number") throw e;
-      const current = tabOfLife(live);
-      if (current === null || current.path !== path) {
-        // A moved or reopened tab keeps its own base. Retire the old
-        // choice so its token alone cannot overwrite a file there.
-        answerOverwrite(overwriting);
-      } else if (holdsWhatWasSentOver(current, sentOver) && answerOverwrite(overwriting)) {
+      // A moved or reopened tab keeps its own base, and its choice was
+      // settled above.
+      if (current !== null && holdsWhatWasSentOver(current, sentOver) && answerOverwrite(overwriting)) {
         current.saved = content;
         current.authorityVersion = data.authority_version;
         current.authorityEpoch = data.authority_epoch ?? null;
@@ -10340,22 +10733,35 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
         // the tab's own write. The tab names that text by its version and
         // object from here, which stands in for the token it lacks.
         current.createOnly = false;
+        // The session holds the sent text, which is the tab's saved text now,
+        // so once the save ends nothing holds a session back: what the write
+        // covers is taken in this turn, before the throw ends the save.
+        sourceWriteTaken(fenced, current, sentOver, "unflushed");
+        // The failure the caller says of this write is this write's line,
+        // which the flush that ends the mark takes off (`endUnsavedMark`).
+        unflushedWriteLines.set(current.id, { lifetime: current.tabLifetimeId, error: e, line: null });
       }
     }
     // The draft is gone: the tab holds the only copy of what was typed, and
     // says so the way a tab whose file vanished does. A tab closed since has
-    // no text left to say it of, and one reopened under the same id is
-    // another life, which the answer says nothing of.
+    // no text left to say it of, one reopened under the same id is another
+    // life, and one that left the path is at another file, which the answer
+    // says nothing of.
     if (e instanceof DraftGoneError) {
-      const gone = tabOfLife(live);
-      if (gone !== null) markFileMissing(gone);
+      if (current !== null) markFileMissing(current);
     }
+    // Any other failure is thrown to the caller, which says it on the save
+    // line only of a tab that still stands where its pass found it
+    // (`tabOfIssue`).
     throw e;
   }
 }
 
-/// What a tab holds as a classic write of its text goes out: the base it names (the saved text, the file's time, a session's version and object), whether it is missing its file, the count of its loads, and the load whose text it holds (`tabInstalledLoads`).
+/// What a tab holds as a classic write of its text goes out: the life it is of, the path the write goes to and the renames it has followed, the base it names (the saved text, the file's time, a session's version and object), whether it is missing its file, the count of its loads, and the load whose text it holds (`tabInstalledLoads`).
 type SentOver = {
+  lifetime: string;
+  path: string;
+  renames: number;
   saved: string;
   mtimeNs: string | null;
   mtime: number | null;
@@ -10372,6 +10778,11 @@ type SentOver = {
 /// tell it, and it can put back the very saved text and token a write was
 /// sent over.
 const tabBufferReplacements = new Map<string, number>();
+
+/// How many times a resolution's answer has replaced tab `tabId`'s buffer (`tabBufferReplacements`), undefined before the first. A read of the tab's file asked before such an install says nothing of the text the person chose there, which neither `tabLoadOf` nor `tabInstalledLoadOf` tells.
+export function tabBufferReplacementsOf(tabId: string): number | undefined {
+  return tabBufferReplacements.get(tabId);
+}
 
 /// Whether `now` still holds the buffer a classic write was sent over, so
 /// that write's answer is this tab's to take: its saved text, token and
@@ -10403,12 +10814,33 @@ function holdsWhatWasSentOver(now: FileTab, sent: SentOver): boolean {
     (now.authorityVersion ?? null) === sent.version && (now.authorityEpoch ?? null) === sent.epoch;
 }
 
-/// Whether a classic write of `live`'s text at `path`, built over `sent`, may still go out: the tab of that life is open at that path, no close refuses its request (`closeRefusesSend`), and it still holds the load the write was built over and its base, with no load reading and no pump bound since (`holdsWhatWasSentOver`). Asked just before the request is sent, after its base is hashed, and again before a write conflict's refusal is taken. Any load installed since ends the write, whatever text and tokens it left: a Reload of a file that had not changed is the person's choice to give up the text the write carries. A read that failed installed nothing, so the write goes on over the buffer it left.
+/// Whether a classic write of `live`'s text at `path`, built over `sent`, may still go out (`classicWriteRefusal`). Asked just before the request is sent, after its base is hashed, and again before a write conflict's refusal is taken.
 function classicWriteAdmitted(live: FileTab, path: string, sent: SentOver, byOp?: string): boolean {
+  return classicWriteRefusal(live, path, sent, byOp) === null;
+}
+
+/// Why a classic write may not go out now: "moving" where a move this page asked for is taking the tab's path away (`ownMoveHoldsWrite`), "refused" for any other reason, null where it may.
+type ClassicWriteRefusal = "moving" | "refused" | null;
+
+/// Why a classic write of `live`'s text at `path`, built over `sent`, may not go out now, or null where it may: the tab of that life is open at that path with no rename followed since the write was built, back to the same path included, no move this page asked for is taking that path away (`ownMoveHoldsWrite`), no live-session kind holds the life's classic writes (`liveSessionHoldsClassicWrite`), no close refuses its request (`closeRefusesSend`), and it still holds the load the write was built over and its base, with no load reading and no pump bound since (`holdsWhatWasSentOver`). A move that ended while the base was hashed has left the tab at another file than the one the write names, even at the same path. Any load installed since ends the write, whatever text and tokens it left: a Reload of a file that had not changed is the person's choice to give up the text the write carries. A read that failed installed nothing, so the write goes on over the buffer it left.
+function classicWriteRefusal(live: FileTab, path: string, sent: SentOver, byOp?: string): ClassicWriteRefusal {
   const now = tabOfLife(live);
-  if (now === null || now.path !== path || closeRefusesSend(now, byOp)) return false;
-  if (tabInstalledLoads.get(now.id) !== sent.installed) return false;
-  return holdsWhatWasSentOver(now, sent);
+  if (now === null || now.path !== path) return "refused";
+  if (renamesFollowed(now.id) !== sent.renames) return "refused";
+  if (ownMoveHoldsWrite(now)) return "moving";
+  if (liveSessionHoldsClassicWrite(now)) return "refused";
+  if (closeRefusesSend(now, byOp)) return "refused";
+  if (tabInstalledLoads.get(now.id) !== sent.installed) return "refused";
+  return holdsWhatWasSentOver(now, sent) ? null : "refused";
+}
+
+/// The tab a classic write's answer or refusal is of: the tab of the life the write was sent for, still at the path it went to with the renames it had followed then (`SentOver`). Null where that life closed, a tab reopened under the id is another life, or the tab left that path, back to it by later moves included: the answer is of the file the write went to, and such a tab holds text for another.
+function tabOfWrite(tabId: string, sent: SentOver): FileTab | null {
+  const now = liveFileTabById(tabId);
+  if (now === null || now.tabLifetimeId !== sent.lifetime) return null;
+  if (now.path !== sent.path) return null;
+  if (renamesFollowed(tabId) !== sent.renames) return null;
+  return now;
 }
 
 /// The body of a write refused as the write conflict.
@@ -10473,15 +10905,20 @@ export function scheduleAutosave(paneId: string, tabId: string): void {
     if (!t) return;
     // A tab whose pump or live session holds its save writes nothing here: that writer saves it. The autosave effect already skips such a tab; this re-check covers a change in the debounce window between schedule and fire, a load that bound a pump included.
     if (!classicAutosaveDue(t)) return;
+    let issue = classicSaveIssue(t);
     try {
-      await performSave(t);
+      const saving = performSave(t);
+      // The classic save of the tab's life that runs once this one started or joined it, in this turn: a failure is of that save's pass (`ClassicSaveIssue`).
+      issue = classicSaveIssues.get(t.tabLifetimeId) ?? issue;
+      await saving;
     } catch (e) {
       // The save took a turn or more, so the object `t` is not necessarily
       // the one the layout holds any more; a message written on the old one
       // is never shown. A tab reopened under the same id meanwhile is another
-      // life, and the failure is not its save's.
-      const live = tabOfLife(t) ?? t;
-      sayClassicSaveFailure(live, e);
+      // life, and one a move took elsewhere, back to the same path included,
+      // holds text for another file: the failure is said to neither.
+      const live = tabOfIssue(t, issue);
+      if (live !== null) sayClassicSaveFailure(live, e);
     }
   }, AUTOSAVE_DEBOUNCE_MS);
   autosaveTimers.set(tabId, timer);
@@ -10559,10 +10996,19 @@ function missingFragment(content: string): string | null {
 /// How often each file tab was told its file is gone (`markFileMissing`), by tab id. A tab told so again, over the state it had or after its file came back, holds another missing state than the one something asked over before (`saveHereAsked`).
 const missingMarks = new Map<string, number>();
 
+/// How often each file tab began to miss its file, by tab id: a mark (`markFileMissing`) of a tab that had its file begins a spell, a mark of a tab still missing it goes on with the spell it is in, and the tab having its file again ends the spell.
+const missingSpells = new Map<string, number>();
+
+/// The spell of tab `tabId`'s missing its file (`missingSpells`). A reader that kept the spell its own mark was in, and finds the tab still missing its file in that spell, knows the tab has not had its file since, however often it was told again that the file is gone.
+export function missingSpellOf(tabId: string): number {
+  return missingSpells.get(tabId) ?? 0;
+}
+
 function markFileMissing(t: FileTab): void {
   t.error = null;
   t.loading = false;
   missingMarks.set(t.id, (missingMarks.get(t.id) ?? 0) + 1);
+  if (t.fileMissing === null) missingSpells.set(t.id, (missingSpells.get(t.id) ?? 0) + 1);
   t.fileMissing = {
     path: t.path,
     // A pumped tab's text is its hub's alone: its saved text is its load's, which the file may have left long since.
@@ -11966,10 +12412,28 @@ export function answerReplicaQuestion(choice: "mine" | "theirs", shown: ShownQue
   });
 }
 
-/// Whether the pump of `t`'s life holds a file that is gone: its own word (`removed`, or a check that proved it absent), or the page's (`fileMissing`).
+/// Whether the pump of `t`'s life holds a file that is gone: its own word (its check proved it absent), or the page's (`fileMissing`).
 function replicaFileMissing(t: FileTab): boolean {
   const reading = replicaReadingOf(t);
   return reading !== null && (reading.missing || t.fileMissing !== null);
+}
+
+/// Whether the pump of `t`'s life can still speak for its file: it has neither stopped nor found the file gone. A pump that has is past asking, and a read that finds no file marks the tab as a classic tab's does, unless the pump stopped over a move (`pumpStoppedByMove`).
+function pumpSpeaksForFile(t: FileTab): boolean {
+  const reading = untrack(() => replicaReadingOf(t));
+  return reading !== null && reading.stop === null && !reading.missing;
+}
+
+/// Whether the pump of `t`'s life stopped over a move (`stop: "moved"`: one it could not verify or follow, or a rename that took its tab off its address) with no proof of its own that the file is gone. Where the file went is unknown, so nothing proves it gone from the tab's path.
+function pumpStoppedByMove(t: FileTab): boolean {
+  const reading = untrack(() => replicaReadingOf(t));
+  return reading?.stop === "moved" && !reading.missing;
+}
+
+/// Whether the pump of `t`'s life is still finding out where its file is, or whether it is, or stopped without finding out: a follow of the moved file, a check of whether it is gone, or a stop over a move. Only the check's own missing opens Save here meanwhile, never a word or a mark the page has from elsewhere.
+function replicaPlaceUnresolved(t: FileTab): boolean {
+  const pump = pumpFor(t.id);
+  return replicaReadingOf(t)?.checking === true || (pump !== undefined && pumpBindingOf(t) !== null && pump.following() !== null) || pumpStoppedByMove(t);
 }
 
 /// What one read of a Save here's path found after its create was refused because the name is taken or its answer was lost. `absent`: no file is at the path now (the read found none at the tab's own path, with the tab of the same life and renames), and the tab stays missing with its text and copy. `verified` and `asked`: a file is there, and the tab reloaded from it with T kept under the load that verifies a saved file, its own read finding T there (`verified`) or other text, which its first attach answer asks about (`asked`). `unread`: the read or the reload did not settle it (`reason` says why), or the tab moved on meanwhile; the tab, its text and its copy stay as they were.
@@ -11979,7 +12443,7 @@ export type SaveHereProbe =
   | { found: "asked" }
   | { found: "unread"; reason: string };
 
-/// How a Save here of a pumped tab whose file is gone ended. `verified`: the file was created with T, and the tab reloaded from it, the reload's own read finding T there, under a check of its first attach answer. `asked`: the file was created, but the reload's read found other text, or the person edited T meanwhile: the tab reloaded keeping T, and its first attach answer asks which text to keep. `not-loaded`: the file was created with T, but the tab could not read it back or reload from it (`reason` says why): the tab, its text and its copy stay as they were. `exists` (409) and `uncertain` (the answer was lost, so the create may have landed) read the path once more and say what that found (`probe`): T and its copy stay until a reload settles which text the tab keeps. `too-large` (413) and `failed` keep the tab, its text and its copy as they were. Nothing is created again. `refused` sent nothing: no pump holds the tab (`no-replica`), a create of it is out (`busy`), a close holds its writes (`held`), its editor holds input it could not read (`input`), its file is not gone (`not-missing`), a spent record of a run it holds could not be proved (`unproved`), its copy could not be stored (`not-stored`), the other side of the question it holds could not be kept (`other-not-stored`), the tab moved on while the create waited (`changed`), or a move this page asked for is taking the tab's path away, where the create would put a second file (`moving`).
+/// How a Save here of a pumped tab whose file is gone ended. `verified`: the file was created with T, and the tab reloaded from it, the reload's own read finding T there, under a check of its first attach answer. `asked`: the file was created, but the reload's read found other text, or the person edited T meanwhile: the tab reloaded keeping T, and its first attach answer asks which text to keep. `not-loaded`: the file was created with T, but the tab could not read it back or reload from it (`reason` says why): the tab, its text and its copy stay as they were. `exists` (409) and `uncertain` (the answer was lost, so the create may have landed) read the path once more and say what that found (`probe`): T and its copy stay until a reload settles which text the tab keeps. `too-large` (413) and `failed` keep the tab, its text and its copy as they were. Nothing is created again. `refused` sent nothing: no pump holds the tab (`no-replica`), a create of it is out (`busy`), a close holds its writes (`held`), its editor holds input it could not read (`input`), its file is not gone (`not-missing`), a spent record of a run it holds could not be proved (`unproved`), its copy could not be stored (`not-stored`), the other side of the question it holds could not be kept (`other-not-stored`), the tab moved on while the create waited (`changed`), or a move this page asked for is taking the tab's path away, where the create would put a second file, or its pump is still following the file or checking whether it is gone, or stopped over a move with no proof that the file is gone (`moving`).
 export type ReplicaSaveHere =
   | { kind: "verified" }
   | { kind: "asked" }
@@ -12037,6 +12501,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
   if (closeRefusesWrite(tab)) return { kind: "refused", why: "held" };
   hub.drainInput();
   if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
+  if (untrack(() => replicaPlaceUnresolved(tab))) return { kind: "refused", why: "moving" };
   if (!untrack(() => replicaFileMissing(tab))) return { kind: "refused", why: "not-missing" };
   const path = tab.path;
   // The server's session at a path this page's own move is taking away says the file is gone before the move is answered. The file is where the move puts it, so nothing is proved spent, stored or created for the path it left.
@@ -12061,7 +12526,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
   const admitted = (): boolean => {
     const now = tabOfLife(tab);
     return bound(now) && !closeRefusesWrite(now) && !tabInputAtRisk(now.id) && localEditRevision(lifetime) === revision &&
-      hub.text() === text && untrack(() => replicaFileMissing(now)) && !leavesByOwnMove(path);
+      hub.text() === text && untrack(() => replicaFileMissing(now) && !replicaPlaceUnresolved(now)) && !leavesByOwnMove(path);
   };
   // The reload that verifies the file at the path against T, the text the tab holds as it installs, for a file the create made or one a refused create may have found there. Its read is the one read of the path, and what it found decides: T there (`verified`), other text, which its first attach answer asks about with T kept (`asked`), or no file (`absent`). Otherwise the tab stays as it was, for the reason given.
   const verifyFile = async (): Promise<"verified" | "asked" | "absent" | { reason: string }> => {
@@ -12107,7 +12572,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
       if (e instanceof WriteNotAdmittedError) {
         const now = tabOfLife(tab);
         if (now !== null && closeRefusesWrite(now)) return { kind: "refused", why: "held" };
-        if (leavesByOwnMove(path)) return { kind: "refused", why: "moving" };
+        if (leavesByOwnMove(path) || (now !== null && untrack(() => replicaPlaceUnresolved(now)))) return { kind: "refused", why: "moving" };
         return { kind: "refused", why: now !== null && tabInputAtRisk(now.id) ? "input" : "changed" };
       }
       if (e instanceof UncertainOutcomeError) return { kind: "uncertain", probe: await probe() };
@@ -13097,7 +13562,7 @@ export async function saveTab(t: Tab, byOp?: string): Promise<void> {
   await performSave(t, byOp, byOp === undefined ? stripBeforePumpedSave : undefined);
 }
 
-/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab whose text it carried: the same life at the path the write went to, holding the buffer of the same load and of no resolution's answer since. A tab closed, reopened, moved, reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
+/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab whose text it carried: the same life at the path the write went to with no rename followed since, holding the buffer of the same load and of no resolution's answer since (`tabOfFailedIssue`). A tab closed, reopened, moved (back to the same path included), reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
 ///
 /// A Save asked for while a classic save of the tab's life runs joins that save and fails with it (`performSave`), so the write it is judged by is the running save's pass (`ClassicSaveIssue`), not the tab as the Save found it: a write sent before a reload fails over the old load's text, whoever asked last.
 export async function saveTabByPerson(t: FileTab): Promise<void> {
@@ -13108,11 +13573,17 @@ export async function saveTabByPerson(t: FileTab): Promise<void> {
   try {
     await saving;
   } catch (e) {
-    const live = tabOfLife(t);
-    if (live === null || live.path !== issue.path) return;
-    if (tabInstalledLoads.get(live.id) !== issue.installed || tabBufferReplacements.get(live.id) !== issue.replaced) return;
-    sayClassicSaveFailure(live, e);
+    const live = tabOfFailedIssue(t, issue);
+    if (live !== null) sayClassicSaveFailure(live, e);
   }
+}
+
+/// The tab of `t`'s life whose save line a failure of the classic save's pass `issue` is said on: one that stands where the pass found it (`tabOfIssue`), holding the buffer of the same load and of no resolution's answer since. A tab reloaded or given the disk's text meanwhile holds other text than the write carried.
+function tabOfFailedIssue(t: FileTab, issue: ClassicSaveIssue): FileTab | null {
+  const live = tabOfIssue(t, issue);
+  if (live === null) return null;
+  if (tabInstalledLoads.get(live.id) !== issue.installed || tabBufferReplacements.get(live.id) !== issue.replaced) return null;
+  return live;
 }
 
 /// The strip of trailing whitespace a person's Save of a pumped tab makes where their setting asks for it, run by the pump's delegate in the turn the pump takes the Save (`DocSaveDelegate`): one edit of the person's that the Save's own exchange carries and flushes. Made any earlier, the pump's own push would send it ahead of the Save, which could then only learn whether it landed.
@@ -13173,7 +13644,7 @@ export function markTabFileMissing(tabId: string): void {
   // A workspace's draft did not move to another path of the workspace, so
   // no file of the workspace is suggested in its place.
   if (isDraftClientPath(found.tab.path)) return;
-  void runSuggestReopenLookup(tabId, found.tab.path);
+  void runSuggestReopenLookup(tabId, found.tab.path, found.tab.tabLifetimeId, missingMarks.get(tabId) ?? 0);
 }
 
 /// Mark as missing every open tab on a draft whose lifetime the drafts list
@@ -13227,7 +13698,9 @@ export function followPromotedDraft(source: string, destination: string): void {
 /// chan-server bypass the dedupe entirely. Delay the missing-
 /// check long enough for the path to come back if it's going
 /// to, then resolve via a path stat.
-const pendingMissingChecks = new Map<string, ReturnType<typeof setTimeout>>();
+///
+/// The wait holds its check (`FileCheck`), the one its end reads for: where a later check of the tab begins (`nextFileCheckGeneration`) or the check is answered (`fileCheckAnswered`), it ends unread.
+const pendingMissingChecks = new Map<string, { check: FileCheck; timer: ReturnType<typeof setTimeout> }>();
 const MISSING_CHECK_DEBOUNCE_MS = 150;
 
 /// A check of a tab's file whose read said nothing of the file (no answer
@@ -13237,6 +13710,8 @@ const MISSING_CHECK_DEBOUNCE_MS = 150;
 /// a move's end) has no other check behind it, and a tab whose file is gone
 /// would read saved over no file. A read that answers ends it, and so does
 /// the watcher's word that the file is back (`cancelMissingFileCheck`).
+///
+/// A word heard afresh that begins a later check of the tab ends the wait too, with the count of the waits it had (`scheduleMissingFileCheck`, `checkFileIsThere`): the later check's first wait is the first one, whether it waits out a read that said nothing or a load of the tab that is reading. Each later wait of the same check is twice the last, one that met a load reading included (`askFileRoute`).
 const fileCheckRetries = new Map<string, { timer: ReturnType<typeof setTimeout> | null; attempts: number }>();
 const FILE_CHECK_RETRY_FIRST_MS = 1_000;
 const FILE_CHECK_RETRY_MAX_MS = 30_000;
@@ -13266,12 +13741,40 @@ function askFileCheckAgain(tabId: string, check: () => void): void {
   fileCheckRetries.set(tabId, entry);
 }
 
-function fileCheckAnswered(tabId: string): void {
+/// Ends the tab's wait to ask a check of its file again (`fileCheckRetries`), with the count of the waits it had: the next wait is the first one.
+function endAskAgainWait(tabId: string): void {
   const prior = fileCheckRetries.get(tabId);
   if (prior?.timer) clearTimeout(prior.timer);
   fileCheckRetries.delete(tabId);
-  fileChecksUnanswered.delete(tabId);
 }
+
+/// Ends the wait of the watcher's word that the tab's file was removed (`pendingMissingChecks`), where one is armed: its check reads nothing.
+function endRemovalWait(tabId: string): void {
+  const pending = pendingMissingChecks.get(tabId);
+  if (pending === undefined) return;
+  clearTimeout(pending.timer);
+  pendingMissingChecks.delete(tabId);
+}
+
+/// The tab's latest check of its file is answered: nothing of it waits on, its wait to ask again and the wait of the watcher's word included.
+function fileCheckAnswered(tabId: string): void {
+  endAskAgainWait(tabId);
+  // The word's wait was the check's, and a word answered reads nothing.
+  endRemovalWait(tabId);
+  fileChecksUnanswered.delete(tabId);
+  fileCheckGenerations.delete(tabId);
+  watcherFileChecks.delete(tabId);
+  // The holder a board's refused attach named is kept only while its check stands.
+  boardFileChecks.delete(tabId);
+  boardCheckReplacements.delete(tabId);
+}
+
+/// The generation of each tab's latest check at the files route (`FileCheck`), by tab id: set as such a check begins (`beginFileCheck`), as a move's end or a refused attach asks (`checkFileIsThere`) or the watcher says the file was removed (`scheduleMissingFileCheck`), and gone once any check of the tab is answered (`fileCheckAnswered`), the watcher's word that the file is back included. A check whose generation is no longer here was answered or taken over by a later one: what it hears touches nothing of the tab's, not the record of checks unanswered, not the wait before asking again, not the missing mark, and its word's wait before it reads ends with it.
+const fileCheckGenerations = new Map<string, number>();
+let fileChecksBegun = 0;
+
+/// The generation of the latest check of each tab's file that the watcher's word began (`scheduleMissingFileCheck`), by tab id: set as the word's wait is armed (`armMissingFileCheck`), which every such check is as it begins. The tab's latest check is the watcher's while its generation (`fileCheckGenerations`) is the one here. A check a move's end or a refused attach asked (`checkFileIsThere`) is never armed, and is not the watcher's.
+const watcherFileChecks = new Map<string, number>();
 
 /// The watcher's removals heard while a live session held the tab, by tab
 /// id: the path each named. The session speaks for the path while the page
@@ -13286,10 +13789,25 @@ const removalsHeard = new SvelteMap<string, string>();
 /// already marked missing: the removal is forgotten. A session that no
 /// longer holds the tab (stopped, released, or past its reconnect grace)
 /// leaves the check to the files route, as for a tab with no session.
-function settleRemovalHeard(t: FileTab, answered: boolean): void {
+///
+/// A session that answered (`answered`, its attachment) also speaks past the watcher's check of the tab begun before it, whichever step that check is at: the word's wait, the commit of the editor's input, its read or reload, a wait for a load or to ask again. That check ends here (`fileCheckAnswered`), so nothing it hears later hands its word to the session (`wordPassesToLiveWriter`), which no second attachment would settle, or marks the tab missing, even once the session has let go. A check a move's end or a refused attach asked (`checkFileIsThere`) stands: it asks the files route of the tab's path, hands nothing to a session and ends as its own read answers, and a refused attach's session dials no more.
+///
+/// The checks and the removals are kept by tab id, and settle on the layout's object for the id (a move replaces the object and keeps the life). An attachment settles them only for a session of the life the layout holds under that id: a session of a closed life, lingering in its release or answering a push, answers nothing of a tab reopened under the id and ends none of its checks. Any other change of state, a closed life's end included, hands a removal kept on the id to whichever tab holds the id now: a tab marked missing forgets it; a tab whose own session holds it keeps it for that session; any other tab is handed it as the watcher's word (`scheduleMissingFileCheck`), which a pump that holds the tab takes for its own check, a tab that has left the path drops, and otherwise begins the tab's check of the path, holding its text unchecked until its read answers. With no tab holding the id, a change of state forgets the removal only at the session's end (`setTabDocState` clears the tab's state before it asks) and keeps it on the id before then, so a tab reopened under the id meanwhile is handed it at the session's next change of state other than an attachment, its end at the latest. So a removal a closed life heard outlasts every tab of the id only until that life's session ends, and leaves no tab reopened under the id unchecked with nothing to answer it.
+function settleRemovalHeard(asked: FileTab, answered: boolean): void {
+  const t = liveFileTabById(asked.id);
+  if (t === null) {
+    if (!answered && asked.doc === undefined) removalsHeard.delete(asked.id);
+    return;
+  }
+  if (answered && t.tabLifetimeId !== asked.tabLifetimeId) return;
+  if (answered) {
+    if (watcherFileChecks.get(t.id) === fileCheckGenerations.get(t.id)) fileCheckAnswered(t.id);
+    removalsHeard.delete(t.id);
+    return;
+  }
   const path = removalsHeard.get(t.id);
   if (path === undefined) return;
-  if (answered || t.fileMissing) {
+  if (t.fileMissing) {
     removalsHeard.delete(t.id);
     return;
   }
@@ -13306,33 +13824,56 @@ function settleRemovalHeard(t: FileTab, answered: boolean): void {
 export function forgetFileChecksForTests(): void {
   for (const entry of fileCheckRetries.values()) if (entry.timer) clearTimeout(entry.timer);
   fileCheckRetries.clear();
-  for (const timer of pendingMissingChecks.values()) clearTimeout(timer);
+  for (const { timer } of pendingMissingChecks.values()) clearTimeout(timer);
   pendingMissingChecks.clear();
   fileChecksUnanswered.clear();
+  fileCheckGenerations.clear();
+  watcherFileChecks.clear();
   removalsHeard.clear();
+  pathHeldChecks.clear();
+  boardFileChecks.clear();
+  boardCheckReplacements.clear();
+  boardTakes.clear();
 }
 
+/// The watcher's word that the file of the tab of `tabId` at `path` was removed, heard afresh. A pump or a live session that holds the tab speaks for its path, and the word passes to it (`wordPassesToLiveWriter`), with the tab's check of that path under way, as a check asked again passes it (`askMissingFileCheckAgain`). A word of a path the tab has left names nothing of the tab's checks, and begins none. Otherwise the word begins the tab's latest check (`beginFileCheck`), of the tab as it stands now, and every step of that check carries it unchanged: the wait before it reads (`armMissingFileCheck`), its read or reload (`resolveMissingFileCheck`), and each wait to ask again (`askMissingFileCheckAgain`). It takes over from a check of the tab that waits to ask again: that wait ends, so a failed read of the new check waits the first wait.
 export function scheduleMissingFileCheck(tabId: string, path: string): void {
-  // An attached tab's authority owns the path lifecycle: the session's
-  // `removed` frame routes into the missing-file machinery directly, so
-  // a watcher-driven probe would double-fire and race the reconciler's
-  // rename handling. The removal is kept for the session's end
-  // (`settleRemovalHeard`).
-  const attached = findFileTabById(tabId);
-  // A pump speaks for its tab's path from its load to the tab's next load (a removal, a move, a refused attach's check of the file), and nothing the watcher says replaces or reloads a pumped load.
-  if (attached && pumpedLoad(attached.tab)) return;
-  if (attached && isDocAttached(attached.tab)) {
-    removalsHeard.set(tabId, path);
+  const t = liveFileTabById(tabId);
+  if (t === null) return;
+  if (wordPassesToLiveWriter(t, path)) {
+    // The pump's own check, or the session that keeps the word (`removalsHeard`), speaks for the file the tab is at from here: a check of it still under way would ask again past the session's answer, and keep the tab's text unchecked after it.
+    if (t.path === path) fileCheckAnswered(tabId);
     return;
   }
-  fileChecksUnanswered.add(tabId);
-  const prior = pendingMissingChecks.get(tabId);
-  if (prior !== undefined) clearTimeout(prior);
+  // The tab's latest check is of the path it is at.
+  if (t.path !== path) return;
+  endAskAgainWait(tabId);
+  armMissingFileCheck(beginFileCheck(t));
+}
+
+/// Whether a pump or a live session that holds `t` speaks for its path, and takes the watcher's word that the file at `path` was removed in place of a check at the files route. A pump starts its own check of the file. A session's `removed` frame routes into the missing-file machinery directly, so a watcher-driven probe would double-fire and race the reconciler's rename handling: the word is kept for the session's end (`settleRemovalHeard`), and the tab's text counts as unchecked meanwhile (`holdsUncheckedFileText`).
+function wordPassesToLiveWriter(t: FileTab, path: string): boolean {
+  // A pump speaks for its tab's path from its load to the tab's next load: nothing the watcher says replaces or reloads a pumped load.
+  if (pumpedLoad(t)) {
+    pumpFor(t.id)?.absenceHint();
+    return true;
+  }
+  if (isDocAttached(t)) {
+    removalsHeard.set(t.id, path);
+    return true;
+  }
+  return false;
+}
+
+/// Starts the wait before the watcher's check `check` reads (`resolveMissingFileCheck`), as the word is heard afresh (`scheduleMissingFileCheck`) or again, once the check's wait to ask again ran out (`askMissingFileCheckAgain`). The wait holds the check itself, so its end reads for the tab as the word found it, never for whichever tab holds the id and path by then, and a word heard again goes on with its check's waits, each twice the last.
+function armMissingFileCheck(check: FileCheck): void {
+  watcherFileChecks.set(check.tabId, check.generation);
+  fileChecksUnanswered.add(check.tabId);
   const timer = setTimeout(() => {
-    pendingMissingChecks.delete(tabId);
-    void resolveMissingFileCheck(tabId, path);
+    pendingMissingChecks.delete(check.tabId);
+    void resolveMissingFileCheck(check);
   }, MISSING_CHECK_DEBOUNCE_MS);
-  pendingMissingChecks.set(tabId, timer);
+  pendingMissingChecks.set(check.tabId, { check, timer });
 }
 
 /// Cancel any pending missing-file check for `tabId`. Called
@@ -13343,16 +13884,12 @@ export function scheduleMissingFileCheck(tabId: string, path: string): void {
 export function cancelMissingFileCheck(tabId: string): void {
   removalsHeard.delete(tabId);
   fileCheckAnswered(tabId);
-  const prior = pendingMissingChecks.get(tabId);
-  if (prior === undefined) return;
-  clearTimeout(prior);
-  pendingMissingChecks.delete(tabId);
 }
 
 /// The paths, files and folders, that a move this page asked for is taking
-/// away, each with the number of such moves: from the request's send until
-/// the page has followed its answer (`rekeyTabsForRename`) or heard that it
-/// was refused or failed.
+/// away, each with the number of such moves: from the request's send
+/// (`issueOwnMove`) until its end (`endOwnMove`), once the page has followed
+/// its answer or heard that it was refused or failed.
 ///
 /// chan-server writes the sessions at a move's sources, renames, and then has
 /// each of those sessions let its file go and say `removed` on the path the
@@ -13374,35 +13911,334 @@ const ownMovesOut = new Map<string, number>();
 /// Counts the changes of `ownMovesOut`, for what shows whether a path is leaving (`pathLeavesByOwnMove`): it hears a move's start and its end alike.
 let ownMovesChanged = $state(0);
 
-/// The tabs whose load found no file at a path the page's own move was
-/// taking away, by id: the read reached the server after the move's rename.
-/// Each is read again at the path the move takes it to, or asked about at
-/// the path it is left at.
-const loadsCutByOwnMove = new Set<string>();
+/// An open tab at or under a source of a move this page asked for, as the move captured it in the turn its request was sent (`issueOwnMove`). The move acts on that tab only through its entry, and only while the tab still stands as captured (`entryTab`): a tab opened, reloaded or replaced under the same id after the send is not one the request was about, and nothing the move does reaches it.
+interface OwnMoveEntry {
+  /// The source of the request the tab is at or under: the answer's mapping of that source is the tab's.
+  readonly source: string;
+  readonly tabId: string;
+  readonly lifetime: string;
+  readonly path: string;
+  readonly renames: number;
+  /// The tab's load counter at the send (`tabLoadVersions`).
+  readonly loads: number | undefined;
+  /// Whether that load was still reading at the send: what it binds or installs is the tab's as captured.
+  readonly reading: boolean;
+  /// What held the tab's text: a pumped tab's pump binding and hub, none for a classic tab.
+  binding: PumpBinding | null;
+  hub: Mirror | undefined;
+  /// What held a drawing's board (`LiveSessionKind.moveHandle`): its session or none, and its client id; null for any other tab.
+  board: BoardMoveHandle | null;
+  /// The answer had the drawing's board look its file up (`hintBoardEntry`): that lookup, not the files route, says at the release whether the file is gone.
+  lookedUp?: boolean;
+  /// The request has ended without mapping the tab.
+  ended: boolean;
+  /// The answer leaves the tab's file where the tab is: nothing moved for the tab's source (a no-op, a skip, or a refusal before any rename), or the tab's pump has already followed the move the answer names and stands where that follow proved the document (`ReplicaPump.followed`). Its release asks nothing of the tab's file but what was put off while the move was out.
+  unmoved: boolean;
+}
 
-/// A move this page asked for of `sources` is on its way (`out`), or has
-/// ended: its answer followed, or its refusal or failure heard.
+/// A move this page asked for, from its send (`issueOwnMove`) to its end (`endOwnMove`).
+export interface OwnMove {
+  readonly sources: readonly string[];
+  /// The tabs the move captured at its send that no mapping of its answer has taken yet.
+  readonly entries: Set<OwnMoveEntry>;
+}
+
+/// The entries no mapping has taken and no release has ended, of the moves this page asked for that are out and of those that ended without mapping them. An ended move's entry waits here until no such move takes its path away (`releaseEntries`).
+const heldEntries = new Set<OwnMoveEntry>();
+
+/// The loads that found no file at a path a move this page asked for was taking away, each one such a move captured (`cutByOwnMove`), by tab id: the lifetime and the load counter of each. Each is read again at the path the move's answer takes its tab to (`rekeyEntry`), or taken up at the path it is left at once its entry is released (`releaseEntries`).
+const loadsCutByOwnMove = new Map<string, { lifetime: string; loads: number }>();
+
+/// The moves sent through `ownMoveIsOut`, which names a move by its sources alone, oldest first.
+const movesBySources: OwnMove[] = [];
+
+/// The send of a move this page asked for of `sources`, called in the turn its request goes out: from here its sources are leaving (`leavesByOwnMove`), and each open tab at or under one of them is captured as it stands now. Only those tabs follow the move's answer (`answerOwnMove`) or are asked about at its end (`endOwnMove`). The pump of each is told in this turn, so its absence check acts on nothing it heard before the send (`ReplicaPump.ownMoveOut`).
+export function issueOwnMove(sources: readonly string[]): OwnMove {
+  countOwnMove(sources, true);
+  const move: OwnMove = { sources: [...sources], entries: captureEntries(sources) };
+  for (const e of move.entries) heldEntries.add(e);
+  // Told once every entry is held, so a check the word ends finds the move taking its address away.
+  for (const e of move.entries) pumpFor(e.tabId)?.ownMoveOut();
+  return move;
+}
+
+/// The answer of `move` says `evidence` of its source `from`, and each tab the move captured at or under `from` that still stands as captured (`entryTab`) acts on it; no other tab does, one at `from` or at the destination now included. A tab no pump holds takes the mapping of an item that moved, whatever the server recorded of it (`mapEntry`). A pumped tab takes a mapping only where the item moved with no intent recorded (`legacy`), the one case its pump has nothing to follow; otherwise the answer is only a word for its pump to look up at the path it dialed (`moveHint`), provisional for an item with an intent and none where the answer cannot say, since an answer never proves where a document's history went. An item whose intent the pump's follow already took is no word at all: that follow ended where an answer proved the document, back at the tab's path where the tab still stands as captured, and a lookup now would follow the move a second time. A drawing whose board opts in to move frames takes the board's own arm (`answerBoardEntry`). A tab left at its path is released at the move's end: one the answer said nothing moved for, or whose pump followed the move already, asks nothing then but what it put off (`releaseEntries`). A pump stopped because a move could not be verified, or a board stopped for its life, takes nothing from any answer.
+export function answerOwnMove(move: OwnMove, from: string, evidence: SourceEvidence): void {
+  for (const e of [...move.entries]) {
+    if (e.source !== from) continue;
+    const t = entryTab(e);
+    if (t === null || stoppedUnverified(t)) {
+      move.entries.delete(e);
+      heldEntries.delete(e);
+      continue;
+    }
+    if (e.board?.opted === true) {
+      answerBoardEntry(move, e, from, evidence);
+      continue;
+    }
+    const pumped = pumpedLoad(t);
+    switch (evidence.kind) {
+      case "legacy":
+        mapEntry(move, e, mappedPath(e.path, from, evidence.to));
+        break;
+      case "durable":
+      case "older":
+        if (!pumped) mapEntry(move, e, mappedPath(e.path, from, evidence.to));
+        else if (evidence.kind === "durable" && pumpFor(t.id)?.followed(evidence.intent) === true) e.unmoved = true;
+        else hintEntry(e, t, evidence.kind === "durable" ? "provisional" : "none");
+        break;
+      case "unknown":
+        if (pumped) hintEntry(e, t, "none");
+        break;
+      case "unmoved":
+        e.unmoved = true;
+        break;
+    }
+  }
+}
+
+/// The answer of `move` says `evidence` of the source `from` of the opted-in board `e` captured. An item that moved with no intent recorded takes the legacy rekey, which keeps the board's id: the session the board takes at the new path resumes it there (`LiveSessionKind.boardRekeyed`). Any other word that the item may have moved, a durable intent, an older server's 200 or an answer the page cannot stand on, has the board look its file up at the path it is at, with its id, provisionally for a durable item (`LiveSessionKind.moveHinted`), and its entry is held for its release. An older server's answer names no items and binds no id; the page cannot tell which server gave an answer it cannot stand on, which may have bound it. Nothing moved leaves the board where it is.
+function answerBoardEntry(move: OwnMove, e: OwnMoveEntry, from: string, evidence: SourceEvidence): void {
+  switch (evidence.kind) {
+    case "legacy":
+      for (const rekeyed of boardRekeyHooks) rekeyed(e.tabId, e.board!);
+      mapEntry(move, e, mappedPath(e.path, from, evidence.to));
+      return;
+    case "durable":
+      hintBoardEntry(e, "provisional", true);
+      return;
+    case "older":
+      hintBoardEntry(e, "none", false);
+      return;
+    case "unknown":
+      hintBoardEntry(e, "none", true);
+      return;
+    case "unmoved":
+      e.unmoved = true;
+      return;
+  }
+}
+
+/// The board `e` captured looks its file up at the path it is at, with `evidence` the answer's word of the move and `binds` whether the server that answered may hold the board's id bound (`LiveSessionKind.moveHinted`). Where that lookup runs, the entry is marked: its release leaves the file's absence to the lookup (`releaseEntries`).
+function hintBoardEntry(e: OwnMoveEntry, evidence: "provisional" | "none", binds: boolean): void {
+  for (const hinted of moveHintHooks) if (hinted(e.tabId, e.board!, evidence, binds)) e.lookedUp = true;
+}
+
+/// The tab `e` captured moves where the answer of `move` took its item, and a word that its file went, heard from the path it left while the move was out, ends in that turn (`clearMovedTabMissing`).
+function mapEntry(move: OwnMove, e: OwnMoveEntry, to: string): void {
+  move.entries.delete(e);
+  heldEntries.delete(e);
+  if (!rekeyEntry(e, to)) return;
+  clearMovedTabMissing(e.tabId);
+  // A classic write the move held is written at the path the tab is at now, where no move of the page's takes it away.
+  rearmWritesHeldByOwnMove();
+}
+
+/// Whether the board of `t`'s life stopped for that life (`LiveSessionKind.boardStopped`): the server could not bind its id, or nothing proved where its file went. The stop keeps the board's claims, the tab's unsaved mark and the stop's line until the person's own Reload, which installs the file's text they chose, or a reopen; no automatic answer ends it.
+function boardStopStands(t: FileTab): boolean {
+  return boardStopQueries.some((stopped) => stopped(t.id, t.tabLifetimeId));
+}
+
+/// The pump of `t`, the tab `e` captured, hears the answer's word of its move and looks the document up at the path it dialed: a follow speaks for the tab from here, so a load the move cut short is its to take up, never a read at either path. The tab stays at its path and its entry is released at the move's end, when a pump that does not follow (one with no epoch to look up, which a word of nothing leaves as it was) is checked as any other.
+function hintEntry(e: OwnMoveEntry, t: FileTab, evidence: "provisional" | "none"): void {
+  takeCut(e);
+  pumpFor(t.id)?.moveHint(evidence);
+}
+
+/// Whether the pump of `t`'s life stopped because a move could not be verified, or its board stopped for the life (`boardStopStands`): nothing proved where its document went, the text is only the tab's, and no later word, an answer of the page's own move included, takes the tab anywhere.
+function stoppedUnverified(t: FileTab): boolean {
+  if (boardStopStands(t)) return true;
+  const reading = untrack(() => replicaReadingOf(t));
+  return reading?.stop === "moved" && reading.unverified === true;
+}
+
+/// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. A word that a tab's file went, put off by path while that path was leaving (`ownMoveDefers`), is asked again for a tab no such move captured (`askPathHeldAgain`). Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`), and a pump's check put off while such a move was out runs then, whatever became of its tab's entry (`resumeChecksPutOff`). A classic write held while the path was leaving is written then, at the path the tab is at (`rearmWritesHeldByOwnMove`).
+export function endOwnMove(move: OwnMove): void {
+  countOwnMove(move.sources, false);
+  for (const source of move.sources) {
+    if (ownMovesOut.has(source)) continue;
+    for (const hook of ownMoveEndedHooks) hook(source);
+  }
+  for (const e of move.entries) e.ended = true;
+  move.entries.clear();
+  askPathHeldAgain();
+  releaseEntries();
+  resumeChecksPutOff();
+  rearmWritesHeldByOwnMove();
+}
+
+/// A move this page asked for of `sources` is sent (`out`), or has ended: the send and the end (`issueOwnMove`, `endOwnMove`) for a caller that names a move by its sources alone and maps none of them. An end ends the oldest move sent here with the same sources.
 export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
+  if (out) {
+    movesBySources.push(issueOwnMove(sources));
+    return;
+  }
+  const at = movesBySources.findIndex((m) => m.sources.length === sources.length && m.sources.every((s, i) => s === sources[i]));
+  endOwnMove(at < 0 ? { sources, entries: new Set() } : movesBySources.splice(at, 1)[0]!);
+}
+
+function countOwnMove(sources: readonly string[], out: boolean): void {
   for (const source of sources) {
     const n = (ownMovesOut.get(source) ?? 0) + (out ? 1 : -1);
     if (n > 0) ownMovesOut.set(source, n);
     else ownMovesOut.delete(source);
   }
   ownMovesChanged = untrack(() => ownMovesChanged) + 1;
-  if (out) return;
-  for (const source of sources) {
-    if (ownMovesOut.has(source)) continue;
-    for (const hook of ownMoveEndedHooks) hook(source);
-    // A tab a live session holds has that session to speak for its path.
-    for (const node of Object.values(layout.nodes)) {
-      if (node.kind !== "leaf") continue;
-      for (const t of allPaneTabs(node)) {
-        if (t.kind !== "file" || !isAtOrUnder(t.path, source)) continue;
-        loadsCutByOwnMove.delete(t.id);
-        if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
-      }
-    }
+}
+
+/// An entry for each open tab at or under one of `sources`, as the tab stands now, under the first source that holds it.
+function captureEntries(sources: readonly string[]): Set<OwnMoveEntry> {
+  const entries = new Set<OwnMoveEntry>();
+  for (const t of untrack(openFileTabs)) {
+    const source = sources.find((s) => isAtOrUnder(t.path, s));
+    if (source === undefined) continue;
+    entries.add({
+      source, tabId: t.id, lifetime: t.tabLifetimeId, path: t.path, renames: renamesFollowed(t.id),
+      loads: tabLoadVersions.get(t.id), reading: tabLoadControllers.has(t.id),
+      binding: pumpBindingOf(t), hub: untrack(() => hubFor(t.id)), board: boardHandleOf(t.id), ended: false, unmoved: false,
+    });
   }
+  return entries;
+}
+
+/// Where a move of `from` to `to` puts `path`, at or under `from`.
+function mappedPath(path: string, from: string, to: string): string {
+  return path === from ? to : `${to}${path.slice(from.length)}`;
+}
+
+/// The tab `e` captured, where it still stands as captured: the tab of that id and life, at the same path with the same renames followed, under the same load, held by the same pump and hub or by none, and a drawing's board by the same session or none, with the same client id (`sameBoard`). The load that was reading at the send may have bound a pump and hub since (its binding's version is its counter), installed classic text, or led its board to take a session: what it left is the tab as captured from then on, and a board adopts only the first session the life took under that load (`BoardMoveHandle.ofLoad`). Any other change (a load begun since, a replacement under the same id, a rename followed, another pump, a board that took a session after the send or left the one it had, a session taken after the load's own, as after a switch to Source and back) leaves null, and the move does nothing for that tab.
+function entryTab(e: OwnMoveEntry): FileTab | null {
+  const t = liveFileTabById(e.tabId);
+  if (t === null || t.tabLifetimeId !== e.lifetime || t.path !== e.path || renamesFollowed(t.id) !== e.renames ||
+    tabLoadVersions.get(t.id) !== e.loads) return null;
+  const binding = pumpBindingOf(t);
+  const hub = untrack(() => hubFor(t.id));
+  const board = boardHandleOf(t.id);
+  if (binding === e.binding && hub === e.hub && sameBoard(board, e.board)) {
+    e.board = board;
+    return t;
+  }
+  if (!e.reading || (binding !== null && binding.version !== e.loads)) return null;
+  if (!sameBoard(board, e.board) && e.board?.session != null) return null;
+  if (!sameBoard(board, e.board) && board?.ofLoad === false) return null;
+  e.binding = binding;
+  e.hub = hub;
+  e.board = board;
+  return t;
+}
+
+/// Releases each entry whose move has ended without mapping its tab, once no move this page asked for takes its path away (`leavesByOwnMove`), whether or not that move captured the tab: one sent before the tab opened takes the file away all the same. A tab that still stands as captured (`entryTab`) takes up what it put off while the path was leaving, once. A load the move cut short, on a tab that still holds no buffer of its own, is read again at the path the tab names, as a first open reads it: a file put back there is installed, and one not there reads as missing. The check of the file the other tabs take would find a file there and read nothing, leaving an empty editor. A tab that holds a buffer keeps it and has its file asked about: a pump checks its own, and a tab with no live session is asked about at the files route (`checkFileIsThere`), since a move with no answer may have taken its file. A drawing whose board the answer had look its file up (`hintBoardEntry`) leaves that to the board while the board still asks (`LiveSessionKind.entryReleased`): its lookup speaks for the file, and a read now would ask a second time and mark the tab missing under it. One whose lookup ended with nothing left to ask again, as a session stopped for good after a word it held, is asked about at the files route. Where the answer said nothing moved for the tab, its file is where it was, and only a word put off while the move was out is asked again: a cut load, a check a word started (`ownMoveDefers`), or a pump's check waiting for the move's end.
+function releaseEntries(): void {
+  for (const e of [...heldEntries]) {
+    if (!e.ended || leavesByOwnMove(e.path)) continue;
+    heldEntries.delete(e);
+    const t = entryTab(e);
+    if (t === null) continue;
+    let boardAsks = false;
+    if (e.board !== null) for (const released of entryReleasedHooks) if (released(t.id, e.board)) boardAsks = true;
+    const cut = takeCut(e);
+    const putOff = takePutOff(e) || (pumpedLoad(t) && untrack(() => replicaReadingOf(t))?.checking === true);
+    if (cut && !holdsOwnBuffer(t)) {
+      t.fileMissing = null;
+      t.loading = true;
+      void loadTabContent(t.id, t.path);
+    } else if (e.unmoved && !cut && !putOff) continue;
+    else if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
+    else if (!isDocAttached(t) && !(e.lookedUp === true && boardAsks)) checkFileIsThere(t.id, t.path);
+  }
+}
+
+/// Takes up the absence check of each bound pump at whose address no move this page asked for is taking the path away any more: a check that such a move put off (`PumpHost.leaving`) waits for this. The tab's entry takes up its own pump's check at its release (`releaseEntries`), but a load begun after the send drops that entry (`entryTab`) even where it ends installing nothing, as a Reload whose read failed does, and leaves the same pump speaking for the file with its check still put off. Each pump is asked as `absenceHint` asks it, and only one whose check is under way: a check put off runs, one already asking goes on as it was, and nothing of any entry, its mapping included, is applied.
+function resumeChecksPutOff(): void {
+  for (const { binding, pump } of boundPumps()) {
+    if (leavesByOwnMove(binding.address().path) || pump.reading().checking !== true) continue;
+    pump.absenceHint();
+  }
+}
+
+/// The words that a tab's file went, put off because a move this page asked for was taking the tab's path away (`ownMoveDefers`), by tab id: the tab's life and the path the word was of. Each is asked again once no such move takes that path away (`askPathHeldAgain`).
+const pathHeldChecks = new Map<string, { lifetime: string; path: string }>();
+
+/// Whether a word that the file of the tab of `tabId` at `path` went waits for the end of a move this page asked for that is taking `path` away (`leavesByOwnMove`), whose own rename leaves no file there. The word is recorded to be asked again at that end, whether or not the move captured the tab: one opened after the send waits on the path all the same.
+function ownMoveDefers(tabId: string, path: string): boolean {
+  if (!leavesByOwnMove(path)) return false;
+  const t = liveFileTabById(tabId);
+  if (t !== null) pathHeldChecks.set(tabId, { lifetime: t.tabLifetimeId, path });
+  return true;
+}
+
+/// The classic writes a move this page asked for held (`ownMoveHoldsWrite`): the id of each held tab, by its life. Each is written again once no such move takes the tab's path away (`rearmWritesHeldByOwnMove`).
+const writesHeldByOwnMove = new Map<string, string>();
+
+/// Whether a classic write of `t`'s text waits for a move this page asked for that is taking `t`'s path away (`leavesByOwnMove`): it sends nothing now, since the move takes the file elsewhere and its answer takes the tab after it, and a write at the path the file left would put a second file there. The tab's life is recorded, so its text is written once the move ends or its answer takes the tab (`rearmWritesHeldByOwnMove`).
+function ownMoveHoldsWrite(t: FileTab): boolean {
+  if (!leavesByOwnMove(t.path)) return false;
+  writesHeldByOwnMove.set(t.tabLifetimeId, t.id);
+  return true;
+}
+
+/// Arms the autosave again for each tab whose classic write a move this page asked for held (`ownMoveHoldsWrite`), once no such move takes the tab's path away, as the end of a close's hold arms it (`releaseClassicWrites`): the write a Cmd+S, a close or a queued pass asked for is that autosave's, at the path the tab is at then. A tab of a life that closed is forgotten, and one still at a path such a move takes away waits on. A tab with no change left to write, or one a close holds, is left to what holds it: the close's end arms it.
+function rearmWritesHeldByOwnMove(): void {
+  for (const [lifetime, tabId] of [...writesHeldByOwnMove]) {
+    const found = findFileTabById(tabId);
+    const held = found?.tab.tabLifetimeId === lifetime ? found : null;
+    if (held !== null && leavesByOwnMove(held.tab.path)) continue;
+    writesHeldByOwnMove.delete(lifetime);
+    if (held === null || writeHeldByClose(held.tab)) continue;
+    if (classicAutosaveDue(held.tab)) scheduleAutosave(held.paneId, tabId);
+  }
+}
+
+/// Asks again about each tab whose file a word said went while a move this page asked for took its path away (`ownMoveDefers`), once no such move takes that path away, where the tab is of the same life and still at that path. A tab a move captured as it stands (`heldByOwnMove`) is left to its entry, which takes the word up once it is released (`releaseEntries`, `takePutOff`). A pump checks its own file, and a tab with no live session is asked about at the files route (`checkFileIsThere`).
+function askPathHeldAgain(): void {
+  for (const [tabId, held] of [...pathHeldChecks]) {
+    if (leavesByOwnMove(held.path) || heldByOwnMove(tabId)) continue;
+    pathHeldChecks.delete(tabId);
+    const t = liveFileTabById(tabId);
+    if (t === null || t.tabLifetimeId !== held.lifetime || t.path !== held.path) continue;
+    if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
+    else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
+  }
+}
+
+/// Takes the word put off for the tab `e` captured (`ownMoveDefers`), once: true where one was heard at the path the entry holds, in the tab's life.
+function takePutOff(e: OwnMoveEntry): boolean {
+  const held = pathHeldChecks.get(e.tabId);
+  if (held === undefined || held.lifetime !== e.lifetime || held.path !== e.path) return false;
+  pathHeldChecks.delete(e.tabId);
+  return true;
+}
+
+/// Whether a move this page asked for that captured the tab of `tabId`, standing as captured (`entryTab`), still takes its path away: from the send until the answer maps the tab or the release of its entry, a word that its file is not at that path is the move's own. A tab opened, reloaded or replaced after the send is no such tab: what is said of its path is said of it.
+export function heldByOwnMove(tabId: string): boolean {
+  for (const e of heldEntries) if (e.tabId === tabId && entryTab(e) !== null) return true;
+  return false;
+}
+
+/// Whether a move this page asked for that captured the tab of `tabId` still holds it as captured (`heldByOwnMove`), with its board held by `holder`: the same session object, or, for a holder with no session (the board's record with no session registered), no session and the same client id. Each entry is read as it stands now (`entryTab`) before it is compared, so a load that was reading at the send has adopted the session its install led the board to take. A word that the board's file went, heard through that holder while the move takes the path away, is the move's own, and the entry's release asks again (`LiveSessionKind.entryReleased`). A board opened or reopened after the send, one whose session changed since, and a word that names no holder have no such entry: what is said of the path is said of them.
+export function heldByOwnMoveWith(tabId: string, holder: BoardHolder | undefined): boolean {
+  if (holder === undefined) return false;
+  for (const e of heldEntries) {
+    if (e.tabId !== tabId || entryTab(e) === null || e.board === null) continue;
+    const held = holder.session !== null ? e.board.session === holder.session : e.board.session === null && e.board.client === holder.client;
+    if (held) return true;
+  }
+  return false;
+}
+
+/// Whether load `loads` of `t`, which found no file, is one a move this page asked for captured at its send and still takes the path of away (`heldByOwnMove`). Such a load is recorded as cut short by the move, for the tab's entry to take up.
+function cutByOwnMove(t: FileTab, loads: number): boolean {
+  if (tabLoadVersions.get(t.id) !== loads || !heldByOwnMove(t.id)) return false;
+  loadsCutByOwnMove.set(t.id, { lifetime: t.tabLifetimeId, loads });
+  return true;
+}
+
+/// Takes the cut of the load `e` captured, once: true where a move cut that load short (`cutByOwnMove`).
+function takeCut(e: OwnMoveEntry): boolean {
+  const cut = loadsCutByOwnMove.get(e.tabId);
+  if (cut === undefined || cut.lifetime !== e.lifetime || cut.loads !== e.loads) return false;
+  loadsCutByOwnMove.delete(e.tabId);
+  return true;
 }
 
 /// Whether `path` is one a move this page asked for is taking away: a source
@@ -13439,115 +14275,329 @@ export function isAtOrUnder(path: string, root: string): boolean {
 /// so: the files route is asked whether the file is there, and a tab whose
 /// file is not is marked missing. Nothing is loaded: a file that is there
 /// was refused for another reason, which a load would only meet again at the
-/// attach it leads to. A refusal heard while a move of this page's takes the
-/// path away is the move's own (no file is left there, and the answer takes
-/// the tab to where it is), so nothing is asked then: the move's end asks
-/// about a tab it left at the path (`ownMoveIsOut`).
-export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
-  if (leavesByOwnMove(path)) return;
+/// attach it leads to. A refusal of the board `holder` names, heard while a
+/// move of this page's that captured the tab with that board still takes the
+/// path away (`heldByOwnMoveWith`), is the move's own (no file is left there,
+/// and the answer takes the tab to where it is), so nothing is asked then:
+/// the entry's release asks about a tab it left at the path
+/// (`ownMoveDefers`). Any other refusal, one that names no holder included,
+/// is checked at once, a move out or not, and its check's answer is judged
+/// by the same holder and by the sessions that took the tab's board since
+/// (`boardFileChecks`), and by any resolution's answer that replaced the
+/// tab's buffer since (`boardCheckReplacements`).
+export function checkFileAfterRefusedAttach(tabId: string, path: string, holder?: BoardHolder): void {
+  if (heldByOwnMoveWith(tabId, holder) && ownMoveDefers(tabId, path)) return;
+  const before = fileCheckGenerations.get(tabId);
   checkFileIsThere(tabId, path);
+  const generation = fileCheckGenerations.get(tabId);
+  if (generation === undefined || generation === before) return;
+  boardFileChecks.set(tabId, { generation, holder, takes: boardTakes.get(tabId) ?? 0 });
+  boardCheckReplacements.set(tabId, { generation, replaced: tabBufferReplacements.get(tabId) });
+}
+
+/// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation, the holder the refusal named, and the count of sessions that had taken the tab's board as it began (`boardTakes`). Only the tab's check of that generation is a board's. The entry goes as any check of the tab ends (`fileCheckAnswered`), as a later one begins (`nextFileCheckGeneration`) and as the tab's buffer ends (`noteBufferEnded`), so no holder is kept past the check that named it.
+const boardFileChecks = new Map<string, { generation: number; holder: BoardHolder | undefined; takes: number }>();
+
+/// The check of each tab that a board's refused attach began (`checkFileAfterRefusedAttach`), by tab id: its generation and how many resolution answers had replaced the tab's buffer as it began (`tabBufferReplacements`). The entry goes as the check ends (`fileCheckAnswered`) or a later one begins (`nextFileCheckGeneration`), and not as the tab's buffer ends (`noteBufferEnded`): a resolution's install that ends the buffer is what the entry is kept to tell.
+const boardCheckReplacements = new Map<string, { generation: number; replaced: number | undefined }>();
+
+/// How many live sessions have taken each tab's board, by tab id (`noteBoardTaken`). It only grows while the tab's buffer lasts and goes as that buffer ends (`noteBufferEnded`), with the board checks it is compared against: a session that took the board after a check began is told apart from none, whether or not it still holds the board.
+const boardTakes = new Map<string, number>();
+
+/// A live session took the board of tab `tabId`: a new session the drawing's kind made and registered for it, not one taken back within its release linger.
+export function noteBoardTaken(tabId: string): void {
+  boardTakes.set(tabId, (boardTakes.get(tabId) ?? 0) + 1);
+}
+
+/// Whether `check`, begun by a board's refused attach that named a holder (`boardFileChecks`), no longer speaks for the board: another session took the board since, as after a switch to Source and back on the same life, and that session answers for its file itself, a refusal of its own beginning a check of its own. That holds once the session left again too, as on a second switch to Source: what it heard of the file is newer than the check. A board no session took since, as one released to Source, still has its check's word.
+function boardCheckSuperseded(check: FileCheck): boolean {
+  const board = boardFileChecks.get(check.tabId);
+  if (board === undefined || board.generation !== check.generation || board.holder === undefined) return false;
+  return (boardTakes.get(check.tabId) ?? 0) !== board.takes;
+}
+
+/// Whether `check`, begun by a board's refused attach (`boardCheckReplacements`), began before a resolution's answer replaced the tab's buffer, as Reload from disk of a conflicted board does through the resolve route. Such an install runs no load, so the tab still stands as asked (`askedTab`), yet it now holds text the person chose after the check began, which the check was not asked about: nothing the check hears from then on, the answer of a read asked again after the install included, speaks for it.
+function boardCheckResolvedSince(check: FileCheck): boolean {
+  const board = boardCheckReplacements.get(check.tabId);
+  return board !== undefined && board.generation === check.generation && tabBufferReplacements.get(check.tabId) !== board.replaced;
+}
+
+/// Whether a read `check` sent that found no file says the tab's file is gone. A board's refused attach's check (`boardFileChecks`) leaves its 404 to the tab's entry in a move this page asked for only while that entry still holds the board as the refusal's holder did (`heldByOwnMoveWith`), whose release asks again, and otherwise says the file is gone, a move out or not. Any other check is judged by its path (`noFileReadSaysGone`).
+function fileReadSaysGone(check: FileCheck): boolean {
+  const board = boardFileChecks.get(check.tabId);
+  if (board === undefined || board.generation !== check.generation) return noFileReadSaysGone(check);
+  boardFileChecks.delete(check.tabId);
+  return askedTab(check) !== null && !(heldByOwnMoveWith(check.tabId, board.holder) && ownMoveDefers(check.tabId, check.path));
 }
 
 /// Ask the files route whether the file of the tab at `path` is there, and
-/// mark the tab missing where it is not. Nothing is loaded, and a tab whose
-/// file is there, or one that left the path, was marked or began a load
-/// meanwhile, is left as it is. A tab that left the path or was marked
-/// missing has nothing left to ask, and the check ends. A load reads the
-/// file and speaks for it where it answers, but one that fails says nothing,
-/// so a check asked again that meets a load waits and asks again: the chain
-/// ends only at an answer.
+/// mark the tab missing where it is not. Nothing is loaded. A word asked of
+/// a path the tab has left asks nothing and ends none of the tab's checks:
+/// the tab's latest is of the path it is at. A tab that was marked missing
+/// has nothing left to ask, and the check ends. Otherwise a check of the tab
+/// as it stands now begins and takes over from any check of the tab under
+/// way (`beginFileCheck`), and every read it sends acts for that tab alone
+/// (`askFileRoute`). A tab whose load is reading has the check wait for that
+/// load: one that installs read the file itself and ends the check, and one
+/// that fails leaves the read to the check.
+///
+/// The check takes over from one that waits to ask again, whose wait ends with the count of the waits it had, whether or not the tab's load is reading: those waits doubled for reads the earlier check sent, and this one has sent none, so its first wait, for a read that said nothing or for the load, is the first one, and each of its own after it is twice the last.
 function checkFileIsThere(tabId: string, path: string): void {
   const before = findFileTabById(tabId);
+  // A word asked afresh of a path the tab has left names nothing of the tab's checks.
+  if (before !== null && before.tab.path !== path) return;
   if (!before || before.tab.path !== path || before.tab.fileMissing) {
     fileCheckAnswered(tabId);
     return;
   }
-  if (before.tab.loading) {
-    if (fileCheckRetries.has(tabId)) askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path));
-    return;
-  }
-  const renames = renamesFollowed(tabId);
-  fileChecksUnanswered.add(tabId);
-  void api.read(path).then(() => fileCheckAnswered(tabId), (e: unknown) => {
-    // A read that said nothing of the file is asked again.
-    if (!isMissingFileError(e)) {
-      askFileCheckAgain(tabId, () => checkFileIsThere(tabId, path));
-      return;
-    }
-    fileCheckAnswered(tabId);
-    if (!noFileReadSaysGone(tabId, path, renames)) return;
-    const found = findFileTabById(tabId);
-    if (found && !found.tab.fileMissing) markTabFileMissing(tabId);
-  });
+  // The earlier check's count is not this check's, a load reading or not: its first wait is the first one.
+  endAskAgainWait(tabId);
+  askFileRoute(beginFileCheck(before.tab));
 }
 
-/// The renames each file tab has followed (`rekeyTabsForRename`), by id.
+/// What a read of whether a tab's file is there was asked for: the tab's id and life, the path asked of, the renames the tab had followed, the load whose text it held (`tabInstalledLoads`), how many resolution answers had replaced its buffer (`tabBufferReplacements`) and the times it had been told its file is gone (`missingMarks`). The answer is of the file at that path then, and speaks for that tab alone (`askedTab`).
+interface FileAsked {
+  readonly tabId: string;
+  readonly lifetime: string;
+  readonly path: string;
+  readonly renames: number;
+  readonly installed: number | undefined;
+  readonly replaced: number | undefined;
+  readonly missingMark: number;
+}
+
+/// A check of whether a tab's file is there, at the files route (`checkFileIsThere`, and the watcher's read or reload of a tab in `resolveMissingFileCheck`): the tab as the check found it as it began (`FileAsked`), and the check's generation (`fileCheckGenerations`). It is built once, as the check begins (`beginFileCheck`), and every step of the check carries it unchanged: the watcher's wait before it reads, its read or reload, each wait to ask again and each wait for a load that is reading. The check is asked only of a tab no pump holds, and a pump is bound only by a load that installs, so the load the tab holds stands for the tab's handle too.
+interface FileCheck extends FileAsked {
+  readonly generation: number;
+}
+
+function fileAsked(t: FileTab, path: string): FileAsked {
+  return { tabId: t.id, lifetime: t.tabLifetimeId, path, renames: renamesFollowed(t.id), installed: tabInstalledLoads.get(t.id), replaced: tabBufferReplacements.get(t.id), missingMark: missingMarks.get(t.id) ?? 0 };
+}
+
+/// The generation of a check of tab `tabId` that begins: the tab's latest from here, so a check begun before it hears nothing more of the tab's.
+function nextFileCheckGeneration(tabId: string): number {
+  fileChecksBegun += 1;
+  fileCheckGenerations.set(tabId, fileChecksBegun);
+  // A watcher's word still waiting to read was the check this one takes over.
+  endRemovalWait(tabId);
+  // So was a board's refused attach's check, whose holder goes with it.
+  boardFileChecks.delete(tabId);
+  boardCheckReplacements.delete(tabId);
+  return fileChecksBegun;
+}
+
+/// A check of `t`'s file at its path begins: it is the tab's latest from here, and one begun before it hears nothing more of the tab's.
+function beginFileCheck(t: FileTab): FileCheck {
+  return { ...fileAsked(t, t.path), generation: nextFileCheckGeneration(t.id) };
+}
+
+/// Whether `check` is still its tab's latest check, answered by nothing since.
+function ownsFileCheck(check: FileCheck): boolean {
+  return fileCheckGenerations.get(check.tabId) === check.generation;
+}
+
+/// Whether the tab `asked` names was told that its file is gone since the question was asked (`missingMarks`): by a save that met the file gone, a load that found none, or the workspace's root found gone. That word may be newer than any answer to the question, which then neither clears nor repeats it.
+function markedMissingSince(asked: FileAsked): boolean {
+  return (missingMarks.get(asked.tabId) ?? 0) !== asked.missingMark;
+}
+
+/// The tab `asked` names, where it still stands as the question found it: the tab of that id and life, at the path asked of with no rename followed since, holding the text of the same load. Null for a tab closed or opened again under the id, moved (back to the same path included), or given a load's text since: that load read the file itself, and an earlier read of the path says nothing of what the tab holds now.
+function askedTab(asked: FileAsked): FileTab | null {
+  const t = liveFileTabById(asked.tabId);
+  if (t === null || t.tabLifetimeId !== asked.lifetime || t.path !== asked.path) return null;
+  if (renamesFollowed(t.id) !== asked.renames) return null;
+  if (tabInstalledLoads.get(t.id) !== asked.installed) return null;
+  return t;
+}
+
+/// Sends the read of `check`, the first one or one asked again, while the check is its tab's latest (`ownsFileCheck`) and the tab stands as asked (`askedTab`). A tab that does not, or was marked missing, has nothing left to ask, and the check ends. A tab whose load is reading has the check wait and ask again: a load that installs reads the file itself and ends the check, and one that fails says nothing of it.
+function askFileRoute(check: FileCheck): void {
+  // A check answered or taken over since sends nothing, and leaves the wait of the one that took over as it is.
+  if (!ownsFileCheck(check)) return;
+  const t = askedTab(check);
+  if (t === null || t.fileMissing) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  // A board's refused attach whose board another session took since asks nothing more: that session answers for the file.
+  if (boardCheckSuperseded(check)) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  // Nor does one whose read had not gone out when a resolution's install replaced the tab's buffer, as a wait to ask again that passes after Reload from disk through the resolve route: the tab holds text the person chose after the check began, so a read would say nothing the check can act on and would only keep the tab unchecked while it is out.
+  if (boardCheckResolvedSince(check)) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  // A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not: a word that the file is gone stops the tab reading as loading and ends no read. A tab shown loading waits as well, controller or not: a load is under way for it or about to be, and the check reads once the tab is past loading.
+  if (t.loading || tabLoadControllers.has(t.id)) {
+    askFileCheckAgain(check.tabId, () => askFileRoute(check));
+    return;
+  }
+  // The tab's load counter as the read goes out: a load begun after it may have read the file after the read did.
+  const loads = tabLoadVersions.get(t.id);
+  fileChecksUnanswered.add(t.id);
+  void api.read(check.path).then(
+    () => answerFileCheck(check, loads, "there"),
+    (e: unknown) => answerFileCheck(check, loads, isMissingFileError(e) ? "gone" : "unsaid"),
+  );
+}
+
+/// A read `check` sent while its tab's load counter stood at `loads` answered that the file is `read`: there, gone, or nothing of it (no answer within the bound, a transport error, another status).
+function answerFileCheck(check: FileCheck, loads: number | undefined, read: "there" | "gone" | "unsaid"): void {
+  // A check answered or taken over since owns nothing of the tab's: what its read heard may be older than what ended it.
+  if (!ownsFileCheck(check)) return;
+  // A board's refused attach whose board another session took since has no word left, whatever its read heard: that session answers for the file.
+  if (boardCheckSuperseded(check)) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  // Nor has one checked across a resolution's install, whatever its read heard: the tab holds the text the person chose since.
+  if (boardCheckResolvedSince(check)) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  // A file that is there ends the check, and so does a tab that no longer stands as asked: the answer is of what the tab held before.
+  if (read === "there" || askedTab(check) === null) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  // A read that said nothing, or a 404 a load began after, is asked again; the next read waits out a load still reading.
+  if (read === "unsaid" || tabLoadVersions.get(check.tabId) !== loads) {
+    askFileCheckAgain(check.tabId, () => askFileRoute(check));
+    return;
+  }
+  // Judged before the check ends, which lets go of the holder a board's refused attach named.
+  const gone = fileReadSaysGone(check);
+  fileCheckAnswered(check.tabId);
+  if (!gone) return;
+  const found = findFileTabById(check.tabId);
+  if (found && !found.tab.fileMissing) markTabFileMissing(check.tabId);
+}
+
+/// The renames each file tab has followed (`rekeyEntry`, `followTabToPath`), by id.
 const renameCounts = new Map<string, number>();
 
 export function renamesFollowed(tabId: string): number {
   return renameCounts.get(tabId) ?? 0;
 }
 
-/// Whether a read of `path`, asked for the tab with `tabId` when it had
-/// followed `renames` renames, that found no file there says the tab's file
-/// is gone. It says so only of the file the tab was at when it was asked: a
-/// tab that has followed a rename since is at another file, back at that
-/// path included, where the rename put the file it left. Nor does it while a
-/// move this page asked for is taking the path away, since that move's rename
-/// leaves no file there; the move's end asks again of a tab it leaves at the
-/// path (`ownMoveIsOut`).
-function noFileReadSaysGone(tabId: string, path: string, renames: number): boolean {
-  if (renamesFollowed(tabId) !== renames || leavesByOwnMove(path)) return false;
-  return findFileTabById(tabId)?.tab.path === path;
+/// Whether a read asked for the tab `asked` names that found no file at the
+/// path asked of says the tab's file is gone. It says so only of the tab as
+/// it stood when it was asked (`askedTab`): a tab that has followed a rename
+/// since is at another file, back at that path included, where the rename put
+/// the file it left; one closed or opened again under the id is another tab;
+/// and one a load gave text since holds what that load read. Nor does it
+/// while a move this page asked for is taking the path away, since that
+/// move's rename leaves no file there; the move's end asks again of a tab it
+/// leaves at the path (`ownMoveDefers`).
+function noFileReadSaysGone(asked: FileAsked): boolean {
+  return askedTab(asked) !== null && !ownMoveDefers(asked.tabId, asked.path);
 }
 
-async function resolveMissingFileCheck(
-  tabId: string,
-  path: string,
-): Promise<void> {
-  const before = findFileTabById(tabId);
-  // Watcher event was for a stale path that the tab no longer
-  // points at (rename rekey happened in between). Drop, with any check of
-  // the path the tab left that was to be asked again.
-  if (!before || before.tab.path !== path) {
+/// The wait of the watcher's word that the file of the tab of `check` was removed ran out, the word heard afresh or again (`armMissingFileCheck`): the word's check reads the file at the path it was of. It acts only while it is still the tab's latest (`ownsFileCheck`) and the tab stands as the word found it (`askedTab`): as the wait ends, once the tab's editor input is flushed, and as the read answers. One answered or taken over since owns nothing of the tab's, the record of checks unanswered and the wait of the check that took over included, so it does nothing. A tab that no longer stands as asked (closed or opened again under the id, renamed, back to the path included, or given a load's text) has nothing left to ask, and the check ends.
+///
+/// A tab told since the check began that its file is gone (`markedMissingSince`) has that answer: the check ends, and whatever it read neither clears that word nor says it again. A pump or a live session that takes the tab at any of those steps speaks for its path (`wordPassesToLiveWriter`): the word passes to it, and the check ends with nothing read, installed, marked or asked again. A Reload or Overwrite through the resolve route that replaced the tab's text since the check began (`tabBufferReplacements`) ends the check of a tab that held unsaved text once its read answers, with the tab left unmarked whatever the read heard: the person chose that text and its file time after the check began. The check keeps the count it began with, so a read it asks again after that install (`askMissingFileCheckAgain`) ends it the same way, though that read went out after the person's choice.
+async function resolveMissingFileCheck(check: FileCheck): Promise<void> {
+  const { tabId, path } = check;
+  // A later word or check, or the watcher's word that the file is back, may have come while the word waited.
+  if (!ownsFileCheck(check)) return;
+  const before = askedTab(check);
+  if (before === null) {
     fileCheckAnswered(tabId);
     return;
   }
-  // A load since the check was asked made a pump the tab's writer, and the pump speaks for the path (`scheduleMissingFileCheck`).
-  if (pumpedLoad(before.tab)) {
+  // A tab told since the check began that its file is gone, while the word waited or the check waited to ask again, has its answer, and the check ends unread.
+  if (markedMissingSince(check)) {
+    fileCheckAnswered(tabId);
+    return;
+  }
+  // A pump that a load since the word made the tab's writer, or a live session that took the tab meanwhile (attached, connecting or reconnecting), speaks for the path: the word passes to it (`wordPassesToLiveWriter`), and the check ends unread, with nothing of the tab's editor touched.
+  if (wordPassesToLiveWriter(before, path)) {
     fileCheckAnswered(tabId);
     return;
   }
   // Input an editor still holds is not in the buffer yet, so the tab would
   // read clean and the reload below would replace what was just entered.
-  flushTabEdits([before.tab]);
-  const found = findFileTabById(tabId);
-  if (!found) {
+  flushTabEdits([before]);
+  // What the flush ran may have answered the word or begun a later check.
+  if (!ownsFileCheck(check)) return;
+  // Or left no tab standing as the word found it: one renamed, closed or given a load's text.
+  const tab = askedTab(check);
+  if (tab === null) {
     fileCheckAnswered(tabId);
     return;
   }
-  const tab = found.tab;
+  // Or told the tab that its file is gone: the tab has that answer, newer than anything the check would read, and the check ends unread.
+  if (markedMissingSince(check)) {
+    fileCheckAnswered(tabId);
+    return;
+  }
+  // Or let a live writer take the tab: the word passes to it, and the check ends unread.
+  if (wordPassesToLiveWriter(tab, path)) {
+    fileCheckAnswered(tabId);
+    return;
+  }
+  // A load reading the tab (a first open, a Reload) reads the file itself: a read sent under it would be older than what the load installs or finds gone, and a reload would cut it short and drop what it read. So the check, whether it would read or reload, waits the load out and asks again, the same check. A load that installs ends it (`askedTab`), one that finds no file has told the tab so and ends it (`markedMissingSince`), and one that fails leaves the read to it. A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not: a word that the file is gone stops the tab reading as loading and ends no read. A tab shown loading with no load reading has nothing to wait for, and its check reads.
+  if (tabLoadControllers.has(tabId)) {
+    askFileCheckAgain(tabId, () => askMissingFileCheckAgain(check));
+    return;
+  }
   if (holdsUnsavedText(tab)) {
     // Buffer is dirty. Don't clobber the user's in-flight typing; just
     // probe existence and clear / set fileMissing.
-    const renames = renamesFollowed(tabId);
+    // The tab's load counter as the read goes out: a load begun after it may have read the file after the read did.
+    const loads = tabLoadVersions.get(tab.id);
+    let read: "there" | "gone" | "unsaid";
     try {
       await api.read(path);
-      fileCheckAnswered(tabId);
-      tab.fileMissing = null;
-      tab.error = null;
+      read = "there";
     } catch (e) {
-      // Any other error (no answer, a transport's, another status) says
-      // nothing of the file: the tab is left as it is, and asked about again.
-      if (!isMissingFileError(e)) {
-        askFileCheckAgain(tabId, () => scheduleMissingFileCheck(tabId, path));
-        return;
-      }
-      fileCheckAnswered(tabId);
-      // The read was of `path`: a tab a rename took from it meanwhile is not
-      // missing the file it went with.
-      if (noFileReadSaysGone(tabId, path, renames)) markTabFileMissing(tabId);
+      // Any other error than a missing file's (no answer, a transport's,
+      // another status) says nothing of the file.
+      read = isMissingFileError(e) ? "gone" : "unsaid";
     }
+    // A check answered or taken over while the read was out owns nothing of the tab's: the watcher's word that the file is back, or a later word or check, may be newer than what the read heard.
+    if (!ownsFileCheck(check)) return;
+    // A tab that no longer stands as asked ends the check: the answer is of what the tab held before.
+    const current = askedTab(check);
+    if (current === null) {
+      fileCheckAnswered(tabId);
+      return;
+    }
+    // A tab told since the check began that its file is gone keeps that word, whatever the read heard: the read may have been answered before the file went. The check ends with nothing passed on, cleared, marked or asked again, so the word is not said twice, and a Save here asked over it still writes.
+    if (markedMissingSince(check)) {
+      fileCheckAnswered(tabId);
+      return;
+    }
+    // A pump or a live session that took the tab while the read was out speaks for its path: the word passes to it, and the check ends with the tab left as it is, neither cleared nor marked missing nor asked again.
+    if (wordPassesToLiveWriter(current, path)) {
+      fileCheckAnswered(tabId);
+      return;
+    }
+    // A resolution's answer that replaced the tab's buffer since the check began (Reload from disk through the resolve route) installed the text and the file time the person chose after the check began, and the check ends with the tab left as it is, whatever the read heard. The count is the one the check began with, so a read asked again after that install (`askMissingFileCheckAgain`) ends it the same way, though it went out after the person's choice.
+    if (tabBufferReplacements.get(tabId) !== check.replaced) {
+      fileCheckAnswered(tabId);
+      return;
+    }
+    // A read that said nothing, or a 404 a load began after, is asked again; the tab is left as it is.
+    if (read === "unsaid" || (read === "gone" && tabLoadVersions.get(tabId) !== loads)) {
+      askFileCheckAgain(tabId, () => askMissingFileCheckAgain(check));
+      return;
+    }
+    fileCheckAnswered(tabId);
+    if (read === "there") {
+      // A load begun after the read went out read the file itself, and what it left stands, its missing mark included.
+      if (tabLoadVersions.get(tabId) === loads) {
+        current.fileMissing = null;
+        current.error = null;
+      }
+      return;
+    }
+    // The read was of `path`: a tab a rename took from it meanwhile is not
+    // missing the file it went with.
+    if (noFileReadSaysGone(check)) markTabFileMissing(tabId);
     return;
   }
   // Clean buffer - full reload is safe. loadTabContent fires
@@ -13555,16 +14605,65 @@ async function resolveMissingFileCheck(
   // of a missing tab that may be its only copy where the file is back with
   // other text (`fileBackUnderText`). A read that failed (no answer within
   // the load's bound, a transport error, another status) keeps the tab's
-  // text and says nothing of the file, so the check is asked again.
-  const ended = await loadTabContent(tabId, path);
-  if (ended === "failed") {
-    askFileCheckAgain(tabId, () => scheduleMissingFileCheck(tabId, path));
+  // text and says nothing of the file, so the check is asked again. The
+  // reload answers the word's check: what it reads installs or marks the tab
+  // missing only while that check is still the tab's latest.
+  const reload = loadTabContent(tabId, path, undefined, undefined, false, undefined, false, false, null, check);
+  // The tab's load counter as the reload began, which it counts itself into before it reads: a load begun since superseded it.
+  const reloadLoads = tabLoadVersions.get(tabId);
+  const ended = await reload;
+  // A reload superseded before it heard of the file says nothing of it, as one that failed does, and the load that superseded it may install nothing either.
+  const superseded = ended === "ended" && tabLoadVersions.get(tabId) !== reloadLoads;
+  // A check answered or taken over while the reload read owns nothing of the tab's: the watcher's word that the file is back, or a later word or check, may be newer than what the read heard.
+  if (!ownsFileCheck(check)) return;
+  // A tab told while the reload read that its file is gone has that answer: the check ends with nothing looked up or asked again. A reload that found no file ("missing") told the tab so itself, once, over the mark the check began with, having found no newer one just before (`loadTabContent`), and goes on to the lookup below. A mark past that one is another word's, said while the reload read or in the turns before the check took its end, and the lookup is that word's.
+  const expectedMark = ended === "missing" ? check.missingMark + 1 : check.missingMark;
+  if ((missingMarks.get(tabId) ?? 0) !== expectedMark) {
+    fileCheckAnswered(tabId);
+    return;
+  }
+  // A reload that said nothing of the file asks again while the tab stands as asked. A tab that no longer does has nothing left to ask, and the check ends: the reload was of what the tab held before.
+  if ((ended === "failed" || superseded) && askedTab(check) !== null) {
+    askFileCheckAgain(tabId, () => reloadCheckAgain(check));
     return;
   }
   fileCheckAnswered(tabId);
-  if (tab.fileMissing) {
-    void runSuggestReopenLookup(tabId, path);
+  // The file is looked up for the tab the reload marked missing alone: not one opened again under the id, nor one a rename took from the path.
+  const live = liveFileTabById(tabId);
+  if (live !== null && live.tabLifetimeId === check.lifetime && live.path === path && live.fileMissing) {
+    void runSuggestReopenLookup(tabId, path, check.lifetime, expectedMark);
   }
+}
+
+/// The wait of the watcher's check `check` to reload the tab again ran out (`resolveMissingFileCheck`), its last reload having said nothing of the file: it failed, or a load begun since superseded it before it heard. A load still reading the tab reads the file itself, so the check waits it out: one that installs ends the check (`askedTab`), and one that fails leaves the reload to the check. A tab told since the check began that its file is gone (`missingMarks`), by a load that found none or a save that met the file gone, has its answer, and the check ends. Otherwise the word is heard again (`askMissingFileCheckAgain`).
+function reloadCheckAgain(check: FileCheck): void {
+  const t = ownsFileCheck(check) ? askedTab(check) : null;
+  // A load reads while it holds the tab's controller (`tabLoadControllers`), shown loading or not. A tab shown loading waits as well, controller or not: a load is under way for it or about to be, and the check goes on once the tab is past loading.
+  if (t !== null && (t.loading || tabLoadControllers.has(t.id))) {
+    askFileCheckAgain(check.tabId, () => reloadCheckAgain(check));
+    return;
+  }
+  if (t !== null && (missingMarks.get(t.id) ?? 0) !== check.missingMark) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  askMissingFileCheckAgain(check);
+}
+
+/// The wait of the watcher's check `check` to ask again ran out (`resolveMissingFileCheck`): while the check is still its tab's latest (`ownsFileCheck`) and the tab stands as asked (`askedTab`), the word is heard again, the same check with the waits it had (`armMissingFileCheck`). A tab that no longer stands as asked has nothing left to ask, and the check ends. A pump or a live session that holds the tab now speaks for its path: the word passes to it (`wordPassesToLiveWriter`), and the check ends with it.
+function askMissingFileCheckAgain(check: FileCheck): void {
+  if (!ownsFileCheck(check)) return;
+  const stands = askedTab(check);
+  if (stands === null) {
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  if (wordPassesToLiveWriter(stands, check.path)) {
+    // The pump's own check speaks for the file now, or the session that keeps the word (`removalsHeard`), and with it the tab's text unchecked until it answers or ends: no record of this check is left behind it.
+    fileCheckAnswered(check.tabId);
+    return;
+  }
+  armMissingFileCheck(check);
 }
 
 /// Best-effort "did the file just move?" lookup. Runs after a
@@ -13572,9 +14671,13 @@ async function resolveMissingFileCheck(
 /// candidates and drops the original path; only surfaces a
 /// suggestion when there's a unique candidate. Ambiguous results leave
 /// `suggestedPath` null so the user is steered to Find.
+///
+/// The lookup is for the tab of life `lifetime` as it was told its file is gone, its count of such words (`missingMarks`) at `mark`: the search takes a round trip, and what it found is offered to that tab alone, still under that word. A tab closed and opened again under the id is another tab, and one told again has a lookup of its own.
 async function runSuggestReopenLookup(
   tabId: string,
   path: string,
+  lifetime: string,
+  mark: number,
 ): Promise<void> {
   const name = basename(path);
   if (!name) return;
@@ -13592,6 +14695,8 @@ async function runSuggestReopenLookup(
   const found = findFileTabById(tabId);
   if (!found || !found.tab.fileMissing) return;
   if (found.tab.path !== path) return;
+  if (found.tab.tabLifetimeId !== lifetime) return;
+  if ((missingMarks.get(tabId) ?? 0) !== mark) return;
   found.tab.fileMissing.suggestedPath =
     candidates.length === 1 ? candidates[0] : null;
 }
@@ -13704,12 +14809,19 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
     }
     live.createOnly = true;
   }
+  // The save is the person's Save here until it ends, a running save it joins and the pass it queues behind that save included: a live-session kind that holds the tab's automatic writes lets this one through (`savesHere`).
+  const lifetime = live.tabLifetimeId;
+  savesHere.set(lifetime, (savesHere.get(lifetime) ?? 0) + 1);
   try {
     await performSave(live);
   } catch (e) {
     const after = tabOfLife(live) ?? live;
     sayClassicSaveFailure(after, e);
     notify(`Save failed: ${(e as Error).message}`);
+  } finally {
+    const left = (savesHere.get(lifetime) ?? 1) - 1;
+    if (left > 0) savesHere.set(lifetime, left);
+    else savesHere.delete(lifetime);
   }
 }
 
@@ -14181,58 +15293,60 @@ export function tabsForPath(path: string): { paneId: string; tabId: string }[] {
   return out;
 }
 
-/// Rewrite tab paths in place after a rename/move. Handles both
-/// the single-file rename (exact path match) and the directory
-/// rename (every tab whose path starts with `from/`). Editor state
-/// - buffer, cursor, dirty flag, savedMtime - is preserved so the
-/// rename feels like a relabel rather than a close+reopen. The
-/// server already moved the bytes atomically; mtime stays valid
-/// for the moved file, so the next save's CAS check still works.
+/// Rewrite tab paths in place after a rename/move: every open tab at `from`,
+/// or under the folder `from`, moves to the same place under `to`, each as
+/// a move this page asked for and answered in one turn moves the tabs it
+/// captured (`rekeyEntry`). Editor state - buffer, cursor, dirty flag,
+/// savedMtime - is preserved so the rename feels like a relabel rather than
+/// a close+reopen.
+export function rekeyTabsForRename(from: string, to: string): void {
+  for (const e of captureEntries([from])) rekeyEntry(e, mappedPath(e.path, from, to));
+}
+
+/// Moves the tab `e` captured to `to`, where it still stands as captured (`entryTab`); false, with nothing changed, where it does not. The server already moved the bytes atomically; mtime stays valid for the moved file, so the next save's CAS check still works.
 ///
-/// Tabs that were dirty stay dirty after the rename: the user's
-/// unsaved buffer follows the file. If the new path doesn't accept
-/// it (kind change, etc.) the next save surfaces the failure beside
-/// the editor. Create-only goes with the tab too: the renamed file
-/// is one the tab still holds no token for.
+/// A tab that was dirty stays dirty: the user's unsaved buffer follows the
+/// file. If the new path doesn't accept it (kind change, etc.) the next save
+/// surfaces the failure beside the editor. Create-only goes with the tab
+/// too: the renamed file is one the tab still holds no token for. The tab's
+/// one caret key goes with it (`rekeyCaret`), and no other: each file of a
+/// folder has its own tab's entry, and a caret no open tab follows stays.
 ///
 /// A load running on a renamed tab reads the path the file left, and
 /// its install would put that answer on a tab no longer on it, so the
 /// load ends here (`followRenameWhileLoading`).
-export function rekeyTabsForRename(from: string, to: string): void {
-  // Move the persisted caret(s) with the file/dir so a renamed file keeps its
-  // remembered caret and does not orphan a stale entry.
-  rekeyCaret(from, to);
-  const dirPrefix = `${from}/`;
-  const newDirPrefix = `${to}/`;
-  for (const node of Object.values(layout.nodes)) {
-    if (node.kind !== "leaf") continue;
-    for (const t of allPaneTabs(node)) {
-      if (t.kind !== "file") continue;
-      const before = t.path;
-      if (t.path === from) {
-        // What holds the tab live is keyed to the old path server-side: it is released at once and told the tab leaves its path, since text the server took and has not written stays with the object at that path, and the file that moved may never hold it.
-        releaseDocSessionForTab(t.id, true, true);
-        t.path = to;
-      } else if (t.path.startsWith(dirPrefix)) {
-        releaseDocSessionForTab(t.id, true, true);
-        t.path = newDirPrefix + t.path.slice(dirPrefix.length);
-      } else {
-        continue;
-      }
-      renameCounts.set(t.id, renamesFollowed(t.id) + 1);
-      // A drawing parse reason depends on the path's format; a failed write
-      // still names an unwritten buffer after a rename. The hold stays.
-      if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {
-        t.saveError = null;
-      }
-      // A load the move itself cut short, by renaming before its read
-      // arrived, is taken up where a load still reading is.
-      const cut = loadsCutByOwnMove.delete(t.id);
-      // So is a read still out for a tab with no buffer of its own, loading or not. A word that its file is gone stops such a tab reading as loading and ends no read, and the read of the path it left installs nothing once it answers (`loadTabContent`): left alone, the tab would show an empty editor for a file nothing read.
-      const unread = tabLoadControllers.has(t.id) && !holdsOwnBuffer(t);
-      if (t.loading || cut || unread) followRenameWhileLoading(t, before, cut);
-    }
+function rekeyEntry(e: OwnMoveEntry, to: string): boolean {
+  const t = entryTab(e);
+  if (t === null) return false;
+  const before = t.path;
+  rekeyCaret(before, to, untrack(openFileTabs).some((o) => o.id !== t.id && o.path === to));
+  // What holds the tab live is keyed to the old path server-side: it is released at once and told the tab leaves its path, since text the server took and has not written stays with the object at that path, and the file that moved may never hold it.
+  releaseDocSessionForTab(t.id, true, true);
+  t.path = to;
+  renameCounts.set(t.id, renamesFollowed(t.id) + 1);
+  // A drawing parse reason depends on the path's format; a failed write
+  // still names an unwritten buffer after a rename. The hold stays.
+  if (!isExcalidraw(t.path) && t.saveError?.startsWith(DRAWING_PARSE_FAILURE_PREFIX)) {
+    t.saveError = null;
   }
+  // A load the move itself cut short, by renaming before its read
+  // arrived, is taken up where a load still reading is.
+  const cut = takeCut(e);
+  // So is a read still out for a tab with no buffer of its own, loading or not. A word that its file is gone stops such a tab reading as loading and ends no read, and the read of the path it left installs nothing once it answers (`loadTabContent`): left alone, the tab would show an empty editor for a file nothing read.
+  const unread = tabLoadControllers.has(t.id) && !holdsOwnBuffer(t);
+  if (t.loading || cut || unread) followRenameWhileLoading(t, before, cut);
+  return true;
+}
+
+/// A pumped tab whose pump proved its file at `to` follows it there, in the turn its pump's address moves (the guarded rekey of the pump's follow): the tab's path, its rename count, its caret's one key and its missing mark, and nothing else. The tab keeps its hub, its views, its pump and its text, and no other tab moves, one under the same folder included: each document follows its own move. A missing mark from the path it left is cleared outright, unlike a rename's (`clearMovedTabMissing`): the pump proved the file where the tab now is. A tab of another life, or one no longer at `from`, is left as it is, and the answer is false. The caller has checked the rest of what the pump's address holds, the rename count with it.
+export function followTabToPath(tabId: string, lifetime: string, from: string, to: string): boolean {
+  const t = liveFileTabById(tabId);
+  if (t === null || t.tabLifetimeId !== lifetime || t.path !== from) return false;
+  rekeyCaret(from, to, openFileTabs().some((o) => o.id !== tabId && o.path === to));
+  t.path = to;
+  renameCounts.set(tabId, renamesFollowed(tabId) + 1);
+  if (t.fileMissing) t.fileMissing = null;
+  return true;
 }
 
 /// End the load of a tab a rename moved from `before`: its read is of the

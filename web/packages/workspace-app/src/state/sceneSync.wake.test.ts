@@ -121,9 +121,17 @@ function emitReplaced(generation = nextGeneration++): number {
   return generation;
 }
 
-function sceneSnap(version: number, elements: WireElement[] = [], appState: WireAppState = {}, dirty = false) {
+/// What a server that takes a board's opt-in names on the first snapshot of
+/// `sock`: the path it dialed and the client id it dialed with.
+function dialedEcho(sock: FakeSocket): { path: string | null; client: string | undefined } {
+  const query = new URL(sock.url).searchParams;
+  return { path: query.get("path"), client: query.get("client") ?? undefined };
+}
+
+function sceneSnap(sock: FakeSocket, version: number, elements: WireElement[] = [], appState: WireAppState = {}, dirty = false) {
   return {
     type: "snapshot",
+    path: new URL(sock.url).searchParams.get("path"),
     version,
     elements,
     appState,
@@ -204,6 +212,7 @@ function openAttachedBoundScene(path = "board.excalidraw", hello: unknown = { ty
   s0.frame(hello);
   s0.frame({
     type: "snapshot",
+    path,
     version: 1,
     elements: [],
     appState: {},
@@ -300,6 +309,7 @@ describe("sceneSync narrow post-wake reconnection", () => {
     expect(s1.frames("push")).toHaveLength(0);
     s1.frame({
       type: "snapshot",
+      path: tab.path,
       version: 1,
       elements: [],
       appState: {},
@@ -357,7 +367,7 @@ describe("sceneSync narrow post-wake reconnection", () => {
     // goes again.
     s1.open();
     s1.frame({ type: "hello" });
-    s1.frame(sceneSnap(1));
+    s1.frame(sceneSnap(s1, 1));
     const pushes = s1.frames("push");
     expect(pushes).toHaveLength(1);
     expect((pushes[0]!.elements as WireElement[]).map((e) => e.id)).toEqual(["stroke-1"]);
@@ -382,7 +392,7 @@ describe("sceneSync narrow post-wake reconnection", () => {
     s1.open();
     s1.frame({ type: "hello" });
     // Authority accepted stroke-1 before the retire, did not receive queued stroke-2.
-    s1.frame(sceneSnap(2, [s1Elem]));
+    s1.frame(sceneSnap(s1, 2, [s1Elem]));
 
     // Only unaccepted stroke-2 is re-offered; accepted stroke-1 is not doubled.
     const pushes = s1.frames("push");
@@ -404,7 +414,7 @@ describe("sceneSync narrow post-wake reconnection", () => {
     const s1 = sockets[1]!;
     s1.open();
     s1.frame({ type: "hello" });
-    s1.frame(sceneSnap(1));
+    s1.frame(sceneSnap(s1, 1));
 
     emitReplaced();
     expect(s1.closedByClient).toBe(true);
@@ -412,7 +422,7 @@ describe("sceneSync narrow post-wake reconnection", () => {
     const s2 = sockets[2]!;
     s2.open();
     s2.frame({ type: "hello" });
-    s2.frame(sceneSnap(1));
+    s2.frame(sceneSnap(s2, 1));
     const waiting = session.closeReading();
     expect(waiting.unboundClaims).toBe(true);
     expect(waiting.atRisk).toBe(true);
@@ -442,7 +452,7 @@ describe("what a close reads of a drawing session", () => {
     s1.frame({ type: "hello" });
     // The authority took stroke-1 and this window's theme before the
     // retire, then the peer's grid; the queued stroke never reached it.
-    s1.frame(sceneSnap(3, [s1Elem], { theme: "dark", gridSize: 20 }));
+    s1.frame(sceneSnap(s1, 3, [s1Elem], { theme: "dark", gridSize: 20 }));
 
     expect(handed.at(-1)).toEqual({ theme: "dark", gridSize: 20 });
     const pushes = s1.frames("push");
@@ -507,7 +517,7 @@ describe("what a close reads of a drawing session", () => {
     const s0 = sockets.at(-1)!;
     s0.open();
     s0.frame({ type: "hello" });
-    s0.frame(sceneSnap(1));
+    s0.frame({ ...sceneSnap(s0, 1), ...dialedEcho(s0) });
     expect(session.closeReading().unresolved).toBe(false);
     releaseSceneSession(made.id);
   });
@@ -544,7 +554,7 @@ describe("what a close reads of a drawing session", () => {
     let outcome: string | null = null;
     void session.whenSettled(Date.now() + 2_000).then((o) => { outcome = o; });
 
-    s0.frame(sceneSnap(1));
+    s0.frame({ ...sceneSnap(s0, 1), ...dialedEcho(s0) });
     await Promise.resolve();
     expect(s0.frames("push")).toHaveLength(1);
     expect(outcome).toBeNull();
@@ -583,7 +593,7 @@ describe("what a close reads of a drawing session", () => {
     const s0 = sockets.at(-1)!;
     s0.open();
     s0.frame({ type: "hello" });
-    s0.frame(sceneSnap(1, [], {}, true));
+    s0.frame(sceneSnap(s0, 1, [], {}, true));
     const r = session.closeReading();
     expect(r.unsavedMark).toBe(true);
     expect(r.unresolved).toBe(false);
@@ -625,7 +635,7 @@ describe("what a close reads of a drawing session", () => {
     const s0 = sockets.at(-1)!;
     s0.open();
     s0.frame({ type: "hello" });
-    s0.frame(sceneSnap(1));
+    s0.frame({ ...sceneSnap(s0, 1), ...dialedEcho(s0) });
     // The buffer is not the saved text yet: the snapshot leaves the mark.
     expect(readTab(made.id)!.unresolvedLiveSave).toBe(true);
     let outcome: string | null = null;
@@ -654,7 +664,7 @@ describe("what a close reads of a drawing session", () => {
     const s1 = sockets.at(-1)!;
     s1.open();
     s1.frame({ type: "hello" });
-    s1.frame(sceneSnap(2, [elem("stroke-1", 2)]));
+    s1.frame(sceneSnap(s1, 2, [elem("stroke-1", 2)]));
     r = next.closeReading();
     expect(r.unflushedHandoff).toBe(false);
     releaseSceneSession(tab.id);
@@ -693,7 +703,7 @@ describe("what a close reads of a drawing session", () => {
     const s1 = sockets.at(-1)!;
     s1.open();
     s1.frame({ type: "hello" });
-    s1.frame(sceneSnap(1));
+    s1.frame(sceneSnap(s1, 1));
     expect(s1.frames("push")).toHaveLength(1);
     await Promise.resolve();
     expect(outcome).toBeNull();

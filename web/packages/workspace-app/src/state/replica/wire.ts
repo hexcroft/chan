@@ -257,6 +257,34 @@ export function isSyncResponse(x: unknown): x is SyncResponse {
   return isRecord(x) && Array.isArray(x.frames);
 }
 
+/// A document's move as an attachment hears it: the path that attachment dialed (`from`), that document's own destination (`to`), the epoch its session held (`epoch`), the move's intent (`intent_id` on the wire) and whether the move is done. `done:false` ends a live attachment the move takes away; `done:true` is only ever the first answer to an attach at a path a finished move left.
+export interface MovedFrame {
+  readonly from: string;
+  readonly to: string;
+  readonly epoch: string;
+  readonly intentId: string;
+  readonly done: boolean;
+}
+
+/// A move's intent id: 128 random bits in lowercase hex.
+export function isIntentId(x: unknown): x is string {
+  return typeof x === "string" && /^[0-9a-f]{32}$/.test(x);
+}
+
+/// A canonical workspace-relative POSIX path: nonempty, with no leading or trailing `/` and no empty, `.` or `..` component.
+export function isCanonicalPath(x: unknown): x is string {
+  return typeof x === "string" && x !== "" && x.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+}
+
+/// The six fields of a `moved` frame, every one required and well formed, with `from` unlike `to`; null for any other shape, which is no word of a move the page can follow. Fields it does not name are ignored.
+export function readMovedFrame(x: unknown): MovedFrame | null {
+  if (!isRecord(x) || x.type !== "moved") return null;
+  const { from, to, epoch, intent_id: intentId, done } = x;
+  if (!isCanonicalPath(from) || !isCanonicalPath(to) || from === to) return null;
+  if (typeof epoch !== "string" || !isIntentId(intentId) || typeof done !== "boolean") return null;
+  return { from, to, epoch, intentId, done };
+}
+
 /// A snapshot that answers a named attach, with every field the reset table reads present. `version` is any number: the replica stops on one that is not a safe position.
 export interface NamedReset {
   doc: string;

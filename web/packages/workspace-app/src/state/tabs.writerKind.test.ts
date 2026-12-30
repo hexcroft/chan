@@ -617,8 +617,9 @@ describe("the watcher's word on a pumped tab's file", () => {
     await vi.advanceTimersByTimeAsync(151);
     await settle();
 
+    // The word reaches the pump's own check of the file, which holds the text as possibly its file's only copy until it settles.
     expect({ unchecked, same: pumpFor(TAB) === pump, reads: read.mock.calls.length, content: readTab(TAB)!.content })
-      .toEqual({ unchecked: false, same: true, reads: 0, content: "hello\n" });
+      .toEqual({ unchecked: true, same: true, reads: 0, content: "hello\n" });
   });
 
   test("heard before a load bound the pump does not reload it once the check fires", async () => {

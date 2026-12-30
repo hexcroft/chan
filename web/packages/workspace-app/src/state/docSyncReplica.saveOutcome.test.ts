@@ -8,14 +8,14 @@ vi.mock("./caretIndex");
 
 import { replicaSaveOutcome } from "./docSyncReplica.svelte";
 import { flushFrame, hello, resume } from "../__tests__/replicaPump";
-import { answer, blank, goLive, installDocSockets, L1, land, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { deferred } from "../__tests__/closePreflightHost";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
-import type { SaveResult, SyncReply } from "./replica/pump";
+import { ATTACH_RETRY_MIN_MS, type SaveResult, type SyncReply } from "./replica/pump";
 import { pumpFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
 import { attemptInPlaceReopen, clearRecentlyClosedTabsForTest, rekeyTabsForRename, saveTab, saveTabEdits, setTabContentByPerson } from "./tabs.svelte";
 
@@ -231,5 +231,94 @@ describe("a Save's answer from a pump that no longer serves the tab's load", () 
 
     expect({ newPump: pumpFor(TAB) !== pump, field: readTab(TAB)!.saveError }).toEqual({ newPump: true, field: null });
     expect(replicaSaveOutcome(readTab(TAB)!)).toBeNull();
+  });
+});
+
+describe("a Save while the pump follows the tab's moved file", () => {
+  const B = "notes/b.md";
+  const MOVING = "a move of this file is still under way";
+
+  function moved(from: string, to: string, done: boolean): Record<string, unknown> {
+    return { type: "moved", from, to, epoch: L1, intent_id: "6f".repeat(16), done };
+  }
+
+  test("answers held at once, saying the move is under way, and sends nothing", async () => {
+    await pumped();
+    syncAnswers({ status: 503, body: null });
+    lastDocSocket().deliver(moved(PATH, B, false));
+    await turns();
+
+    await saveTab(readTab(TAB)!);
+
+    expect({ syncs: vi.mocked(api.docSync).mock.calls.length, ...seen() }).toEqual({
+      syncs: 0,
+      field: MOVING,
+      outcome: { result: "moving", line: `Not saved: ${MOVING}` },
+    });
+  });
+
+  test("whose exchange the follow cut short keeps its unknown through typing, a held Save and the move, until a Save sent after the follow answers", async () => {
+    await pumped();
+    const late = deferred<SyncReply>();
+    const sync = vi.spyOn(api, "docSync").mockReturnValueOnce(late.promise);
+    const saving = saveTab(readTab(TAB)!);
+    await turns();
+    // The Save's own reply says the file is moving, after its attach answered and before its push's answer or its flush.
+    late.resolve({ status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), moved(PATH, B, false)] } });
+    await saving;
+    const unknown = { result: "unknown", line: `Not saved: ${UNKNOWN}` };
+    expect(seen()).toEqual({ field: UNKNOWN, outcome: unknown });
+
+    await edit("hello!\n");
+    expect(seen()).toEqual({ field: UNKNOWN, outcome: unknown });
+
+    await saveTab(readTab(TAB)!);
+    expect({ syncs: sync.mock.calls.length, ...seen() }).toEqual({ syncs: 1, field: UNKNOWN, outcome: unknown });
+
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    lastDocSocket().deliver(hello(), moved(PATH, B, true));
+    await turns();
+    const probe = lastDocSocket();
+    probe.deliver(hello(), resume(1, L1));
+    await turns();
+    land(probe);
+    await turns();
+    expect({ path: readTab(TAB)!.path, ...seen() }).toEqual({ path: B, field: UNKNOWN, outcome: unknown });
+
+    sync.mockResolvedValue({ status: 200, body: { frames: [hello(), resume(2, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(false)] } });
+    await saveTab(readTab(TAB)!);
+    expect(seen()).toEqual({ field: null, outcome: { result: "saved", line: null } });
+  });
+
+  test("whose exchange the follow cut short keeps its unknown over a Save after the follow that a frozen pump could not send, until a Save that goes out answers", async () => {
+    await pumped();
+    const late = deferred<SyncReply>();
+    const sync = vi.spyOn(api, "docSync").mockReturnValueOnce(late.promise);
+    const saving = saveTab(readTab(TAB)!);
+    await turns();
+    late.resolve({ status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), moved(PATH, B, false)] } });
+    await saving;
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    lastDocSocket().deliver(hello(), moved(PATH, B, true));
+    await turns();
+    lastDocSocket().deliver(hello(), resume(1, L1));
+    await turns();
+    const unknown = { result: "unknown", line: `Not saved: ${UNKNOWN}` };
+    const followed = { path: readTab(TAB)!.path, ...seen() };
+
+    const pump = pumpFor(TAB)!;
+    pump.freeze();
+    await saveTab(readTab(TAB)!);
+    const frozen = { syncs: sync.mock.calls.length, ...seen() };
+    pump.thaw();
+    await turns();
+    sync.mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(false)] } });
+    await saveTab(readTab(TAB)!);
+
+    expect({ followed, frozen, sent: seen() }).toEqual({
+      followed: { path: B, field: UNKNOWN, outcome: unknown },
+      frozen: { syncs: 1, field: UNKNOWN, outcome: unknown },
+      sent: { field: null, outcome: { result: "saved", line: null } },
+    });
   });
 });

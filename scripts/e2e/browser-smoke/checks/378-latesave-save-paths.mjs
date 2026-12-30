@@ -50,9 +50,13 @@
 // reattached after a cut, and under one whose push is uncertain. For the
 // uncertain one the relay drops only the server's echo of M1 and its push
 // reply on the first socket, so the `removed` that follows reaches the
-// page there while M1 is unconfirmed. Just before Save here the page must
-// still be on that one socket, M1's `{client, seq}` still queued in the
-// probe's hub, and no frame or answer have confirmed it. Save here must send
+// page there while M1 is unconfirmed, and starts the tab's absence check.
+// Just before Save here the check must have dialed at least once more, all
+// after that `removed`; the `removed` the tab read as missing must have come
+// on one of its sockets or in one of its sync answers; M1 must have been
+// confirmed exactly once, there, and pushed only the once; and nothing may
+// have been pushed on the check's sockets, nor any sync request carried a
+// push or a flush (an attach-only one may go). Save here must send
 // exactly one exclusive create, `POST /api/fs {path, is_dir: false, content:
 // T}` with T the tab's text and no overwrite, answered 201 at the page and
 // the relay, and the file must end holding T; after it no push carries M1's
@@ -411,6 +415,53 @@ function confirmationsOf(traffic, entry) {
     .flatMap((r) => entriesOf(r.answer.frames.map((body) => ({ socket: null, type: body?.type ?? null, at: r.doneAt, body })))
       .filter((e) => e.clientID === entry.clientID && e.seq === entry.seq).map((e) => ({ via: "sync", type: e.type, at: e.at })));
   return [...echoes, ...replies, ...answers];
+}
+
+/// What the page heard of M1 and of the file's removal up to Save here,
+/// where the first socket withheld M1's confirmations (`withheld`, the types
+/// the relay dropped there) and the removal reached the page there; `hub` is
+/// the tab's hub as read then. Answers that reading and the rules it breaks.
+export function uncertainSaveHere(traffic, m1, hub, withheld) {
+  const syncs = traffic.requests.filter((r) => r.route === "sync");
+  const removals = [
+    ...traffic.received.filter((f) => f.type === "removed").map((f) => ({ via: `socket ${f.socket}`, socket: f.socket, at: f.at })),
+    ...syncs.filter((r) => Array.isArray(r.answer?.frames) && r.answer.frames.some((body) => body?.type === "removed"))
+      .map((r) => ({ via: "sync", socket: null, at: r.doneAt })),
+  ].sort((a, b) => a.at - b.at);
+  const first = removals[0] ?? null;
+  const acted = removals.at(-1) ?? null;
+  const pushed = [
+    ...entriesOf(pushesOf(traffic)),
+    ...entriesOf(syncs.filter((r) => r.body?.push).map((r) => ({ socket: null, type: "sync push", at: r.at, body: r.body.push }))),
+  ].filter((e) => e.clientID === m1.clientID && e.seq === m1.seq);
+  const seen = {
+    m1: { clientID: m1.clientID, seq: m1.seq }, sockets: traffic.sockets.length,
+    early: traffic.sockets.filter((s) => s.n > 1 && (first === null || s.at < first.at)).map((s) => s.n),
+    removals: removals.map(({ via, at }) => ({ via, at })),
+    queue: hub?.queue ?? null, queued: (hub?.queue ?? []).some((e) => e.client === m1.clientID && e.seq === m1.seq),
+    missing: hub?.reading?.missing ?? null, confirmations: confirmationsOf(traffic, m1), m1Pushes: pushed.length,
+    checkPushes: pushesOf(traffic).filter((f) => f.socket > 1).length,
+    syncs: syncs.map((r) => ({ read: r.body !== null, push: !!r.body?.push, flush: r.body?.flush === true })),
+    withheld,
+  };
+  const failures = [];
+  if (seen.sockets < 2) failures.push("the absence check dialed no socket after the first");
+  if (seen.early.length) failures.push(`sockets ${seen.early.join(", ")} opened before the removal reached the first`);
+  if (first?.socket !== 1) failures.push("the removal did not reach the first socket first");
+  if (acted === null || acted.socket === 1) failures.push("the removal the tab read as missing did not come on the check's connection");
+  if (seen.confirmations.length !== 1 || seen.confirmations[0].via === "socket 1") {
+    failures.push(`M1 was confirmed ${seen.confirmations.length} time(s), not once on the check's connection`);
+  }
+  if (seen.queued) failures.push("M1 is still queued after its confirmation");
+  if (seen.m1Pushes !== 1) failures.push(`M1 was pushed ${seen.m1Pushes} times`);
+  if (seen.checkPushes) failures.push(`the check's sockets carried ${seen.checkPushes} push(es)`);
+  const carrying = seen.syncs.filter((s) => !s.read || s.push || s.flush).length;
+  if (carrying) failures.push(`${carrying} sync request(s) carried a push or a flush, or went unread`);
+  if (seen.missing !== true) failures.push("the tab does not read missing");
+  if (!withheld.includes("updates") || !withheld.some((type) => PUSH_REPLIES.has(type))) {
+    failures.push("the first socket did not withhold M1's echo and push reply");
+  }
+  return { seen, failures };
 }
 
 /// The relay's record of request `pick` among those opened after `offset`,
@@ -787,24 +838,17 @@ async function saveHereLeg(env, phase) {
   await waitFor(`${env.leg.name}: M2 in the editor`, 10_000, async () => (await readTab(page)).doc === want || null);
   const out = { phase, banner: banner.buttons, removed: removed && { socket: removed.socket, msAfterDelete: removed.at - removedAt } };
   if (phase === "uncertain-push") {
-    // Read just before Save here: M1 must still be outstanding, on the socket it went out on.
-    const hub = await hubNow(page);
+    // M1 is still unconfirmed at Save here only against a server that refuses the check's attach without resuming it; against a server that resumes it, the resume confirms M1 first.
     const dropped = proxy.trace().filter((e) => e.event === "drop" && e.rule === "m1-unconfirmed").map((e) => e.type);
-    out.m1AtSaveHere = {
-      m1: { clientID: m1.clientID, seq: m1.seq }, queue: hub?.queue ?? null,
-      queued: (hub?.queue ?? []).some((e) => e.client === m1.clientID && e.seq === m1.seq),
-      missing: hub?.reading?.missing ?? null, sockets: traffic.sockets.length,
-      confirmations: confirmationsOf(traffic, m1), syncs: traffic.requests.filter((r) => r.route === "sync").length,
-      withheld: dropped,
-    };
-    const s = out.m1AtSaveHere;
-    if (!s.queued || s.confirmations.length || s.sockets !== 1 || s.syncs || s.missing !== true || removed?.socket !== 1 ||
-        !dropped.includes("updates") || !dropped.some((type) => PUSH_REPLIES.has(type))) {
-      throw new Error(`${env.leg.name}: M1 is not outstanding at Save here: ${JSON.stringify({ ...s, removed: out.removed })}`);
+    const { seen, failures } = uncertainSaveHere(traffic, m1, await hubNow(page), dropped);
+    out.m1AtSaveHere = seen;
+    if (failures.length) {
+      throw new Error(`${env.leg.name}: at Save here ${failures.join("; ")}: ${JSON.stringify({ ...seen, removed: out.removed })}`);
     }
   }
   const relayOffset = proxy.httpRecords().length;
   const clickAt = Date.now();
+  quiet?.disable();
   await clickBanner(page, "Save here");
   const create = await waitFor(`${env.leg.name}: the create`, 15_000, () => traffic.requests.find(isCreate) ?? null);
   await waitFor(`${env.leg.name}: the create's answer`, 15_000, () => create.status ?? null);

@@ -28,7 +28,7 @@ import {
 } from "../editor/collab/remoteCursors";
 import { isLifetimeFrozen, onCloseBarrierMoved } from "./closeBarrier.svelte";
 import { basename } from "./format";
-import { freshAllocator, numberingAllowed, ownsName, proveSpentHeld, storeCopyNowForTab, wantName } from "./recoveryCopies.svelte";
+import { freshAllocator, numberingAllowed, ownsName, proveSpentHeld, storeCopyNowForTab, storeOfferCopy, wantName } from "./recoveryCopies.svelte";
 import type { Mirror } from "./replica/mirror";
 import {
   createPump,
@@ -48,17 +48,20 @@ import {
   boundPumps,
   configureReplicaSync,
   hubFor,
+  publishPumpAddress,
   pumpFor,
   replicaReadingOf,
   type PumpBinding,
 } from "./tabDocs.svelte";
 import {
+  followTabToPath,
   formatSaveErrorLine,
-  leavesByOwnMove,
+  heldByOwnMove,
   liveFileTabById,
   noteSavedStat,
   registerLiveSessionKind,
   renamesFollowed,
+  SAVE_HERE_MOVING_REASON,
   tabSendsNothing,
   type FileTab,
 } from "./tabs.svelte";
@@ -96,42 +99,41 @@ function pumpSocket(ws: WebSocket): PumpSocket {
   return socket;
 }
 
-function netFor(binding: PumpBinding): PumpNet {
-  return {
-    openSocket: (query) => pumpSocket(createSocket(attachUrl(binding.path, query))),
-    postSync: (body, signal) => api.docSync(body, signal),
-    syncFields: () => ({ path: binding.path, w: sessionWindowId(), h: clientHolder() }),
-  };
-}
+/// Every pump's network: each dial names the path the pump read from its address as the dial went out.
+const net: PumpNet = {
+  openSocket: (query, path) => pumpSocket(createSocket(attachUrl(path, query))),
+  postSync: (body, signal) => api.docSync(body, signal),
+  syncFields: (path) => ({ path, w: sessionWindowId(), h: clientHolder() }),
+};
 
-/// The load a pump serves: its binding, the renames its tab had followed when the pump was made, and the registry's word on whether the binding stands (the pump is still its tab's hub's, under the same load, and the tab is of the same life at the same path).
+/// The load a pump serves: its binding, whose address holds the renames its tab had followed when the pump was bound, and the registry's word on whether the binding stands (the pump is still its tab's hub's, under the same load, and the tab is of the same life at its address's path).
 interface Served {
   readonly binding: PumpBinding;
-  readonly renames: number;
   readonly bound: () => boolean;
 }
 
 const served = new WeakMap<ReplicaPump, Served>();
 
-/// Whether `pump` still serves the load it was made for: its binding stands and the tab has followed no rename since. A tab renamed away and back stands at its path again, but its pump may have retired while it was away, and its file is the one the second rename moved there.
+/// Whether `pump` still serves the load it was made for: its binding stands and the tab has followed no rename its address does not hold. A tab renamed away and back stands at its path again, but its pump may have retired while it was away, and its file is the one the second rename moved there.
 function stillServes(pump: ReplicaPump): boolean {
   const s = served.get(pump);
-  return s !== undefined && untrack(() => s.bound() && renamesFollowed(s.binding.tabId) === s.renames);
+  return s !== undefined && untrack(() => s.bound() && renamesFollowed(s.binding.tabId) === s.binding.address().renames);
 }
 
 /// The host of the pump made for `binding`. `kick` reaches that pump once it exists: a name it waited for was granted.
-function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { alive(): boolean; changed(): void }, kick: () => void): PumpHost {
+function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; changed(): void }, kick: () => void): PumpHost {
   const lifetime = binding.tabLifetimeId;
   // The text a load reserved to verify a saved file must find there, until the first attach answer settles the check.
   let expected = binding.verify ?? null;
   return {
     replica: () => hub.replica(),
+    address: () => binding.address(),
     apply: (step) => hub.applyStep(step),
     drainInput: () => hub.drainInput(),
     // The pump's turns run from sockets, timers and calls; none of them follows the layout or the barrier it reads here.
     alive: () => untrack(() => hooks.alive()),
-    // Between a pump's making and its first hold (`followHolds`) this alone keeps it from sending.
-    frozen: () => held(binding),
+    // Between a pump's making and its first hold (`followHolds`) this alone keeps it from sending, and so it does at a path a follow dials before its hold there is taken.
+    frozen: (target) => held(binding, target),
     // Every id the load numbers, attaches or pushes under is a name its lifetime holds: the allocator it leased, a fresh one the registry leases at the last number, or a name taken one at a time for the wait.
     freshClientId: () => untrack(() => freshAllocator(lifetime)),
     owns: (id) => untrack(() => ownsName(lifetime, id)),
@@ -145,17 +147,40 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
     // A spent record is written only under the name it bounds.
     proveSpent: (id, upTo) => untrack(() => proveSpentHeld(lifetime, id, upTo)),
     storeNow: () => untrack(() => storeCopyNowForTab(binding.tabId).stored),
-    // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at its path, with no rename followed since (the file may have gone and come back by two), and while no move of this page's is taking the path away, whose own rename leaves nothing there. Any other answer is no proof either way.
+    // Of the load's own tab alone: the copy is that tab's text, and its id is no lifetime's, so every page offers it and no load claims it.
+    keepOfferCopy: () =>
+      untrack(() => {
+        const tab = liveFileTabById(binding.tabId);
+        return tab !== null && tab.tabLifetimeId === lifetime && storeOfferCopy(tab) !== null;
+      }),
+    // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at the path of the address the probe went out under, with no rename followed past that address's count (the file may have gone and come back by two), and while no move of this page's that captured the tab as it stands is taking the path away (`heldByOwnMove`), whose own rename leaves nothing there. Any other answer is no proof either way.
     probeFile: async (signal: AbortSignal) => {
-      const found = await api.probeFile(binding.path, signal);
+      const at = binding.address();
+      const found = await api.probeFile(at.path, signal);
       if (found !== "absent") return found;
-      const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === renames && !leavesByOwnMove(binding.path));
+      const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === at.renames && !heldByOwnMove(binding.tabId));
       return holds ? "absent" : "unknown";
     },
-    changed: hooks.changed,
+    // Only a move that captured the tab as it stands puts its check off: one opened or reloaded after the send is checked at once.
+    leaving: () => untrack(() => heldByOwnMove(binding.tabId)),
+    // The one guarded rekey of a follow: the tab moves with the address in this turn, or nothing does.
+    moveTo: (from, to) =>
+      untrack(() => {
+        const at = binding.address();
+        if (!hooks.alive() || at.path !== from.path || at.renames !== from.renames) return "lost";
+        if (held(binding, to)) return "held";
+        if (!followTabToPath(binding.tabId, lifetime, from.path, to)) return "lost";
+        publishPumpAddress(binding, { path: to, renames: from.renames + 1 });
+        return "moved";
+      }),
+    // A follow that moved on to another path takes up the holds there.
+    changed: () => {
+      hooks.changed();
+      followHolds();
+    },
     presence: (p) => presenceOf(hub, binding.tabId).hear(p),
-    // The file the server wrote or read is the one at the load's path, whatever tab shows it: the tree's entry takes its time and size.
-    diskStat: (mtimeNs, size) => noteSavedStat(binding.path, mtimeNs, size),
+    // The file the server wrote or read is the one at the load's address, whatever tab shows it: the tree's entry takes its time and size.
+    diskStat: (mtimeNs, size) => noteSavedStat(binding.address().path, mtimeNs, size),
     get maxEditableBytes() {
       return hub.budget;
     },
@@ -169,15 +194,16 @@ const resolutionsOut = new Map<string, number>();
 /// The pumps frozen here, until a thaw or a retirement here.
 const frozenPumps = new WeakSet<ReplicaPump>();
 
-/// Whether something holds the pump of `binding`: the barrier of a close over its tab's life, or a resolution out at its path.
-function held(binding: PumpBinding): boolean {
-  return untrack(() => isLifetimeFrozen(binding.tabLifetimeId)) || resolutionsOut.has(binding.path);
+/// Whether something holds the pump of `binding`: the barrier of a close over its tab's life, or a resolution out at its address's path or at `target`, the path its follow dials (null outside a follow), where the file the follow commits to may be answered for.
+function held(binding: PumpBinding, target: string | null): boolean {
+  if (untrack(() => isLifetimeFrozen(binding.tabLifetimeId)) || resolutionsOut.has(binding.address().path)) return true;
+  return target !== null && resolutionsOut.has(target);
 }
 
-/// Every bound pump follows its holds. The first hold freezes it in the call that took it, so nothing it had issued (a socket, an exchange, a probe, a timer) can apply anything after the close captured the tab or the resolution went out. When the last hold ends it thaws, attaching again under a new generation for the server's word; a pump whose binding no longer stands (a close that removed the tab, a rename that took it off the path) retires instead, since nothing it holds is to be sent from there, and the registry reads it stopped.
+/// Every bound pump follows its holds. The first hold freezes it in the call that took it, so nothing it had issued (a socket, an exchange, a probe, a timer) can apply anything after the close captured the tab or the resolution went out. When the last hold ends it thaws, attaching again under a new generation for the server's word, a follow's at its current phase; a pump whose binding no longer stands (a close that removed the tab, a rename that took it off the path) retires instead, since nothing it holds is to be sent from there, and the registry reads it stopped.
 function followHolds(): void {
   for (const { binding, pump } of boundPumps()) {
-    const hold = held(binding);
+    const hold = held(binding, pump.following()?.target ?? null);
     if (hold === frozenPumps.has(pump)) continue;
     if (hold) {
       frozenPumps.add(pump);
@@ -478,6 +504,9 @@ const STOP_WORDS: Record<StopReason, string> = {
   "version-overflow": "the server cannot record more edits for this file",
 };
 
+/// A stop whose move could not be verified: nothing proves where the file went, so the text is only the tab's.
+const UNVERIFIED_STOP = "live editing stopped: the move could not be verified";
+
 type HeldResult = Exclude<SaveResult, "saved" | "unproved-concurrent-activity">;
 
 function isHeld(result: SaveResult): result is HeldResult {
@@ -502,9 +531,11 @@ function heldReason(result: HeldResult, reading: PumpReading | null): string {
     case "blocked":
       return "a choice, a reset or the size limit holds the edits";
     case "stopped":
-      return `live editing stopped: ${STOP_WORDS[reading?.stop ?? "moved"]}`;
+      return reading?.unverified === true ? UNVERIFIED_STOP : `live editing stopped: ${STOP_WORDS[reading?.stop ?? "moved"]}`;
     case "missing":
       return "the file is gone";
+    case "moving":
+      return SAVE_HERE_MOVING_REASON;
   }
 }
 
@@ -524,14 +555,16 @@ const ENDS_WHEN_SAVED: ReadonlySet<SaveResult> = new Set(["unsettled", "blocked"
 interface Outcome {
   readonly tabId: string;
   readonly pump: ReplicaPump;
-  /// T when the Save answered: any change of it ends the outcome.
+  /// T when the Save answered: any change of it ends the outcome, unless the outcome is `cut`.
   readonly text: string;
+  /// The Save's exchange was cut short by the follow of a moved file or a check of whether it is gone, and its answer is unknown: whether it wrote is never learned. It stands across typing, the move and Saves held meanwhile, until a Save that went out after answers.
+  readonly cut: boolean;
   /// The reason the tab's own save line holds for its older readers, or null.
   readonly held: string | null;
   readonly shown: ReplicaSaveOutcome;
 }
 
-/// The last explicit Save's outcome, by tab life, until something supersedes it: the next Save's start, a change of T, the pump giving up the load, or, for work the reading tracks, the reading turning saved.
+/// The last explicit Save's outcome, by tab life, until something supersedes it: the next Save's start, a change of T, the pump giving up the load, for work the reading tracks the reading turning saved, and for a Save held while the load's place was unresolved the follow's or the check's end. An outcome a follow or a check cut short (`cut`) stands until a Save that went out after answers.
 const outcomes = new SvelteMap<string, Outcome>();
 
 /// Drops the outcomes of tab lives the layout no longer holds, with the pump and the text each one keeps.
@@ -543,7 +576,13 @@ function forgetClosedOutcomes(): void {
 
 function outcomeStands(tab: FileTab, o: Outcome, reading: PumpReading | null): boolean {
   if (reading === null || (ENDS_WHEN_SAVED.has(o.shown.result) && reading.status === "saved")) return false;
-  return stillServes(o.pump) && untrack(() => hubFor(tab.id)?.text()) === o.text;
+  if (o.shown.result === "moving" && !placeUnresolved(o.pump, reading)) return false;
+  return stillServes(o.pump) && (o.cut || untrack(() => hubFor(tab.id)?.text()) === o.text);
+}
+
+/// Whether `pump` is finding out where its load's file is, or whether it is: a follow or an absence check is unresolved.
+function placeUnresolved(pump: ReplicaPump, reading: PumpReading): boolean {
+  return reading.checking === true || untrack(() => pump.following()) !== null;
 }
 
 /// The outcome of `tab`'s last explicit Save, from the moment it answers, whatever the reading says, until it is superseded; null where none stands or no pump holds the tab. Reactive: it follows the tab's pump, its text and its reading.
@@ -553,12 +592,17 @@ export function replicaSaveOutcome(tab: FileTab): ReplicaSaveOutcome | null {
   return o !== undefined && outcomeStands(tab, o, reading) ? o.shown : null;
 }
 
-function recordOutcome(t: FileTab, pump: ReplicaPump, result: SaveResult): void {
+/// Records what a Save answered as `t`'s outcome; `sent` says whether the Save's own exchange went out.
+function recordOutcome(t: FileTab, pump: ReplicaPump, result: SaveResult, sent: boolean): void {
+  const reading = untrack(() => replicaReadingOf(t));
+  // A Save that sent nothing, held while the place is found out or answered before any exchange could go, leaves a cut-short Save's unknown standing: only the answer of a Save that went out replaces it.
+  if (!sent && outcomes.get(t.tabLifetimeId)?.cut === true) return;
   endOutcome(t);
   forgetClosedOutcomes();
-  const held = isHeld(result) ? heldReason(result, untrack(() => replicaReadingOf(t))) : null;
+  const held = isHeld(result) ? heldReason(result, reading) : null;
   const line = held !== null ? formatSaveErrorLine(held) : result === "unproved-concurrent-activity" ? UNPROVED_SAVE_LINE : null;
-  outcomes.set(t.tabLifetimeId, { tabId: t.id, pump, text: untrack(() => hubFor(t.id)?.text() ?? ""), held, shown: { result, line } });
+  const cut = result === "unknown" && reading !== null && placeUnresolved(pump, reading);
+  outcomes.set(t.tabLifetimeId, { tabId: t.id, pump, text: untrack(() => hubFor(t.id)?.text() ?? ""), cut, held, shown: { result, line } });
   if (held !== null) t.saveError = held;
 }
 
@@ -591,18 +635,18 @@ function project(tabId: string): void {
 configureReplicaSync({
   create(binding, hub, hooks) {
     watchOnce();
-    const renames = untrack(() => renamesFollowed(binding.tabId));
     // A grant can land inside the turn that asked for the name, so the kick it brings runs after that turn.
     let made: ReplicaPump | null = null;
-    // The pump starts in the disk conflict its binding names, so its first reading already holds what the load's read said.
-    const pump = createPump(hostFor(binding, hub, renames, hooks, () => queueMicrotask(() => made?.kick())), netFor(binding), clock, binding.conflictDisk);
+    // The pump starts in the disk conflict its binding names, so its first reading already holds what the load's read said; a cold binding's pump starts holding the lookup of its file.
+    const pump = createPump(hostFor(binding, hub, hooks, () => queueMicrotask(() => made?.kick())), net, clock, binding.conflictDisk, binding.cold === true);
     made = pump;
-    served.set(pump, { binding, renames, bound: hooks.alive });
+    served.set(pump, { binding, bound: hooks.alive });
     // The registry binds the pump once this returns. One made while a hold is on is frozen as soon as it is bound; until then its host's `frozen` holds it.
-    if (held(binding)) queueMicrotask(followHolds);
+    if (held(binding, null)) queueMicrotask(followHolds);
     return pump;
   },
   storeNow: (tabId) => untrack(() => storeCopyNowForTab(tabId).stored),
+  renames: (tabId) => untrack(() => renamesFollowed(tabId)),
   readingMoved: project,
 });
 
@@ -616,18 +660,21 @@ function pumpOfLife(t: FileTab): ReplicaPump | undefined {
 registerLiveSessionKind({
   // Explicit Save drains input and asks the pump for its own exchange with a flush. Only a settled, error-free flush answers saved; every other result keeps the save with its reason on the save line, and nothing is written another way.
   //
-  // Its start ends what the Save before it answered. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers "unproved": a save, whose outcome says it is not proved on disk, and which a caller that reads the file takes as not saved.
+  // Its start ends what the Save before it answered, except an unknown a follow or a check cut short, which only a Save that goes out and answers replaces. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers "unproved": a save, whose outcome says it is not proved on disk, and which a caller that reads the file takes as not saved.
   //
   // `beforeSave` runs in this turn, just before the pump takes the Save, so an edit it makes is in the exchange the Save sends.
   async save(t: FileTab, beforeSave?: () => void) {
     const pump = pumpOfLife(t);
     if (pump === undefined) return "classic";
-    endOutcome(liveTabOfLife(t) ?? t);
+    const before = liveTabOfLife(t) ?? t;
+    // A cut-short Save's unknown is ended by the answer of a Save that went out, never by one held at once or one that could not go.
+    if (outcomes.get(before.tabLifetimeId)?.cut !== true) endOutcome(before);
     beforeSave?.();
-    const result = await pump.save();
+    const note = { sent: false };
+    const result = await pump.save(note);
     const live = liveTabOfLife(t);
     if (live === null || !stillServes(pump)) return "held";
-    recordOutcome(live, pump, result);
+    recordOutcome(live, pump, result, note.sent);
     return isHeld(result) ? "held" : result === "unproved-concurrent-activity" ? "unproved" : "saved";
   },
   // A pump lets go only when its hub does: never at a view's leaving or a session's release. A rename takes the tab off the pump's path; the pump finds that at its next turn and stops, so its readers hear of it now.
@@ -650,7 +697,7 @@ registerLiveSessionKind({
   },
   // A read of the path named the side the server's conflict holds now: every pump bound there takes it as its freshest word, while it holds a conflict.
   readConflictDisk(path: string, disk: ConflictDisk) {
-    for (const { binding, pump } of boundPumps()) if (binding.path === path) pump.heardConflictDisk(disk);
+    for (const { binding, pump } of boundPumps()) if (binding.address().path === path) pump.heardConflictDisk(disk);
   },
   // Nothing classic asks these of a pumped tab: each classic write, and each question of what a tab holds unsaved, reads the tab's pump first, by its binding and its reading, and stops there.
   savePaused: () => false,

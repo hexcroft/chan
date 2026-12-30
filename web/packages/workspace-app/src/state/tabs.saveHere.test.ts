@@ -20,7 +20,7 @@ vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { hello, L1, L2, peerEntry, resume, snapshot } from "../__tests__/replicaPump";
-import { answer, blank, CAP, docSockets, goLive, installDocSockets, lastDocSocket, load, PATH, turns, type DocSocket } from "../__tests__/replicaSync";
+import { answer, blank, CAP, docSockets, goLive, installDocSockets, lastDocSocket, load, PATH, proveGone, turns, type DocSocket } from "../__tests__/replicaSync";
 import { storedCopies } from "../__tests__/recoveryStorage";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
@@ -94,7 +94,7 @@ async function missing(text = "hello!\n"): Promise<{ hub: Mirror; client: string
   await settle();
   expect(setTabContentByPerson(readTab(TAB)!, text)).toBe("applied");
   await settle();
-  lastDocSocket().deliver({ type: "removed" });
+  await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
   await settle();
   expect(replicaReadingOf(readTab(TAB)!)?.missing).toBe(true);
   const hub = hubFor(TAB)!;
@@ -454,7 +454,7 @@ describe("Save here of a gone file whose tab asks which text to keep", () => {
     for (let spent = 0; docSockets.length === before && spent < 30_000; spent += 50) await vi.advanceTimersByTimeAsync(50);
     lastDocSocket().deliver(hello(), snapshot("theirs\n", 2, "gap", "unknown"));
     await settle();
-    lastDocSocket().deliver({ type: "removed" });
+    await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
     await settle();
     const hub = hubFor(TAB)!;
     expect({ missing: replicaReadingOf(readTab(TAB)!)?.missing, asking: hub.replica().question?.theirs.text.toString() }).toEqual({ missing: true, asking: "theirs\n" });
@@ -763,7 +763,7 @@ describe("the load that verifies a Save here, with the copies left at the path o
     await settleSweep();
     expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
     await settleSweep();
-    lastDocSocket().deliver({ type: "removed" });
+    await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settleSweep);
     await settleSweep();
     vi.spyOn(api, "create").mockResolvedValue(undefined);
     fileHolds("hello!\n");

@@ -715,10 +715,25 @@ function writeCopy(l: Lifetime, tab: FileTab): boolean {
   if (form === "full" && bound !== null && r !== null) bound.hub.applyStep(markRecoveryStored(bound.hub.replica(), r.revision));
   // A listener of the hub's step may have closed the tab: the lifetime's end already removed what this copy supersedes, and nothing more is written or told for it.
   if (l.ended) return true;
+  // Or moved it, loaded it again or put another tab in its place: this copy is no longer of the tab as it is, so what it superseded stays for the next write, made of the tab as it is then, and no store is told.
+  if (!stillWrittenFrom(l, path, bound)) {
+    tick(l.id);
+    return false;
+  }
   removeSuperseded(l);
   tick(l.id);
   tellLifetime(l, "stored");
   return true;
+}
+
+/// Whether `l`'s tab is still the one a write made from `bound` under `path` was of: the lifetime's tab, at the same copy path, held by the same hub and load, or by none for a tab no pump holds.
+function stillWrittenFrom(l: Lifetime, path: CopyPath, bound: { hub: Mirror; load: number } | null): boolean {
+  const tab = tabOf(l);
+  if (tab === null) return false;
+  const at = copyPathOf(tab.path);
+  if (at === null || copyPathPrefix(at) !== copyPathPrefix(path)) return false;
+  const now = replicaOfTab(tab);
+  return now?.hub === bound?.hub && now?.load === bound?.load;
 }
 
 /// A key named in `preds` that storage no longer holds is seen gone.
@@ -1100,6 +1115,8 @@ export interface AllocatorLease {
   readonly id: string;
   /// The load installed. F becomes the lifetime's copy id, keeping its history and generation. A prior allocator that was held is retired with its hold (its protected key stays owned until a proved successor names it in `preds` and its exact bytes are removed and observed absent; then its hold is released). A prior allocator whose take is still pending is aborted, never parked. With `discarded`, an explicit reload threw away the queue the prior load's replica had not confirmed under its own allocator, `discarded.id`: the lifetime's prior allocator, or the one before it where the lifetime had moved to a fresh allocator that replica never took. The keys of `discarded.id` are removed, a protected one under its retired hold, and if that fails with no successor naming the key in `preds`, its spent record is proved through `discarded.upTo` (written under its hold). Where the lifetime lost `discarded.id` and so holds none of its keys, the run is owed as an inherited one is. The keys of a prior allocator the replica never took are removed too: they hold the thrown-away text. `inherited` names the unconfirmed runs the same reload threw away under other ids, each through its highest number (queued or retired and unproved): the spent record of each id the lifetime holds is proved under that hold at once, and one storage refuses stays owed, tried again at every write trigger and every 30 s, with the id's name kept until it is proved. A run under an id the lifetime does not hold is none of this page's to record.
   commit(discarded: { id: string; upTo: number } | null, inherited?: readonly { id: string; upTo: number }[]): void;
+  /// As `commit`, with what the commit then sets going held back and handed to the caller: the owed records and retired allocators settled, the names waited for told, and the write trigger, which would store the tab's copy now. The commit runs none of them; the returned step runs them, once however often it is called, and nothing where the lifetime has ended since. A load that adopts a claimed copy into the committed lifetime runs it after that adoption, so the first copy written names the claimed key in `preds`.
+  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[], options: { readonly holdTail: true }): () => void;
   /// The load failed, was superseded or its install was refused: F's request is withdrawn or its grant released; nothing else changes.
   cancel(): void;
 }
@@ -1154,8 +1171,17 @@ class Lease implements AllocatorLease {
     );
   }
 
-  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[] = []): void {
-    if (this.#state !== "open") return;
+  commit(discarded: { id: string; upTo: number } | null, inherited?: readonly { id: string; upTo: number }[]): void;
+  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[], options: { readonly holdTail: true }): () => void;
+  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[] = [], options?: { readonly holdTail: true }): void | (() => void) {
+    const tail = this.#commit(discarded, inherited);
+    if (options?.holdTail === true) return tail;
+    tail();
+  }
+
+  /// Commits the lease and answers what the commit then sets going, to run once.
+  #commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[]): () => void {
+    if (this.#state !== "open") return () => {};
     this.#state = "committed";
     forgetLease(this);
     if (!lifetimes.has(this.lifetime)) startUntracked();
@@ -1163,7 +1189,7 @@ class Lease implements AllocatorLease {
     if (l === undefined || l.ended) {
       this.#letGo();
       if (!installed) addLoose(this.lifetime, this.id);
-      return;
+      return () => {};
     }
     const prior = l.copyId;
     rotate(l, this.id, this.#hold, this.#take);
@@ -1183,11 +1209,18 @@ class Lease implements AllocatorLease {
       if (prior !== discarded.id) removeKeysOf(l, prior);
     }
     for (const run of inherited) oweRun(l, run.id, run.upTo);
-    settleOwed(l);
-    settleRetired(l);
-    settleWants(l);
-    fireGranted(l);
-    writeTrigger(l);
+    let ran = false;
+    return () => {
+      if (ran) return;
+      ran = true;
+      // A lifetime that ended meanwhile let go of every name and copy already.
+      if (l.ended) return;
+      settleOwed(l);
+      settleRetired(l);
+      settleWants(l);
+      fireGranted(l);
+      writeTrigger(l);
+    };
   }
 
   cancel(): void {
@@ -1871,18 +1904,29 @@ export interface RetainedCopy {
 
 /// Stores the text `tab` shows now as a copy of its own, for text the tab is about to give up while the person was told it stays available: a fresh id and history under that id's immutable key, which no lock protects, read back before it counts. For a pumped tab it holds T with the whole lineage of the tab's replica and the lifetime's loss evidence, as an escape copy does, so a Restore of it anywhere first proves spent every run its text may carry. No lifetime owns it or names it, so nothing the tab's lifetime does later removes or supersedes it: not the clean settle after the tab takes other text, a close's discard, or a later write. The 7-day sweep at app load does. Its id counts as the tab's lifetime's own while that lifetime lives, so this page offers it nowhere until the tab closes; another window, the next load of the page, and this page after the close do. Null, with nothing left stored, where it could not be proved, or where a close discarded the lifetime's copies.
 export function retainCopy(tab: FileTab): RetainedCopy | null {
+  const written = writeOwnText(tab);
+  if (written === null) return null;
+  lifetimes.get(tab.tabLifetimeId)?.ids.add(written.id);
+  return written.copy;
+}
+
+/// Stores the text `tab` shows now as a copy no lifetime owns, for text an answer is about to replace on a tab whose text may be that text's only copy: written and read back as `retainCopy` writes one, T with the whole lineage of the tab's replica and the lifetime's loss evidence, but its id is never the lifetime's own. So this page offers it at once, as every other page does; nothing the tab does later names, supersedes or removes it; and no load's sweep, claim or late grant takes it, since no lock protects it. The 7-day sweep at app load removes it. Null, with nothing left stored, where it could not be proved, or where a close discarded the lifetime's copies.
+export function storeOfferCopy(tab: FileTab): RetainedCopy | null {
+  return writeOwnText(tab)?.copy ?? null;
+}
+
+/// The text `tab` shows now under a fresh id and history at that id's immutable key, read back through `put`; null, with its key removed, where storage refused it or did not keep it, and nothing written for a lifetime a discard fences.
+function writeOwnText(tab: FileTab): { id: string; copy: RetainedCopy } | null {
   if (isWriteFenced(tab.tabLifetimeId)) return null;
   const path = copyPathOf(tab.path);
   if (!path) return null;
-  const l = lifetimes.get(tab.tabLifetimeId);
   const id = newUuid();
-  const { key, value } = ownTextCopy(path, id, textOf(tab), lineageFields(l, replicaOfTab(tab)?.hub.replica() ?? null));
+  const { key, value } = ownTextCopy(path, id, textOf(tab), lineageFields(lifetimes.get(tab.tabLifetimeId), replicaOfTab(tab)?.hub.replica() ?? null));
   if (put(key, value) !== null) {
     removeKey(key);
     return null;
   }
-  l?.ids.add(id);
-  return { key, value };
+  return { id, copy: { key, value } };
 }
 
 /// Stores `text`, the side of a question its answer does not keep, as a copy of its own: `kind: "not-chosen"`, a fresh id and history under that id's immutable key, which no lock protects, read back before it counts. It is no lifetime's own, so every tab of its path offers it, the answering tab's included, until a Restore or Discard of it or the 7-day sweep at app load. Null, with nothing left stored, where it could not be proved or a close discarded the tab's copies.

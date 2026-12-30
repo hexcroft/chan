@@ -151,13 +151,23 @@ describe("rekeyCaret", () => {
     expect(readCaret("new.md")).toEqual({ from: 5, to: 5 });
   });
 
-  test("moves a directory subtree, rewriting descendant paths", () => {
+  // Each file of a moved folder moves its own caret with its own tab: one no open tab follows stays where it is.
+  test("moves only the caret at the exact path, never one under a folder of that name", () => {
     putEntry("/ws", "old/a.md", 1, 1);
     putEntry("/ws", "old/sub/b.md", 2, 2);
     rekeyCaret("old", "new");
-    expect(readCaret("old/a.md")).toBeNull();
-    expect(readCaret("new/a.md")).toEqual({ from: 1, to: 1 });
-    expect(readCaret("new/sub/b.md")).toEqual({ from: 2, to: 2 });
+    expect({
+      left: [readCaret("old/a.md"), readCaret("old/sub/b.md")],
+      moved: [readCaret("new/a.md"), readCaret("new/sub/b.md")],
+    }).toEqual({ left: [{ from: 1, to: 1 }, { from: 2, to: 2 }], moved: [null, null] });
+  });
+
+  test("carries a write still waiting at the old path to the new one, and that write never brings the old key back", () => {
+    vi.useFakeTimers();
+    recordCaret("old.md", 3, 7);
+    rekeyCaret("old.md", "new.md");
+    vi.advanceTimersByTime(400);
+    expect({ old: readCaret("old.md"), moved: readCaret("new.md") }).toEqual({ old: null, moved: { from: 3, to: 7 } });
   });
 });
 

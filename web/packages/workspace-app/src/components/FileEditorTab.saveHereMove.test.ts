@@ -20,7 +20,7 @@ vi.mock("../state/caretIndex");
 import FileEditorTab from "./FileEditorTab.svelte";
 import { settleLocks } from "../__tests__/fakeLocks";
 import { storedCopies } from "../__tests__/recoveryStorage";
-import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, load, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { installEditorDom } from "../__tests__/wysiwyg";
 import { api } from "../api/client";
@@ -67,7 +67,8 @@ beforeEach(async () => {
   vi.spyOn(api, "search").mockResolvedValue([]);
   vi.spyOn(api, "move").mockImplementation(async (from, to) => {
     file = to;
-    return { renamed: [[from, to]], conflicts: [], rewritten: [] };
+    // The server names the item it moved with no intent recorded, which a pumped tab follows as a rename.
+    return { renamed: [[from, to]], conflicts: [], rewritten: [], items: [{ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null }] };
   });
   vi.spyOn(api, "list").mockImplementation(async () => [{ path: file, is_dir: false, size: T.length, mtime: 3 }]);
   // The file browser has listed the root, with the file at A.
@@ -127,7 +128,7 @@ async function edited(removed: boolean): Promise<void> {
   await settle();
   expect(setTabContentByPerson(readTab(TAB)!, T)).toBe("applied");
   await settle();
-  if (removed) lastDocSocket().deliver({ type: "removed" });
+  if (removed) await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
   await settle();
 }
 

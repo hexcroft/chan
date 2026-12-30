@@ -19,7 +19,7 @@ vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { installRecovery, storedCopies } from "../__tests__/recoveryStorage";
-import { answer, blank, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { answer, blank, goLive, installDocSockets, lastDocSocket, load, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -79,7 +79,8 @@ beforeEach(async () => {
   vi.spyOn(api, "search").mockResolvedValue([]);
   vi.spyOn(api, "move").mockImplementation(async (from, to) => {
     file = to;
-    return { renamed: [[from, to]], conflicts: [], rewritten: [] };
+    // The server names the item it moved with no intent recorded, which a pumped tab follows as a rename.
+    return { renamed: [[from, to]], conflicts: [], rewritten: [], items: [{ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null }] };
   });
   vi.spyOn(api, "list").mockImplementation(async () => [{ path: file, is_dir: false, size: T.length, mtime: 3 }]);
   // The file browser has listed the root, with the file at A.
@@ -119,7 +120,7 @@ function holdMove(): void {
   vi.mocked(api.move).mockImplementationOnce((from, to) => new Promise((resolve) => {
     finishMove = () => {
       file = to;
-      resolve({ renamed: [[from, to]], conflicts: [], rewritten: [] });
+      resolve({ renamed: [[from, to]], conflicts: [], rewritten: [], items: [{ from: { root: "workspace", path: from }, to: { root: "workspace", path: to }, intent_id: null }] });
     };
   }));
 }
@@ -169,7 +170,7 @@ describe("a missing tab a pump holds, at the answer of a move that took it along
     await settle();
     expect(setTabContentByPerson(readTab(TAB)!, T)).toBe("applied");
     await settle();
-    if (removed) lastDocSocket().deliver({ type: "removed" });
+    if (removed) await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
     await settle();
   }
 

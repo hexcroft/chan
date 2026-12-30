@@ -14,6 +14,7 @@ import {
 import {
   createPump,
   type ProbeResult,
+  type PumpAddress,
   type PumpClock,
   type PumpHost,
   type PumpNet,
@@ -114,24 +115,38 @@ export interface SyncCall {
   reject(error: unknown): void;
 }
 
+/// One attach the pump sent: its transport and the path it named. The path is undefined only where a test's own wrapper dialed without one.
+export interface Dialed {
+  readonly via: "ws" | "sync";
+  readonly path: string | undefined;
+}
+
 export class FakeNet implements PumpNet {
   readonly sockets: FakeSocket[] = [];
   readonly syncs: SyncCall[] = [];
+  /// Every socket opened and every sync request posted, in order, with the path the pump named for it.
+  readonly dials: Dialed[] = [];
+  /// What `syncFields` answers, whatever path it is asked for: the path the pump named is in `dials`.
   fields: SyncFields = { path: "n.md", w: "w1" };
+  /// The path of the last `syncFields`, which the pump asks for in the turn that posts the request.
+  #fieldsPath: string | undefined = undefined;
 
-  openSocket(query: AttachQuery): PumpSocket {
+  openSocket(query: AttachQuery, path?: string): PumpSocket {
     const s = new FakeSocket({ ...query });
     this.sockets.push(s);
+    this.dials.push({ via: "ws", path });
     return s;
   }
 
   postSync(body: SyncBody, signal: AbortSignal): Promise<SyncReply> {
+    this.dials.push({ via: "sync", path: this.#fieldsPath });
     return new Promise((resolve, reject) => {
       this.syncs.push({ body: structuredClone(body), signal, resolve, reject });
     });
   }
 
-  syncFields(): SyncFields {
+  syncFields(path?: string): SyncFields {
+    this.#fieldsPath = path;
     return this.fields;
   }
 
@@ -169,6 +184,12 @@ export class FakeHost implements PumpHost {
   drains = 0;
   ids = 0;
   maxEditableBytes = 2097152;
+  /// The address `address()` answers: where the load's file is.
+  at: PumpAddress = { path: "n.md", renames: 0 };
+  /// What `moveTo` answers where the load still stands at the address it names: "moved" moves the address.
+  moveAnswer: "moved" | "held" | "lost" = "moved";
+  /// Each commit the pump asked for, in order: the address it named and the path it moves to.
+  readonly moves: { from: PumpAddress; to: string }[] = [];
   /// Each proof the pump asked for, in order, proved or not.
   readonly spent: { id: string; upTo: number }[] = [];
   /// The spent records storage holds, by id: the highest number each covers. A test plants one as another page left it.
@@ -179,6 +200,8 @@ export class FakeHost implements PumpHost {
   readonly stats: { mtimeNs: string | null; size: number | undefined }[] = [];
   /// Each file probe the pump started, with the signal it handed over.
   readonly probes: { signal: AbortSignal; resolve(found: ProbeResult): void; reject(error: unknown): void }[] = [];
+  /// Whether a move the page asked for is taking the address away.
+  leavingOwnMove = false;
   /// Runs on each drain, as a view handing over the input it held.
   onDrain: (() => void) | null = null;
   /// Runs after each step installed, as the app's hub tells its pump of every step by a kick at the end of the turn.
@@ -190,6 +213,10 @@ export class FakeHost implements PumpHost {
 
   replica(): Replica {
     return this.r;
+  }
+
+  address(): PumpAddress {
+    return this.at;
   }
 
   apply(step: Step<string>): void {
@@ -253,6 +280,18 @@ export class FakeHost implements PumpHost {
 
   probeFile(signal: AbortSignal): Promise<ProbeResult> {
     return new Promise((resolve, reject) => this.probes.push({ signal, resolve, reject }));
+  }
+
+  leaving(): boolean {
+    return this.leavingOwnMove;
+  }
+
+  /// As the registry's guarded rekey: the address moves to `to` with one more rename, only where it still is the one the follow started from.
+  moveTo(from: PumpAddress, to: string): "moved" | "held" | "lost" {
+    this.moves.push({ from, to });
+    if (!this.bound || from.path !== this.at.path || from.renames !== this.at.renames) return "lost";
+    if (this.moveAnswer === "moved") this.at = { path: to, renames: from.renames + 1 };
+    return this.moveAnswer;
   }
 
   changed(): void {

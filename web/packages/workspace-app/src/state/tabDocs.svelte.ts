@@ -17,8 +17,8 @@ import { isEditableText, isExcalidraw } from "./fileTypes";
 import { newUuid } from "./ids";
 import { freshAllocator, numberingAllowed } from "./recoveryCopies.svelte";
 import { createMirror, type Mirror } from "./replica/mirror";
-import type { ConflictDiskSide, PumpReading, ReplicaPump } from "./replica/pump";
-import { isReplicaEligible, loadReplica, queueOf, unprovedRetirements, type AskWhy, type Replica, type ReplicaLoad } from "./replica/replica";
+import type { ConflictDiskSide, PumpAddress, PumpReading, ReplicaPump } from "./replica/pump";
+import { isReplicaEligible, loadReplica, queueOf, replicaText, unprovedRetirements, type AskWhy, type Replica, type ReplicaLoad } from "./replica/replica";
 import { readStorageFlag } from "./storage";
 import type { FileTab } from "./tabs.svelte";
 import { windowCaps } from "./windowCaps";
@@ -45,14 +45,17 @@ export interface InstallLoad {
   readonly optedOut?: boolean;
 }
 
-/// The load a pump serves: a tab, the lifetime and load counter of the tab then, and the path its load read. `verify` is the text the file must hold before the load may stand on it, where the load was reserved to verify one. `conflictDisk` is the disk side of the conflict the server's session holds as the pump is made, or null where none is known: the side the load's read named (`loadConflictDisk`), or the one the pump before held where a resume replaces a load's pump. The pump starts in that conflict, so the tab reads conflicted before its socket says anything.
+/// The load a pump serves: a tab, the lifetime and load counter of the tab then, and the address of its file (`address`). `verify` is the text the file must hold before the load may stand on it, where the load was reserved to verify one. `conflictDisk` is the disk side of the conflict the server's session holds as the pump is made, or null where none is known: the side the load's read named (`loadConflictDisk`), or the one the pump before held where a resume replaces a load's pump. The pump starts in that conflict, so the tab reads conflicted before its socket says anything.
 export interface PumpBinding {
   readonly tabId: string;
   readonly tabLifetimeId: string;
   readonly version: number;
-  readonly path: string;
+  /// Where the load's file is: the path the load read and the renames its tab had followed when the pump was bound, until a follow of the file moves it (`publishPumpAddress`). The binding, its pump and the sync module read it here at each use, never from a copy kept past one dial, probe or check.
+  address(): PumpAddress;
   readonly verify?: string;
   readonly conflictDisk: ConflictDiskSide | null;
+  /// The load read no file: its hub holds a closed page's copy of the text (`installColdTabDoc`), and its pump first looks the file up at the address before anything else is asked or sent there.
+  readonly cold?: true;
 }
 
 /// What the sync module hands the registry, once, at its load.
@@ -61,6 +64,8 @@ export interface ReplicaSync {
   create(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; changed(): void }): ReplicaPump;
   /// Stores the tab's recovery copy now: true once it is proved.
   storeNow(tabId: string): boolean;
+  /// The renames the tab of `tabId` has followed: the count a binding's address starts at.
+  renames(tabId: string): number;
   /// The reading of a pumped tab may have moved. Called outside every view's update, so the sync module may write the tab's own fields.
   readingMoved(tabId: string): void;
 }
@@ -143,10 +148,14 @@ interface Bound {
   readonly binding: PumpBinding;
   readonly hub: Mirror;
   readonly pump: ReplicaPump;
-  /// The tab left the path or the lifetime the pump was bound to while the hub still holds it: the pump has retired, or does at its next turn.
+  /// The tab left the address's path or the lifetime the pump was bound to while the hub still holds it: the pump has retired, or does at its next turn.
   lost: boolean;
   /// The load started the pump (`startReplicaSync`): until then it dials nothing.
   started: boolean;
+  /// What `binding.address()` answers, held apart from the binding so the pump can read it while it is made.
+  readonly where: { address: PumpAddress };
+  /// The renames the tab has followed now, as the sync module that made the address counts them.
+  readonly renames: () => number;
 }
 
 let deps: TabDocsDeps | null = null;
@@ -194,6 +203,9 @@ export function liveSyncOptedOut(): boolean {
 export function replicaBudget(v: unknown): number | null {
   return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : null;
 }
+
+/// The server's write limit: the cap every read serves as `max_editable_bytes` and the one its pushes fold under. A load whose read found no file has no read to take a budget from, so a hub it builds from a recovery copy takes this one. fixtures/text-limits/limits.json pins it to the server's value.
+export const TEXT_WRITE_LIMIT_BYTES = 2_097_152;
 
 /// The load a hub takes `content` from, or null where the text may not have
 /// one: no valid budget, a board, a window with no workspace, a draft, a
@@ -277,6 +289,20 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
   return "created";
 }
 
+/// Creates the hub of `tab` for its pumped load `version` from `replica`, rebuilt from a closed page's recovery copy where the load's read found no file, and binds the load's pump to it marked cold (`PumpBinding.cold`): no file was read, so nothing of the tab's fields is the file's, and the pump's first dial looks the file up. The hub's budget is the server's write limit (`TEXT_WRITE_LIMIT_BYTES`), since no read served one. "ineligible" builds nothing where the restored text may not have a hub under that budget (its UTF-8 bytes over it, a carriage return, a board, a draft or a path with no text); "busy" builds nothing where the tab has any entry already, hub or legacy, or no sync module is loaded.
+export function installColdTabDoc(tab: FileTab, replica: Replica, version: number): "created" | "ineligible" | "busy" {
+  if (sync === null || entries.get(tab.id)?.peek() !== undefined) return "busy";
+  const eligible = hubLoad(tab, replicaText(replica), replicaBudget(TEXT_WRITE_LIMIT_BYTES), { authorityEpoch: null, authorityVersion: null, mtimeNs: null });
+  if (eligible === null) return "ineligible";
+  noteFocus(tab.id);
+  const created = createMirror(replica, eligible.maxEditableBytes, sinksFor(tab.id, () => created), allocatorOptions(tab.tabLifetimeId));
+  entryOf(tab.id).write(created);
+  installProbe();
+  publishText(tab.id, created, created.text());
+  bindPump(tab, created, version, null, undefined, true);
+  return "created";
+}
+
 /// Starts the pump the tab's last install bound, once the load has written the tab's tokens and its sweep of recovery copies has ended. Nothing for a tab no pump holds; a pump already started goes on as it is.
 export function startReplicaSync(tabId: string): void {
   const b = bound.get(tabId);
@@ -295,11 +321,14 @@ export function loadMayBePumped(path: string, optedOut: boolean): boolean {
   return loadsPumped(optedOut) && windowCaps.workspace && !isDraftPath(path) && isEditableText(path) && !isExcalidraw(path);
 }
 
-/// Puts `replica`, rebuilt from a recovery copy, into the hub of `tab`'s pumped load `version` in place of what that load installed (a resume). The load's pump retires before the replica goes in, so nothing of it reads or sends over the new one, and a new pump is bound to the same load, started at once where the one it replaces had started; a load still sweeping starts it when the sweep ends (`startReplicaSync`). "busy" changes nothing and keeps the old binding: no pump of `tab`'s lifetime and of that load holds the tab's hub, the tab left the binding's path, or a view still composes or holds input CodeMirror has not read.
+/// Puts `replica`, rebuilt from a recovery copy, into the hub of `tab`'s pumped load `version` in place of what that load installed (a resume). The load's pump retires before the replica goes in, so nothing of it reads or sends over the new one, and a new pump is bound to the same load, started at once where the one it replaces had started; a load still sweeping starts it when the sweep ends (`startReplicaSync`). "busy" changes nothing and keeps the old binding: no pump of `tab`'s lifetime and of that load holds the tab's hub, the tab left the binding's address, the pump follows its moved file or checks whether it is gone, or a view still composes or holds input CodeMirror has not read.
 export function resumeTabDoc(tab: FileTab, replica: Replica, version: number): "resumed" | "busy" {
   const b = untrack(() => boundOf(tab.id));
   if (sync === null || b === undefined || b.lost || leftBinding(b)) return "busy";
-  if (b.binding.tabLifetimeId !== tab.tabLifetimeId || b.binding.path !== tab.path || b.binding.version !== version) return "busy";
+  if (b.binding.tabLifetimeId !== tab.tabLifetimeId || b.binding.address().path !== tab.path || b.binding.version !== version) return "busy";
+  // A follow or an absence check under way is still deciding where the load's file is: a pump made now would end it with nothing proved and dial a place no answer confirmed.
+  if (b.pump.following() !== null) return "busy";
+  if (b.pump.reading().checking === true) return "busy";
   const hub = b.hub;
   if (hub.retired || hub.busy()) return "busy";
   // The conflict the pump being replaced holds, from its load's read or a frame since, is the freshest word of the server's: the new pump starts in it, never clean.
@@ -349,7 +378,7 @@ export function replicaOf(tab: FileTab): { hub: Mirror; load: number } | null {
   return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : { hub: b.hub, load: b.binding.version };
 }
 
-/// Whether a hub holds `tab`'s text. A file's text that is not a load's (a conflict's answer, a sibling's save, the strip a save wrote) asks before it writes the tab's text: a hub's base is the server's word alone, never the tab's fields, so nothing is installed into one and the tab keeps its text. Only a load installs into a hub; a replica rebuilt from a recovery copy goes in through `resumeTabDoc`.
+/// Whether a hub holds `tab`'s text. A file's text that is not a load's (a conflict's answer, a sibling's save, the strip a save wrote) asks before it writes the tab's text: a hub's base is the server's word alone, never the tab's fields, so nothing is installed into one and the tab keeps its text. Only a load installs into a hub; a replica rebuilt from a recovery copy goes in through `resumeTabDoc`, or through `installColdTabDoc` where the load read no file.
 export function hubHoldsText(tab: FileTab): boolean {
   return hubFor(tab.id) !== undefined;
 }
@@ -512,22 +541,37 @@ function boundTo(id: string, hub: Mirror): Bound | undefined {
   return b?.hub === hub ? b : undefined;
 }
 
-/// Binds a new pump to the load that just installed `hub` for `tab`, starting it in the disk conflict `conflictDisk` names where it names one, and checking its first attach answer against `verify` where the load was reserved to verify a text.
-function bindPump(tab: FileTab, hub: Mirror, version: number, conflictDisk: ConflictDiskSide | null, verify?: string): void {
+/// Binds a new pump to the load that just installed `hub` for `tab`, starting it in the disk conflict `conflictDisk` names where it names one, checking its first attach answer against `verify` where the load was reserved to verify a text, and marked `cold` where the load read no file (`installColdTabDoc`).
+function bindPump(tab: FileTab, hub: Mirror, version: number, conflictDisk: ConflictDiskSide | null, verify?: string, cold = false): void {
   if (sync === null) return;
-  const binding: PumpBinding = { tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, path: tab.path, conflictDisk, ...(verify === undefined ? {} : { verify }) };
+  const made = sync;
+  const where = { address: { path: tab.path, renames: made.renames(tab.id) } };
+  const binding: PumpBinding = {
+    tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, address: () => where.address, conflictDisk,
+    ...(verify === undefined ? {} : { verify }), ...(cold ? { cold: true as const } : {}),
+  };
   const b: Bound = {
     binding,
     hub,
-    pump: sync.create(binding, hub, {
+    pump: made.create(binding, hub, {
       alive: () => stillBound(b),
       changed: () => readingMoved(tab.id),
     }),
     lost: false,
     started: false,
+    where,
+    renames: () => made.renames(tab.id),
   };
   bound.set(tab.id, b);
   entryOf(tab.id).readingMoved();
+}
+
+/// Moves the address of the load `binding` names to `to`, in the turn its tab moves there with it: a follow of the load's file proved it at `to`, so the tab's new path and rename count are the binding's, and the pump, the hub and every view stay. False, changing nothing, where `binding` is no longer its tab's bound load.
+export function publishPumpAddress(binding: PumpBinding, to: PumpAddress): boolean {
+  const b = bound.get(binding.tabId);
+  if (b === undefined || b.binding !== binding) return false;
+  b.where.address = to;
+  return true;
 }
 
 /// Retires the pump bound to `id`, if any: its generation ends and its transports close. The hub stays.
@@ -539,7 +583,7 @@ function unbind(id: string): void {
   entries.get(id)?.readingMoved();
 }
 
-/// Whether `b`'s binding still stands: it is still the tab's pump over the tab's hub, and the tab the layout holds for its id is of the same lifetime and at the same path. A tab that left the path keeps its hub, whose pump is then done for good: the hub stays pumped and reads as stopped until a load installs again. The pump asks this before every continuation.
+/// Whether `b`'s binding still stands: it is still the tab's pump over the tab's hub, and the tab the layout holds for its id is of the same lifetime, at its address's path and with its address's renames followed. A tab that left the address, by a rename the address did not take, keeps its hub, whose pump is then done for good: the hub stays pumped and reads as stopped until a load installs again. A rename away and back leaves the path as it was and the file the second rename moved there, so the count tells it. The pump asks this before every continuation.
 function stillBound(b: Bound): boolean {
   if (bound.get(b.binding.tabId) !== b || entries.get(b.binding.tabId)?.peek() !== b.hub || b.hub.retired) return false;
   if (!leftBinding(b)) return true;
@@ -553,18 +597,20 @@ function stillBound(b: Bound): boolean {
 
 function leftBinding(b: Bound): boolean {
   const tab = untrack(() => deps?.liveTab(b.binding.tabId));
-  return tab === undefined || tab.tabLifetimeId !== b.binding.tabLifetimeId || tab.path !== b.binding.path;
+  if (tab === undefined || tab.tabLifetimeId !== b.binding.tabLifetimeId) return true;
+  const at = b.binding.address();
+  return tab.path !== at.path || b.renames() !== at.renames;
 }
 
 function boundSettled(b: Bound): boolean {
   return !b.lost && !leftBinding(b) && b.pump.settledNow();
 }
 
-/// A pump whose tab left its binding stops as the server stops one whose file moved: nothing it holds is sent again, and nothing reads saved.
+/// A pump whose tab left its binding stops as the server stops one whose file moved: nothing it holds is sent again, and nothing reads saved. A check of whether the file is gone that it was running or waiting to run asks nothing more, so none is under way: the path it would ask about is no longer the tab's.
 function readingOf(b: Bound): PumpReading {
   const reading = b.pump.reading();
   if (!b.lost && !leftBinding(b)) return reading;
-  return { ...reading, status: "offline", stop: reading.stop ?? "moved" };
+  return { ...reading, status: "offline", stop: reading.stop ?? "moved", checking: false };
 }
 
 /// Tells the readers of `id`'s pump reading, and the sync module, that it may have moved.

@@ -21,7 +21,7 @@ import "./docSyncReplica.svelte";
 // The close controller, which the app's store loads at startup: a close finds it loaded, as it does in the app.
 import "./closePreflight.svelte";
 import { diskState, echo, errorFrame, flushFrame, hello, pushOk, resume } from "../__tests__/replicaPump";
-import { answer, blank, docSockets, installDocSockets, L1, load, PATH, turns, type DocSocket } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, installDocSockets, L1, load, PATH, proveGone, turns, type DocSocket } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
@@ -375,8 +375,10 @@ async function bringGone(phase: Phase, server: SyncServer): Promise<Stand> {
   if (phase === "before attach") vi.spyOn(api, "probeFile").mockResolvedValue("absent");
   const stand = await bring(phase, server);
   const live = docSockets.at(-1);
-  if (phase === "before attach") live?.deliver(hello(), errorFrame("attach-failed"));
-  else live?.deliver({ type: "removed" });
+  await proveGone(TAB, () => {
+    if (phase === "before attach") live?.deliver(hello(), errorFrame("attach-failed"));
+    else live?.deliver({ type: "removed" });
+  }, settle);
   await settle();
   return stand;
 }

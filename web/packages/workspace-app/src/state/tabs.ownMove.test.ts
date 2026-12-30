@@ -10,9 +10,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
 import { draftClientPath } from "../api/fileIdentity";
+import type { MoveResponse } from "../api/types";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { fileOps } from "./store.svelte";
 import {
   clearMovedTabMissing,
+  closeTab,
   followPromotedDraft,
   ownMoveIsOut,
   rekeyTabsForRename,
@@ -35,9 +38,25 @@ function moveAnswered(): void {
   ownMoveIsOut([FROM], false);
 }
 
+/// The file browser moves FROM to TO: the request is out once this returns,
+/// and the call it returns answers it and waits for the move's end.
+async function sendMove(): Promise<() => Promise<void>> {
+  let answer: (response: MoveResponse) => void = () => {};
+  vi.spyOn(api, "list").mockResolvedValue([]);
+  const sent = vi.spyOn(api, "move").mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+  const done = fileOps.moveTo(FROM, TO);
+  await micro();
+  expect(sent.mock.calls, "fixture: the move is sent").toEqual([[FROM, TO]]);
+  return async () => {
+    answer({ renamed: [[FROM, TO]], rewritten: [], conflicts: [] });
+    await done;
+    await micro();
+  };
+}
+
 const notFound = (path: string) => new ApiError(404, `not found: ${path}`);
-const reads = () => {
-  const t = readTab("doc")!;
+const reads = (id = "doc") => {
+  const t = readTab(id)!;
   return { path: t.path, text: t.content, saved: t.saved, missing: t.fileMissing !== null, loading: t.loading };
 };
 
@@ -59,32 +78,100 @@ afterEach(() => {
 });
 
 describe("a load that finds no file at a path the page's own move is taking away", () => {
-  test("a first open marks nothing, and the tab is read where the move put it once the page has followed the answer", async () => {
+  test("a first open begun before the move was sent marks nothing, and the tab is read where the move put it once the page has followed the answer; a tab opened at the path after the send is missing its file at once and stays there", async () => {
+    const pane = resetLayout([fileTab({ id: "doc", path: FROM, content: "", saved: "" })]);
+    void reloadTabFromDisk("doc");
+    await micro();
+    const answered = await sendMove();
+    pane.tabs.push(fileTab({ id: "later", path: FROM, content: "", saved: "" }));
+    void reloadTabFromDisk("later");
+    await micro();
+    streams[0]!.fail(notFound(FROM));
+    streams[1]!.fail(notFound(FROM));
+    await micro();
+    const during = { doc: reads(), later: reads("later") };
+    await answered();
+    const asked = streams.map((read) => read.path);
+    streams[2]?.answer("hello");
+    await micro();
+
+    expect({ during, asked, after: { doc: reads(), later: reads("later") } }).toEqual({
+      during: {
+        doc: { path: FROM, text: "", saved: "", missing: false, loading: false },
+        later: { path: FROM, text: "", saved: "", missing: true, loading: false },
+      },
+      asked: [FROM, FROM, TO],
+      after: {
+        doc: { path: TO, text: "hello", saved: "hello", missing: false, loading: false },
+        later: { path: FROM, text: "", saved: "", missing: true, loading: false },
+      },
+    });
+  });
+
+  test("a first open begun before the move was sent whose tab is closed and opened again under its id at the path after the send: the new tab is missing its file at once, and stays there, never read where the move put the file", async () => {
     resetLayout([fileTab({ id: "doc", path: FROM, content: "", saved: "" })]);
-    ownMoveIsOut([FROM], true);
+    void reloadTabFromDisk("doc");
+    await micro();
+    const answered = await sendMove();
+    streams[0]!.fail(notFound(FROM));
+    await micro();
+    await closeTab("pane-test", "doc");
+    resetLayout([fileTab({ id: "doc", path: FROM, content: "", saved: "" })]);
+    void reloadTabFromDisk("doc");
+    await micro();
+    streams[1]!.fail(notFound(FROM));
+    await micro();
+    const during = reads();
+    await answered();
+
+    expect({ during, asked: streams.map((read) => read.path), after: reads() }).toEqual({
+      during: { path: FROM, text: "", saved: "", missing: true, loading: false },
+      asked: [FROM, FROM],
+      after: { path: FROM, text: "", saved: "", missing: true, loading: false },
+    });
+  });
+
+  test("a load begun after the move was sent is missing its file at once, and the tab stays at the path, never read where the move put the file", async () => {
+    resetLayout([fileTab({ id: "doc", path: FROM, content: "hello", saved: "hello", savedMtimeNs: "1000000000" })]);
+    const answered = await sendMove();
     void reloadTabFromDisk("doc");
     await micro();
     streams[0]!.fail(notFound(FROM));
     await micro();
     const during = reads();
-    moveAnswered();
-    await micro();
-    const asked = streams.map((read) => read.path);
-    streams[1]?.answer("hello");
-    await micro();
+    await answered();
 
-    expect({ during, asked, after: reads() }).toEqual({
-      during: { path: FROM, text: "", saved: "", missing: false, loading: false },
-      asked: [FROM, TO],
-      after: { path: TO, text: "hello", saved: "hello", missing: false, loading: false },
+    expect({ during, asked: streams.map((read) => read.path), after: reads() }).toEqual({
+      during: { path: FROM, text: "hello", saved: "hello", missing: true, loading: false },
+      asked: [FROM],
+      after: { path: FROM, text: "hello", saved: "hello", missing: true, loading: false },
+    });
+  });
+
+  test("a tab opened under the id of one the move captured, at the path after the send, is missing its file at once, and stays there, never read where the move put the file", async () => {
+    resetLayout([fileTab({ id: "doc", path: FROM, content: "hello", saved: "hello", savedMtimeNs: "1000000000" })]);
+    const answered = await sendMove();
+    await closeTab("pane-test", "doc");
+    resetLayout([fileTab({ id: "doc", path: FROM, content: "", saved: "" })]);
+    void reloadTabFromDisk("doc");
+    await micro();
+    streams[0]!.fail(notFound(FROM));
+    await micro();
+    const during = reads();
+    await answered();
+
+    expect({ during, asked: streams.map((read) => read.path), after: reads() }).toEqual({
+      during: { path: FROM, text: "", saved: "", missing: true, loading: false },
+      asked: [FROM],
+      after: { path: FROM, text: "", saved: "", missing: true, loading: false },
     });
   });
 
   test("a tab that held text keeps it, unmarked, and is read again at the path the move took it to", async () => {
     resetLayout([fileTab({ id: "doc", path: FROM, content: "hello", saved: "hello", savedMtimeNs: "1000000000" })]);
-    ownMoveIsOut([FROM], true);
     void reloadTabFromDisk("doc");
     await micro();
+    ownMoveIsOut([FROM], true);
     streams[0]!.fail(notFound(FROM));
     await micro();
     const during = reads();
@@ -119,9 +206,9 @@ describe("a load that finds no file at a path the page's own move is taking away
   test("a move that ends with the tab still at its path asks the files route, and the tab is then missing its file", async () => {
     resetLayout([fileTab({ id: "doc", path: FROM, content: "hello", saved: "hello", savedMtimeNs: "1000000000" })]);
     const read = vi.spyOn(api, "read").mockRejectedValue(notFound(FROM));
-    ownMoveIsOut([FROM], true);
     void reloadTabFromDisk("doc");
     await micro();
+    ownMoveIsOut([FROM], true);
     streams[0]!.fail(notFound(FROM));
     await micro();
     const during = reads();

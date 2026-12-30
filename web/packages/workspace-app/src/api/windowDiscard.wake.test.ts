@@ -364,6 +364,7 @@ describe("library-discarded window socket guards vs file-content sync", () => {
       first.frame({ type: "hello" });
       first.frame({
         type: "snapshot",
+        path: tab.path,
         version: 1,
         elements: [],
         appState: {},
@@ -391,6 +392,7 @@ describe("library-discarded window socket guards vs file-content sync", () => {
       second.frame({ type: "hello" });
       second.frame({
         type: "snapshot",
+        path: tab.path,
         version: 1,
         elements: [],
         appState: {},

@@ -5,8 +5,9 @@ import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
 import type { PushFrame } from "../state/replica/wire";
+import { replicaReading } from "../state/tabDocs.svelte";
 import { reloadTabFromDisk, type FileTab } from "../state/tabs.svelte";
-import { echo, hello, L1, pushOk, resume, snapshot } from "./replicaPump";
+import { echo, errorFrame, hello, L1, pushOk, resume, snapshot } from "./replicaPump";
 import { fileTab, readTab } from "./tabs";
 
 export { L1 };
@@ -123,4 +124,24 @@ export function land(s = lastDocSocket()): PushFrame {
 /// Lets queued microtasks and promise continuations run.
 export async function turns(n = 20): Promise<void> {
   for (let i = 0; i < n; i += 1) await Promise.resolve();
+}
+
+/// Says that the file of pumped tab `id` is gone as a server whose file is gone does: `word` delivers what starts the pump's check (a `removed`, a refused attach), the files route then finds no file (unless the test answers `api.probeFile` itself), and each attach the pump sends after the word is refused, until the tab reads missing. `settle` lets the page's own turns run between answers. A pump that went missing on the word itself is left as it is.
+export async function proveGone(id: string, word: () => unknown, settle: () => Promise<void> = turns): Promise<void> {
+  const probe = vi.isMockFunction(api.probeFile) ? null : vi.spyOn(api, "probeFile").mockResolvedValue("absent");
+  const from = docSockets.length;
+  const refused = new Set<DocSocket>();
+  try {
+    await word();
+    for (let i = 0; i < 20 && replicaReading(id)?.missing !== true; i += 1) {
+      await settle();
+      for (const s of docSockets.slice(from)) {
+        if (s.closed || refused.has(s)) continue;
+        refused.add(s);
+        s.deliver(hello(), errorFrame("attach-failed"));
+      }
+    }
+  } finally {
+    probe?.mockRestore();
+  }
 }

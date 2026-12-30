@@ -21,8 +21,9 @@ import {
   stored,
   watchStorage,
   type Page,
+  type StorageWatch,
 } from "../__tests__/recoveryHarness";
-import { hello, L1, peer, snapshot } from "../__tests__/replicaPump";
+import { diskState, hello, L1, peer, resume, snapshot } from "../__tests__/replicaPump";
 import type { FileResponse } from "../api/types";
 import { copyKey } from "./recoveryCodec";
 import type { CopyOffer } from "./recoveryOffers.svelte";
@@ -50,13 +51,16 @@ afterEach(() => {
   localStorage.clear();
 });
 
-/// A replica copy under `id` of DISK as the server holds it at version 1 of L1, with `insert` typed at its start and not yet confirmed: its queue holds `id`:1.
-function queued(id: string, insert = "X"): ReplicaCopy {
-  let r = loadReplica({
+/// A replica under `id` of DISK as the server holds it at version 1 of L1, with nothing typed.
+function untyped(id: string) {
+  return loadReplica({
     workspaceWindow: true, draft: false, editableText: true, content: DISK, authorityEpoch: L1, authorityVersion: 1, mtimeNs: "2000", maxEditableBytes: CAP,
   }, id);
-  r = applyLocalTransaction(r, ChangeSet.of({ from: 0, insert }, DISK.length)).replica;
-  return serializeForRecovery(r);
+}
+
+/// A replica copy under `id` of DISK as the server holds it at version 1 of L1, with `insert` typed at its start and not yet confirmed: its queue holds `id`:1.
+function queued(id: string, insert = "X"): ReplicaCopy {
+  return serializeForRecovery(applyLocalTransaction(untyped(id), ChangeSet.of({ from: 0, insert }, DISK.length)).replica);
 }
 
 /// Plants `queued(id, insert)` under `id`'s protected key at PATH with a lineage covering its queue.
@@ -153,6 +157,16 @@ function name(id: string): string {
 /// How many lock requests the page made for `id`'s name.
 function asks(p: Page, id: string): number {
   return p.locks.requests.filter((r) => r.name === name(id)).length;
+}
+
+/// A key as planted: its bytes, to tell whether it still holds them.
+interface Planted {
+  readonly key: string;
+  readonly raw: string | null;
+}
+
+function planted(key: string): Planted {
+  return { key, raw: localStorage.getItem(key) };
 }
 
 describe("the sweep at a pumped load", () => {
@@ -603,6 +617,176 @@ describe("a copy another window held at the load", () => {
   });
 });
 
+describe("a copy another window held at the load, granted once the tab's pump follows its file", () => {
+  const MOVED = "notes/b.md";
+  const AWAY = "4d".repeat(16);
+  const BACK = "4e".repeat(16);
+
+  function moved(from: string, to: string, done: boolean, intent: string): Record<string, unknown> {
+    return { type: "moved", from, to, epoch: L1, intent_id: intent, done };
+  }
+
+  /// Another load of PATH that runs while the copy's grant comes: a Reload of another tab whose read is still out (it fails once let go), or a place among the path's loads taken by hand.
+  type Other = "a Reload of another tab" | "a load slot taken by hand" | "none";
+
+  /// Page b with tab t1 of PATH loaded over DISK while window w holds the copy x it left there, so the sweep left x waiting for its grant; the pump has dialed PATH and its attach is not answered yet. With `other`, the second load of PATH has begun.
+  async function heldWhileLoaded(other: Other): Promise<{ b: Page; end: () => Promise<void>; x: Planted }> {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    const key = plantQueued("x");
+    const x = { key, raw: localStorage.getItem(key) };
+    holdName(manager, "w", name("x"));
+    const b = await pumped();
+    b.harness.resetLayout(other === "a Reload of another tab" ? [openingTab(b, "t1"), openingTab(b, "t2")] : [openingTab(b, "t1")]);
+    await settle(b);
+    await load(b);
+    if (other === "a load slot taken by hand") {
+      const slot = b.offers.beginLoadSlot("t2", "life2", 1, PATH);
+      return { b, end: async () => b.offers.endLoadSlot(slot), x };
+    }
+    if (other === "a Reload of another tab") {
+      let fail!: () => void;
+      vi.mocked(b.client.api.readStream).mockImplementationOnce(
+        () => new Promise((_resolve, reject) => (fail = () => reject(new b.client.ApiError(500, "unavailable")))),
+      );
+      const reading = b.tabs.reloadTabFromDisk("t2");
+      await settle(b);
+      return { b, end: async () => (fail(), await reading), x };
+    }
+    return { b, end: async () => {}, x };
+  }
+
+  /// The pump's first attach is answered by the word that the file moved to MOVED, so it probes there; `commit` answers the probe for the same document, so the tab moves there.
+  async function hop(b: Page, commit: boolean): Promise<void> {
+    b.sync!.lastDocSocket().deliver(hello(), moved(PATH, MOVED, true, AWAY));
+    await settle(b);
+    if (!commit) return;
+    b.sync!.lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle(b);
+  }
+
+  /// From MOVED, a live word that the file moves back to PATH: the follow looks it up at MOVED after its backoff, is redirected, and the probe at PATH resumes, so the tab is back at PATH with two renames followed.
+  async function back(b: Page): Promise<void> {
+    b.sync!.lastDocSocket().deliver(moved(MOVED, PATH, false, BACK));
+    await settle(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle(b);
+    b.sync!.lastDocSocket().deliver(hello(), moved(MOVED, PATH, true, BACK));
+    await settle(b);
+    b.sync!.lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle(b);
+  }
+
+  /// What the tab shows once everything ended: whether its pump is the one it had before the grant, where it is and how many renames it followed since the load, its text, what each tab of the layout is offered, and whether x is still stored as planted.
+  function after(b: Page, pump: unknown, renames: number, x: Planted) {
+    const tabs = Object.fromEntries((b.harness.readTab("t2") ? ["t1", "t2"] : ["t1"]).map((id) => [id, offered(b, id)]));
+    return {
+      pump: b.tabDocs.pumpFor("t1") === pump,
+      path: tab(b).path,
+      renames: b.tabs.renamesFollowed("t1") - renames,
+      text: b.tabDocs.hubFor("t1")?.text(),
+      offered: tabs,
+      kept: localStorage.getItem(x.key) === x.raw,
+    };
+  }
+
+  test("keeps the pump and its text while that pump probes the path the file moved to, and offers the copy there", async () => {
+    const { b, x } = await heldWhileLoaded("none");
+    const renames = b.tabs.renamesFollowed("t1");
+    await hop(b, false);
+    const pump = b.tabDocs.pumpFor("t1");
+    const probing = { following: pump?.following()?.target, dialed: b.sync!.lastDocSocket().param("path") };
+    manager.kill("w");
+    await settle(b);
+    const granted = { pump: b.tabDocs.pumpFor("t1") === pump, text: b.tabDocs.hubFor("t1")?.text(), offered: offered(b) };
+    b.sync!.lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle(b);
+
+    expect({ probing, granted, after: after(b, pump, renames, x) }).toEqual({
+      probing: { following: MOVED, dialed: MOVED },
+      granted: { pump: true, text: DISK, offered: [`X${DISK}`] },
+      after: { pump: true, path: MOVED, renames: 1, text: DISK, offered: { t1: [] }, kept: true },
+    });
+  });
+
+  // Each row holds the copy's path open by another load, which keeps the claim waiting while the tab is away; the controls hold nothing open, so the claim ends when the tab leaves the path and nothing is granted to it there.
+  test.each([
+    { name: "a Reload of another tab", other: "a Reload of another tab" as Other, offered: { t1: [], t2: [`X${DISK}`] } },
+    { name: "a load slot taken by hand", other: "a load slot taken by hand" as Other, offered: { t1: [] } },
+    { name: "nothing (control)", other: "none" as Other, offered: { t1: [] } },
+  ])("keeps the pump and its text once the tab followed its file to another path, with its old path held open by $name", async ({ other, offered: expected }) => {
+    const { b, end, x } = await heldWhileLoaded(other);
+    const renames = b.tabs.renamesFollowed("t1");
+    await hop(b, true);
+    const pump = b.tabDocs.pumpFor("t1");
+    manager.kill("w");
+    await settle(b);
+    const granted = { pump: b.tabDocs.pumpFor("t1") === pump, text: b.tabDocs.hubFor("t1")?.text() };
+    await end();
+    await settle(b);
+
+    expect({ granted, after: after(b, pump, renames, x) }).toEqual({
+      granted: { pump: true, text: DISK },
+      after: { pump: true, path: MOVED, renames: 1, text: DISK, offered: expected, kept: true },
+    });
+  });
+
+  test.each([
+    { name: "a Reload of another tab", other: "a Reload of another tab" as Other, offered: { t1: [`X${DISK}`], t2: [] } },
+    { name: "a load slot taken by hand", other: "a load slot taken by hand" as Other, offered: { t1: [`X${DISK}`] } },
+    { name: "nothing (control)", other: "none" as Other, offered: { t1: [`X${DISK}`] } },
+  ])("keeps the pump and its text once the tab followed its file away and back to its path, held open by $name, and offers the copy there", async ({ other, offered: expected }) => {
+    const { b, end, x } = await heldWhileLoaded(other);
+    const renames = b.tabs.renamesFollowed("t1");
+    await hop(b, true);
+    await back(b);
+    const pump = b.tabDocs.pumpFor("t1");
+    const returned = { path: tab(b).path, renames: b.tabs.renamesFollowed("t1") - renames, following: pump?.following() ?? null };
+    manager.kill("w");
+    await settle(b);
+    await end();
+    await settle(b);
+
+    expect({ returned, after: after(b, pump, renames, x) }).toEqual({
+      returned: { path: PATH, renames: 2, following: null },
+      after: { pump: true, path: PATH, renames: 2, text: DISK, offered: expected, kept: true },
+    });
+  });
+});
+
+describe("a copy another window held at the load, granted while the tab's pump checks whether its file is gone", () => {
+  test("keeps the pump and its text through the resume of the attach the check's 404 entitled, and the removed behind that resume marks the tab missing with the copy offered", async () => {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    const x = planted(plantQueued("x"));
+    holdName(manager, "w", name("x"));
+    const b = await pumped();
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    await load(b);
+    const sync = b.sync!;
+    sync.lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle(b);
+    vi.spyOn(b.client.api, "probeFile").mockResolvedValue("absent");
+    sync.lastDocSocket().deliver({ type: "removed" });
+    await settle(b);
+    const fresh = sync.lastDocSocket();
+    fresh.deliver(hello(), resume(1, L1), ...diskState());
+    await settle(b);
+    const pump = b.tabDocs.pumpFor("t1");
+    const resumed = { checking: pump?.reading().checking, sockets: sync.docSockets.length };
+    manager.kill("w");
+    await settle(b);
+    const granted = { pump: b.tabDocs.pumpFor("t1") === pump, text: b.tabDocs.hubFor("t1")?.text(), offered: offered(b) };
+    fresh.deliver({ type: "removed" });
+    await settle(b);
+
+    expect({ resumed, granted, after: { pump: b.tabDocs.pumpFor("t1") === pump, missing: pump?.reading().missing, text: b.tabDocs.hubFor("t1")?.text(), offered: offered(b), kept: localStorage.getItem(x.key) === x.raw, pushed: fresh.pushes().length } }).toEqual({
+      resumed: { checking: true, sockets: 2 },
+      granted: { pump: true, text: DISK, offered: [`X${DISK}`] },
+      after: { pump: true, missing: true, text: DISK, offered: [`X${DISK}`], kept: true, pushed: 0 },
+    });
+  });
+});
+
 describe("a grant while the load still runs", () => {
   const TIMERS = { toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] as const };
 
@@ -794,6 +978,227 @@ describe("what the sweep reads under a grant", () => {
       hub: NOT_RESUMED,
       offered: [`X${DISK}`, "other\n"].sort(),
       holder: "b",
+    });
+  });
+});
+
+/// How a scan falls short of the key that holds a later generation: every read of it throws, or the walk of the store's keys throws as it reaches it.
+type Fault = "read" | "walk";
+
+/// Arms `fault` on `key`: for good, or with `once` for the first read or walk that reaches it only.
+function armFault(watch: StorageWatch, key: string, fault: Fault | "none", once: boolean): void {
+  let spent = false;
+  const hits = (k: string): boolean => {
+    if (k !== key || spent) return false;
+    spent = once;
+    return true;
+  };
+  if (fault === "read") watch.readFault = hits;
+  if (fault === "walk") watch.keyFault = hits;
+}
+
+/// Stores the next generation of x's history, as its writer would at PATH under a key of its own, and arms `fault` on that key: for good, or with `once` for the first read or walk that reaches it only.
+function storeLater(watch: StorageWatch, fault: Fault | "none", once = false): Planted {
+  const later = planted(plantText({ path: PATH, id: "z", keyGen: 2, gen: 2, history: "h-x", text: "later\n" }));
+  armFault(watch, later.key, fault, once);
+  return later;
+}
+
+/// Stores a copy of another file under a key of its own, as another window would, and arms `fault` on that key for the first read or walk that reaches it only: one scan falls short at a key that holds nothing of PATH.
+function storeElsewhere(watch: StorageWatch, fault: Fault): Planted {
+  const other = planted(plantText({ path: "notes/other.md", id: "q", keyGen: null, text: "other\n" }));
+  armFault(watch, other.key, fault, true);
+  return other;
+}
+
+/// Plants an untyped copy under `id`'s protected key at PATH: DISK at version 1 of L1, nothing queued, and an empty lineage, so it names no edit.
+function plantUntyped(id: string): Planted {
+  return planted(plantReplica({ path: PATH, id, copy: serializeForRecovery(untyped(id)), lineage: [] }));
+}
+
+/// Has page `b` decide its offers again `times` times, each from the store as it reads then, as the storage event of another window's write to `at` makes it do.
+async function rescan(b: Page, at: Planted, times = 3): Promise<void> {
+  for (let i = 0; i < times; i += 1) {
+    storageEvent(b, at.key, null, at.raw);
+    await settle(b);
+  }
+}
+
+/// What tab t1 shows once its grant was acted on and every socket it dialed went live: its hub, the ids it dialed under (its own allocator as "own"), how many pushes it sent, what it is offered, and whether each key still holds the bytes planted there. The store's faults are lifted first, so the keys read as stored.
+function outcome(b: Page, watch: StorageWatch, keys: readonly Planted[]) {
+  watch.readFault = null;
+  watch.keyFault = null;
+  const allocator = b.copies.copyFieldsOf(tab(b).tabLifetimeId).copyId;
+  return {
+    hub: contents(b),
+    dialed: attaches(b).map((c) => (c === allocator ? "own" : c)),
+    pushed: b.sync!.docSockets.flatMap((s) => s.pushes()).length,
+    offered: offered(b),
+    kept: keys.map(({ key, raw }) => localStorage.getItem(key) === raw),
+  };
+}
+
+describe("a copy granted to the sweep while a later generation of its history is stored", () => {
+  // The sweep resumes or removes a copy it was granted only on a scan under that grant that listed and read every key: a key it missed may hold a later generation that supersedes the copy, whose queued edit would then be sent again. Where that scan falls short the copy is offered as it reads, and nothing is resumed or removed. The later generation is stored after the sweep's first scan, while the grant is held back.
+
+  /// Loads t1 over copy x, planted before, whose grant this page holds back past the sweep's first scan: `meanwhile` runs, then the grant goes. Answers once the load has ended and its socket is live, with what `meanwhile` answered.
+  async function sweptWithLateGrant<T>(meanwhile: () => T): Promise<{ b: Page; made: T }> {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    const b = await pumped();
+    const letGo = grantLate(b, "x");
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer(DISK));
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    const made = meanwhile();
+    letGo();
+    await loading;
+    await settle(b);
+    b.sync!.goLive(b.sync!.lastDocSocket());
+    await settle(b);
+    return { b, made };
+  }
+
+  test.each([
+    { name: "fails to read the later generation", fault: "read" as Fault },
+    { name: "stops listing keys at the later one", fault: "walk" as Fault },
+  ])("with a queued edit, when the scan under the grant $name: the load dials under its own id and pushes nothing, and the copy is offered with both keys kept", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = planted(plantQueued("x"));
+    const { b, made: later } = await sweptWithLateGrant(() => storeLater(watch, fault));
+
+    expect(outcome(b, watch, [x, later])).toEqual({ hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [`X${DISK}`], kept: [true, true] });
+  });
+
+  test("with a queued edit, when the scan under the grant lists and reads every key and nothing later is stored, the copy resumes into the load (control)", async () => {
+    const watch = watchStorage(manager);
+    plantQueued("x");
+    const { b } = await sweptWithLateGrant(() => null);
+
+    expect(outcome(b, watch, [])).toEqual({ hub: { text: `X${DISK}`, queue: ["x:1"] }, dialed: ["x"], pushed: 1, offered: [], kept: [] });
+  });
+
+  // An inert copy equal to the loaded text is removed under its grant as holding nothing new; a scan under the grant that missed its later generation keeps it, which the next decision, reading every key, then finds superseded and leaves stored. The controls read every key: with the later generation there the copy is superseded and kept, and with none it is removed.
+  test.each([
+    { name: "fails once to read the later key", fault: "read" as Fault | "none", later: true, kept: [true, true], offered: ["later\n"] },
+    { name: "stops listing once at the later key", fault: "walk" as Fault | "none", later: true, kept: [true, true], offered: ["later\n"] },
+    { name: "reads every key (control)", fault: "none" as Fault | "none", later: true, kept: [true, true], offered: ["later\n"] },
+    { name: "finds nothing later (control)", fault: "none" as Fault | "none", later: false, kept: [false], offered: [] },
+  ])("with nothing typed and the loaded text, when the scan under the grant $name: nothing resumes, and the copy's key is kept only beside a later generation", async ({ fault, later, kept, offered: expected }) => {
+    const watch = watchStorage(manager);
+    const x = planted(plantReplica({ path: PATH, id: "x", copy: serializeForRecovery(untyped("x")), lineage: [] }));
+    const { b, made } = await sweptWithLateGrant(() => (later ? [storeLater(watch, fault, true)] : []));
+
+    expect(outcome(b, watch, [x, ...made])).toEqual({ hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: expected, kept });
+  });
+
+  // A fault that lasts keeps every scan short of the later generation, the decision's after the grant's included: an inert copy equal to the loaded text is removed only on a scan that read every key, so it stays stored and offered however often the offers are decided again.
+  test.each([
+    { name: "every read of the later key fails", fault: "read" as Fault },
+    { name: "every walk stops at the later key", fault: "walk" as Fault },
+  ])("with nothing typed and the loaded text, while $name: nothing resumes, and through repeated scans the copy stays offered with both keys kept", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = plantUntyped("x");
+    const { b, made: later } = await sweptWithLateGrant(() => storeLater(watch, fault));
+    await rescan(b, later);
+
+    expect(outcome(b, watch, [x, later])).toEqual({ hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [DISK], kept: [true, true] });
+  });
+
+  // The scan under the grant falls short once at a key that holds nothing of this file, and the decision after it reads every key: nothing later is stored, so the inert copy goes.
+  test.each([
+    { name: "fails once to read", fault: "read" as Fault },
+    { name: "stops listing once at", fault: "walk" as Fault },
+  ])("with nothing typed and the loaded text, when the scan under the grant $name another file's key: the decision reads every key and removes the copy (control)", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = plantUntyped("x");
+    const { b, made: other } = await sweptWithLateGrant(() => storeElsewhere(watch, fault));
+
+    expect(outcome(b, watch, [x, other])).toEqual({ hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [], kept: [false, true] });
+  });
+});
+
+describe("a copy another window held at the load, granted while a later generation of its history is stored", () => {
+  // The late grant resumes a copy only on a scan that listed and read every key: a key it missed may hold a later generation that supersedes the copy, whose queued edit would then be sent again. Where that scan falls short the copy is offered as it reads, with the load's pump kept and nothing removed. The later generation is stored after the load, while another window still holds the copy.
+
+  /// Loads t1 over DISK while window w holds copy x, planted before, so the sweep leaves x waiting for its grant; the load's socket is live. `meanwhile` runs, then w goes, and every socket dialed since goes live. Answers the page, what `meanwhile` answered, and whether the load's pump still serves t1.
+  async function grantedLate<T>(meanwhile: () => T): Promise<{ b: Page; made: T; pumpKept: boolean }> {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    holdName(manager, "w", name("x"));
+    const b = await pumped();
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    await load(b);
+    b.sync!.goLive(b.sync!.lastDocSocket());
+    await settle(b);
+    const pump = b.tabDocs.pumpFor("t1");
+    const sockets = attaches(b).length;
+    const made = meanwhile();
+    manager.kill("w");
+    await settle(b);
+    for (const s of b.sync!.docSockets.slice(sockets)) b.sync!.goLive(s);
+    await settle(b);
+    return { b, made, pumpKept: b.tabDocs.pumpFor("t1") === pump };
+  }
+
+  test.each([
+    { name: "fails to read the later generation", fault: "read" as Fault },
+    { name: "stops listing keys at the later one", fault: "walk" as Fault },
+  ])("is not resumed when the grant's scan $name: the load's pump stays and pushes nothing, and the copy is offered with both keys kept", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = planted(plantQueued("x"));
+    const { b, made: later, pumpKept } = await grantedLate(() => storeLater(watch, fault));
+
+    expect({ pumpKept, ...outcome(b, watch, [x, later]) }).toEqual({
+      pumpKept: true, hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [`X${DISK}`], kept: [true, true],
+    });
+  });
+
+  test("is not resumed when the grant's scan lists and reads every key: the later generation is offered and both keys are kept (control)", async () => {
+    const watch = watchStorage(manager);
+    const x = planted(plantQueued("x"));
+    const { b, made: later, pumpKept } = await grantedLate(() => storeLater(watch, "none"));
+
+    expect({ pumpKept, ...outcome(b, watch, [x, later]) }).toEqual({
+      pumpKept: true, hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: ["later\n"], kept: [true, true],
+    });
+  });
+
+  test("resumes when the grant's scan lists and reads every key and nothing later is stored, its queued edit pushed once under its id (control)", async () => {
+    const watch = watchStorage(manager);
+    plantQueued("x");
+    const { b, pumpKept } = await grantedLate(() => null);
+
+    expect({ pumpKept, ...outcome(b, watch, []) }).toEqual({ pumpKept: false, hub: { text: `X${DISK}`, queue: ["x:1"] }, dialed: ["own", "x"], pushed: 1, offered: [], kept: [] });
+  });
+
+  // An inert copy equal to the loaded text that the grant's scan cannot resume is decided next, and removed only on a scan that read every key: a fault that lasts keeps it stored and offered however often the offers are decided again.
+  test.each([
+    { name: "every read of the later key fails", fault: "read" as Fault },
+    { name: "every walk stops at the later key", fault: "walk" as Fault },
+  ])("with nothing typed and the loaded text, is not resumed while $name: the load's pump stays, and through repeated scans the copy stays offered with both keys kept", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = plantUntyped("x");
+    const { b, made: later, pumpKept } = await grantedLate(() => storeLater(watch, fault));
+    await rescan(b, later);
+
+    expect({ pumpKept, ...outcome(b, watch, [x, later]) }).toEqual({
+      pumpKept: true, hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [DISK], kept: [true, true],
+    });
+  });
+
+  // The grant's scan falls short once at a key that holds nothing of this file, so the copy does not resume; the decision after it reads every key, finds nothing later and removes the inert copy.
+  test.each([
+    { name: "fails once to read", fault: "read" as Fault },
+    { name: "stops listing once at", fault: "walk" as Fault },
+  ])("with nothing typed and the loaded text, is not resumed when the grant's scan $name another file's key: the load's pump stays, and the decision reads every key and removes the copy (control)", async ({ fault }) => {
+    const watch = watchStorage(manager);
+    const x = plantUntyped("x");
+    const { b, made: other, pumpKept } = await grantedLate(() => storeElsewhere(watch, fault));
+
+    expect({ pumpKept, ...outcome(b, watch, [x, other]) }).toEqual({
+      pumpKept: true, hub: NOT_RESUMED, dialed: ["own"], pushed: 0, offered: [], kept: [false, true],
     });
   });
 });
