@@ -858,6 +858,12 @@ impl Observed {
         ))
     }
 
+    /// The same refusal a text read would give for the observed bytes,
+    /// without reopening the path. No refusal for text or an unread file.
+    pub fn text_error(&self) -> Option<ChanError> {
+        crate::rooted_fs::text_read_words(&self.rel, self.bytes()?)
+    }
+
     /// The bytes of the file this observation read, unchanged, or `None`
     /// where it read none.
     pub fn bytes(&self) -> Option<&[u8]> {
@@ -2232,11 +2238,10 @@ impl PublishedMove {
     /// move is finished in it yet.
     fn new(open: MoveIntent, leg: MoveLeg, owner: LiveOwner) -> Self {
         let relations = vec![None; open.sources().count()];
-        let root_installed = !open.declares_history();
         Self {
             open,
             leg,
-            root_installed,
+            root_installed: false,
             position: 0,
             ended: false,
             relations,
@@ -2778,7 +2783,7 @@ impl VerifiedParts<'_> {
         if let Err(error) = published.owned(self.workspace, "verifying the parts of") {
             return Some(Err(error));
         }
-        if !published.root_installed {
+        if !published.root_installed && published.open.declares_history() {
             return Some(Err(ChanError::Io(format!(
                 "verifying the parts of {}: the root of its histories is not installed",
                 published.open.src()

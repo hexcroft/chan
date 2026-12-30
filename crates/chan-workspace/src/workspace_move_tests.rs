@@ -9723,3 +9723,23 @@ fn replay_compares_each_represented_file_with_its_sealed_evidence() {
         });
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_observed_read_requires_its_folder_without_a_link() {
+    let f = fixture();
+    let read = f.observe(FILE);
+    assert_saw(&read, Saw::Read, FILE);
+    std::fs::rename(f.disk().join("notes"), f.disk().join("other")).unwrap();
+    std::os::unix::fs::symlink("other", f.disk().join("notes")).unwrap();
+    assert!(read.into_looked(&f.workspace).is_err());
+}
+
+#[test]
+fn an_observed_read_cannot_borrow_another_workspaces_root() {
+    let original = fixture();
+    let other = fixture();
+    let read = original.observe(FILE);
+    assert_saw(&read, Saw::Read, FILE);
+    assert!(read.into_looked(&other.workspace).is_err());
+}

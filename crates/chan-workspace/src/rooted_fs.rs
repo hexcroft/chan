@@ -7722,13 +7722,29 @@ impl ObservedRead {
     /// its directory handles before returning, so that even Windows callers
     /// can rename a directory while holding the observation.
     pub(crate) fn into_looked(self, fs: &RootedFs, rel: String) -> Result<LookedFile> {
-        let (root, path) = fs.resolve_io(&rel)?;
+        let path = fs_ops::validate_rel(&rel)?;
         let leaf = path.file_name().ok_or(ChanError::PathEmpty)?.to_os_string();
-        let folder = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => root.open_dir(parent),
-            None => root.try_clone(),
+        fs.root_stands()?;
+        let (root, number) = fs.root_held();
+        if number != Some(self.root.number) {
+            return Err(copy_changed());
         }
-        .map_err(|error| map_cap_err(error, &path))?;
+        let (folder, _) = fs
+            .open_folder_exact(crate::move_private::folder_of(&rel))
+            .map_err(|error| map_cap_err(error, &path))?
+            .ok_or_else(copy_changed)?;
+        // The volume may resolve a different spelling to the same node.
+        // Require the stored names as well as the file we actually read.
+        match fs.observe_entry(&rel, false) {
+            EntryObservation::Found(number) if number == self.number => {}
+            EntryObservation::Unobserved(error) => return Err(error),
+            _ => return Err(copy_changed()),
+        }
+        if !Arc::ptr_eq(&root, &fs.dir()) || !still_named_at(&folder, &leaf, self.id, &rel)? {
+            return Err(copy_changed());
+        }
+        #[cfg(unix)]
+        let way = way_to(&root, &path, &folder).ok_or_else(copy_changed)?;
         Ok(LookedFile {
             rel,
             bytes: self.bytes,
@@ -7737,7 +7753,7 @@ impl ObservedRead {
             file: self.file,
             id: self.id,
             #[cfg(unix)]
-            way: way_to(&root, &path, &folder),
+            way: Some(way),
             #[cfg(unix)]
             root,
             #[cfg(unix)]
@@ -8014,7 +8030,7 @@ fn refused_as_text(rel: &str, error: ChanError) -> ChanError {
 /// [`fs_ops::TEXT_SNIFF_BYTES`] do not sniff as text, as its gate's sniff
 /// reads them; then the failure its text read meets in bytes that are not
 /// UTF-8, taken from the same read over the bytes in memory.
-fn text_read_words(rel: &str, bytes: &[u8]) -> Option<ChanError> {
+pub(crate) fn text_read_words(rel: &str, bytes: &[u8]) -> Option<ChanError> {
     let sniffed = &bytes[..bytes.len().min(fs_ops::TEXT_SNIFF_BYTES)];
     if !fs_ops::is_editable_text(rel) && !fs_ops::looks_like_text(sniffed) {
         return Some(ChanError::NotEditableText(rel.to_string()));
