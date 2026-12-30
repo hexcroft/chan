@@ -65,8 +65,8 @@ pub use removal::{
 mod moving;
 pub use moving::{
     ComposedPlan, MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveSource, MovedLineage,
-    MovedPart, Observed, PartKind, Proof, PublishedFile, PublishedMove, RetainedLinks, SealedMove,
-    SourceEvidence, SourceKind, SourceState,
+    MovedPart, Observed, PartKind, Proof, PublishedFile, PublishedMove, Relation, RetainedLinks,
+    SealedMove, SourceEvidence, SourceKind, SourceState, VerifiedPart, VerifiedParts,
 };
 
 /// Canonical editable-content threshold. It caps new `write_text` content,

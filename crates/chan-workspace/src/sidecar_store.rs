@@ -519,6 +519,18 @@ pub(crate) enum Spelled {
     Folded { number: file_identity::FileNumber },
 }
 
+/// The kinds of entry a caller of [`SidecarStore::relocate`] moves between
+/// its names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Relocated {
+    /// A directory alone: an entry of any other kind at one of the names
+    /// is no entry of the caller's.
+    Directory,
+    /// A directory, or a regular file where `from` and `to` are names in
+    /// one directory and the `tmp` given, if any, is a name in `moves-tmp`.
+    DirectoryOrFile,
+}
+
 /// What a barrier's look at one name found
 /// ([`SidecarStore::reprove_placed`]): the deepest directory on its way
 /// that opened, by its store-relative path, whether that directory is the
@@ -2744,12 +2756,11 @@ impl SidecarStore {
     }
 
     /// [`rename_tree_no_replace`](Self::rename_tree_no_replace) for the
-    /// regular file at `from`, renamed to `to` in its one directory by the
-    /// call that gives an entry a name that holds nothing, keeping its
-    /// inode: the native rename, or a link and an unlink. Since that call
-    /// answers success where its unlink of `from` failed, it is the last
-    /// look that decides: `from` still listed is `Unknown`. A `to` in
-    /// another directory is refused with nothing renamed.
+    /// regular file at `from`, renamed to `to` by the call that gives an
+    /// entry a name that holds nothing, keeping its inode: the native
+    /// rename, or a link and an unlink. Since that call answers success
+    /// where its unlink of `from` failed, it is the last look that decides:
+    /// `from` still listed is `Unknown`.
     fn rename_file_no_replace(&self, from: &str, to: &str) -> Outcome<()> {
         self.rename_entry(from, to, file_identity::EntryKind3::File)
     }
@@ -2769,11 +2780,6 @@ impl SidecarStore {
                 (Ok(from_split), Ok(to_split)) => (from_split, to_split),
                 (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
             };
-        if kind == EntryKind3::File && from_dirs != to_dirs {
-            return Outcome::NotDone(ChanError::Io(format!(
-                "the store file {from} is renamed only within its directory, not to {to}"
-            )));
-        }
         let from_parent = match self.walk_existing(&from_dirs) {
             Ok(Reach::Whole { dir, .. }) => dir,
             Ok(Reach::Short { .. }) => {
@@ -2814,10 +2820,11 @@ impl SidecarStore {
         }
         let renamed = reach!(self.root(), from, TreeRename).and_then(|()| {
             if kind == EntryKind3::File {
-                crate::no_replace::publish_inode(
+                crate::no_replace::publish_inode_between(
                     &from_parent,
-                    Path::new(from_leaf),
-                    Path::new(to_leaf),
+                    from_leaf,
+                    &to_parent,
+                    to_leaf,
                 )
             } else {
                 crate::no_replace::move_dir_between(&from_parent, from_leaf, &to_parent, to_leaf)
@@ -3076,14 +3083,16 @@ impl SidecarStore {
     /// through `tmp` where given, to `to`, resuming from wherever an
     /// earlier call, or a process that died, left it. All three are
     /// store-relative paths, each used as it is given. `tmp` is the name
-    /// between, of the caller's own: for the root of a move's histories,
-    /// the move's name in the store's `moves-tmp` directory, outside the
-    /// one directory of `from` and `to`, so that each of the two renames
-    /// takes the entry from one directory to another, and the first makes
-    /// `moves-tmp` where it is absent.
+    /// between, of the caller's own: the move's name in the store's
+    /// `moves-tmp` directory, outside the directory of `from` and `to`, so
+    /// that each of the two renames takes the entry from one directory to
+    /// another, and the first makes `moves-tmp` where it is absent.
+    /// `kinds` says what the entry may be ([`Relocated`]).
     ///
     /// The two or three names are looked at first
-    /// ([`spelled`](Self::spelled)), and the looks decide everything. A
+    /// ([`spelled`](Self::spelled)), and the looks decide everything. Where
+    /// `kinds` is a directory alone, a name listed holding an entry of any
+    /// other kind is refused by its name before anything else is judged. A
     /// name holds the entry where it is listed; it is free where it holds
     /// nothing, or is another spelling of the entry a name holds. The entry
     /// at `from`, every other name free, takes the rename to `tmp` and then
@@ -3093,14 +3102,26 @@ impl SidecarStore {
     /// at `to`, it is proved there with the others free; at no name, the
     /// absence of every name is proved. A rename is
     /// [`rename_tree_no_replace`](Self::rename_tree_no_replace) for a
-    /// directory and the same steps for a regular file, which is renamed
-    /// only within its directory. Anything else, two names that hold an
-    /// entry, a name that is another spelling of an entry no name of these
-    /// holds, an entry that is neither a directory nor a regular file, or a
-    /// regular file at any of the names where the names are in more than
-    /// one directory, is refused with nothing moved. An entry at `from` that
+    /// directory and the same steps for a regular file. Anything else, two
+    /// names that hold an entry, a name that is another spelling of an
+    /// entry no name of these holds, an entry that is neither a directory
+    /// nor a regular file, or a regular file at any of the names where
+    /// `from` and `to` are in two directories or with a `tmp` given outside
+    /// `moves-tmp`, is refused with nothing moved. An entry at `from` that
     /// `to` is another spelling of, with no `tmp`, is refused by the rename
     /// itself, since `to` is not free of entries in every spelling.
+    ///
+    /// A regular file listed with one number at the two names of one
+    /// rename, `from` and `tmp` or `tmp` and `to`, is that rename's link
+    /// made and its unlink not, as a link and an unlink leave a file whose
+    /// unlink failed or whose process died between the two: once every
+    /// other look has passed, the earlier name is unlinked while it still
+    /// holds that very file, and the call goes on from the later name, whose
+    /// proof syncs the directory the unlink changed; once that unlink is
+    /// made, an answer of the call that is not `Done` is `Unknown`. `from`
+    /// and `to` of one
+    /// number while `tmp` is free are no rename's step, but two names of one
+    /// file: they are refused, with nothing unlinked.
     ///
     /// One more entry is not refused: where exactly one of `from` and `tmp`
     /// holds the entry, and `to` is listed holding a directory of another
@@ -3115,15 +3136,22 @@ impl SidecarStore {
     ///
     /// `Done`: the entry is at `to`, or no name holds anything, durably on
     /// Unix (off Unix a directory sync is no call). `NotDone`: the entry was
-    /// not moved by this call, though empty directories at `to` may have
-    /// been removed, each removal synced: a look failed, the first removal,
-    /// rename or proof answered `NotDone`, which is the answer, or the
-    /// names were refused (`ChanError::PathAlreadyExists`).
-    /// `Unknown`: a rename, a removal or a sync this call made may not be
-    /// durable, a proof of an entry found in place failed after its first
-    /// look, or a second rename was not made after a first one this call
-    /// made; the same call again settles it.
-    pub(crate) fn relocate(&self, from: &str, tmp: Option<&str>, to: &str) -> Outcome<()> {
+    /// not moved and no name was unlinked by this call, though empty
+    /// directories at `to` may have been removed, each removal synced: a
+    /// look failed, the first removal, the unlink, a rename or a proof
+    /// answered `NotDone`, which is the answer, or the names were refused
+    /// (`ChanError::PathAlreadyExists`). `Unknown`: a rename, a removal, an
+    /// unlink or a sync this call made may not be durable, a proof of an
+    /// entry found in place failed after its first look, or a step after a
+    /// first rename or the unlink this call made was not made; the same
+    /// call again settles it.
+    pub(crate) fn relocate(
+        &self,
+        from: &str,
+        tmp: Option<&str>,
+        to: &str,
+        kinds: Relocated,
+    ) -> Outcome<()> {
         use file_identity::EntryKind3;
 
         let names: Vec<&str> = [Some(from), tmp, Some(to)].into_iter().flatten().collect();
@@ -3135,7 +3163,39 @@ impl SidecarStore {
             }
         }
         let refused = |name: &str| Outcome::NotDone(ChanError::PathAlreadyExists(name.to_string()));
+        // A caller that moves a directory alone takes no other kind of
+        // entry at any of its names, whatever the other looks say.
+        if kinds == Relocated::Directory {
+            for (name, look) in names.iter().zip(&looks) {
+                if matches!(look, Spelled::Listed { kind, .. } if *kind != EntryKind3::Directory) {
+                    return refused(name);
+                }
+            }
+        }
         let last = names.len() - 1;
+        // A file of one number at both names of one rename, and at no third
+        // name, is that rename's link without its unlink: the earlier name
+        // is taken as free here, and is unlinked once every look passed.
+        let mut linked = None;
+        if tmp.is_some() {
+            let one_file = |earlier: usize| match (looks[earlier], looks[earlier + 1]) {
+                (
+                    Spelled::Listed {
+                        number,
+                        kind: EntryKind3::File,
+                    },
+                    Spelled::Listed {
+                        number: later,
+                        kind: EntryKind3::File,
+                    },
+                ) => (number == later).then_some((earlier, later)),
+                _ => None,
+            };
+            if let (Some(step), None) | (None, Some(step)) = (one_file(0), one_file(1)) {
+                linked = Some(step);
+                looks[step.0] = Spelled::Absent;
+            }
+        }
         // The one name that holds the entry, with its number and kind:
         // first the one of `from` and `tmp`.
         let mut holder = None;
@@ -3174,14 +3234,15 @@ impl SidecarStore {
             if !matches!(kind, EntryKind3::Directory | EntryKind3::File) {
                 return refused(names[at]);
             }
-            // A regular file is renamed only within its directory, so where
-            // the names are in more than one directory no rename put one at
-            // any of them.
-            let directory = from.rsplit_once('/').map(|(dir, _)| dir);
-            let same_directory = names
-                .iter()
-                .all(|name| name.rsplit_once('/').map(|(dir, _)| dir) == directory);
-            if kind == EntryKind3::File && !same_directory {
+            // A regular file is renamed only between two names of one
+            // directory, through a name in `moves-tmp` where a `tmp` is
+            // given, so no rename put one at any of the names otherwise.
+            fn directory(name: &str) -> Option<&str> {
+                name.rsplit_once('/').map(|(dir, _)| dir)
+            }
+            let between =
+                tmp.is_none_or(|tmp| directory(tmp) == Some(crate::move_intent::MOVES_TMP));
+            if kind == EntryKind3::File && !(directory(from) == directory(to) && between) {
                 return refused(names[at]);
             }
         }
@@ -3191,37 +3252,96 @@ impl SidecarStore {
                 pruned => return pruned,
             }
         }
-        let Some((at, _, kind)) = holder else {
-            return self.reprove_placed(None, &names);
-        };
-        if at + 1 == names.len() {
-            return self.reprove_placed(Some(to), &names[..at]);
+        // The link was made and its unlink was not: the earlier name goes
+        // while it still holds the file the later name holds.
+        let mut unlinked = false;
+        if let Some((earlier, number)) = linked {
+            match self.unlink_second_name(names[earlier], number) {
+                Outcome::Done(made) => unlinked = made,
+                Outcome::NotDone(error) => return Outcome::NotDone(error),
+                Outcome::Unknown(error) => return Outcome::Unknown(error),
+            }
         }
-        let leg = |from: &str, to: &str| {
-            if kind == EntryKind3::File {
-                self.rename_file_no_replace(from, to)
-            } else {
-                self.rename_tree_no_replace(from, to)
+        let placed = match holder {
+            None => self.reprove_placed(None, &names),
+            Some((at, _, _)) if at + 1 == names.len() => {
+                self.reprove_placed(Some(to), &names[..at])
+            }
+            Some((at, _, kind)) => {
+                let leg = |from: &str, to: &str| {
+                    if kind == EntryKind3::File {
+                        self.rename_file_no_replace(from, to)
+                    } else {
+                        self.rename_tree_no_replace(from, to)
+                    }
+                };
+                // The entry is at `from`, or with a name between, at `from`
+                // or at `tmp`: the last name was answered above.
+                match tmp {
+                    None => leg(from, to),
+                    Some(tmp) if at == 0 => match leg(from, tmp) {
+                        // The entry left its source in this call: a second
+                        // rename not made leaves it where no answer but an
+                        // uncertain one says.
+                        Outcome::Done(()) => match leg(tmp, to) {
+                            Outcome::NotDone(error) => Outcome::Unknown(error),
+                            second => second,
+                        },
+                        first => first,
+                    },
+                    Some(tmp) => match self.reprove_placed(Some(tmp), &[from]) {
+                        Outcome::Done(()) => leg(tmp, to),
+                        proved => proved,
+                    },
+                }
             }
         };
-        // The entry is at `from`, or with a name between, at `from` or at
-        // `tmp`: the last name was answered above.
-        match tmp {
-            None => leg(from, to),
-            Some(tmp) if at == 0 => match leg(from, tmp) {
-                // The entry left its source in this call: a second rename
-                // not made leaves it where no answer but an uncertain one
-                // says.
-                Outcome::Done(()) => match leg(tmp, to) {
-                    Outcome::NotDone(error) => Outcome::Unknown(error),
-                    second => second,
-                },
-                first => first,
-            },
-            Some(tmp) => match self.reprove_placed(Some(tmp), &[from]) {
-                Outcome::Done(()) => leg(tmp, to),
-                proved => proved,
-            },
+        // A name of the file unlinked in this call is a change made: the
+        // file is where no answer but `Done` or an uncertain one says.
+        match placed {
+            Outcome::NotDone(error) if unlinked => Outcome::Unknown(error),
+            placed => placed,
+        }
+    }
+
+    /// Unlink the store-relative `rel` while it holds the regular file
+    /// numbered `number`, which a second name of the store holds as well,
+    /// through the directory the walk to `rel` opened: the look and the
+    /// unlink of [`move_private::remove_own`](crate::move_private::remove_own),
+    /// so an entry of any other number or kind at the name is left. Nothing
+    /// is synced: the caller's proof of the second name syncs the
+    /// directory. `Done(true)`: the name was unlinked here; `Done(false)`:
+    /// it was found holding nothing. `NotDone`: nothing was unlinked
+    /// (`ChanError::PathAlreadyExists` for another entry at the name).
+    fn unlink_second_name(&self, rel: &str, number: file_identity::FileNumber) -> Outcome<bool> {
+        let path = match fs_ops::validate_rel(rel) {
+            Ok(path) => path,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let dirs = match split_leaf(&path) {
+            Ok((dirs, _)) => dirs,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let parent = match self.walk_existing(&dirs) {
+            Ok(Reach::Whole { dir, .. }) => dir,
+            Ok(Reach::Short { .. }) => return Outcome::Done(false),
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let unlinking = || format!("unlinking the second name {rel} of a store file");
+        if let Err(error) = reach!(self.root(), rel, Unlink) {
+            return Outcome::NotDone(ChanError::io_with_context(error, unlinking()));
+        }
+        let at = crate::move_private::NameAt {
+            fs: &self.fs,
+            parent: &parent,
+            rel,
+        };
+        match crate::move_private::remove_own(&at, number) {
+            Ok(made) => Outcome::Done(made),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Outcome::NotDone(ChanError::PathAlreadyExists(rel.to_string()))
+            }
+            Err(error) => Outcome::NotDone(ChanError::io_with_context(error, unlinking())),
         }
     }
 

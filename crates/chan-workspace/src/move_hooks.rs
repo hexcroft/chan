@@ -270,6 +270,27 @@ pub enum Point {
     /// ([`PublishedMove::install_root`](crate::PublishedMove::install_root)).
     /// Its item is the move's source path.
     RootInstalled,
+    /// The end of one store part's install from a published move's cursor
+    /// ([`VerifiedParts::install`](crate::VerifiedParts::install)),
+    /// reached once an entry renamed where it stands, a journal, a
+    /// document's record or a drawing's record is installed, and for no
+    /// other part. It is under the store's root, and its item is the
+    /// store-relative name the part has after the move.
+    PartInstalled,
+    /// Before each source file of a move is looked at by
+    /// [`PublishedMove::remove_sources`](crate::PublishedMove::remove_sources),
+    /// ahead of every look at it, whatever the call then does with it:
+    /// removes it, proves its absence, or leaves it as the very file its
+    /// new name holds. It is under the store's root, and its item is the
+    /// file's store-relative name before the move.
+    PairRemove,
+    /// The end of the removal of a move's source files, reached by the
+    /// call that finds none left. Its item is the move's source path.
+    SourcesRemoved,
+    /// The end of a move, reached once its done record is at its name
+    /// ([`PublishedMove::commit`](crate::PublishedMove::commit)). Its item
+    /// is the move's source path.
+    Finished,
 }
 
 /// A step of a move's records in its store, as [`Point::Durable`] names it.
@@ -306,6 +327,12 @@ pub enum Transition {
     /// spare's witness as its placeholder's, is at its name, in the place
     /// of the one that sealed the spare beside the private name.
     SpareSwitched,
+    /// A move's open record with every history landed, its installed
+    /// switch set, is at its name, in the place of the one before it.
+    Installed,
+    /// A move's done record is at its name, in the place of its installed
+    /// open record.
+    Completed,
 }
 
 /// One reach of a point: the root it is under, as that root was given to

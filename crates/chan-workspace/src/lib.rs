@@ -221,7 +221,8 @@ pub use workspace::{
 pub use workspace::{ComposedPlan, RetainedLinks};
 pub use workspace::{
     MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveSource, MovedLineage, MovedPart,
-    PartKind, PublishedMove, SealedMove, SourceEvidence, SourceKind, SourceState,
+    PartKind, PublishedMove, Relation, SealedMove, SourceEvidence, SourceKind, SourceState,
+    VerifiedPart, VerifiedParts,
 };
 pub use workspace::{Observed, Proof, PublishedFile};
 pub use workspace_search::{

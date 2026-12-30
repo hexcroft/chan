@@ -53,7 +53,11 @@ fn fixture_under(base: &Path) -> Fixture {
 }
 
 fn fixture_in(dir: tempfile::TempDir, chosen: bool) -> Fixture {
-    let config = tempfile::tempdir().unwrap();
+    fixture_with_config(dir, tempfile::tempdir().unwrap(), chosen)
+}
+
+/// The fixture over `dir`, its library's home in `config`.
+fn fixture_with_config(dir: tempfile::TempDir, config: tempfile::TempDir, chosen: bool) -> Fixture {
     std::fs::create_dir(dir.path().join("notes")).unwrap();
     std::fs::write(dir.path().join(FILE), TEXT).unwrap();
     let library = Library::open_at(config.path().join("config.toml")).unwrap();
@@ -3731,14 +3735,14 @@ fn reading_the_sources_writes_nothing_and_stale_evidence_is_refused() {
         "a represented file edited after its read is sealed as it was read"
     );
 
-    // A manifest that renames an entry of the store where it stands, or
-    // takes the root of the histories through a name between while the
-    // root's two names are in two directories or while it declares no
-    // history: refused before anything is read.
+    // A manifest that renames an entry of the store where it stands that
+    // holds no part of the move, or takes the root of the histories
+    // through a name between while the root's two names are in two
+    // directories or while it declares no history: refused before
+    // anything is read.
     let alias = MoveAlias {
         from: "v1/documents/notes/a.md.json".to_string(),
         to: "v1/documents/notes/b.md.json".to_string(),
-        tmp: "a.md.moving".to_string(),
     };
     let elsewhere = "papers/a.md";
     let renaming = [
@@ -6772,11 +6776,10 @@ fn a_lineage_root_resumes_from_its_intermediate() {
     }
 
     // A regular file at the destination's name, no other name holding
-    // anything, while the root goes through a name between: a regular file
-    // is renamed only within its directory, and the name between is in
-    // another, so no rename of the root put it there. The file is refused
-    // by its name, nothing is installed and nothing at the three names
-    // moves.
+    // anything, while the root goes through a name between: the root of
+    // histories is a directory, so no move of it put a file there. The
+    // file is refused by its name, nothing is installed and nothing at the
+    // three names moves.
     {
         let f = fixture();
         let mut published = published_to(&f, BESIDE, true);
@@ -6809,6 +6812,46 @@ fn a_lineage_root_resumes_from_its_intermediate() {
         );
         assert_eq!(
             std::fs::read(store.join(BESIDE_ROOT)).ok(),
+            Some(b"their record".to_vec()),
+            "the file at the destination's name holds what it held"
+        );
+    }
+
+    // The same where the root's two names are in two directories and
+    // nothing goes between.
+    {
+        let f = fixture();
+        std::fs::create_dir(f.disk().join("papers")).unwrap();
+        let mut published = published_to(&f, "papers/a.md", false);
+        let elsewhere = "lineage/d/papers/f/a.md";
+        let names = [ROOT, elsewhere];
+        let store = store_root(&f);
+        std::fs::create_dir_all(store.join("lineage/d/papers/f")).unwrap();
+        std::fs::write(store.join(elsewhere), b"their record").unwrap();
+        let number = number_at_path(&store.join(elsewhere));
+        let log = move_hooks::log(&[f.root(), &store]);
+        let answer = published.install_root(&f.workspace);
+        let steps = (root_steps(&log), prune_steps(&log));
+        drop(log);
+        assert!(
+            matches!(
+                &answer,
+                Outcome::NotDone(ChanError::PathAlreadyExists(name)) if name == elsewhere
+            ),
+            "a regular file at the destination's name is refused as the root: {answer:?}"
+        );
+        assert_eq!(
+            steps,
+            (Vec::new(), Vec::new()),
+            "no rename, no removal and no install of a regular file"
+        );
+        assert_eq!(
+            held_at(&f, &names),
+            [None, Some(number)],
+            "nothing at the two names moved"
+        );
+        assert_eq!(
+            std::fs::read(store.join(elsewhere)).ok(),
             Some(b"their record".to_vec()),
             "the file at the destination's name holds what it held"
         );
@@ -6930,6 +6973,22 @@ fn a_lineage_root_resumes_from_its_intermediate() {
             "nothing is installed before the barrier answers ({to}): {steps:?}"
         );
         drop(log);
+        let log = move_hooks::log(&[f.root(), &store_root(&f)]);
+        let mut parts = published.verified_parts(&f.workspace);
+        let (first, then) = (parts.next_part(), parts.next_part());
+        let versions = std::collections::HashMap::from([(FILE.to_string(), None)]);
+        let marked = published.mark_installed(&f.workspace, &versions);
+        let reached = log.entries();
+        drop(log);
+        assert!(
+            matches!((&first, &then), (Some(Err(_)), None)),
+            "no part is verified before the root is installed ({to}): {first:?}, {then:?}"
+        );
+        assert!(
+            matches!(marked, Outcome::NotDone(_)),
+            "the installed switch waits for the root ({to}): {marked:?}"
+        );
+        assert_eq!(reached, Vec::new(), "nothing is read or written ({to})");
 
         let log = move_hooks::log(&[f.root(), &store_root(&f)]);
         let answer = published.install_root(&f.workspace);
@@ -7577,6 +7636,1447 @@ fn a_lineage_root_clears_only_an_empty_tree_from_its_destination() {
             (held_at(&f, &[ROOT, BESIDE_ROOT]), tree_at(&theirs)),
             (vec![None, Some(root)], histories),
             "the root is at the destination's name with its histories byte for byte ({stage:?})"
+        );
+    }
+}
+
+/// The bytes of a document's recovery record that records `path` as its
+/// own, as the editor spells one.
+fn draft_record(path: &str) -> Vec<u8> {
+    let path = serde_json::to_string(path).unwrap();
+    format!(r#"{{"path":{path},"text":"draft"}}"#).into_bytes()
+}
+
+/// The bytes of a document's journal, which a move leaves as they are.
+const JOURNAL: &[u8] = b"journal of the draft\n";
+
+/// The digest and the length of `bytes`, as a part records an image.
+fn image(bytes: &[u8]) -> ([u8; 32], u64) {
+    (Sha256::digest(bytes).into(), bytes.len() as u64)
+}
+
+/// The record and the journal of the document at `path`, which a move
+/// takes to `new_path`: the record changes the path it records, the
+/// journal keeps its bytes.
+fn pair(path: &str, new_path: &str) -> Vec<MovedPart> {
+    let part = |part, before: &[u8], after: &[u8], old_token| MovedPart {
+        path: path.to_string(),
+        new_path: new_path.to_string(),
+        part,
+        before: image(before),
+        after: image(after),
+        old_token,
+    };
+    let token = serde_json::to_string(path).unwrap();
+    vec![
+        part(
+            PartKind::Document,
+            &draft_record(path),
+            &draft_record(new_path),
+            Some(token),
+        ),
+        part(PartKind::Journal, JOURNAL, JOURNAL, None),
+    ]
+}
+
+/// The store-relative name of the file `part` of the document at `path`.
+fn store_name(path: &str, part: PartKind) -> String {
+    part_rel(path, part).unwrap()
+}
+
+/// Put the record and the journal of the document at `path` in the
+/// fixture's store.
+fn seed_pair(f: &Fixture, path: &str) {
+    let store = store_root(f);
+    let parts = [
+        (PartKind::Document, draft_record(path)),
+        (PartKind::Journal, JOURNAL.to_vec()),
+    ];
+    for (part, bytes) in parts {
+        let file = store.join(store_name(path, part));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+}
+
+/// The manifest of the fixture's file moved to `new_path` with its record
+/// and its journal carried by aliases, the root of its histories through
+/// a name between.
+fn aliased(new_path: &str) -> MoveManifest {
+    let alias = |part| MoveAlias {
+        from: store_name(FILE, part),
+        to: store_name(new_path, part),
+    };
+    MoveManifest {
+        files: pair(FILE, new_path),
+        aliases: vec![alias(PartKind::Journal), alias(PartKind::Document)],
+        lineage_tmp: true,
+        ..carrying(FILE, new_path, None)
+    }
+}
+
+/// A version of none for each history `manifest` carries.
+fn versions_of(manifest: &MoveManifest) -> std::collections::HashMap<String, Option<u64>> {
+    let paths = manifest.lineages.iter();
+    paths.map(|lineage| (lineage.path.clone(), None)).collect()
+}
+
+/// The fixture's file, or folder, at `from` moved to `to` with `manifest`
+/// and published, by the leg `leg`.
+#[track_caller]
+fn published_by(
+    f: &Fixture,
+    from: &str,
+    to: &str,
+    manifest: MoveManifest,
+    leg: MoveLeg,
+) -> PublishedMove {
+    let plan = stable(f, from, to);
+    let evidence = plan
+        .read_sources(&f.workspace, manifest)
+        .unwrap_or_else(|error| panic!("reading the sources of {from}: {error}"));
+    let sealed = plan.seal(&f.workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("{from} was not sealed: {fault:?}"));
+    let (published, steps) = publish(f, sealed);
+    assert!(
+        moved_by(&published, leg),
+        "the move: {}",
+        answered(&published)
+    );
+    let taken = steps
+        .iter()
+        .filter(|(point, _)| matches!(point, Point::LegTaken(_)));
+    assert_eq!(taken.count(), 1, "the move takes one leg");
+    published.unwrap_or_else(|fault| panic!("{from} was not published: {fault:?}"))
+}
+
+/// Read and install every part of `published` left, each one `Done`.
+#[track_caller]
+fn install_parts(f: &Fixture, published: &mut PublishedMove) {
+    let mut parts = published.verified_parts(&f.workspace);
+    while let Some(part) = parts.next_part() {
+        let part = part.unwrap_or_else(|error| panic!("a part was not verified: {error}"));
+        let path = part.path().to_string();
+        let installed = parts.install(part);
+        assert!(
+            matches!(installed, Outcome::Done(())),
+            "the part {path} is installed: {installed:?}"
+        );
+    }
+}
+
+/// Take `published` from its published entry to its done record, every
+/// step `Done`, with `versions` for its histories.
+#[track_caller]
+fn finish(
+    f: &Fixture,
+    published: &mut PublishedMove,
+    versions: &std::collections::HashMap<String, Option<u64>>,
+) -> DoneMapping {
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    install_parts(f, published);
+    let marked = published.mark_installed(&f.workspace, versions);
+    assert!(matches!(marked, Outcome::Done(_)), "the switch: {marked:?}");
+    let removed = published.remove_sources(&f.workspace, 32);
+    assert!(
+        matches!(removed, Outcome::Done(0)),
+        "the sources: {removed:?}"
+    );
+    match published.commit(&f.workspace) {
+        Outcome::Done(mapping) => mapping,
+        other => panic!("the move is not committed: {other:?}"),
+    }
+}
+
+/// Each reach of a store stage among `stages` in `entries`, with its item.
+fn stages_in(
+    entries: &[(Point, String)],
+    stages: &[crate::sidecar_store::stages::Stage],
+) -> Vec<(Point, String)> {
+    let kept = |point: &Point| matches!(point, Point::Store(stage) if stages.contains(stage));
+    let picked = entries.iter().filter(|(point, _)| kept(point));
+    picked.cloned().collect()
+}
+
+/// The place of the first reach of `point` in `entries`.
+fn first_at(entries: &[(Point, String)], point: Point) -> Option<usize> {
+    entries.iter().position(|(reached, _)| *reached == point)
+}
+
+#[cfg(unix)]
+#[test]
+fn each_intent_transition_is_synced_before_its_next_effect() {
+    use crate::move_hooks::Transition;
+    use crate::sidecar_store::stages::Stage;
+
+    // A document with a dirty pair, moved to another folder by links.
+    let f = fixture_with_archive(fixture());
+    let to = "archive/a.md";
+    seed_pair(&f, FILE);
+    let manifest = MoveManifest {
+        files: pair(FILE, to),
+        ..carrying(FILE, to, None)
+    };
+    let versions = versions_of(&manifest);
+    let store = store_root(&f);
+    let log = move_hooks::log(&[f.root(), &store]);
+    let plan = stable(&f, FILE, to);
+    let evidence = plan
+        .read_sources(&f.workspace, manifest)
+        .unwrap_or_else(|error| panic!("reading the sources of {FILE}: {error}"));
+    let sealed = plan.seal(&f.workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("{FILE} was not sealed: {fault:?}"));
+    let id = sealed.intent_id().to_string();
+    let record = format!("moves/{id}.json");
+    let (published, _) = publish_by_links(&f, sealed);
+    assert!(
+        moved_by(&published, MoveLeg::Link),
+        "the move goes by links: {}",
+        answered(&published)
+    );
+    let mut published = published.unwrap_or_else(|fault| panic!("not published: {fault:?}"));
+    finish(&f, &mut published, &versions);
+    let entries = log.entries();
+    drop(log);
+
+    let dispatch: Vec<&Point> = entries
+        .iter()
+        .map(|(point, _)| point)
+        .filter(|point| matches!(point, Point::Classified(_) | Point::LegTaken(_)))
+        .collect();
+    assert_eq!(
+        dispatch,
+        vec![
+            &Point::Classified(MoveArm::Stable),
+            &Point::LegTaken(MoveLeg::Link)
+        ],
+        "the move is planned once as stable and takes the link leg once"
+    );
+    let before = |first: Point, then: Point| {
+        let (at, next) = (first_at(&entries, first), first_at(&entries, then));
+        assert!(
+            matches!((at, next), (Some(at), Some(next)) if at < next),
+            "{first:?} is reached before {then:?}: {at:?}, {next:?}"
+        );
+    };
+    before(Point::Durable(Transition::Sealed), Point::PlaceholderCreate);
+    before(Point::Durable(Transition::Witnessed), Point::ProbeLink);
+    before(Point::Durable(Transition::Completed), Point::Finished);
+    // On the record's name, each transition is durable only after the
+    // write that makes it: the creation's publication, the sync of its
+    // directory and its end, then each replacement's rename, the sync of
+    // its directory and its end.
+    let written = [
+        Stage::NewPublish,
+        Stage::NewDirSync,
+        Stage::NewEnd,
+        Stage::SwapRename,
+        Stage::SwapDirSync,
+        Stage::SwapEnd,
+    ];
+    let on_name: Vec<Point> = entries
+        .iter()
+        .filter(|(point, item)| {
+            *item == record
+                && match point {
+                    Point::Durable(_) => true,
+                    Point::Store(stage) => written.contains(stage),
+                    _ => false,
+                }
+        })
+        .map(|(point, _)| *point)
+        .collect();
+    let replaced = |transition| {
+        vec![
+            Point::Store(Stage::SwapRename),
+            Point::Store(Stage::SwapDirSync),
+            Point::Store(Stage::SwapEnd),
+            Point::Durable(transition),
+        ]
+    };
+    assert_eq!(
+        on_name,
+        [
+            vec![
+                Point::Store(Stage::NewPublish),
+                Point::Store(Stage::NewDirSync),
+                Point::Store(Stage::NewEnd),
+                Point::Durable(Transition::Sealed),
+            ],
+            replaced(Transition::Witnessed),
+            replaced(Transition::Installed),
+            replaced(Transition::Completed),
+        ]
+        .concat(),
+        "each transition is durable after its write's rename or publication, sync and end"
+    );
+    assert_eq!(
+        entries.last().map(|(point, _)| point),
+        Some(&Point::Finished),
+        "nothing follows the end of the move"
+    );
+    let span = match (
+        first_at(&entries, Point::Durable(Transition::Sealed)),
+        first_at(&entries, Point::Durable(Transition::Completed)),
+    ) {
+        (Some(sealed), Some(completed)) => &entries[sealed..completed],
+        other => panic!("the move was sealed and completed: {other:?}"),
+    };
+    let on_record = stages_in(
+        span,
+        &[
+            Stage::SwapReread,
+            Stage::SwapRename,
+            Stage::NewPublish,
+            Stage::Unlink,
+        ],
+    );
+    let on_record: Vec<_> = on_record
+        .into_iter()
+        .filter(|(_, item)| *item == record)
+        .collect();
+    let swap = [
+        (Point::Store(Stage::SwapReread), record.clone()),
+        (Point::Store(Stage::SwapRename), record.clone()),
+    ];
+    assert_eq!(
+        on_record,
+        [swap.clone(), swap.clone(), swap].concat(),
+        "the record is replaced over itself three times, never created or unlinked"
+    );
+    assert_eq!(
+        (
+            std::fs::read(store.join(store_name(to, PartKind::Document))).ok(),
+            std::fs::read(store.join(store_name(to, PartKind::Journal))).ok(),
+            names_in(&store.join("v1/documents/notes")),
+        ),
+        (Some(draft_record(to)), Some(JOURNAL.to_vec()), Vec::new()),
+        "the pair is at its new names alone"
+    );
+    assert_eq!(open_record(&f, &id)["state"], "Done", "the record is done");
+}
+
+#[test]
+fn a_part_that_matches_neither_hash_is_not_installed() {
+    use crate::sidecar_store::stages::Stage;
+
+    // The record at its old name holds bytes of neither of its images.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let store = store_root(&f);
+    let old = store.join(store_name(FILE, PartKind::Document));
+    std::fs::write(&old, b"another record").unwrap();
+    let manifest = MoveManifest {
+        files: pair(FILE, BESIDE),
+        ..carrying(FILE, BESIDE, None)
+    };
+    let versions = versions_of(&manifest);
+    let mut published = published_by(&f, FILE, BESIDE, manifest, MoveLeg::Native);
+    let id = published.intent().intent_id().to_string();
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+
+    let log = move_hooks::log(&[f.root(), &store]);
+    let mut parts = published.verified_parts(&f.workspace);
+    let journal = parts.next_part();
+    let journal = match journal {
+        Some(Ok(part)) => parts.install(part),
+        other => panic!("the journal is verified: {other:?}"),
+    };
+    let record = parts.next_part();
+    let end = parts.next_part();
+    assert!(
+        matches!(journal, Outcome::Done(())),
+        "the journal is installed: {journal:?}"
+    );
+    assert!(
+        matches!(record, Some(Err(_))),
+        "a record of neither image is an error: {record:?}"
+    );
+    assert!(end.is_none(), "the cursor ends at the error: {end:?}");
+    let marked = published.mark_installed(&f.workspace, &versions);
+    assert!(
+        matches!(marked, Outcome::NotDone(_)),
+        "the installed switch waits for every part: {marked:?}"
+    );
+    let swaps = stages_in(&log.entries(), &[Stage::SwapRename]);
+    drop(log);
+    assert_eq!(swaps, Vec::new(), "no record is replaced");
+    assert_eq!(
+        (
+            open_record(&f, &id)["installed"].clone(),
+            std::fs::read(&old).ok(),
+            number_or_none(&store.join(store_name(BESIDE, PartKind::Document))),
+        ),
+        (
+            serde_json::json!(false),
+            Some(b"another record".to_vec()),
+            None
+        ),
+        "the record is not installed, and the part is not created at its new name"
+    );
+}
+
+#[test]
+fn source_pairs_go_in_bounded_steps_after_the_installed_switch() {
+    use crate::sidecar_store::stages::Stage;
+
+    // A folder of three documents, each with its pair.
+    let f = fixture();
+    let docs = ["notes/a.md", "notes/b.md", "notes/c.md"];
+    for doc in &docs[1..] {
+        std::fs::write(f.disk().join(doc), TEXT).unwrap();
+    }
+    let moved = |doc: &str| doc.replacen("notes", "archive", 1);
+    let mut manifest = MoveManifest::default();
+    for doc in docs {
+        seed_pair(&f, doc);
+        let one = carrying(doc, &moved(doc), None);
+        manifest.lineages.extend(one.lineages);
+        manifest.sources.extend(one.sources);
+        manifest.files.extend(pair(doc, &moved(doc)));
+    }
+    let versions = versions_of(&manifest);
+    let mut published = published_by(&f, "notes", "archive", manifest, MoveLeg::Native);
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    install_parts(&f, &mut published);
+    let store = store_root(&f);
+    let held = |doc: &str| {
+        let names = [PartKind::Document, PartKind::Journal];
+        names.map(|part| store.join(store_name(doc, part)).exists())
+    };
+
+    let log = move_hooks::log(&[f.root(), &store]);
+    let early = published.remove_sources(&f.workspace, 1);
+    assert!(
+        matches!(early, Outcome::NotDone(_)),
+        "nothing is removed before the installed switch: {early:?}"
+    );
+    let reached = log.entries();
+    assert!(
+        first_at(&reached, Point::PairRemove).is_none(),
+        "no source file is looked at: {reached:?}"
+    );
+    drop(log);
+    let marked = published.mark_installed(&f.workspace, &versions);
+    assert!(matches!(marked, Outcome::Done(_)), "the switch: {marked:?}");
+    let first = published.remove_sources(&f.workspace, 1);
+    assert!(
+        matches!(first, Outcome::Done(2)),
+        "one key is removed, two are left: {first:?}"
+    );
+    assert_eq!(
+        docs.map(held),
+        [[false, false], [true, true], [true, true]],
+        "the first key's files are gone and the others kept"
+    );
+    let early = published.commit(&f.workspace);
+    assert!(
+        matches!(early, Outcome::NotDone(_)),
+        "the move is not completed while source files are left: {early:?}"
+    );
+    let second = published.remove_sources(&f.workspace, 1);
+    let third = published.remove_sources(&f.workspace, 1);
+    assert!(
+        matches!((&second, &third), (Outcome::Done(1), Outcome::Done(0))),
+        "the keys go one a call: {second:?}, {third:?}"
+    );
+    assert_eq!(
+        docs.map(held),
+        [[false, false]; 3],
+        "every source file is gone"
+    );
+    let committed = published.commit(&f.workspace);
+    assert!(
+        matches!(&committed, Outcome::Done(mapping) if mapping.lineages().count() == 3),
+        "the move is completed: {committed:?}"
+    );
+
+    // The source record overwritten with other bytes after the switch: it
+    // is not the file the move took, and stays.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let manifest = MoveManifest {
+        files: pair(FILE, BESIDE),
+        ..carrying(FILE, BESIDE, None)
+    };
+    let versions = versions_of(&manifest);
+    let mut published = published_by(&f, FILE, BESIDE, manifest, MoveLeg::Native);
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    install_parts(&f, &mut published);
+    let marked = published.mark_installed(&f.workspace, &versions);
+    assert!(matches!(marked, Outcome::Done(_)), "the switch: {marked:?}");
+    let store = store_root(&f);
+    let old = store_name(FILE, PartKind::Document);
+    std::fs::write(store.join(&old), b"a later record").unwrap();
+    let log = move_hooks::log(&[f.root(), &store]);
+    let removed = published.remove_sources(&f.workspace, 32);
+    let unlinked = stages_in(&log.entries(), &[Stage::Unlink]);
+    drop(log);
+    assert!(
+        matches!(removed, Outcome::NotDone(_)),
+        "a source record of other bytes is not removed: {removed:?}"
+    );
+    assert_eq!(unlinked, Vec::new(), "nothing is unlinked");
+    assert_eq!(
+        std::fs::read(store.join(&old)).ok(),
+        Some(b"a later record".to_vec()),
+        "the record keeps its bytes"
+    );
+
+    // An observer replaces the source journal's name, at its removal, by a
+    // second name of the journal at its new name: that name is the new
+    // journal's, and is left.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let f = fixture();
+        seed_pair(&f, FILE);
+        let manifest = MoveManifest {
+            files: pair(FILE, BESIDE),
+            ..carrying(FILE, BESIDE, None)
+        };
+        let versions = versions_of(&manifest);
+        let mut published = published_by(&f, FILE, BESIDE, manifest, MoveLeg::Native);
+        let root = published.install_root(&f.workspace);
+        assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+        install_parts(&f, &mut published);
+        let marked = published.mark_installed(&f.workspace, &versions);
+        assert!(matches!(marked, Outcome::Done(_)), "the switch: {marked:?}");
+        let store = store_root(&f);
+        let old = store_name(FILE, PartKind::Journal);
+        let (from, to) = (
+            store.join(&old),
+            store.join(store_name(BESIDE, PartKind::Journal)),
+        );
+        let linked = std::sync::atomic::AtomicBool::new(false);
+        let scope = store.clone();
+        let item = old.clone();
+        let replacing = move_hooks::observe(move |reached| {
+            let ours = reached.scope == scope && reached.item == item;
+            if ours && reached.point == Point::PairRemove && !linked.swap(true, Ordering::SeqCst) {
+                std::fs::remove_file(&from)?;
+                std::fs::hard_link(&to, &from)?;
+            }
+            Ok(())
+        });
+        let log = move_hooks::log(&[f.root(), &store]);
+        let removed = published.remove_sources(&f.workspace, 32);
+        let unlinked = stages_in(&log.entries(), &[Stage::Unlink]);
+        drop(log);
+        drop(replacing);
+        assert!(
+            matches!(removed, Outcome::Done(0)),
+            "the pair is done with: {removed:?}"
+        );
+        let journal: Vec<_> = unlinked.iter().filter(|(_, at)| *at == old).collect();
+        assert_eq!(
+            journal,
+            Vec::<&(Point, String)>::new(),
+            "nothing is unlinked at {old}"
+        );
+        let links = std::fs::metadata(store.join(store_name(BESIDE, PartKind::Journal)))
+            .map(|meta| meta.nlink())
+            .ok();
+        assert_eq!(links, Some(2), "the new journal keeps both its names");
+    }
+
+    // A failure at the second key after the first key's files were removed
+    // in the same call: the call is uncertain, and the same call again
+    // goes on from the second key and removes every file left.
+    let f = fixture();
+    let docs = ["notes/a.md", "notes/b.md", "notes/c.md"];
+    for doc in &docs[1..] {
+        std::fs::write(f.disk().join(doc), TEXT).unwrap();
+    }
+    let mut manifest = MoveManifest::default();
+    for doc in docs {
+        seed_pair(&f, doc);
+        let one = carrying(doc, &moved(doc), None);
+        manifest.lineages.extend(one.lineages);
+        manifest.sources.extend(one.sources);
+        manifest.files.extend(pair(doc, &moved(doc)));
+    }
+    let versions = versions_of(&manifest);
+    let mut published = published_by(&f, "notes", "archive", manifest, MoveLeg::Native);
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    install_parts(&f, &mut published);
+    let marked = published.mark_installed(&f.workspace, &versions);
+    assert!(matches!(marked, Outcome::Done(_)), "the switch: {marked:?}");
+    let store = store_root(&f);
+    let held = |doc: &str| {
+        let names = [PartKind::Document, PartKind::Journal];
+        names.map(|part| store.join(store_name(doc, part)).exists())
+    };
+    let second = store_name(docs[1], PartKind::Document);
+    let failing = move_hooks::fail_at(&store, &second, Point::PairRemove, 1);
+    let first = published.remove_sources(&f.workspace, 32);
+    drop(failing);
+    assert!(
+        matches!(first, Outcome::Unknown(_)),
+        "a file not removed after another was is uncertain: {first:?}"
+    );
+    assert_eq!(
+        docs.map(held),
+        [[false, false], [true, true], [true, true]],
+        "the first key's files are gone and the others kept"
+    );
+    let log = move_hooks::log(&[f.root(), &store]);
+    let again = published.remove_sources(&f.workspace, 32);
+    let looked: Vec<String> = log
+        .entries()
+        .into_iter()
+        .filter(|(point, _)| *point == Point::PairRemove)
+        .map(|(_, item)| item)
+        .collect();
+    drop(log);
+    assert!(
+        matches!(again, Outcome::Done(0)),
+        "the same call again removes every key left: {again:?}"
+    );
+    assert_eq!(
+        looked,
+        [docs[1], docs[2]]
+            .iter()
+            .flat_map(|doc| [
+                store_name(doc, PartKind::Document),
+                store_name(doc, PartKind::Journal)
+            ])
+            .collect::<Vec<_>>(),
+        "it goes on from the key it stopped at"
+    );
+    assert_eq!(
+        docs.map(held),
+        [[false, false]; 3],
+        "every source file is gone"
+    );
+
+    // The done record's sync failing once: the completion is uncertain,
+    // and the same call again proves the same done record, with the same
+    // completion time, and answers its mapping.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let manifest = MoveManifest {
+        files: pair(FILE, BESIDE),
+        ..carrying(FILE, BESIDE, None)
+    };
+    let versions = versions_of(&manifest);
+    let mut published = published_by(&f, FILE, BESIDE, manifest, MoveLeg::Native);
+    let id = published.intent().intent_id().to_string();
+    let record = format!("moves/{id}.json");
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    install_parts(&f, &mut published);
+    let marked = published.mark_installed(&f.workspace, &versions);
+    assert!(matches!(marked, Outcome::Done(_)), "the switch: {marked:?}");
+    let removed = published.remove_sources(&f.workspace, 32);
+    assert!(
+        matches!(removed, Outcome::Done(0)),
+        "the sources: {removed:?}"
+    );
+    let store = store_root(&f);
+    let completed_at = |f: &Fixture| {
+        let record = open_record(f, &id);
+        let at = record["completed_at"].as_str().map(str::to_string);
+        (record["state"].clone(), at)
+    };
+    let failing = move_hooks::fail_at(&store, &record, Point::Store(Stage::SwapDirSync), 1);
+    let first = published.commit(&f.workspace);
+    drop(failing);
+    let written = completed_at(&f);
+    assert!(
+        matches!(first, Outcome::Unknown(_)),
+        "a done record whose sync failed is uncertain: {first:?}"
+    );
+    assert!(
+        written.0 == "Done" && written.1.is_some(),
+        "the done record is at its name: {written:?}"
+    );
+    let again = published.commit(&f.workspace);
+    let log = move_hooks::log(&[f.root(), &store]);
+    let third = published.commit(&f.workspace);
+    let swaps = stages_in(&log.entries(), &[Stage::SwapRename]);
+    drop(log);
+    let at = |answer: &Outcome<DoneMapping>| match answer {
+        Outcome::Done(mapping) => Some(mapping.completed_at().to_string()),
+        _ => None,
+    };
+    assert_eq!(
+        (at(&again), completed_at(&f)),
+        (written.1.clone(), written.clone()),
+        "the same call again answers the done record written, its completion time kept"
+    );
+    assert_eq!(
+        (again.into_result().ok(), swaps),
+        (third.into_result().ok(), Vec::new()),
+        "a completed move answers the same mapping again with nothing written"
+    );
+
+    // On a volume that holds two spellings of a name as one entry, with the
+    // store on it: a source record stored under another spelling of its
+    // name, which no alias carries, is read and removed through that
+    // spelling when its document moves to another folder, and nothing is
+    // left in the source's folder of the store.
+    let test = "source_pairs_go_in_bounded_steps_after_the_installed_switch";
+    if let Some(base) = crate::workspace::casefold_test_dir(test) {
+        let f = fixture_with_archive(fixture_homed_under(&base));
+        seed_pair(&f, FILE);
+        let to = "archive/a.md";
+        let store = store_root(&f);
+        let listed = store_name(FILE, PartKind::Document);
+        std::fs::remove_file(store.join(&listed)).unwrap();
+        let stored = store.join(store_name(CASED, PartKind::Document));
+        std::fs::write(&stored, draft_record(FILE)).unwrap();
+        let sidecar = f.workspace.editor_sessions().unwrap();
+        assert!(
+            matches!(sidecar.spelled(&listed), Ok(Spelled::Folded { .. })),
+            "the record's own spelling answers for the one it is stored under"
+        );
+        let manifest = MoveManifest {
+            files: pair(FILE, to),
+            ..carrying(FILE, to, None)
+        };
+        let versions = versions_of(&manifest);
+        let mut published = published_by(&f, FILE, to, manifest, MoveLeg::Native);
+        finish(&f, &mut published, &versions);
+        assert_eq!(
+            names_in(&store.join("v1/documents/notes")),
+            Vec::<String>::new(),
+            "no source file is left in the source's folder of the store"
+        );
+        assert_eq!(
+            std::fs::read(store.join(store_name(to, PartKind::Document))).ok(),
+            Some(draft_record(to)),
+            "the record is at its new name"
+        );
+    }
+}
+
+#[test]
+fn the_installed_switch_takes_its_versions_as_given() {
+    use crate::sidecar_store::stages::Stage;
+
+    // A folder of two documents with their histories.
+    let f = fixture();
+    std::fs::write(f.disk().join("notes/b.md"), TEXT).unwrap();
+    let docs = ["notes/a.md", "notes/b.md"];
+    let mut manifest = MoveManifest::default();
+    for doc in docs {
+        let one = carrying(doc, &doc.replacen("notes", "archive", 1), None);
+        manifest.lineages.extend(one.lineages);
+        manifest.sources.extend(one.sources);
+    }
+    let mut published = published_by(&f, "notes", "archive", manifest, MoveLeg::Native);
+    let id = published.intent().intent_id().to_string();
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    install_parts(&f, &mut published);
+    let store = store_root(&f);
+
+    let log = move_hooks::log(&[f.root(), &store]);
+    let short = std::collections::HashMap::from([(docs[0].to_string(), None)]);
+    let marked = published.mark_installed(&f.workspace, &short);
+    let swaps = stages_in(&log.entries(), &[Stage::SwapRename]);
+    drop(log);
+    assert!(
+        matches!(marked, Outcome::NotDone(_)),
+        "a history with no version given refuses the switch: {marked:?}"
+    );
+    assert_eq!(swaps, Vec::new(), "no record is replaced");
+
+    let versions = std::collections::HashMap::from([
+        (docs[0].to_string(), None),
+        (docs[1].to_string(), Some(7)),
+    ]);
+    let related: Vec<(String, Relation)> = docs
+        .iter()
+        .map(|doc| (doc.to_string(), Relation::Same))
+        .collect();
+    let marked = published.mark_installed(&f.workspace, &versions);
+    assert_eq!(
+        marked.into_result().ok(),
+        Some(related.clone()),
+        "the switch answers each represented file as the same file"
+    );
+    let record = open_record(&f, &id);
+    let landed = |at: usize| record["moved_lineages"][at]["landed"].clone();
+    let sealed = |at: usize| {
+        let source = &record["sources"][at];
+        (
+            source["id"].clone(),
+            source["len"].clone(),
+            source["sha256"].clone(),
+        )
+    };
+    assert_eq!(
+        (0..2)
+            .map(|at| {
+                let landed = landed(at);
+                (
+                    landed["version"].clone(),
+                    (
+                        landed["id"].clone(),
+                        landed["len"].clone(),
+                        landed["sha256"].clone(),
+                    ),
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            (serde_json::Value::Null, sealed(0)),
+            (serde_json::json!("7"), sealed(1)),
+        ],
+        "each history landed as its sealed file, with its version as given"
+    );
+
+    // Asked again, the switch answers the same and writes nothing.
+    let log = move_hooks::log(&[f.root(), &store]);
+    let again = published.mark_installed(&f.workspace, &versions);
+    let swaps = stages_in(&log.entries(), &[Stage::SwapRename]);
+    drop(log);
+    assert_eq!(
+        (again.into_result().ok(), swaps),
+        (Some(related), Vec::new()),
+        "a switch made answers its relations again with nothing written"
+    );
+
+    // A represented file grown past a look's bound at its destination is
+    // observed and not read: it is related as contradicted, never an
+    // error, and the switch answers it so.
+    let f = fixture();
+    std::fs::write(f.disk().join("notes/b.md"), TEXT).unwrap();
+    let mut manifest = MoveManifest::default();
+    for doc in docs {
+        let one = carrying(doc, &doc.replacen("notes", "archive", 1), None);
+        manifest.lineages.extend(one.lineages);
+        manifest.sources.extend(one.sources);
+    }
+    let versions = versions_of(&manifest);
+    let mut published = published_by(&f, "notes", "archive", manifest, MoveLeg::Native);
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    let grown = std::fs::OpenOptions::new()
+        .write(true)
+        .open(f.disk().join("archive/a.md"))
+        .unwrap();
+    grown
+        .set_len(crate::workspace::RECOVERY_RECORD_LIMIT + 1)
+        .unwrap();
+    drop(grown);
+    let mut failed = Vec::new();
+    let mut parts = published.verified_parts(&f.workspace);
+    while let Some(next) = parts.next_part() {
+        match next {
+            Ok(part) => {
+                let path = part.path().to_string();
+                let installed = parts.install(part);
+                if !matches!(installed, Outcome::Done(())) {
+                    failed.push(format!("{path}: {installed:?}"));
+                    break;
+                }
+            }
+            Err(error) => failed.push(error.to_string()),
+        }
+    }
+    assert_eq!(
+        failed,
+        Vec::<String>::new(),
+        "every part is verified and installed, the file past the bound included"
+    );
+    let marked = published.mark_installed(&f.workspace, &versions);
+    assert_eq!(
+        marked.into_result().ok(),
+        Some(vec![
+            (docs[0].to_string(), Relation::Contradicted),
+            (docs[1].to_string(), Relation::Same),
+        ]),
+        "the file past the bound is contradicted, the other is the same file"
+    );
+}
+
+/// The fixture with its tree and its library's home, and so its editor
+/// store, in directories of their own under `base`.
+fn fixture_homed_under(base: &Path) -> Fixture {
+    let dir = tempfile::TempDir::new_in(base).unwrap();
+    fixture_with_config(dir, tempfile::TempDir::new_in(base).unwrap(), true)
+}
+
+#[test]
+fn an_aliased_part_is_carried_by_its_leg_and_replaced_where_it_stands() {
+    use crate::sidecar_store::stages::Stage;
+
+    let journal = (
+        store_name(FILE, PartKind::Journal),
+        store_name(BESIDE, PartKind::Journal),
+    );
+    let record = (
+        store_name(FILE, PartKind::Document),
+        store_name(BESIDE, PartKind::Document),
+    );
+    let between = |published: &PublishedMove, k: usize| {
+        format!("{BETWEEN_DIR}/{}-a{k}", published.intent().intent_id())
+    };
+
+    // A document renamed in its folder, its record and journal each carried
+    // by an alias through a name between.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let manifest = aliased(BESIDE);
+    let versions = versions_of(&manifest);
+    let mut published = published_by(&f, FILE, BESIDE, manifest, MoveLeg::Native);
+    let tmps = [between(&published, 0), between(&published, 1)];
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    let store = store_root(&f);
+    let log = move_hooks::log(&[f.root(), &store]);
+    install_parts(&f, &mut published);
+    let reached = log.entries();
+    drop(log);
+    let renames = stages_in(&reached, &[Stage::TreeRename]);
+    let renamed = |item: &str| (Point::Store(Stage::TreeRename), item.to_string());
+    assert_eq!(
+        renames,
+        vec![
+            renamed(&journal.0),
+            renamed(&tmps[0]),
+            renamed(&record.0),
+            renamed(&tmps[1]),
+        ],
+        "each alias goes through its name between in two renames"
+    );
+    let on = |item: &str, stages: &[Stage]| {
+        let found = stages_in(&reached, stages).into_iter();
+        let found = found.filter(|(_, at)| at == item);
+        found.map(|(point, _)| point).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (
+            on(&journal.1, &[Stage::ProveRead, Stage::NewPublish]),
+            std::fs::read(store.join(&journal.1)).ok(),
+        ),
+        (vec![Point::Store(Stage::ProveRead)], Some(JOURNAL.to_vec())),
+        "the journal is proved where its alias took it, never created"
+    );
+    assert_eq!(
+        (
+            on(
+                &record.1,
+                &[
+                    Stage::SwapReread,
+                    Stage::SwapRename,
+                    Stage::NewPublish,
+                    Stage::Unlink
+                ]
+            ),
+            std::fs::read(store.join(&record.1)).ok(),
+        ),
+        (
+            vec![
+                Point::Store(Stage::SwapReread),
+                Point::Store(Stage::SwapRename)
+            ],
+            Some(draft_record(BESIDE))
+        ),
+        "the record is replaced where its alias took it, never created or unlinked"
+    );
+    let marked = published.mark_installed(&f.workspace, &versions);
+    assert!(matches!(marked, Outcome::Done(_)), "the switch: {marked:?}");
+    let log = move_hooks::log(&[f.root(), &store]);
+    let removed = published.remove_sources(&f.workspace, 32);
+    let unlinked = stages_in(&log.entries(), &[Stage::Unlink]);
+    drop(log);
+    assert_eq!(
+        (removed.into_result().ok(), unlinked),
+        (Some(0), Vec::new()),
+        "the sources are gone with their aliases, nothing unlinked"
+    );
+    let committed = published.commit(&f.workspace);
+    assert!(
+        matches!(committed, Outcome::Done(_)),
+        "the move is completed: {committed:?}"
+    );
+    assert_eq!(
+        between_left(&f),
+        Some(Vec::new()),
+        "`moves-tmp` is left empty"
+    );
+
+    // An error at an alias's second rename leaves the journal at its name
+    // between; the same install again finishes it.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let mut published = published_by(&f, FILE, BESIDE, aliased(BESIDE), MoveLeg::Native);
+    let tmp = between(&published, 0);
+    let names = [journal.0.as_str(), tmp.as_str(), journal.1.as_str()];
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    let store = store_root(&f);
+    let number = number_or_none(&store.join(&journal.0));
+    let mut parts = published.verified_parts(&f.workspace);
+    let first = parts.next_part();
+    let failing = move_hooks::fail_at(&store, &tmp, Point::Store(Stage::TreeRename), 1);
+    let installed = match first {
+        Some(Ok(part)) => parts.install(part),
+        other => panic!("the alias is verified: {other:?}"),
+    };
+    drop(failing);
+    assert!(
+        matches!(installed, Outcome::Unknown(_)),
+        "a second rename not made is uncertain: {installed:?}"
+    );
+    assert_eq!(
+        held_at(&f, &names),
+        [None, number, None],
+        "the journal waits at its name between"
+    );
+    let mut parts = published.verified_parts(&f.workspace);
+    let again = match parts.next_part() {
+        Some(Ok(part)) if part.path() == journal.0 => parts.install(part),
+        other => panic!("the alias is verified again: {other:?}"),
+    };
+    assert!(
+        matches!(again, Outcome::Done(())),
+        "the alias at its name between is taken on: {again:?}"
+    );
+    assert_eq!(
+        held_at(&f, &names),
+        [None, None, number],
+        "the journal is at its new name"
+    );
+
+    // With the barrier of the name between failing, the alias stays there
+    // and the part under it is not read.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let mut published = published_by(&f, FILE, BESIDE, aliased(BESIDE), MoveLeg::Native);
+    let tmp = between(&published, 0);
+    let names = [journal.0.as_str(), tmp.as_str(), journal.1.as_str()];
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    let store = store_root(&f);
+    let number = number_or_none(&store.join(&journal.0));
+    let left = move_hooks::fail_at(&store, &tmp, Point::Store(Stage::TreeRename), 1);
+    let mut parts = published.verified_parts(&f.workspace);
+    let first = match parts.next_part() {
+        Some(Ok(part)) => parts.install(part),
+        other => panic!("the alias is verified: {other:?}"),
+    };
+    drop(left);
+    assert!(
+        matches!(first, Outcome::Unknown(_)),
+        "left between: {first:?}"
+    );
+    let failing = move_hooks::fail_at(&store, BETWEEN_DIR, Point::Store(Stage::PlacedSync), 1);
+    let mut parts = published.verified_parts(&f.workspace);
+    let installed = match parts.next_part() {
+        Some(Ok(part)) => parts.install(part),
+        other => panic!("the alias is verified: {other:?}"),
+    };
+    drop(failing);
+    let next = parts.next_part();
+    assert!(
+        matches!(installed, Outcome::Unknown(_)),
+        "the alias whose barrier failed is uncertain: {installed:?}"
+    );
+    assert_eq!(
+        held_at(&f, &names),
+        [None, number, None],
+        "the journal stays between"
+    );
+    assert!(
+        matches!(&next, Some(Ok(part)) if part.path() == journal.0 && part.kind().is_none()),
+        "the cursor answers the alias again, and reads no part under it: {next:?}"
+    );
+
+    // A record found holding its image after the move, after an error at
+    // the sync of its directory, is proved there.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let mut published = published_by(&f, FILE, BESIDE, aliased(BESIDE), MoveLeg::Native);
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    let store = store_root(&f);
+    let dir = "v1/documents/notes";
+    let swap = move_hooks::fail_at(&store, &record.1, Point::Store(Stage::SwapDirSync), 1);
+    let mut installs = Vec::new();
+    let mut parts = published.verified_parts(&f.workspace);
+    while let Some(Ok(part)) = parts.next_part() {
+        let installed = parts.install(part);
+        let done = matches!(installed, Outcome::Done(()));
+        installs.push(installed);
+        if !done {
+            break;
+        }
+    }
+    drop(swap);
+    assert!(
+        matches!(installs.last(), Some(Outcome::Unknown(_))) && installs.len() == 4,
+        "the record's install is uncertain after its replacement: {installs:?}"
+    );
+    assert_eq!(
+        std::fs::read(store.join(&record.1)).ok(),
+        Some(draft_record(BESIDE)),
+        "the record holds its image after the move"
+    );
+    for (failing, expected) in [(true, false), (false, true)] {
+        let proving =
+            failing.then(|| move_hooks::fail_at(&store, dir, Point::Store(Stage::ProveDirSync), 1));
+        let mut parts = published.verified_parts(&f.workspace);
+        let installed = match parts.next_part() {
+            Some(Ok(part)) if part.path() == FILE => parts.install(part),
+            other => panic!("the record is verified: {other:?}"),
+        };
+        drop(proving);
+        assert_eq!(
+            matches!(installed, Outcome::Done(())),
+            expected,
+            "the record found in place, its barrier failing: {failing}: {installed:?}"
+        );
+    }
+
+    // An alias declared from a neighbour's record: the entry at its name
+    // before the move is not the record the move carries, and is never
+    // renamed.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let theirs = store_name("notes/c.md", PartKind::Document);
+    let store = store_root(&f);
+    std::fs::write(store.join(&theirs), draft_record("notes/c.md")).unwrap();
+    let manifest = MoveManifest {
+        files: pair(FILE, BESIDE),
+        aliases: vec![MoveAlias {
+            from: theirs.clone(),
+            to: record.1.clone(),
+        }],
+        ..carrying(FILE, BESIDE, None)
+    };
+    let mut published = published_by(&f, FILE, BESIDE, manifest, MoveLeg::Native);
+    let root = published.install_root(&f.workspace);
+    assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+    let neighbour = number_or_none(&store.join(&theirs));
+    let log = move_hooks::log(&[f.root(), &store]);
+    let mut parts = published.verified_parts(&f.workspace);
+    let first = parts.next_part();
+    let renames = stages_in(&log.entries(), &[Stage::TreeRename]);
+    drop(log);
+    assert!(
+        matches!(first, Some(Err(_))),
+        "an alias from another entry than the carried record is refused: {first:?}"
+    );
+    assert_eq!(
+        (renames, held_at(&f, &[theirs.as_str(), record.1.as_str()])),
+        (Vec::new(), vec![neighbour, None]),
+        "the neighbour's record stays at its name"
+    );
+
+    // Two names of one file that no alias declares: nothing is installed.
+    #[cfg(unix)]
+    {
+        let f = fixture();
+        seed_pair(&f, FILE);
+        let manifest = MoveManifest {
+            files: pair(FILE, BESIDE),
+            ..carrying(FILE, BESIDE, None)
+        };
+        let mut published = published_by(&f, FILE, BESIDE, manifest, MoveLeg::Native);
+        let root = published.install_root(&f.workspace);
+        assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+        let store = store_root(&f);
+        std::fs::hard_link(store.join(&journal.0), store.join(&journal.1)).unwrap();
+        let log = move_hooks::log(&[f.root(), &store]);
+        let mut parts = published.verified_parts(&f.workspace);
+        let first = parts.next_part();
+        let written = stages_in(&log.entries(), &[Stage::NewPublish, Stage::ProveRead]);
+        drop(log);
+        assert!(
+            matches!(first, Some(Err(_))),
+            "two names of one file no alias declares: {first:?}"
+        );
+        assert_eq!(written, Vec::new(), "nothing is installed");
+    }
+
+    // The alias's two names already one file while its name between holds
+    // nothing: no rename's step, so nothing is moved or unlinked.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let f = fixture();
+        seed_pair(&f, FILE);
+        let mut published = published_by(&f, FILE, BESIDE, aliased(BESIDE), MoveLeg::Native);
+        let tmp = between(&published, 0);
+        let root = published.install_root(&f.workspace);
+        assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+        let store = store_root(&f);
+        std::fs::hard_link(store.join(&journal.0), store.join(&journal.1)).unwrap();
+        let log = move_hooks::log(&[f.root(), &store]);
+        let mut parts = published.verified_parts(&f.workspace);
+        let installed = match parts.next_part() {
+            Some(Ok(part)) => parts.install(part),
+            other => panic!("the alias is verified: {other:?}"),
+        };
+        let changed = stages_in(&log.entries(), &[Stage::Unlink, Stage::TreeRename]);
+        drop(log);
+        assert!(
+            matches!(&installed, Outcome::NotDone(ChanError::PathAlreadyExists(name)) if *name == journal.1),
+            "two names of one file are refused: {installed:?}"
+        );
+        assert_eq!(changed, Vec::new(), "nothing is renamed or unlinked");
+        let links = std::fs::metadata(store.join(&journal.0))
+            .map(|meta| meta.nlink())
+            .ok();
+        assert_eq!(
+            (links, number_or_none(&store.join(&tmp))),
+            (Some(2), None),
+            "the file keeps both names, and nothing is between"
+        );
+    }
+
+    // A link to the name between made and the name before not unlinked, as
+    // a rename by a link and an unlink leaves it after a kill: the name
+    // before is unlinked while it holds that file, and the alias goes on
+    // from its name between.
+    #[cfg(unix)]
+    {
+        let f = fixture();
+        seed_pair(&f, FILE);
+        let mut published = published_by(&f, FILE, BESIDE, aliased(BESIDE), MoveLeg::Native);
+        let tmp = between(&published, 0);
+        let names = [journal.0.as_str(), tmp.as_str(), journal.1.as_str()];
+        let root = published.install_root(&f.workspace);
+        assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+        let store = store_root(&f);
+        let number = number_or_none(&store.join(&journal.0));
+        std::fs::create_dir_all(store.join(BETWEEN_DIR)).unwrap();
+        std::fs::hard_link(store.join(&journal.0), store.join(&tmp)).unwrap();
+        let log = move_hooks::log(&[f.root(), &store]);
+        let mut parts = published.verified_parts(&f.workspace);
+        let installed = match parts.next_part() {
+            Some(Ok(part)) => parts.install(part),
+            other => panic!("the alias is verified: {other:?}"),
+        };
+        let steps = stages_in(
+            &log.entries(),
+            &[Stage::Unlink, Stage::PlacedSync, Stage::TreeRename],
+        );
+        drop(log);
+        assert!(
+            matches!(installed, Outcome::Done(())),
+            "the alias's half-made rename is finished: {installed:?}"
+        );
+        let step = |stage: Stage, item: &str| (Point::Store(stage), item.to_string());
+        assert_eq!(
+            steps,
+            vec![
+                step(Stage::Unlink, &journal.0),
+                step(Stage::PlacedSync, BETWEEN_DIR),
+                step(Stage::PlacedSync, "v1/documents/notes"),
+                step(Stage::TreeRename, &tmp),
+            ],
+            "the name before goes, both directories are synced, then the second rename"
+        );
+        assert_eq!(
+            held_at(&f, &names),
+            [None, None, number],
+            "the journal is at its new name"
+        );
+    }
+
+    // The same half-made rename with a step after the unlink of the name
+    // before failing, the proof of the name between or the second rename:
+    // the name before is gone, so the install is uncertain, and the same
+    // install again finishes the alias.
+    #[cfg(unix)]
+    {
+        for failed in [Stage::PlacedLook, Stage::TreeRename] {
+            let f = fixture();
+            seed_pair(&f, FILE);
+            let mut published = published_by(&f, FILE, BESIDE, aliased(BESIDE), MoveLeg::Native);
+            let tmp = between(&published, 0);
+            let names = [journal.0.as_str(), tmp.as_str(), journal.1.as_str()];
+            let root = published.install_root(&f.workspace);
+            assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+            let store = store_root(&f);
+            let number = number_or_none(&store.join(&journal.0));
+            std::fs::create_dir_all(store.join(BETWEEN_DIR)).unwrap();
+            std::fs::hard_link(store.join(&journal.0), store.join(&tmp)).unwrap();
+            let failing = move_hooks::fail_at(&store, &tmp, Point::Store(failed), 1);
+            let mut parts = published.verified_parts(&f.workspace);
+            let installed = match parts.next_part() {
+                Some(Ok(part)) => parts.install(part),
+                other => panic!("the alias is verified: {other:?}"),
+            };
+            drop(failing);
+            assert!(
+                matches!(installed, Outcome::Unknown(_)),
+                "a step after the unlink of the name before is uncertain ({failed:?}): \
+                 {installed:?}"
+            );
+            assert_eq!(
+                held_at(&f, &names),
+                [None, number, None],
+                "the journal waits at its name between alone ({failed:?})"
+            );
+            let mut parts = published.verified_parts(&f.workspace);
+            let again = match parts.next_part() {
+                Some(Ok(part)) if part.path() == journal.0 => parts.install(part),
+                other => panic!("the alias is verified again: {other:?}"),
+            };
+            assert!(
+                matches!(again, Outcome::Done(())),
+                "the same install finishes the alias ({failed:?}): {again:?}"
+            );
+            assert_eq!(
+                held_at(&f, &names),
+                [None, None, number],
+                "the journal is at its new name ({failed:?})"
+            );
+        }
+    }
+
+    // A link to the new name made from the name between and the name
+    // between not unlinked, the name before holding nothing: the name
+    // between is unlinked while it holds that file, and the alias is
+    // proved at its new name with no rename.
+    #[cfg(unix)]
+    {
+        let f = fixture();
+        seed_pair(&f, FILE);
+        let mut published = published_by(&f, FILE, BESIDE, aliased(BESIDE), MoveLeg::Native);
+        let tmp = between(&published, 0);
+        let names = [journal.0.as_str(), tmp.as_str(), journal.1.as_str()];
+        let root = published.install_root(&f.workspace);
+        assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+        let store = store_root(&f);
+        let number = number_or_none(&store.join(&journal.0));
+        std::fs::create_dir_all(store.join(BETWEEN_DIR)).unwrap();
+        std::fs::hard_link(store.join(&journal.0), store.join(&tmp)).unwrap();
+        std::fs::rename(store.join(&journal.0), store.join(&journal.1)).unwrap();
+        let log = move_hooks::log(&[f.root(), &store]);
+        let mut parts = published.verified_parts(&f.workspace);
+        let installed = match parts.next_part() {
+            Some(Ok(part)) => parts.install(part),
+            other => panic!("the alias is verified: {other:?}"),
+        };
+        let steps = stages_in(
+            &log.entries(),
+            &[Stage::Unlink, Stage::PlacedSync, Stage::TreeRename],
+        );
+        drop(log);
+        assert!(
+            matches!(installed, Outcome::Done(())),
+            "the alias's half-made second rename is finished: {installed:?}"
+        );
+        let step = |stage: Stage, item: &str| (Point::Store(stage), item.to_string());
+        assert_eq!(
+            steps,
+            vec![
+                step(Stage::Unlink, &tmp),
+                step(Stage::PlacedSync, "v1/documents/notes"),
+                step(Stage::PlacedSync, BETWEEN_DIR),
+            ],
+            "the name between goes, and both directories are synced with no rename"
+        );
+        assert_eq!(
+            held_at(&f, &names),
+            [None, None, number],
+            "the journal is at its new name alone"
+        );
+    }
+
+    // On Windows a file held open by a handle that does not share its
+    // deletion, as a caller's own handle under an alias may be, is not
+    // renamed: the caller closes it first. Closed, the same install
+    // renames it.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let f = fixture();
+        seed_pair(&f, FILE);
+        let mut published = published_by(&f, FILE, BESIDE, aliased(BESIDE), MoveLeg::Native);
+        let root = published.install_root(&f.workspace);
+        assert!(matches!(root, Outcome::Done(())), "the root: {root:?}");
+        let store = store_root(&f);
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(store.join(&journal.0))
+            .unwrap();
+        let mut parts = published.verified_parts(&f.workspace);
+        let installed = match parts.next_part() {
+            Some(Ok(part)) => parts.install(part),
+            other => panic!("the alias is verified: {other:?}"),
+        };
+        assert!(
+            !matches!(installed, Outcome::Done(())),
+            "a file held open is not renamed: {installed:?}"
+        );
+        drop(held);
+        let mut parts = published.verified_parts(&f.workspace);
+        let installed = match parts.next_part() {
+            Some(Ok(part)) => parts.install(part),
+            other => panic!("the alias is verified: {other:?}"),
+        };
+        assert!(
+            matches!(installed, Outcome::Done(())),
+            "closed, it is renamed: {installed:?}"
+        );
+    }
+
+    // On a volume that holds two spellings of a name as one entry, with the
+    // store on it: a change of the name's case.
+    let test = "an_aliased_part_is_carried_by_its_leg_and_replaced_where_it_stands";
+    if let Some(base) = crate::workspace::casefold_test_dir(test) {
+        let f = fixture_homed_under(&base);
+        seed_pair(&f, FILE);
+        let sidecar = f.workspace.editor_sessions().unwrap();
+        let cased = (
+            store_name(CASED, PartKind::Document),
+            store_name(CASED, PartKind::Journal),
+        );
+        let number = match sidecar.spelled(&record.0) {
+            Ok(Spelled::Listed { number, .. }) => Some(number),
+            _ => None,
+        };
+        assert!(number.is_some(), "the record is listed at its old spelling");
+        assert_eq!(
+            sidecar.spelled(&cased.0).ok(),
+            number.map(|number| Spelled::Folded { number }),
+            "the new spelling answers for the old"
+        );
+        let manifest = aliased(CASED);
+        let versions = versions_of(&manifest);
+        let mut published = {
+            let _fed = move_hooks::feed_case_only(f.root(), FILE);
+            published_by(&f, FILE, CASED, manifest, MoveLeg::CaseOnly)
+        };
+        let store = store_root(&f);
+        let log = move_hooks::log(&[f.root(), &store]);
+        finish(&f, &mut published, &versions);
+        let unlinked = stages_in(&log.entries(), &[Stage::Unlink]);
+        drop(log);
+        assert_eq!(unlinked, Vec::new(), "nothing is unlinked");
+        let number = match sidecar.spelled(&cased.0) {
+            Ok(Spelled::Listed { number, .. }) => Some(number),
+            _ => None,
+        };
+        assert!(number.is_some(), "the record is listed at its new spelling");
+        assert_eq!(
+            sidecar.spelled(&record.0).ok(),
+            number.map(|number| Spelled::Folded { number }),
+            "the old spelling answers for the new"
+        );
+        assert_eq!(
+            names_in(&store.join("v1/documents/notes")),
+            vec!["A.md.journal".to_string(), "A.md.json".to_string()],
+            "the pair is listed under its new spelling alone"
         );
     }
 }

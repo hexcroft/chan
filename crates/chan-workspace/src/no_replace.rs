@@ -800,6 +800,28 @@ pub(crate) fn move_dir_between(
     }
 }
 
+/// [`publish_inode`] from `from_leaf` in `from_dir` to `to_leaf` in
+/// `to_dir`, two directories the caller opened: the entry keeps its inode,
+/// by the native arm or a link and an unlink. A taken `to_leaf` is
+/// `ErrorKind::AlreadyExists` and the entry stays at `from_leaf`; so does a
+/// filesystem with neither arm, as `ErrorKind::Unsupported`. `Ok` is also
+/// the answer where the link was made and the unlink of `from_leaf` failed,
+/// which leaves the entry at both names: a caller that must know looks at
+/// `from_leaf` again. Nothing is synced.
+pub(crate) fn publish_inode_between(
+    from_dir: &Dir,
+    from_leaf: &OsStr,
+    to_dir: &Dir,
+    to_leaf: &OsStr,
+) -> io::Result<()> {
+    publish_inode_at(&Ends {
+        from_dir,
+        from_leaf,
+        to_dir,
+        to_leaf,
+    })
+}
+
 /// How far [`detach_planned`] has come when it calls back.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]

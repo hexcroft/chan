@@ -10,8 +10,8 @@ use crate::error::{ChanError, Result};
 use crate::file_identity::{dir_node, open_entry_at, EntryAt, FileJudgment, FileNumber, Opened};
 use crate::fs_ops::{self, map_cap_err, WriteFailure};
 use crate::move_intent::{
-    lineage_root, mint_id, Landed, LiveOwner, MoveIntent, MoveStore, OpenParts, PrivateRole,
-    SourceImage, Standing,
+    lineage_root, mint_id, part_rel, relocate_token, DoneMapping, Landed, LiveOwner, MoveIntent,
+    MoveStore, OpenParts, PrivateRole, RecordedPart, SourceImage, Standing,
 };
 pub use crate::move_intent::{PartKind, SourceKind, SourceState};
 use crate::move_private::{
@@ -27,7 +27,7 @@ use crate::move_volume::{
 use crate::rooted_fs::{
     EntryObservation, Observation, RootedFs, StagedWrite, Unobserved, Unproved, Way, WayEnd,
 };
-use crate::sidecar_store::Outcome;
+use crate::sidecar_store::{Outcome, Relocated, Spelled, StrictRead};
 
 impl Workspace {
     /// The records of this workspace's moves, kept in its editor store
@@ -357,10 +357,17 @@ impl Workspace {
         match published {
             Ok(leg) => {
                 let SealedMove { open, _owner, .. } = sealed;
+                let relations = vec![None; open.sources().count()];
                 Ok(PublishedMove {
                     open,
                     leg,
                     root_installed: false,
+                    position: 0,
+                    ended: false,
+                    relations,
+                    unproved: None,
+                    keys_removed: 0,
+                    sources_removed: false,
                     owner: _owner,
                 })
             }
@@ -821,15 +828,14 @@ struct Sealing {
 
 /// Everything a move carries beside its entry, as its caller found it: the
 /// document histories, the files the editor represents and the files of
-/// the editor store that go with them, and whether the root of the
-/// histories goes through a name of the move's own on its way. It can
-/// also declare store entries renamed where they stand, which no move
-/// carries: a manifest that declares one is refused. Every path is
-/// relative to the workspace root, or to the store's root for a store
-/// entry, spelled as it is stored; every `path` is the move's source or
-/// lies under it, and its `new_path` is the same path under the
-/// destination. Each list is sorted as a move record keeps it
-/// ([`MovePlan::read_sources`] says what is refused).
+/// the editor store that go with them, the entries of the store renamed
+/// where they stand, and whether the root of the histories goes through a
+/// name of the move's own on its way. Every path is relative to the
+/// workspace root, or to the store's root for a store entry, spelled as it
+/// is stored; every `path` is the move's source or lies under it, and its
+/// `new_path` is the same path under the destination. Each list is sorted
+/// as a move record keeps it ([`MovePlan::read_sources`] says what is
+/// refused).
 #[derive(Clone, Debug, Default)]
 pub struct MoveManifest {
     /// The document histories the move carries, sorted by `path`.
@@ -840,10 +846,10 @@ pub struct MoveManifest {
     /// The files of the editor store the move carries, sorted by `path`
     /// and then by part.
     pub files: Vec<MovedPart>,
-    /// Store entries declared as renamed where they stand, in the place
-    /// of being carried file by file: a parent before what lies under it
-    /// and then by name. [`MovePlan::read_sources`] refuses a manifest
-    /// that declares one.
+    /// Store entries renamed where they stand, in the place of being
+    /// carried file by file, as a volume that holds two spellings of a
+    /// name as one entry asks: fewer slashes in `from` first, then by
+    /// `from`.
     pub aliases: Vec<MoveAlias>,
     /// Whether the root of the histories goes through a name between its
     /// name at the source and its name at the destination: the move's own
@@ -906,19 +912,25 @@ pub struct MovedPart {
     pub old_token: Option<String>,
 }
 
-/// One entry of the editor store a manifest declares as renamed where it
-/// stands. No move renames one: [`MovePlan::read_sources`] refuses a
-/// manifest that declares any.
+/// One entry of the editor store a move renames where it stands, in the
+/// place of carrying the files under it one by one: the store's name of a
+/// file the move carries, or a directory above such names, which the
+/// destination's name in the store spells otherwise. The entry goes
+/// through a name of the move's own in the store's `moves-tmp` directory
+/// between its two names, which the move's record names as
+/// `moves-tmp/<intent id>-a<k>`, `k` the alias's place in the manifest's
+/// sequence. The files under `to` are then the same files before the
+/// move and after it: none is created at its new name or removed at its
+/// old one.
 #[derive(Clone, Debug)]
 pub struct MoveAlias {
-    /// The name the entry is declared to have before the move, relative
-    /// to the store's root.
+    /// The entry's name before the move, relative to the store's root, as
+    /// the store spells it.
     pub from: String,
-    /// The name it is declared to take, in the same directory.
+    /// The name it takes, in the same directory: the new name of a file
+    /// the move carries ([`MovedPart`]), or a directory above it, as the
+    /// destination spells it.
     pub to: String,
-    /// The name it is declared to go through between the two: one path
-    /// component, of that directory.
-    pub tmp: String,
 }
 
 /// What [`MovePlan::read_sources`] read for one plan: the manifest, found
@@ -1002,14 +1014,22 @@ impl MovePlan {
     /// between (`lineage_tmp`) whose two names, the directories of the
     /// histories of the source and of the destination, are not in one
     /// directory, or by a manifest that declares no history, neither in
-    /// `lineages` nor as a part that is a history's record or tail. The
-    /// name between is the move's own: the record built
-    /// here to be checked and measured names it for a placeholder id as
-    /// long as the id the seal mints, so the name counts in the measure
-    /// below as it does in the sealed record. It is also refused where a
-    /// journal is carried without the record of its document, and where
-    /// it declares any store entry renamed where it stands (`aliases`),
-    /// which no move carries.
+    /// `lineages` nor as a part that is a history's record or tail. An
+    /// entry of the store renamed where it stands (`aliases`) is refused
+    /// unless its two names are in one directory with another last
+    /// component, each name of the aliases once, its `to` the new name of
+    /// a document's record or journal or of a drawing's record the
+    /// manifest carries, or for a folder's move a directory above that name
+    /// no higher than the destination's own directory in the store (for a
+    /// file's move, that name alone), or a name under the
+    /// destination's directory of histories, which holds a history's
+    /// record or tail the manifest carries; and an alias may not lie under
+    /// the old name of an alias before it. The names between are the
+    /// move's own: the record built here to be checked and measured names
+    /// them for a placeholder id as long as the id the seal mints, so the
+    /// names count in the measure below as they do in the sealed record.
+    /// It is also refused where a journal is carried without the record
+    /// of its document.
     ///
     /// Then each represented file is observed once
     /// ([`Landed::observe`]): read whole, by its exact spelling, in the
@@ -1084,8 +1104,7 @@ impl MovePlan {
     }
 
     /// Why `manifest` is refused by a rule a reader of a record does not
-    /// ask, or `None`: a journal carried without its document's record,
-    /// and any entry of the store declared as renamed where it stands.
+    /// ask, or `None`: a journal carried without its document's record.
     fn misplaced(manifest: &MoveManifest) -> Option<&'static str> {
         let of = |kind: PartKind| manifest.files.iter().filter(move |part| part.part == kind);
         let documents: std::collections::HashSet<&str> = of(PartKind::Document)
@@ -1093,9 +1112,6 @@ impl MovePlan {
             .collect();
         if !of(PartKind::Journal).all(|part| documents.contains(part.path.as_str())) {
             return Some("a journal is carried without the record of its document");
-        }
-        if !manifest.aliases.is_empty() {
-            return Some("it renames an entry of the store where it stands, which no move carries");
         }
         None
     }
@@ -1450,22 +1466,180 @@ pub enum MoveLeg {
 }
 
 /// A move whose entry is at its destination
-/// ([`Workspace::publish_move`]), its open record still at its name. The
-/// value owns its move in this process as the sealed value did, for as
-/// long as it lives: dropping it leaves the move to recovery, with its
-/// entry at the destination, its record open, and the root of its
-/// histories wherever [`install_root`](Self::install_root) left it.
+/// ([`Workspace::publish_move`]), its record at its name. The value owns
+/// its move in this process as the sealed value did, for as long as it
+/// lives, and finishes it in this order: the root of its histories
+/// ([`install_root`](Self::install_root)), each part
+/// ([`verified_parts`](Self::verified_parts)), the installed switch
+/// ([`mark_installed`](Self::mark_installed)), the files at the source's
+/// names ([`remove_sources`](Self::remove_sources)) and the done record
+/// ([`commit`](Self::commit)). Dropping it at any point leaves the move to
+/// recovery as it stands: its entry at the destination, its record open,
+/// installed or done, the root of its histories, its parts and the
+/// source's files wherever the calls made so far left them.
 #[derive(Debug)]
 pub struct PublishedMove {
-    /// The open record of the move, as its sealed value last wrote it.
+    /// The move's record, as this value last proved it written: the open
+    /// record its sealed value wrote, then the installed one, then the
+    /// done one.
     open: MoveIntent,
     leg: MoveLeg,
     /// Whether [`install_root`](Self::install_root) answered `Done` in this
     /// value.
     root_installed: bool,
+    /// The first step of the cursor of verified parts not installed yet
+    /// ([`VerifiedParts`]).
+    position: usize,
+    /// Whether a cursor answered that no step is left, after the root was
+    /// installed in this value.
+    ended: bool,
+    /// What each represented file was found to be, by its place in the
+    /// record's sources, once its step was installed.
+    relations: Vec<Option<Relation>>,
+    /// A record of this move whose write is not proved: the name may hold
+    /// it or `open`, and the next call that writes settles it first.
+    unproved: Option<MoveIntent>,
+    /// How many keys of the source's files, documents and drawings in the
+    /// record's sequence, are removed.
+    keys_removed: usize,
+    /// Whether [`remove_sources`](Self::remove_sources) found no source
+    /// file left.
+    sources_removed: bool,
     /// The value's hold on its move, in the set of the move store that
     /// sealed it.
     owner: LiveOwner,
+}
+
+/// What a file a move represents is at its destination, against the image
+/// the move's record seals it as ([`PublishedMove::mark_installed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Relation {
+    /// The sealed file, holding the sealed bytes.
+    Same,
+    /// The sealed file, holding other bytes.
+    Rewritten,
+    /// Another file, nothing, an entry that is not a regular file of the
+    /// workspace root's volume, spelled as the destination is, or a file a
+    /// look does not read: longer than a look's bound, or not text.
+    Contradicted,
+}
+
+/// The parts of a published move, one at a time, each read and verified
+/// before it is handed out ([`PublishedMove::verified_parts`]): the entries
+/// of the editor store renamed where they stand, the histories' files at
+/// the root's new name, each document's journal and then its record, each
+/// drawing's record, and last each file the move represents, at its
+/// destination.
+pub struct VerifiedParts<'a> {
+    published: &'a mut PublishedMove,
+    workspace: &'a Workspace,
+    /// Whether this cursor answered an error or the end.
+    over: bool,
+}
+
+/// One part of a published move, read and verified ([`VerifiedParts`]).
+#[derive(Debug)]
+pub struct VerifiedPart {
+    intent_id: String,
+    /// Its step in the move's cursor.
+    position: usize,
+    kind: Option<PartKind>,
+    path: String,
+    new_path: String,
+    bytes: Vec<u8>,
+    found: Found,
+}
+
+/// What the cursor's `next_part` found of one step, and so what its install
+/// does.
+#[derive(Debug)]
+enum Found {
+    /// An entry renamed where it stands, wherever its renames left it.
+    Alias,
+    /// A file of the store the move does not carry by an alias, read at
+    /// its name before the move holding its image before it, or at its new
+    /// name holding its image after it.
+    Fresh { after: bool },
+    /// A file an alias carries, read at its new name holding its image
+    /// before the move or after it.
+    Carried { after: bool },
+    /// A history's file at the root's new name, which the root's move took
+    /// there.
+    InRoot,
+    /// A file the move represents, and what it is at its destination.
+    Related(Relation),
+}
+
+/// One step of a published move's cursor, by its place among the
+/// record's aliases, files or sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    Alias(usize),
+    Part(usize),
+    Source(usize),
+}
+
+/// The steps of the cursor of the move `open` records, in their order:
+/// its aliases, parents first; the histories' files; each document's
+/// journal and then its record; each drawing's record; each represented
+/// file.
+fn items(open: &MoveIntent) -> Vec<Item> {
+    let parts: Vec<RecordedPart<'_>> = open.parts().collect();
+    let mut items: Vec<Item> = (0..open.aliases().count()).map(Item::Alias).collect();
+    let of = |kinds: &[PartKind]| {
+        let placed = parts.iter().enumerate();
+        let picked: Vec<usize> = placed
+            .filter(|(_, part)| kinds.contains(&part.part()))
+            .map(|(at, _)| at)
+            .collect();
+        picked
+    };
+    items.extend(
+        of(&[PartKind::Lineage, PartKind::Tail])
+            .into_iter()
+            .map(Item::Part),
+    );
+    let mut pairs = of(&[PartKind::Document, PartKind::Journal]);
+    let journal_first = |at: &usize| {
+        let part = &parts[*at];
+        (part.path(), part.part() == PartKind::Document)
+    };
+    pairs.sort_by(|one, other| journal_first(one).cmp(&journal_first(other)));
+    items.extend(pairs.into_iter().map(Item::Part));
+    items.extend(of(&[PartKind::Scene]).into_iter().map(Item::Part));
+    items.extend((0..open.sources().count()).map(Item::Source));
+    items
+}
+
+/// The files of the store at the source's names that the move `open`
+/// records, by key in the record's sequence: each document's record and
+/// then its journal, each drawing's record, by their place among the
+/// record's files.
+fn source_keys(open: &MoveIntent) -> Vec<Vec<usize>> {
+    let mut keys: Vec<Vec<usize>> = Vec::new();
+    let mut last: Option<&str> = None;
+    for (at, part) in open.parts().enumerate() {
+        if !matches!(
+            part.part(),
+            PartKind::Document | PartKind::Journal | PartKind::Scene
+        ) {
+            continue;
+        }
+        match keys.last_mut() {
+            Some(key) if last == Some(part.path()) => key.push(at),
+            _ => keys.push(vec![at]),
+        }
+        last = Some(part.path());
+    }
+    keys
+}
+
+/// The number of the entry a look found, of whatever spelling.
+fn number_of(spelled: Spelled) -> Option<FileNumber> {
+    match spelled {
+        Spelled::Listed { number, .. } | Spelled::Folded { number } => Some(number),
+        Spelled::Absent => None,
+    }
 }
 
 impl PublishedMove {
@@ -1498,7 +1672,9 @@ impl PublishedMove {
     /// For a move that declares one, what the store holds at the two or
     /// three names decides, looked at first by its directory's listing and
     /// its number, so a name another spelling of the root answers for is
-    /// never taken for an entry of its own. The root at the source's name
+    /// never taken for an entry of its own. The root is a directory: any
+    /// other kind of entry at one of the names refuses the call, before
+    /// anything is moved or removed. The root at the source's name
     /// is renamed, to the name between and then to the destination's, each
     /// rename refusing a name that holds anything and followed by the syncs
     /// of both of its directories (on Unix; off Unix a directory sync is no
@@ -1508,8 +1684,8 @@ impl PublishedMove {
     /// first and then renamed. Found at the destination's name, it is
     /// proved there. Found at no name, the absence of each is made durable
     /// on Unix. A root found where a rename would have put it is proved by
-    /// syncing its bytes where it is a file and the directory of every name
-    /// (on Unix; off Unix neither is synced), and by looking at the names
+    /// syncing the directory of every name (on Unix; off Unix a directory
+    /// sync is no call), and by looking at the names
     /// again, so a rename that an earlier call or process made, and whose
     /// syncs failed or never ran, is `Done` only once those syncs ran in
     /// this call. Where the root is at the source's name or the name
@@ -1536,20 +1712,13 @@ impl PublishedMove {
     /// failed with nothing renamed or removed, or what it holds fits no
     /// move of the root (`ChanError::PathAlreadyExists`: two names hold an
     /// entry, the destination's name holds a tree that is not empty
-    /// directories alone, one name holds what is neither a directory nor a
-    /// regular file, a regular file is at one of them while the names are
-    /// in more than one directory, or a name answers for an entry that no
-    /// name of the three holds). `Unknown`: a rename, a removal or a sync
+    /// directories alone, one name holds what is not a directory, or a name
+    /// answers for an entry that no name of the three holds). `Unknown`: a rename, a removal or a sync
     /// this call made, or a rename it found in place, may not be durable;
     /// the same call again settles it.
     pub fn install_root(&mut self, workspace: &Workspace) -> Outcome<()> {
-        let owned = workspace.move_store.get();
-        if !owned.is_some_and(|store| self.owner.is_of(store)) {
-            return Outcome::NotDone(ChanError::Io(format!(
-                "installing the histories of {}: the move is not owned by the move store of {}",
-                self.open.src(),
-                workspace.root().display()
-            )));
+        if let Err(error) = self.owned(workspace, "installing the histories of") {
+            return Outcome::NotDone(error);
         }
         if self.root_installed {
             return Outcome::Done(());
@@ -1570,7 +1739,8 @@ impl PublishedMove {
                 (Ok(from), Ok(to)) => (from, to),
                 (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
             };
-            match store.relocate(&from, self.open.lineage_tmp(), &to) {
+            let lineage_tmp = self.open.lineage_tmp();
+            match store.relocate(&from, lineage_tmp, &to, Relocated::Directory) {
                 Outcome::Done(()) => {}
                 other => return other,
             }
@@ -1581,6 +1751,721 @@ impl PublishedMove {
         }
         self.root_installed = true;
         Outcome::Done(())
+    }
+
+    /// Refuse a `workspace` that is not the one whose move store
+    /// ([`Workspace::move_store`]) gave this value its move, for the call
+    /// `doing` names: nothing is read. The hold this value keeps on its
+    /// move is in that store's set alone, so it excludes every other value
+    /// of the process there and nowhere else.
+    fn owned(&self, workspace: &Workspace, doing: &str) -> std::result::Result<(), ChanError> {
+        let owned = workspace.move_store.get();
+        if owned.is_some_and(|store| self.owner.is_of(store)) {
+            return Ok(());
+        }
+        Err(ChanError::Io(format!(
+            "{doing} {}: the move is not owned by the move store of {}",
+            self.open.src(),
+            workspace.root().display()
+        )))
+    }
+
+    /// The parts of the move, one at a time, to be verified and installed
+    /// in their order ([`VerifiedParts`]): `workspace` must be the one
+    /// whose move store gave this value its move. A cursor starts at the
+    /// first part this value has not installed, so a new one takes up
+    /// where an earlier one stopped. Nothing is read until the cursor's
+    /// [`next_part`](VerifiedParts::next_part) is called.
+    pub fn verified_parts<'a>(&'a mut self, workspace: &'a Workspace) -> VerifiedParts<'a> {
+        VerifiedParts {
+            published: self,
+            workspace,
+            over: false,
+        }
+    }
+
+    /// Write the installed switch: the move's record is replaced, only over
+    /// its own bytes, by one in which every history the move carries landed
+    /// as its represented file is sealed, by its number, its length and its
+    /// digest, with the version `versions` gives that file's path, `None`
+    /// included. The record is synced in a temporary, renamed over its name
+    /// with nothing unlinked, its directory and the store's root are
+    /// synced (on Unix), and it is read back ([`MoveStore`]). Nothing else
+    /// is written.
+    ///
+    /// Refused, with nothing read or written, unless a cursor of this value
+    /// ([`verified_parts`](Self::verified_parts)) answered that no part is
+    /// left, after the root of the histories was installed in this value
+    /// ([`install_root`](Self::install_root)): every part installed and
+    /// every represented file related. Refused too where `versions` has no
+    /// entry for the path of a history the move carries.
+    ///
+    /// `Done` answers each represented file's path with what the file is at
+    /// its destination ([`Relation`]), in the record's sequence: the record
+    /// is installed at its name, durably on Unix. Every later call answers
+    /// the same and writes nothing. `NotDone`: nothing was replaced; a
+    /// refusal above, another call that has the move's records, or a name
+    /// that holds anything but the record this value last wrote.
+    /// `Unknown`: the name may hold either record; the same call again,
+    /// with the same versions, settles it, and until then no other step of
+    /// the move is taken.
+    pub fn mark_installed(
+        &mut self,
+        workspace: &Workspace,
+        versions: &std::collections::HashMap<String, Option<u64>>,
+    ) -> Outcome<Vec<(String, Relation)>> {
+        if let Err(error) = self.owned(workspace, "installing the move of") {
+            return Outcome::NotDone(error);
+        }
+        if self.open.is_installed() {
+            return Outcome::Done(self.related());
+        }
+        if !self.ended {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "installing the move of {}: its parts are not all verified and installed",
+                self.open.src()
+            )));
+        }
+        let next = match self.open.installed(versions) {
+            Ok(next) => next,
+            Err(why) => {
+                return Outcome::NotDone(ChanError::Io(format!(
+                    "installing the move of {}: {why}",
+                    self.open.src()
+                )))
+            }
+        };
+        if self.unproved.as_ref().is_some_and(|change| *change != next) {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "installing the move of {}: another change of its record is not proved",
+                self.open.src()
+            )));
+        }
+        let store = match workspace.move_store() {
+            Ok(store) => store,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        match store.installed(&self.open, &next) {
+            Outcome::Done(()) => {
+                self.open = next;
+                self.unproved = None;
+                Outcome::Done(self.related())
+            }
+            Outcome::NotDone(error) => Outcome::NotDone(error),
+            Outcome::Unknown(error) => {
+                self.unproved = Some(next);
+                Outcome::Unknown(error)
+            }
+        }
+    }
+
+    /// Each represented file's path with what it was found to be, in the
+    /// record's sequence, from this value's memory.
+    fn related(&self) -> Vec<(String, Relation)> {
+        let found = self.open.sources().zip(&self.relations);
+        let related =
+            found.filter_map(|((path, _, _), relation)| Some((path.to_string(), (*relation)?)));
+        related.collect()
+    }
+
+    /// Remove the files the move took from the source's names in the
+    /// editor store, at most `keys` documents or drawings in this call, in
+    /// the record's sequence, each document's record and then its journal.
+    /// `workspace` must be the one whose move store gave this value its
+    /// move.
+    ///
+    /// No file is removed by its name alone. Each is looked at, at its name
+    /// before the move and at its new name, by its directory's listing and
+    /// its number: a name that holds nothing has its absence made durable,
+    /// with nothing unlinked; a name that holds the very file the new name
+    /// holds, listed there or answered for by another spelling (a file an
+    /// alias carried, or a second name of the new file), is left as it is;
+    /// any other file, listed or answered for by another spelling, is read
+    /// at the name and unlinked only while it holds exactly its image
+    /// before the move, its directory then synced (on Unix). A file of
+    /// other bytes is not this move's to remove. Nothing is removed before
+    /// the installed switch ([`mark_installed`](Self::mark_installed)) is
+    /// written in this value.
+    ///
+    /// `Done(n)`: `n` keys are left; `Done(0)` once none is, and every
+    /// later call answers it. `NotDone`: no file was removed by this call:
+    /// the installed switch is not written, nothing being read, or a file
+    /// was not removed before any other was (one of other bytes, a look or
+    /// a read that failed). `Unknown`: a removal or a sync may not be
+    /// durable, or a file was not removed after this call removed another.
+    /// The same call again settles it and goes on from the key it stopped
+    /// at, a name found holding nothing having its absence made durable.
+    pub fn remove_sources(&mut self, workspace: &Workspace, keys: usize) -> Outcome<usize> {
+        if let Err(error) = self.owned(workspace, "removing the source files of") {
+            return Outcome::NotDone(error);
+        }
+        if !self.open.is_installed() {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "removing the source files of {}: the move is not installed",
+                self.open.src()
+            )));
+        }
+        if self.sources_removed {
+            return Outcome::Done(0);
+        }
+        let store = match workspace.editor_store() {
+            Ok(store) => store,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let all = source_keys(&self.open);
+        let parts: Vec<RecordedPart<'_>> = self.open.parts().collect();
+        let end = all.len().min(self.keys_removed.saturating_add(keys));
+        let mut done = self.keys_removed;
+        // Whether a file may have been removed in this call: from then on
+        // a file not removed leaves the call's effect partly made.
+        let mut removed = false;
+        for key in all.get(self.keys_removed..end).unwrap_or_default() {
+            for part in key.iter().filter_map(|at| parts.get(*at)) {
+                let failed = match remove_source(store, part) {
+                    Outcome::Done(unlinked) => {
+                        removed |= unlinked;
+                        continue;
+                    }
+                    Outcome::NotDone(error) if removed => Outcome::Unknown(error),
+                    Outcome::NotDone(error) => Outcome::NotDone(error),
+                    Outcome::Unknown(error) => Outcome::Unknown(error),
+                };
+                self.keys_removed = done;
+                return failed;
+            }
+            done += 1;
+        }
+        self.keys_removed = done;
+        let left = all.len() - done;
+        if left == 0 {
+            if let Err(error) = move_point!(workspace.fs.root(), self.open.src(), SourcesRemoved) {
+                let context = format!("removing the source files of {}", self.open.src());
+                return Outcome::Unknown(ChanError::io_with_context(error, context));
+            }
+            self.sources_removed = true;
+        }
+        Outcome::Done(left)
+    }
+
+    /// Write the done record: the move's installed record is replaced,
+    /// only over its own bytes, by its done record, with its completion
+    /// time, every history and represented file kept, and the files and
+    /// aliases it carried and every private name dropped. The record is
+    /// synced in a temporary, renamed over its name with nothing unlinked,
+    /// its directory and the store's root are synced (on Unix), and it is
+    /// read back ([`MoveStore`]). `workspace` must be the one whose move
+    /// store gave this value its move. Refused, with nothing read or
+    /// written, until [`remove_sources`](Self::remove_sources) found no
+    /// source file left in this value.
+    ///
+    /// `Done` answers where the move took each history
+    /// ([`DoneMapping`]), from the done record: it is at its name, durably
+    /// on Unix, and the move is complete. Every later call answers the
+    /// same and writes nothing. The value still owns the move until it is
+    /// dropped. `NotDone`: nothing was replaced; a refusal above, another
+    /// call that has the move's records, or a name that holds anything but
+    /// the record this value last wrote. `Unknown`: the name may hold
+    /// either record; the same call again settles it, with the same done
+    /// record. Where the done record was proved and only the test hook at
+    /// the move's end failed, the same call again answers `Done` and does
+    /// not reach that hook again.
+    pub fn commit(&mut self, workspace: &Workspace) -> Outcome<DoneMapping> {
+        if let Err(error) = self.owned(workspace, "completing the move of") {
+            return Outcome::NotDone(error);
+        }
+        if self.open.is_done() {
+            return mapping(&self.open);
+        }
+        if !self.sources_removed {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "completing the move of {}: its source files are not all removed",
+                self.open.src()
+            )));
+        }
+        let unproved = self.unproved.clone().filter(MoveIntent::is_done);
+        let next = match unproved {
+            Some(done) => done,
+            None => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                let completed_at = now.map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                });
+                match self.open.done(completed_at) {
+                    Ok(done) => done,
+                    Err(why) => {
+                        return Outcome::NotDone(ChanError::Io(format!(
+                            "completing the move of {}: {why}",
+                            self.open.src()
+                        )))
+                    }
+                }
+            }
+        };
+        let store = match workspace.move_store() {
+            Ok(store) => store,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        match store.completed(&self.open, &next) {
+            Outcome::Done(()) => {
+                self.open = next;
+                self.unproved = None;
+            }
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => {
+                self.unproved = Some(next);
+                return Outcome::Unknown(error);
+            }
+        }
+        if let Err(error) = move_point!(workspace.fs.root(), self.open.src(), Finished) {
+            let context = format!("completing the move of {}", self.open.src());
+            return Outcome::Unknown(ChanError::io_with_context(error, context));
+        }
+        mapping(&self.open)
+    }
+}
+
+/// Where the done record `done` took each history, or why it says none.
+fn mapping(done: &MoveIntent) -> Outcome<DoneMapping> {
+    match DoneMapping::of(done) {
+        Some(mapping) => Outcome::Done(mapping),
+        None => Outcome::NotDone(ChanError::Io(format!(
+            "the record of the move of {} is not a done record",
+            done.src()
+        ))),
+    }
+}
+
+/// Remove the file `part` of a move at its name before the move, by
+/// [`PublishedMove::remove_sources`]'s rule, in the editor store `store`.
+/// `Done(true)` where the name was found holding the source file and the
+/// checked removal answered `Done`, which may have unlinked it;
+/// `Done(false)` where nothing was unlinked.
+fn remove_source(store: &crate::SidecarStore, part: &RecordedPart<'_>) -> Outcome<bool> {
+    let names = (
+        part_rel(part.path(), part.part()),
+        part_rel(part.new_path(), part.part()),
+    );
+    let (old, new) = match names {
+        (Ok(old), Ok(new)) => (old, new),
+        (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
+    };
+    if let Err(error) = move_point!(store.root(), &old, PairRemove) {
+        let context = format!("removing the source file {old}");
+        return Outcome::NotDone(ChanError::io_with_context(error, context));
+    }
+    let target = match store.spelled(&new) {
+        Ok(spelled) => number_of(spelled),
+        Err(error) => return Outcome::NotDone(error),
+    };
+    let unlinked = |removed: Outcome<()>, made: bool| match removed {
+        Outcome::Done(()) => Outcome::Done(made),
+        Outcome::NotDone(error) => Outcome::NotDone(error),
+        Outcome::Unknown(error) => Outcome::Unknown(error),
+    };
+    match store.spelled(&old) {
+        Ok(Spelled::Absent) => unlinked(store.prove_absent(&old), false),
+        // The new name's own file, under its old name or another spelling
+        // of it.
+        Ok(Spelled::Listed { number, .. } | Spelled::Folded { number })
+            if Some(number) == target =>
+        {
+            Outcome::Done(false)
+        }
+        // Another file, at the name or at the entry another spelling of it
+        // answers with: read and removed through the name.
+        Ok(Spelled::Listed { .. } | Spelled::Folded { .. }) => {
+            match store.read_strict(&old, RECOVERY_RECORD_LIMIT) {
+                Ok(StrictRead::Bytes(bytes)) if part.is_before(&bytes) => {
+                    unlinked(store.remove_checked(&old, &bytes), true)
+                }
+                Ok(StrictRead::Absent) => unlinked(store.prove_absent(&old), false),
+                Ok(_) => Outcome::NotDone(ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                }),
+                Err(error) => Outcome::NotDone(error),
+            }
+        }
+        Err(error) => Outcome::NotDone(error),
+    }
+}
+
+impl VerifiedParts<'_> {
+    /// Read and verify the next part of the move, the first this value has
+    /// not installed: `None` once every part is installed, which is what
+    /// [`PublishedMove::mark_installed`] waits for. Until the root of the
+    /// histories was installed in this value
+    /// ([`PublishedMove::install_root`]) the answer is an error and nothing
+    /// is read. Called again before the part answered is installed
+    /// ([`install`](Self::install)), it reads and answers that same part.
+    /// After an error, and after `None`, this cursor answers `None`; a new
+    /// one reads the same part again.
+    ///
+    /// Each kind of part is read where it is. An entry of the store
+    /// renamed where it stands is looked at under its name before the move,
+    /// by its directory's listing and its number: an entry still there must
+    /// be the old entry of what the move carries there, so no other entry
+    /// is renamed in its place; where its renames left it is for its
+    /// install to judge. A history's file is read at the root's new name. A
+    /// document's or a drawing's file an alias carries is read at its new
+    /// name, its old spelling holding nothing or another spelling of the
+    /// same file; any other is read at its old name, holding its image
+    /// before the move, or at its new name, holding its image after it, and
+    /// its two names must not be one file. A represented file is observed
+    /// at its destination ([`Landed::observe`]) and related to the image
+    /// the record seals it as.
+    ///
+    /// An error is a part whose bytes match neither of its images, two
+    /// names of one file the move does not declare, a file not observed, a
+    /// look or a read that failed: nothing of it is installed. The call
+    /// writes nothing, and the part answered holds no handle.
+    pub fn next_part(&mut self) -> Option<Result<VerifiedPart>> {
+        if self.over {
+            return None;
+        }
+        let read = self.read();
+        self.over = !matches!(read, Some(Ok(_)));
+        read
+    }
+
+    /// [`next_part`](Self::next_part) before its end: the step at the
+    /// value's place read and verified, `None` once no step is left.
+    fn read(&mut self) -> Option<Result<VerifiedPart>> {
+        let published = &mut *self.published;
+        if let Err(error) = published.owned(self.workspace, "verifying the parts of") {
+            return Some(Err(error));
+        }
+        if !published.root_installed {
+            return Some(Err(ChanError::Io(format!(
+                "verifying the parts of {}: the root of its histories is not installed",
+                published.open.src()
+            ))));
+        }
+        let Some(&item) = items(&published.open).get(published.position) else {
+            published.ended = true;
+            return None;
+        };
+        Some(verified(published, self.workspace, item))
+    }
+
+    /// Install `part`, a part answered for the step this value is at, by
+    /// its kind: an
+    /// entry renamed where it stands is moved between its recorded names
+    /// through the move's own name in `moves-tmp`, resuming from wherever
+    /// it is; a file the move does not carry by an alias is created at its
+    /// new name, a journal with its bytes and a record with the path it
+    /// records changed, only where nothing has the name, or accepted where
+    /// the name holds exactly those bytes, proved durable there; a file an
+    /// alias carried is never created: where it holds its image after the
+    /// move it is proved durable there, and a record holding its image
+    /// before is replaced in place, over exactly those bytes, by its image
+    /// after, nothing unlinked. The bytes written are checked against the
+    /// image after the move first. A history's file and a represented file
+    /// need nothing.
+    ///
+    /// Each write is synced, its directory and every directory above it up
+    /// to the store's root synced (on Unix), and read back or proved. A
+    /// part of another move, or one answered for another step, is refused;
+    /// one an earlier cursor of this value answered for this step is
+    /// installed as one of this cursor's.
+    ///
+    /// `Done`: the part is installed, durably on Unix, and the cursor goes
+    /// on to the next. `NotDone`: nothing was written for it; it is read
+    /// again by the next call of [`next_part`](Self::next_part). `Unknown`: it
+    /// may be written; reading it again and installing it settles it.
+    pub fn install(&mut self, part: VerifiedPart) -> Outcome<()> {
+        let published = &mut *self.published;
+        if let Err(error) = published.owned(self.workspace, "installing a part of") {
+            return Outcome::NotDone(error);
+        }
+        let item = items(&published.open).get(part.position).copied();
+        let ours = part.intent_id == published.open.intent_id()
+            && part.position == published.position
+            && !published.ended;
+        let Some(item) = item.filter(|_| ours) else {
+            return Outcome::NotDone(ChanError::Io(format!(
+                "installing a part of {}: it is not the part its cursor answered last",
+                published.open.src()
+            )));
+        };
+        let store = match self.workspace.editor_store() {
+            Ok(store) => store,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let (installed, named) = match (item, &part.found) {
+            (Item::Alias(at), Found::Alias) => match published.open.aliases().nth(at) {
+                Some((from, to, tmp)) => {
+                    let relocated = store.relocate(from, Some(tmp), to, Relocated::DirectoryOrFile);
+                    (relocated, Some(to.to_string()))
+                }
+                None => (refused_part(&part), None),
+            },
+            (Item::Part(at), Found::Fresh { after } | Found::Carried { after }) => {
+                let carried = matches!(part.found, Found::Carried { .. });
+                match published.open.parts().nth(at) {
+                    Some(recorded) => {
+                        let written = write_part(store, &recorded, &part.bytes, *after, carried);
+                        (written, part_rel(recorded.new_path(), recorded.part()).ok())
+                    }
+                    None => (refused_part(&part), None),
+                }
+            }
+            (Item::Part(_), Found::InRoot) => (Outcome::Done(()), None),
+            (Item::Source(at), Found::Related(relation)) => match published.relations.get_mut(at) {
+                Some(slot) => {
+                    *slot = Some(*relation);
+                    (Outcome::Done(()), None)
+                }
+                None => (refused_part(&part), None),
+            },
+            _ => (refused_part(&part), None),
+        };
+        match installed {
+            Outcome::Done(()) => {}
+            failed => return failed,
+        }
+        if let Some(named) = named {
+            if let Err(error) = move_point!(store.root(), &named, PartInstalled) {
+                let context = format!("installing the store part {named}");
+                return Outcome::Unknown(ChanError::io_with_context(error, context));
+            }
+        }
+        published.position += 1;
+        Outcome::Done(())
+    }
+}
+
+/// The refusal of a part that is not the one its step of the cursor
+/// names.
+fn refused_part(part: &VerifiedPart) -> Outcome<()> {
+    Outcome::NotDone(ChanError::Io(format!(
+        "the part {} of the move is not the one its cursor's step names",
+        part.path
+    )))
+}
+
+/// Read and verify the step `item` of the cursor of `published`
+/// ([`VerifiedParts::next_part`]).
+fn verified(published: &PublishedMove, workspace: &Workspace, item: Item) -> Result<VerifiedPart> {
+    let store = workspace.editor_store()?;
+    let open = &published.open;
+    let answer = |kind, path: &str, new_path: &str, bytes, found| VerifiedPart {
+        intent_id: open.intent_id().to_string(),
+        position: published.position,
+        kind,
+        path: path.to_string(),
+        new_path: new_path.to_string(),
+        bytes,
+        found,
+    };
+    let refused = |name: &str, why: &str| {
+        ChanError::Io(format!(
+            "verifying the part {name} of the move of {}: {why}",
+            open.src()
+        ))
+    };
+    match item {
+        Item::Alias(at) => {
+            let (from, to, _) = open
+                .aliases()
+                .nth(at)
+                .ok_or_else(|| refused(open.src(), "its record has no such alias"))?;
+            // The entry still at its name before the move must be the old
+            // entry of what the move carries there, so that no other entry
+            // of the store is renamed in its place. Where its renames left
+            // it, and whether its three names fit a move of it, is for its
+            // install to judge.
+            if let Spelled::Listed { number, .. } = store.spelled(from)? {
+                let origin = open
+                    .alias_origin(at)
+                    .ok_or_else(|| refused(from, "it holds no part of the move"))?;
+                let same = origin == from || number_of(store.spelled(&origin)?) == Some(number);
+                if !same {
+                    return Err(refused(
+                        from,
+                        &format!("it is not the entry {origin} the move carries there"),
+                    ));
+                }
+            }
+            Ok(answer(None, from, to, Vec::new(), Found::Alias))
+        }
+        Item::Part(at) => {
+            let part = open
+                .parts()
+                .nth(at)
+                .ok_or_else(|| refused(open.src(), "its record has no such part"))?;
+            let kind = part.part();
+            let (old, new) = (
+                part_rel(part.path(), kind)?,
+                part_rel(part.new_path(), kind)?,
+            );
+            let read = |rel: &str| match store.read_strict(rel, RECOVERY_RECORD_LIMIT)? {
+                StrictRead::Bytes(bytes) => Ok(Some(bytes)),
+                StrictRead::Absent => Ok(None),
+                _ => Err(refused(rel, "it is not a regular file within the bound")),
+            };
+            let neither = || refused(&new, "its bytes are neither of its images");
+            let found = |bytes: Vec<u8>, how| {
+                Ok(answer(Some(kind), part.path(), part.new_path(), bytes, how))
+            };
+            if matches!(kind, PartKind::Lineage | PartKind::Tail) {
+                return match read(&new)? {
+                    Some(bytes) if part.is_after(&bytes) || part.is_before(&bytes) => {
+                        found(bytes, Found::InRoot)
+                    }
+                    _ => Err(neither()),
+                };
+            }
+            let (at_old, at_new) = (store.spelled(&old)?, store.spelled(&new)?);
+            if open.carries(&new) {
+                if !matches!(at_new, Spelled::Listed { .. }) {
+                    return Err(refused(
+                        &new,
+                        "the alias that carries it left no file there",
+                    ));
+                }
+                if at_old != Spelled::Absent && number_of(at_old) != number_of(at_new) {
+                    return Err(refused(&old, "its old name holds another file"));
+                }
+                return match read(&new)? {
+                    Some(bytes) if part.is_after(&bytes) => {
+                        found(bytes, Found::Carried { after: true })
+                    }
+                    Some(bytes) if part.is_before(&bytes) => {
+                        found(bytes, Found::Carried { after: false })
+                    }
+                    _ => Err(neither()),
+                };
+            }
+            if number_of(at_old).is_some() && number_of(at_old) == number_of(at_new) {
+                return Err(refused(
+                    &new,
+                    "its two names are one file, which no alias declares",
+                ));
+            }
+            if number_of(at_old).is_some() {
+                if let Some(bytes) = read(&old)?.filter(|bytes| part.is_before(bytes)) {
+                    return found(bytes, Found::Fresh { after: false });
+                }
+            }
+            if number_of(at_new).is_some() {
+                if let Some(bytes) = read(&new)?.filter(|bytes| part.is_after(bytes)) {
+                    return found(bytes, Found::Fresh { after: true });
+                }
+            }
+            Err(neither())
+        }
+        Item::Source(at) => {
+            let (path, new_path, image) = open
+                .sources()
+                .nth(at)
+                .ok_or_else(|| refused(open.src(), "its record has no such source"))?;
+            let image = image.ok_or_else(|| refused(path, "its record seals no image of it"))?;
+            let observed = Landed::observe(workspace, new_path);
+            let relation = match observed.against(&image) {
+                Proof::Proved => Relation::Same,
+                Proof::Unproved(Unproved::Bytes) => Relation::Rewritten,
+                // Every observation made is a relation, a file a look does
+                // not read included: only a file not observed is the error.
+                Proof::Unproved(_) => Relation::Contradicted,
+                Proof::Unobserved(why) => {
+                    return Err(refused(new_path, &format!("it is not observed ({why:?})")))
+                }
+            };
+            drop(observed);
+            Ok(answer(
+                None,
+                path,
+                new_path,
+                Vec::new(),
+                Found::Related(relation),
+            ))
+        }
+    }
+}
+
+/// Write the store file `part` of a move from `bytes`, as
+/// [`VerifiedParts::install`] does: `after` where they are its image after
+/// the move, `carried` where an alias carried it to its new name.
+fn write_part(
+    store: &crate::SidecarStore,
+    part: &RecordedPart<'_>,
+    bytes: &[u8],
+    after: bool,
+    carried: bool,
+) -> Outcome<()> {
+    let rel = match part_rel(part.new_path(), part.part()) {
+        Ok(rel) => rel,
+        Err(error) => return Outcome::NotDone(error),
+    };
+    let refused = |why: &str| {
+        Outcome::NotDone(ChanError::Io(format!(
+            "installing the store file {rel}: {why}"
+        )))
+    };
+    // A journal keeps its bytes; a record names the path it is the record
+    // of, which the move changes.
+    let next = match (after, part.part(), part.old_token()) {
+        (false, PartKind::Document | PartKind::Scene, Some(token)) => {
+            let to = match serde_json::to_string(part.new_path()) {
+                Ok(to) => to,
+                Err(_) => return refused("its new path cannot be spelled"),
+            };
+            match relocate_token(bytes, token, &to) {
+                Some(next) => next,
+                None => return refused("it does not record the path its move names"),
+            }
+        }
+        _ => bytes.to_vec(),
+    };
+    if !part.is_after(&next) {
+        return refused("the bytes it would hold are not its image after the move");
+    }
+    let proved = |done: Outcome<crate::sidecar_store::ProvedFile>| match done {
+        Outcome::Done(_) => Outcome::Done(()),
+        Outcome::NotDone(error) => Outcome::NotDone(error),
+        Outcome::Unknown(error) => Outcome::Unknown(error),
+    };
+    if carried {
+        // Never created: its new name already holds it.
+        return if next == bytes {
+            proved(store.reprove(&rel, &next))
+        } else {
+            proved(store.replace_checked(&rel, bytes, &next))
+        };
+    }
+    match store.read_strict(&rel, RECOVERY_RECORD_LIMIT) {
+        Ok(StrictRead::Absent) => proved(store.publish_exclusive(&rel, &next)),
+        Ok(StrictRead::Bytes(found)) if found == next => proved(store.reprove(&rel, &next)),
+        Ok(_) => Outcome::NotDone(ChanError::PathAlreadyExists(rel)),
+        Err(error) => Outcome::NotDone(error),
+    }
+}
+
+impl VerifiedPart {
+    /// Which file of the store the part is, or `None` for an entry of the
+    /// store renamed where it stands and for a file the move represents.
+    pub fn kind(&self) -> Option<PartKind> {
+        self.kind
+    }
+
+    /// The part's path before the move: the path of the document or the
+    /// drawing it belongs to, relative to the workspace root, or for an
+    /// entry renamed where it stands its name in the store before the
+    /// move, relative to the store's root.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The part's path after the move, as [`path`](Self::path) is.
+    pub fn new_path(&self) -> &str {
+        &self.new_path
+    }
+
+    /// The bytes read of a file of the store, at most a record's bound;
+    /// none for an entry renamed where it stands and for a file the move
+    /// represents.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 

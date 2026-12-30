@@ -66,8 +66,8 @@ const MOVES_HELD: &str = "moves-held";
 
 /// The directory of the editor store where an entry of the store a move
 /// takes between two of its names waits between its two renames, under a
-/// name of that move's own ([`lineage_tmp_of`]).
-const MOVES_TMP: &str = "moves-tmp";
+/// name of that move's own ([`lineage_tmp_of`], [`alias_tmp_of`]).
+pub(crate) const MOVES_TMP: &str = "moves-tmp";
 
 /// The one format a record is written in and read as.
 const FORMAT: u8 = 1;
@@ -553,6 +553,102 @@ fn lineage_tmp_of(intent_id: &str) -> String {
     format!("{MOVES_TMP}/{intent_id}-root")
 }
 
+/// The store-relative name the store entry a move renames where it stands,
+/// its alias at place `k` among the record's `aliases`, goes through
+/// between its two names: a name in [`MOVES_TMP`] that is the move's own.
+fn alias_tmp_of(intent_id: &str, k: usize) -> String {
+    format!("{MOVES_TMP}/{intent_id}-a{k}")
+}
+
+/// The store-relative name of the file `part` of the document or drawing
+/// at the workspace path `path`, in the editor's own layout:
+/// `v1/documents/<path>.json` for a document's record and
+/// `v1/documents/<path>.journal` for its journal, `v1/scenes/<path>.json`
+/// for a drawing's, and the files `record` and `tail` in the directory of
+/// the document's histories ([`lineage_root`]). A path that is not
+/// relative and spelled as it is stored is refused.
+pub(crate) fn part_rel(path: &str, part: PartKind) -> Result<String> {
+    if !is_stored(path) {
+        return Err(ChanError::Io(format!(
+            "the path {path:?} is not a relative path as it is stored"
+        )));
+    }
+    let records = crate::sidecar_store::RECOVERY_RECORDS;
+    Ok(match part {
+        PartKind::Lineage => format!("{}/record", lineage_root(path, false)?),
+        PartKind::Tail => format!("{}/tail", lineage_root(path, false)?),
+        PartKind::Document => format!("{records}/documents/{path}.json"),
+        PartKind::Journal => format!("{records}/documents/{path}.journal"),
+        PartKind::Scene => format!("{records}/scenes/{path}.json"),
+    })
+}
+
+/// The bytes of the record `bytes` with the path it records as its own
+/// changed: the first `"path":` followed by `from` becomes `"path":`
+/// followed by `to`, each a JSON string as the record spells it, quotes
+/// included. Nothing else of the record is read. `None` where `bytes`
+/// hold no such token.
+pub(crate) fn relocate_token(bytes: &[u8], from: &str, to: &str) -> Option<Vec<u8>> {
+    const KEY: &[u8] = b"\"path\":";
+    let mut token = KEY.to_vec();
+    token.extend_from_slice(from.as_bytes());
+    let at = bytes
+        .windows(token.len())
+        .position(|window| window == token.as_slice())?;
+    let mut relocated = Vec::with_capacity(bytes.len() + to.len());
+    relocated.extend_from_slice(&bytes[..at]);
+    relocated.extend_from_slice(KEY);
+    relocated.extend_from_slice(to.as_bytes());
+    relocated.extend_from_slice(&bytes[at + token.len()..]);
+    Some(relocated)
+}
+
+/// Whether the store-relative `name` is `top` or lies under it, by whole
+/// components.
+fn at_or_under(name: &str, top: &str) -> bool {
+    name.strip_prefix(top)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The tree of the editor store that holds the file `part` of a document
+/// or a drawing in [`part_rel`]'s layout, other than the histories'.
+fn records_tree(part: PartKind) -> Option<String> {
+    let records = crate::sidecar_store::RECOVERY_RECORDS;
+    match part {
+        PartKind::Document | PartKind::Journal => Some(format!("{records}/documents")),
+        PartKind::Scene => Some(format!("{records}/scenes")),
+        PartKind::Lineage | PartKind::Tail => None,
+    }
+}
+
+/// Whether the store entry the record `wire` declares as renamed where it
+/// stands, to the name `to`, holds a part the move carries and nothing
+/// the move does not: `to` is the new name of a declared part
+/// ([`part_rel`]), or a directory above it at or under the destination's
+/// own name in that part's tree, `<tree>/<dst>`, which for a file's move
+/// is no directory above any part (each part is named `<tree>/<dst>`
+/// with a suffix), so there `to` is the part's own name; in the tree of
+/// the histories it lies under the destination's root ([`lineage_root`]),
+/// which only the root's own renames take.
+fn holds_its_parts(wire: &IntentWire, to: &str) -> bool {
+    let folder = wire.kind == EntryKind::Dir;
+    let root = lineage_root(&wire.dst, folder);
+    wire.files.iter().any(|part| {
+        let Ok(new) = part_rel(&part.new_path, part.part) else {
+            return false;
+        };
+        if !at_or_under(&new, to) {
+            return false;
+        }
+        match records_tree(part.part) {
+            Some(tree) => new == to || at_or_under(to, &format!("{tree}/{}", wire.dst)),
+            None => root
+                .as_ref()
+                .is_ok_and(|root| to != root && at_or_under(to, root)),
+        }
+    })
+}
+
 /// Whether the record `wire` declares a history of a document: a moved
 /// lineage, or a part that is a history's record or tail. A move that
 /// declares none moves no root of histories.
@@ -890,10 +986,8 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
     if !made.into_iter().flatten().all(fs_ops::is_made_temp_name) {
         return Err("a private name is not one the atomic writer makes");
     }
-    let plain = wire.beside.as_deref().into_iter();
-    let tmps = wire.aliases.iter().map(|alias| alias.tmp.as_str());
-    if !plain.chain(tmps).all(is_component) {
-        return Err("a name beside or between is not one path component");
+    if !wire.beside.as_deref().into_iter().all(is_component) {
+        return Err("a name beside is not one path component");
     }
     // The root of the histories goes through a name of its move's own,
     // which no other entry of the store holds, and only between two names
@@ -924,6 +1018,37 @@ fn landed_of(wire: &IntentWire) -> std::result::Result<Vec<Option<Landed>>, &'st
                         names are in two directories",
             );
         }
+    }
+
+    // Each goes through a name of its move's own, by its place, which no
+    // other entry of the store holds.
+    let own = |(k, alias): (usize, &AliasWire)| alias.tmp == alias_tmp_of(&wire.intent_id, k);
+    if !wire.aliases.iter().enumerate().all(own) {
+        return Err("an alias goes through a name on its way that is not its move's own");
+    }
+    if repeated(wire.aliases.iter().map(|alias| alias.to.as_str())) {
+        return Err("two aliases rename store entries to one name");
+    }
+    // An alias under the old name of one before it would be gone by the
+    // time its turn comes: a parent's renames come first.
+    let after_its_parent = |(k, alias): (usize, &AliasWire)| {
+        wire.aliases[..k].iter().all(|earlier| {
+            !at_or_under(&alias.from, &earlier.from) && !at_or_under(&alias.to, &earlier.from)
+        })
+    };
+    if !wire.aliases.iter().enumerate().all(after_its_parent) {
+        return Err("an alias lies under the old name of an alias before it");
+    }
+    // Nothing a move does not carry is renamed: an alias's new name holds
+    // a part the move declares, and is the old name's entry at install.
+    if !wire
+        .aliases
+        .iter()
+        .all(|alias| holds_its_parts(wire, &alias.to))
+    {
+        return Err(
+            "an alias renames a store entry where it stands that holds no part of its move",
+        );
     }
 
     let root = root_of(identity)?;
@@ -1209,10 +1334,11 @@ impl MoveIntent {
             len: *len,
             sha256: hex_of(sha256),
         };
-        let aliases = manifest.aliases.iter().map(|alias| AliasWire {
+        let aliases = manifest.aliases.iter().enumerate();
+        let aliases = aliases.map(|(k, alias)| AliasWire {
             from: alias.from.clone(),
             to: alias.to.clone(),
-            tmp: alias.tmp.clone(),
+            tmp: alias_tmp_of(parts.intent_id, k),
         });
         let lineages = manifest.lineages.iter().map(|lineage| LineageWire {
             path: lineage.path.clone(),
@@ -1455,6 +1581,188 @@ impl MoveIntent {
         let (identity, parents) = (&self.wire.src_identity, &self.wire.parents);
         Some((parents.src.number(identity)?, parents.dst.number(identity)?))
     }
+
+    /// Whether the record says every history the move carries landed: the
+    /// installed switch.
+    pub(crate) fn is_installed(&self) -> bool {
+        self.wire.installed
+    }
+
+    /// The store entries the move renames where they stand, in the
+    /// record's sequence: each one's name before the move, its name after
+    /// it, and the move's own name it goes through between the two.
+    pub(crate) fn aliases(&self) -> impl Iterator<Item = (&str, &str, &str)> + '_ {
+        let aliases = self.wire.aliases.iter();
+        aliases.map(|alias| (alias.from.as_str(), alias.to.as_str(), alias.tmp.as_str()))
+    }
+
+    /// The name the entry the alias at place `k` renames had before the
+    /// move, where it stands once the root of the histories and the
+    /// aliases before it were moved: for a file the move carries, its old
+    /// name ([`part_rel`]); for a directory above it, the destination's
+    /// name in that tree replaced by the source's; under the root of the
+    /// histories, which moved whole, the new name itself. `None` for an
+    /// alias that holds no part of the move, which no record holds.
+    pub(crate) fn alias_origin(&self, k: usize) -> Option<String> {
+        let wire = &self.wire;
+        let alias = wire.aliases.get(k)?;
+        let origin = wire.files.iter().find_map(|part| {
+            let new = part_rel(&part.new_path, part.part).ok()?;
+            if !at_or_under(&new, &alias.to) {
+                return None;
+            }
+            match records_tree(part.part) {
+                Some(_) if new == alias.to => part_rel(&part.path, part.part).ok(),
+                Some(tree) => {
+                    let rest = alias.to.strip_prefix(&format!("{tree}/{}", wire.dst))?;
+                    Some(format!("{tree}/{}{rest}", wire.src))
+                }
+                None => Some(alias.to.clone()),
+            }
+        });
+        let mut origin = origin?;
+        for earlier in &wire.aliases[..k] {
+            if at_or_under(&origin, &earlier.from) {
+                origin = format!("{}{}", earlier.to, &origin[earlier.from.len()..]);
+            }
+        }
+        Some(origin)
+    }
+
+    /// Whether the store-relative `name` is an alias's new name or lies
+    /// under one, by whole components: a file the move carries there is
+    /// carried by that alias's renames, never created or removed by name.
+    pub(crate) fn carries(&self, name: &str) -> bool {
+        let mut aliases = self.wire.aliases.iter();
+        aliases.any(|alias| at_or_under(name, &alias.to))
+    }
+
+    /// The files of the store the move carries, in the record's sequence
+    /// ([`RecordedPart`]).
+    pub(crate) fn parts(&self) -> impl Iterator<Item = RecordedPart<'_>> + '_ {
+        self.wire
+            .files
+            .iter()
+            .map(|part| RecordedPart { wire: part })
+    }
+
+    /// The files the move represents, in the record's sequence: each one's
+    /// path, its path at the destination, and the image the record seals
+    /// it as, as a vouched image is ([`Landed`]); `None` for an image the
+    /// record's identity cannot name, which no decoded record holds.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = (&str, &str, Option<Landed>)> + '_ {
+        let identity = &self.wire.src_identity;
+        let root = root_of(identity).ok();
+        self.wire.sources.iter().map(move |source| {
+            let image = unhex(&source.sha256).map(|sha256| Landed {
+                len: source.len,
+                sha256,
+                version: None,
+                stamp: Stamp {
+                    dev: source.dev,
+                    id: source.id.clone(),
+                },
+                rooted: match identity {
+                    IdentityWire::Unix(unix) => source.dev == Some(unix.root_dev),
+                    IdentityWire::Windows(_) => true,
+                },
+                root: root.clone(),
+            });
+            (source.path.as_str(), source.new_path.as_str(), image)
+        })
+    }
+
+    /// This open record with the installed switch: every moved lineage
+    /// landed as its `sources` entry seals it, by its number, its length
+    /// and its digest, with the version `versions` gives its path, `None`
+    /// included. A lineage whose path `versions` has no entry for has no
+    /// such record. Nothing is read or written.
+    pub(crate) fn installed(
+        &self,
+        versions: &HashMap<String, Option<u64>>,
+    ) -> std::result::Result<Self, &'static str> {
+        let mut wire = self.wire.clone();
+        let IntentWire {
+            sources,
+            moved_lineages,
+            ..
+        } = &mut wire;
+        for lineage in moved_lineages {
+            let Some(version) = versions.get(&lineage.path) else {
+                return Err("no version is given for a moved lineage");
+            };
+            let found = sources.binary_search_by(|source| source.path.cmp(&lineage.path));
+            let Some(source) = found.ok().and_then(|at| sources.get(at)) else {
+                return Err("a moved lineage has no source");
+            };
+            lineage.landed = Some(LandedWire {
+                id: source.id.clone(),
+                len: source.len,
+                sha256: source.sha256.clone(),
+                version: *version,
+            });
+        }
+        wire.installed = true;
+        record_of(wire)
+    }
+
+    /// This installed record done, completed at `completed_at`, in
+    /// milliseconds since the Unix epoch: the files and the aliases it
+    /// carried and every private name dropped, its lineages and sources
+    /// kept. Nothing is read or written.
+    pub(crate) fn done(&self, completed_at: u64) -> std::result::Result<Self, &'static str> {
+        let mut wire = self.wire.clone();
+        (wire.state, wire.completed_at) = (IntentState::Done, Some(completed_at));
+        (wire.files, wire.aliases) = (Vec::new(), Vec::new());
+        (wire.private_leaf, wire.probe_leaf, wire.beside) = (None, None, None);
+        (wire.placeholder, wire.case_spare, wire.lineage_tmp) = (None, None, None);
+        record_of(wire)
+    }
+}
+
+/// One file of the store a move record carries ([`MoveIntent::parts`]).
+pub(crate) struct RecordedPart<'a> {
+    wire: &'a PartWire,
+}
+
+impl<'a> RecordedPart<'a> {
+    /// The path of the document or drawing the file belongs to.
+    pub(crate) fn path(&self) -> &'a str {
+        &self.wire.path
+    }
+
+    /// That path at the destination.
+    pub(crate) fn new_path(&self) -> &'a str {
+        &self.wire.new_path
+    }
+
+    /// Which file of the store it is.
+    pub(crate) fn part(&self) -> PartKind {
+        self.wire.part
+    }
+
+    /// The path the file records as its own, as the file spells it, where
+    /// the move rewrites it.
+    pub(crate) fn old_token(&self) -> Option<&'a str> {
+        self.wire.old_token.as_deref()
+    }
+
+    /// Whether `bytes` are the file's image before the move: its length and
+    /// its digest.
+    pub(crate) fn is_before(&self, bytes: &[u8]) -> bool {
+        is_image(&self.wire.before, bytes)
+    }
+
+    /// Whether `bytes` are the file's image after the move.
+    pub(crate) fn is_after(&self, bytes: &[u8]) -> bool {
+        is_image(&self.wire.after, bytes)
+    }
+}
+
+/// Whether `bytes` have the length and the digest `image` records.
+fn is_image(image: &SizedHash, bytes: &[u8]) -> bool {
+    u64::try_from(bytes.len()).is_ok_and(|len| len == image.len)
+        && hex_of(&Sha256::digest(bytes)) == image.sha256
 }
 
 /// What a move seals in its open record, for [`MoveIntent::open`]: the
@@ -1572,7 +1880,7 @@ struct MovedHistory {
 impl DoneMapping {
     /// The mapping of the done record `done`; `None` for a record that is
     /// not done.
-    fn of(done: &MoveIntent) -> Option<Self> {
+    pub(crate) fn of(done: &MoveIntent) -> Option<Self> {
         if !done.is_done() {
             return None;
         }
@@ -2473,8 +2781,8 @@ impl MoveStore {
     }
 
     /// Replace the open record `prior` of a move, at
-    /// `moves/<intent id>.json`, with `next`, another open record of the
-    /// same move, only while the name holds exactly the bytes of `prior`,
+    /// `moves/<intent id>.json`, with `next`, another record of the same
+    /// move, only while the name holds exactly the bytes of `prior`,
     /// and answer this call's hold on the move with the record's name.
     ///
     /// The record is replaced as [`advance_held`](Self::advance_held)
@@ -2549,6 +2857,45 @@ impl MoveStore {
             self.records.root(),
             &rel,
             Durable(crate::move_hooks::Transition::SpareSwitched)
+        );
+        settled(reached, &rel, ())
+    }
+
+    /// Replace the open record `prior` of a move with `next`, the same
+    /// move's record with its installed switch
+    /// ([`MoveIntent::installed`]), only while its name holds exactly the
+    /// bytes of `prior`: the replacement, its syncs and its answers are
+    /// [`replace_open`](Self::replace_open)'s, made under one hold on the
+    /// move that lasts until this call answers.
+    pub(crate) fn installed(&self, prior: &MoveIntent, next: &MoveIntent) -> Outcome<()> {
+        let (_claim, rel) = match self.replace_open(prior, next) {
+            Outcome::Done(held) => held,
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        };
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::Installed)
+        );
+        settled(reached, &rel, ())
+    }
+
+    /// Replace the installed record `prior` of a move with `next`, the same
+    /// move's done record ([`MoveIntent::done`]), only while its name holds
+    /// exactly the bytes of `prior`: the replacement, its syncs and its
+    /// answers are [`replace_open`](Self::replace_open)'s, made under one
+    /// hold on the move that lasts until this call answers.
+    pub(crate) fn completed(&self, prior: &MoveIntent, next: &MoveIntent) -> Outcome<()> {
+        let (_claim, rel) = match self.replace_open(prior, next) {
+            Outcome::Done(held) => held,
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        };
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::Completed)
         );
         settled(reached, &rel, ())
     }
