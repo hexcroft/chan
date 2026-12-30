@@ -2871,12 +2871,19 @@ mod tests {
     /// lock on a well-known temp path spans process boundaries; opening
     /// the SAME `FS_TIMING_GATE` path here, in the indexer test module,
     /// and in chan-workspace (`crate::test_gate`) makes one named gate
-    /// serialize the entire FS-timing class workspace-wide. The
-    /// `std::fs::File` guard is `Send` (held across `.await` on the
-    /// multi-thread runtime is fine) and releases on drop / process
-    /// exit.
-    pub(super) fn pty_test_lock() -> std::fs::File {
+    /// serialize the entire FS-timing class workspace-wide. The guard
+    /// is `Send` so a test can hold it across `.await`. It unlocks the
+    /// file on drop even if a child inherited the descriptor at fork.
+    pub(super) fn pty_test_lock() -> ExclusiveGate {
         exclusive_gate_at(&std::env::temp_dir().join(FS_TIMING_GATE))
+    }
+
+    pub(super) struct ExclusiveGate(std::fs::File);
+
+    impl Drop for ExclusiveGate {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
     }
 
     fn open_gate(path: &std::path::Path) -> std::fs::File {
@@ -2888,10 +2895,10 @@ mod tests {
             .expect("open FS-timing test gate file")
     }
 
-    fn exclusive_gate_at(path: &std::path::Path) -> std::fs::File {
+    fn exclusive_gate_at(path: &std::path::Path) -> ExclusiveGate {
         let file = open_gate(path);
         file.lock().expect("acquire FS-timing test gate");
-        file
+        ExclusiveGate(file)
     }
 
     /// How many bound tests of this process hold the gate together. Each
@@ -2936,6 +2943,12 @@ mod tests {
     pub(super) struct BoundGate<'a> {
         _file: std::fs::File,
         _slot: BoundSlot<'a>,
+    }
+
+    impl Drop for BoundGate<'_> {
+        fn drop(&mut self) {
+            let _ = self._file.unlock();
+        }
     }
 
     /// A counting semaphore over the bound tests of one process.
@@ -3013,6 +3026,7 @@ mod tests {
             shared.try_lock_shared().is_ok(),
             "a bound gate admits a shared lock"
         );
+        shared.unlock().expect("unlock shared probe");
         drop(shared);
         let second = bound_gate_at(&path, &slots);
         assert!(
@@ -3032,6 +3046,37 @@ mod tests {
         assert!(
             probe().try_lock().is_ok(),
             "the last bound gate's drop frees the lock for an exclusive holder"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_gates_release_the_lock_with_an_inherited_descriptor() {
+        use std::fs::TryLockError;
+        let directory = tempfile::tempdir().expect("gate directory");
+        // A clone shares the open file description just as a child does
+        // between fork and exec. Keep each clone alive through its probe.
+        let path = directory.path().join("exclusive");
+        let exclusive = exclusive_gate_at(&path);
+        let _exclusive_fd = exclusive.0.try_clone().expect("duplicate exclusive gate");
+        drop(exclusive);
+        let after_exclusive = open_gate(&path).try_lock();
+
+        let path = directory.path().join("bound");
+        let slots = BoundSlots::new(2);
+        let first = bound_gate_at(&path, &slots);
+        let second = bound_gate_at(&path, &slots);
+        let _bound_fd = second._file.try_clone().expect("duplicate bound gate");
+        drop(first);
+        assert!(matches!(
+            open_gate(&path).try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(second);
+        let after_bound = open_gate(&path).try_lock();
+        assert!(
+            after_exclusive.is_ok() && after_bound.is_ok(),
+            "after exclusive drop: {after_exclusive:?}, after bound drop: {after_bound:?}"
         );
     }
 
