@@ -186,6 +186,29 @@ async fn the_stops_reindex_cancel_beside_a_held_cell_keeps_no_worker_and_cancels
     );
 }
 
+/// The stop's side task handed a receiver subscribed once the signal had
+/// already fired, as a serve's is where the control socket took a close
+/// while the tenant was assembled: it cancels the reindex at once, and
+/// does not wait for another change of the signal.
+#[tokio::test]
+async fn the_stops_reindex_cancel_subscribed_after_the_signal_fired_cancels_at_once() {
+    let (_dirs, cell, indexer) = bound_cell();
+    let (shutdown, _held) = watch::channel(false);
+    shutdown.send(true).expect("a receiver is held");
+    let stop = crate::path_gate::session::test_cancel_reindex_over(&cell, shutdown.subscribe());
+    tokio::time::timeout(HANG_GUARD, stop)
+        .await
+        .expect("the stop's task did not end for a signal fired before it subscribed")
+        .expect("the stop's task");
+    assert!(
+        indexer.cancel_requested(),
+        "the stop did not cancel the reindex"
+    );
+    // Held through the wait: a sender dropped meanwhile would end a wait
+    // for a change of the signal as well.
+    drop(shutdown);
+}
+
 /// The host's look at a tenant's workspace beside a cell that a storage
 /// reset or a metadata import holds: none at once, and the workspace
 /// once the cell is let go.

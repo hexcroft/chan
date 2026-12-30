@@ -186,7 +186,8 @@ pub(crate) async fn build_app(
 
 /// A terminal tenant as the route layer builds one, for a test that takes
 /// the tenant's artifacts as they come: the tenant gets client sessions of
-/// its own, and `options.program` is the caller's to apply.
+/// its own, and its terminals run `options.program` as the route layer's
+/// do ([`build_terminal_artifacts`]).
 #[cfg(test)]
 pub(crate) async fn build_terminal_app(
     library: Library,
@@ -197,31 +198,47 @@ pub(crate) async fn build_terminal_app(
     control_identity: Option<String>,
     bulk_transfer: Arc<crate::bulk_transfer::BulkTransferLane>,
 ) -> Result<AppArtifacts, Error> {
+    build_terminal_artifacts(options, config, |tenant| TenantBuild {
+        library,
+        tenant,
+        desktop,
+        unserve,
+        control_identity,
+        bulk_transfer,
+        client_sessions: chan_library::client_sessions::ClientSessions::new(),
+    })
+    .await
+}
+
+/// Build a terminal tenant from `options`, around the rest of its inputs,
+/// which `build` makes for the tenant's kind: its PTYs start in
+/// `options.cwd`, its layouts, drafts and bearer are kept where `options`
+/// says, and its terminals run `options.program`, where set, in place of
+/// the default shell. The route layer's build and the tests' take
+/// `options` whole through here, so neither can leave the program out.
+async fn build_terminal_artifacts(
+    options: chan_library::TerminalTenantOptions,
+    config: &ServeConfig,
+    build: impl FnOnce(TenantKind) -> TenantBuild,
+) -> Result<AppArtifacts, Error> {
     let chan_library::TerminalTenantOptions {
-        program: _,
+        program,
         cwd,
         session_dir,
         drafts_store_root,
         token_file,
     } = options;
-    build_tenant_app(
-        TenantBuild {
-            library,
-            tenant: TenantKind::Terminal {
-                session_dir,
-                drafts_store_root,
-                cwd,
-                token_file,
-            },
-            desktop,
-            unserve,
-            control_identity,
-            bulk_transfer,
-            client_sessions: chan_library::client_sessions::ClientSessions::new(),
-        },
-        config,
-    )
-    .await
+    let tenant = TenantKind::Terminal {
+        session_dir,
+        drafts_store_root,
+        cwd,
+        token_file,
+    };
+    let artifacts = build_tenant_app(build(tenant), config).await?;
+    // The tenant's terminals run `program` (when set) rather than the
+    // default shell; applied before the SPA can open the first one.
+    artifacts.terminal_sessions.set_default_program(program);
+    Ok(artifacts)
 }
 
 /// [`into_tenant_artifacts`], for a test that mounts a tenant it built.
@@ -1065,34 +1082,16 @@ impl chan_library::TenantBuilder for RouteLayer {
         options: chan_library::TerminalTenantOptions,
         control_identity: Option<String>,
     ) -> Result<chan_library::TenantArtifacts, Error> {
-        let chan_library::TerminalTenantOptions {
-            program,
-            cwd,
-            session_dir,
-            drafts_store_root,
-            token_file,
-        } = options;
-        let artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir,
-                    drafts_store_root,
-                    cwd,
-                    token_file,
-                },
-                desktop,
-                unserve,
-                control_identity,
-                bulk_transfer: self.bulk_transfer.clone(),
-                client_sessions: self.client_sessions.clone(),
-            },
-            config,
-        )
+        let artifacts = build_terminal_artifacts(options, config, |tenant| TenantBuild {
+            library,
+            tenant,
+            desktop,
+            unserve,
+            control_identity,
+            bulk_transfer: self.bulk_transfer.clone(),
+            client_sessions: self.client_sessions.clone(),
+        })
         .await?;
-        // The tenant's terminals run `program` (when set) rather than the
-        // default shell; applied before the SPA can open the first one.
-        artifacts.terminal_sessions.set_default_program(program);
         self.config_watch.add(&artifacts.state);
         Ok(into_tenant_artifacts(artifacts))
     }

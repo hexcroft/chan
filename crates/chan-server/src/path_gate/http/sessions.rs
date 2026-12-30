@@ -264,16 +264,17 @@ impl TenantWorkspace {
     /// ([`Self::with_cell_in`]), the gate open in the admit's generation
     /// first, whatever the cell holds, and the cell then read once without
     /// waiting; and, in one job of the blocking pool with the cell let go,
-    /// the store is asked for the blob and, where it holds one, the gate is
-    /// judged again immediately before the delete.
+    /// the gate is judged again, the store is asked for the blob, and the
+    /// gate is judged once more before either answer: that the store holds
+    /// none, or the delete.
     ///
     /// Refused with nothing deleted: an admit that is not this tenant's own
     /// for this operation, or that a route's mint made; a gate that is
-    /// closed or has left the admit's generation, at any of those looks;
-    /// and a cell that is held or empty in that generation. A store that
-    /// cannot say whether it holds the blob, and a job that does not
-    /// return, are answered as no blob, and a delete the store refuses as
-    /// the delete.
+    /// closed or has left the admit's generation, at any of those looks,
+    /// whether the store holds the blob or not; and a cell that is held or
+    /// empty in that generation. A store that cannot say whether it holds
+    /// the blob, and a job that does not return, are answered as no blob,
+    /// and a delete the store refuses as the delete.
     pub(in crate::path_gate) async fn op_session_delete_for_control(
         &self,
         admit: Admit<SessionDelete>,
@@ -287,16 +288,22 @@ impl TenantWorkspace {
         // The job outlives this call's borrows.
         let tenant = self.clone();
         let ended = tokio::task::spawn_blocking(move || -> Result<StaleLayout, OpRefused> {
+            // A reset or an import may have moved the gate while the job
+            // waited for the pool: the store is then a retired
+            // workspace's, and whether it holds the blob answers nothing.
+            tenant.open_in(expected)?;
             let kept = workspace
                 .get_session(&key)
                 .map(|blob| blob.is_some())
                 .unwrap_or(false);
+            #[cfg(test)]
+            tenant.gate.test_witness().step(Step::Released);
+            // Or while the store was read: that it holds no blob is an
+            // answer of the workspace as much as the delete is.
+            tenant.open_in(expected)?;
             if !kept {
                 return Ok(StaleLayout::Absent);
             }
-            #[cfg(test)]
-            tenant.gate.test_witness().step(Step::Released);
-            tenant.open_in(expected)?;
             // Only a delete that held is recorded.
             if workspace.delete_session(&key).is_ok() {
                 #[cfg(test)]
@@ -361,6 +368,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
+    use chan_shell::{ControlRequest, ControlResponse};
     use serde_json::{json, Value};
     use tempfile::TempDir;
     use tokio::sync::broadcast;
@@ -371,6 +379,8 @@ mod tests {
     use super::super::test_support::issued;
     use super::super::{Assembly, Issued};
     use super::*;
+    use crate::control_socket::open_tests::ready_open_context;
+    use crate::control_socket::test_request;
     use crate::route_authority::{OpId, TenantTable, Verb};
     use crate::state::test_support::{make_test_state, workspace_app_state};
 
@@ -1243,5 +1253,79 @@ mod tests {
             Vec::<String>::new()
         );
         assert_no_record(state, "a rejected write");
+    }
+
+    /// `cs window rm` of the tests' window, on a tenant with no desktop
+    /// and no host: no window is removed, so the close comes to the delete
+    /// of the layout the window left behind
+    /// ([`TenantWorkspace::op_session_delete_for_control`]).
+    fn close_of_the_window() -> ControlRequest {
+        ControlRequest::WindowClose {
+            id: WINDOW.into(),
+            force: false,
+            cancel_on_eof: false,
+        }
+    }
+
+    /// A window close of a window that left no layout in the workspace's
+    /// store, run through the control socket's own dispatch, whose gate
+    /// begins a new generation, or closes in its own, when the close's
+    /// delete reaches `at`. Either way the close answers busy, not that
+    /// nothing by the window's id exists: the look found no layout in a
+    /// workspace the moved gate does not vouch for. The delete goes no
+    /// further than its look at the gate after the move, the window is as
+    /// it was, nothing is announced and nothing is recorded.
+    async fn assert_a_close_with_no_layout_answers_busy_when_its_gate_moves_at(at: Step) {
+        for (moved, disturb) in [
+            (
+                "a new generation",
+                (|gate: &PathGate| gate.test_advance_generation()) as fn(&PathGate),
+            ),
+            ("a closed gate", |gate: &PathGate| gate.test_close()),
+        ] {
+            let name = format!("{moved}, at {at:?}");
+            let tenant = tenant();
+            let (state, workspace) = (&tenant.state, Some(&*tenant.workspace));
+            state.terminal_sessions.mark_window_persisted(WINDOW);
+            let before = seen(state, workspace);
+            assert_eq!(
+                before.kept, None,
+                "{name}: fixture: the store holds no layout"
+            );
+            let ctx = ready_open_context(state);
+            let mut events = state.events_tx.subscribe();
+            let steps = watch(state, at, disturb);
+
+            let told = test_request(close_of_the_window(), &ctx).await;
+            assert!(
+                matches!(
+                    &told,
+                    ControlResponse::Error { message } if message == crate::error::WORKSPACE_BUSY
+                ),
+                "{name}: the close answered {told:?}"
+            );
+            assert_eq!(
+                steps.lock().unwrap().last(),
+                Some(&at),
+                "{name}: the delete went no further than its look after the move"
+            );
+            assert_eq!(seen(state, workspace), before, "{name}");
+            assert_no_record(state, &name);
+            assert!(session_frames(&mut events).is_empty(), "{name}");
+        }
+    }
+
+    /// The gate moves once the close's delete has read the cell and before
+    /// the delete's job looks for the layout.
+    #[tokio::test]
+    async fn a_window_close_whose_gate_moves_before_it_finds_no_layout_answers_busy() {
+        assert_a_close_with_no_layout_answers_busy_when_its_gate_moves_at(Step::Checked).await;
+    }
+
+    /// The gate moves once the close's delete has looked for the layout
+    /// and found none.
+    #[tokio::test]
+    async fn a_window_close_whose_gate_moves_after_it_finds_no_layout_answers_busy() {
+        assert_a_close_with_no_layout_answers_busy_when_its_gate_moves_at(Step::Released).await;
     }
 }

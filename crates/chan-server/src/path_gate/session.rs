@@ -188,7 +188,7 @@ async fn reindex_cancel(
     workspace_cell: Arc<WorkspaceCellLock>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let _ = shutdown.changed().await;
+    let _ = shutdown.wait_for(|stop| *stop).await;
     loop {
         if let Ok(cell) = workspace_cell.try_read() {
             if let Some(cell) = cell.as_ref() {

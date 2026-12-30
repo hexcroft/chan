@@ -5441,22 +5441,9 @@ mod tests {
                 options: chan_library::TerminalTenantOptions,
                 control_identity: Option<String>,
             ) -> Result<chan_library::TenantArtifacts, Error> {
-                let chan_library::TerminalTenantOptions {
-                    program,
-                    cwd,
-                    session_dir,
-                    drafts_store_root,
-                    token_file,
-                } = options;
                 let artifacts = crate::build_terminal_app(
                     library,
-                    chan_library::TerminalTenantOptions {
-                        program: None,
-                        session_dir,
-                        drafts_store_root,
-                        cwd,
-                        token_file,
-                    },
+                    options,
                     config,
                     desktop,
                     unserve,
@@ -5464,7 +5451,6 @@ mod tests {
                     self.bulk_transfer.clone(),
                 )
                 .await?;
-                artifacts.terminal_sessions.set_default_program(program);
                 assert!(self
                     .state_tx
                     .lock()
