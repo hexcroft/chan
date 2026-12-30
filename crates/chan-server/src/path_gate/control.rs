@@ -408,7 +408,7 @@ fn stale_layout_answer(id: &str, ended: Result<StaleLayout, OpRefused>) -> Contr
 /// sentence the HTTP handlers answer
 /// ([`WORKSPACE_BUSY`](crate::error::WORKSPACE_BUSY)) for a held cell, and
 /// what is wrong with the cell otherwise.
-fn cell_refusal(error: StateAccessError) -> ControlResponse {
+pub(crate) fn cell_refusal(error: StateAccessError) -> ControlResponse {
     ControlResponse::Error {
         message: match error {
             StateAccessError::Busy => crate::error::WORKSPACE_BUSY.to_string(),
@@ -1140,14 +1140,15 @@ mod tests {
     const WINDOW: &str = "w-read";
 
     /// How long a [`HeldCell`] keeps the write guard when nobody lets it go.
-    /// A command that waits for the cell on the runtime's only worker parks
-    /// the test itself, so the hold has to end on its own for such a run to
-    /// end red and not hung.
+    /// A command that blocks on the cell parks the runtime's only worker,
+    /// and the test with it, so the hold has to end on its own for such a
+    /// run to end red and not hung.
     const HELD_AT_MOST: Duration = Duration::from_secs(2);
 
     /// How long unrelated async work, and then a command's answer, are given
     /// beside a held cell: well past any scheduling delay, and well inside
-    /// [`HELD_AT_MOST`], so a parked worker cannot meet it.
+    /// [`HELD_AT_MOST`], so neither a parked worker nor an async wait for
+    /// the cell can meet it.
     const PROGRESS_WITHIN: Duration = Duration::from_secs(1);
 
     /// A socket context over `state`'s windows, events and buses, with the
@@ -1301,9 +1302,11 @@ mod tests {
 
     /// While a storage reset or a metadata import holds the tenant's cell,
     /// each command that reads the workspace answers at once the sentence
-    /// the HTTP handlers answer, and keeps no runtime worker waiting: the
-    /// command is scheduled first on the runtime's only worker, where a wait
-    /// for the cell would park the timer behind it.
+    /// the HTTP handlers answer, and keeps no runtime worker waiting. The
+    /// command is scheduled first on the runtime's only worker: a blocking
+    /// wait for the cell parks the unrelated progress's timer behind it, or
+    /// answers once the hold ends by itself, not busy; an async wait parks
+    /// nothing, and the bound on the answer catches it.
     #[tokio::test(flavor = "current_thread")]
     async fn every_reading_command_beside_a_held_cell_answers_busy_at_once() {
         let (_cfg, root, state) = open_state();
@@ -1327,10 +1330,12 @@ mod tests {
             held.let_go();
             assert!(
                 matches!(progress, Ok(Ok(()))),
-                "{name}: a wait for the tenant's cell starved unrelated async progress"
+                "{name}: a blocking wait for the tenant's cell starved unrelated async progress"
             );
             let answer = answer
-                .unwrap_or_else(|_| panic!("{name} did not answer beside a held cell"))
+                .unwrap_or_else(|_| {
+                    panic!("{name} did not answer beside a held cell: an async wait for the cell")
+                })
                 .expect("the command's task");
             answers.push((name, told(answer)));
         }
@@ -2655,6 +2660,14 @@ is_lead = false
         bus: &crate::window_bus::WindowBus,
         panes: usize,
     ) {
+        let id = next_pane_query(events).await;
+        reply_panes(bus, &id, panes);
+    }
+
+    /// The id of the pane query the tests' window is sent next, once it is
+    /// sent: the command that sent it waits on its reply from then on. A
+    /// query that is not sent ends the wait, and the test, red.
+    async fn next_pane_query(events: &mut broadcast::Receiver<String>) -> String {
         let frame = tokio::time::timeout(Duration::from_secs(10), events.recv())
             .await
             .expect("the command asks the window for its panes")
@@ -2665,7 +2678,15 @@ is_lead = false
             (&json!("pane_query"), &json!(WINDOW)),
             "{frame}"
         );
-        let id = frame["request_id"].as_str().expect("the query's id");
+        frame["request_id"]
+            .as_str()
+            .expect("the query's id")
+            .to_owned()
+    }
+
+    /// Reply to the pane query `id` with a layout of `panes` panes, through
+    /// the window bus, as the window's page would.
+    fn reply_panes(bus: &crate::window_bus::WindowBus, id: &str, panes: usize) {
         let panes: Vec<Value> = (0..panes)
             .map(|pane| json!({"id": format!("pane-{pane}"), "active": pane == 0}))
             .collect();
@@ -2676,6 +2697,33 @@ is_lead = false
             ),
             "the query waits for its reply"
         );
+    }
+
+    /// The workspace `adapter`'s tenant holds in its cell now.
+    fn cell_workspace(adapter: &ControlAdapter) -> Arc<Workspace> {
+        let cell = adapter.tenant.cell.try_read().expect("a free cell");
+        Arc::clone(&cell.as_ref().expect("a workspace in the cell").workspace)
+    }
+
+    /// A tenant over `state` whose terminals a team comes up in, with the
+    /// tests' window connected: its context, the window's connection, and
+    /// the window's events from now on.
+    fn grid_tenant(
+        state: &Arc<AppState>,
+    ) -> (
+        ControlSocketCtx,
+        crate::session_presence::SessionGuard,
+        broadcast::Receiver<String>,
+    ) {
+        let ctx = context(state);
+        assert!(
+            ctx.terminal_registry
+                .set(Arc::clone(&state.terminal_sessions))
+                .is_ok(),
+            "a fresh registry cell"
+        );
+        let window = state.session_registry.join(WINDOW, true, None).guard;
+        (ctx, window, state.events_tx.subscribe())
     }
 
     /// `cs terminal team new` reaches its write on one admit, minted for
@@ -2890,6 +2938,206 @@ is_lead = false
             names_in(their_root.path()),
             their_before,
             "the other tenant's workspace is as it was"
+        );
+    }
+
+    /// `cs terminal team load` of a team with a grid, asked from a window,
+    /// lets the tenant's workspace go before it waits on the window's pane
+    /// reply: while it waits there it holds none of the workspace's handles,
+    /// so a storage reset's or a metadata import's drain, which waits for
+    /// the cell's handle to be the workspace's last, goes through. The
+    /// window's two panes then refuse the grid, and no terminal is spawned.
+    #[tokio::test]
+    async fn a_grid_team_load_waits_on_the_window_holding_no_workspace() {
+        let (_cfg, root, state) = open_state();
+        let (ctx, _window, mut events) = grid_tenant(&state);
+        let saved = root.path().join(TEAM_DIR);
+        std::fs::create_dir_all(&saved).expect("the team's directory");
+        std::fs::write(saved.join("config.toml"), positioned_team()).expect("the team's config");
+        let workspace = cell_workspace(&ctx.adapter);
+        let handles = Arc::strong_count(&workspace);
+
+        let load = ControlRequest::TerminalTeam {
+            focus: false,
+            dir: TEAM_DIR.into(),
+            op: TeamOp::Load,
+            config_toml: None,
+            brief_content: None,
+            script: false,
+            window_id: Some(WINDOW.into()),
+            destination: None,
+            tabs: false,
+        };
+        let command = test_request(load, &ctx);
+        let layout = async {
+            let query = next_pane_query(&mut events).await;
+            let waiting = Arc::strong_count(&workspace);
+            reply_panes(&ctx.window_bus, &query, 2);
+            waiting
+        };
+        let (response, waiting) = tokio::join!(command, layout);
+        assert_eq!(
+            waiting, handles,
+            "the workspace's handles while the load waits on the window, against before it"
+        );
+        let answer = told(response);
+        assert!(
+            answer.starts_with(&format!(
+                "error: the team config positions its members into a pane grid, but window \
+                 {WINDOW} has 2 panes;"
+            )),
+            "{answer}"
+        );
+        assert!(
+            state.terminal_sessions.roster().is_empty(),
+            "and no terminal is spawned"
+        );
+    }
+
+    /// `cs terminal team new` whose grid check waits on the window's pane
+    /// reply while a storage reset or a metadata import takes the tenant's
+    /// cell, and holds it past the reply: the write meets the held cell and
+    /// the command answers the sentence the HTTP handlers answer it, with its
+    /// admit unused, nothing written and no member spawned. While it waits on
+    /// the window the command holds none of the workspace's handles.
+    #[tokio::test]
+    async fn a_team_new_whose_cell_is_taken_while_it_waits_on_the_window_answers_busy() {
+        let (_cfg, root, state) = open_state();
+        let (ctx, _window, mut events) = grid_tenant(&state);
+        let before = names_in(root.path());
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+        let workspace = cell_workspace(&ctx.adapter);
+        let handles = Arc::strong_count(&workspace);
+
+        let command = test_request(team_new_of(&positioned_team(), Some(WINDOW), false), &ctx);
+        let layout = async {
+            let query = next_pane_query(&mut events).await;
+            let waiting = Arc::strong_count(&workspace);
+            let held = HeldCell::hold(&ctx.adapter);
+            reply_panes(&ctx.window_bus, &query, 1);
+            (waiting, held)
+        };
+        let (response, (waiting, held)) = tokio::join!(command, layout);
+        held.let_go();
+        assert_eq!(
+            waiting, handles,
+            "the workspace's handles while the command waits on the window, against before it"
+        );
+        assert_eq!(told(response), busy());
+        assert_one_team_admit(&ctx.adapter, generation, "a cell taken past the reply");
+        assert_eq!(gate.test_witness().admissions(), []);
+        assert_eq!(gate.test_witness().effects(), []);
+        assert_eq!(names_in(root.path()), before, "nothing is written");
+        assert!(
+            state.terminal_sessions.roster().is_empty(),
+            "and no member is spawned"
+        );
+    }
+
+    /// `cs terminal team new` whose grid check waits on the window's pane
+    /// reply while the tenant's cell is left empty answers what its
+    /// dispatch answers that empty cell: that the workspace is being
+    /// reopened where the tenant owes it one, in the sentence the HTTP
+    /// handlers answer, and that the cell is unavailable where it owes none.
+    /// Nothing is written and no member is spawned.
+    #[tokio::test]
+    async fn a_team_new_whose_cell_empties_while_it_waits_on_the_window_answers_as_its_dispatch() {
+        let reopening = http_sentence(&StateAccessError::Reopening).await;
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (owed, sentence) in [
+            (true, reopening.as_str()),
+            (false, "workspace cell unavailable"),
+        ] {
+            let (_cfg, root, state) = open_state();
+            let (ctx, _window, mut events) = grid_tenant(&state);
+            let before = names_in(root.path());
+            let gate = &ctx.adapter.tenant.gate;
+
+            let command = test_request(team_new_of(&positioned_team(), Some(WINDOW), false), &ctx);
+            let layout = async {
+                let query = next_pane_query(&mut events).await;
+                let emptied = ctx
+                    .adapter
+                    .tenant
+                    .cell
+                    .try_write()
+                    .expect("a free cell")
+                    .take();
+                ctx.adapter.tenant.reopen_owed.store(owed, Ordering::SeqCst);
+                reply_panes(&ctx.window_bus, &query, 1);
+                emptied
+            };
+            let (response, emptied) = tokio::join!(command, layout);
+            assert!(emptied.is_some(), "fixture: the cell held a workspace");
+            answers.push((owed, told(response)));
+            expected.push((owed, format!("error: {sentence}")));
+            assert_eq!(gate.test_witness().admissions(), []);
+            assert_eq!(gate.test_witness().effects(), []);
+            assert_eq!(names_in(root.path()), before, "nothing is written");
+            assert!(
+                state.terminal_sessions.roster().is_empty(),
+                "and no member is spawned"
+            );
+        }
+        assert_eq!(
+            answers, expected,
+            "(whether a reopen is owed, the command's answer)"
+        );
+    }
+
+    /// The body of `cs terminal team new` handed an admit that a route's
+    /// mint made, not the control socket's dispatch, runs nothing: it
+    /// answers what every control entry answers an admit of another source,
+    /// asks no window for its panes, writes nothing and spawns no member.
+    /// The team has a grid and the window is connected, so a body that ran
+    /// would ask the window first.
+    #[tokio::test]
+    async fn a_team_new_body_handed_a_routes_admit_runs_nothing() {
+        use crate::path_gate::endpoint::PostTeamConfigWrite;
+        use crate::path_gate::http::test_support::minted_admit;
+
+        let (_cfg, root, state) = open_state();
+        let (ctx, _window, mut events) = grid_tenant(&state);
+        let before = names_in(root.path());
+        let config: chan_workspace::TeamConfig =
+            toml::from_str(&positioned_team()).expect("a valid team");
+        let write = TeamWrite {
+            dir: TEAM_DIR.to_owned(),
+            config: config.clone(),
+            brief: None,
+            keep_config: false,
+            keep_bootstrap: false,
+        };
+        let routes = minted_admit::<PostTeamConfigWrite>(
+            &state,
+            "/api/team-config/write",
+            (write, Some(WINDOW.to_owned())),
+        )
+        .await;
+        let log = ctx.adapter.tenant.gate.test_witness();
+
+        let response = crate::control_socket::test_team_new(
+            routes,
+            root.path().display().to_string(),
+            config,
+            Some(WINDOW.to_owned()),
+            &ctx,
+        )
+        .await;
+        assert_eq!(told(response), "error: operation identity mismatch");
+        assert_eq!(
+            window_commands(&mut events),
+            [] as [Value; 0],
+            "no window is asked for its panes"
+        );
+        assert_eq!(log.admissions(), []);
+        assert_eq!(log.effects(), []);
+        assert_eq!(names_in(root.path()), before, "nothing is written");
+        assert!(
+            state.terminal_sessions.roster().is_empty(),
+            "and no member is spawned"
         );
     }
 }

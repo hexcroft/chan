@@ -20,11 +20,13 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::desktop_window_ops::{CloseOpPolicy, CloseOutcome, DesktopWindowOp};
 use crate::handover_bus::{HandoverBus, HandoverReply};
 use crate::path_gate::control::WorkspaceRelError;
-use crate::path_gate::control::{dispatch_workspace, ControlAdapter, WindowHost, WorkspaceCommand};
+use crate::path_gate::control::{
+    cell_refusal, dispatch_workspace, ControlAdapter, WindowHost, WorkspaceCommand,
+};
 use crate::path_gate::op::{Admit, WriteTeamConfig};
 use crate::path_gate::read::WorkspaceReadView;
 use crate::session_presence::{HandoverError, ParticipantState, SessionRegistry};
-use crate::state::AppState;
+use crate::state::{AppState, StateAccessError};
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::terminal_sessions::{AttachHandle, CreateOptions, RestartOverrides};
 use crate::{
@@ -2463,6 +2465,11 @@ pub(crate) struct TeamSpawnPlan {
 /// The write is the tenant's typed operation, on the workspace that
 /// operation reads, and it takes the tenant's state, which is held for the
 /// write alone: the wait on the team's terminals keeps no tenant alive.
+///
+/// An admit the dispatch did not mint runs nothing of the body. The
+/// operation serves the write route too, so it takes a route's admit; the
+/// grid check, which asks a window for its panes, and the spawn are the
+/// control socket's alone.
 pub(crate) async fn team_new(
     admit: Admit<WriteTeamConfig>,
     root: String,
@@ -2471,6 +2478,11 @@ pub(crate) async fn team_new(
 ) -> ControlResponse {
     use crate::routes::team_config::team_grid_shape;
 
+    let Ok(admit) = Admit::from_control(admit) else {
+        return ControlResponse::Error {
+            message: "operation identity mismatch".to_owned(),
+        };
+    };
     let TeamSpawnPlan {
         config,
         tabs,
@@ -2514,9 +2526,15 @@ pub(crate) async fn team_new(
     let written = match written {
         Ok(written) => written,
         Err(refusal) => {
-            return ControlResponse::Error {
-                message: refusal.into_message(),
+            let message = refusal.into_message();
+            // The cell can empty between the dispatch's look and the
+            // write's (the grid check waits there). An empty cell owed no
+            // reopen is answered as the dispatch answers it, so the socket
+            // has one sentence for it whichever look met it.
+            if message == StateAccessError::Missing.to_string() {
+                return cell_refusal(StateAccessError::Missing);
             }
+            return ControlResponse::Error { message };
         }
     };
     // The reply and the spawn name the directory as the write did.
@@ -2546,6 +2564,27 @@ pub(crate) async fn team_new(
         events_tx,
     )
     .await
+}
+
+/// [`team_new`] on `ctx` as the dispatch runs it, for a test that hands the
+/// body an admit of its own: the team of `config` comes up from
+/// `window_id`, in its grid where it has one, its tabs taking no focus.
+#[cfg(test)]
+pub(crate) async fn test_team_new(
+    admit: Admit<WriteTeamConfig>,
+    root: String,
+    config: TeamConfig,
+    window_id: Option<String>,
+    ctx: &ControlSocketCtx,
+) -> ControlResponse {
+    let plan = TeamSpawnPlan {
+        config,
+        tabs: false,
+        window_id,
+        destination: None,
+        focus: false,
+    };
+    crate::path_gate::top_level(team_new(admit, root, plan, ctx.deps())).await
 }
 
 /// Whether the caller named the exact seed pane (`--pane`), which replaces

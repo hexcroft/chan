@@ -879,6 +879,17 @@ impl<O: ControlOp> Admit<O> {
             input,
         }
     }
+
+    /// [`Admitted::from_control`], asked before the operation verifies the
+    /// admit, by a command body that acts ahead of its operation: `admit`
+    /// as it is where the control socket's dispatch minted it, and
+    /// [`OpRefused::Identity`] for any other, with nothing applied.
+    pub(crate) fn from_control(admit: Self) -> Result<Self, OpRefused> {
+        match admit.source {
+            Source::Control { .. } => Ok(admit),
+            Source::Http { .. } | Source::Mcp { .. } => Err(other_source::<O>(&admit.source)),
+        }
+    }
 }
 
 impl<O: TypedOp> Admit<O> {
@@ -995,15 +1006,21 @@ impl<O: TypedOp> Admitted<O> {
     /// The refusal of an admit whose source the entry it reached does not
     /// serve, logged as [`Admit::verify`] logs its own.
     fn other_source(&self) -> OpRefused {
-        tracing::error!(
-            op = ?O::ID,
-            class = ?O::ID.class(),
-            source = ?self.source,
-            nonce = self.source.nonce().0,
-            "admit refused: minted by a source this entry does not serve"
-        );
-        OpRefused::Identity
+        other_source::<O>(&self.source)
     }
+}
+
+/// The refusal of an admit of `O` minted by `source`, which the entry it
+/// reached does not serve, logged as [`Admit::verify`] logs its own.
+fn other_source<O: TypedOp>(source: &Source) -> OpRefused {
+    tracing::error!(
+        op = ?O::ID,
+        class = ?O::ID.class(),
+        source = ?source,
+        nonce = source.nonce().0,
+        "admit refused: minted by a source this entry does not serve"
+    );
+    OpRefused::Identity
 }
 
 /// Why a typed operation did not run. It applied nothing.
