@@ -523,15 +523,17 @@ async function crashLeg(ctx, record, n, reversed, out) {
         const answered = new Set(win.wire.received.filter((f) => f.path === doc && (f.type === "snapshot" || f.type === "updates")).map((f) => f.socket));
         return answered.size >= 2;
       }, () => ({ sockets: win.wire.sockets.length, received: win.wire.received.map((f) => f.type).slice(-10) }));
-      const savedLayout = await until("the server holding the two-pane layout", 20_000, () => win.page.evaluate(async (id) => {
+      const savedLayout = await until("the server holding the two-pane layout", 20_000, () => win.page.evaluate(async ({ id, doc }) => {
         const url = new URL("api/session", `${location.origin}${location.pathname}`);
         url.searchParams.set("w", id);
         const token = sessionStorage.getItem("chan.token") ?? new URLSearchParams(location.search).get("t") ?? "";
         const r = await fetch(url, { headers: token ? { authorization: `Bearer ${token}` } : {} });
         if (!r.ok) return null;
         const text = JSON.stringify((await r.json()).layout ?? null);
-        return (text.match(/"k":"l"/g) ?? []).length === 2 ? text.length : null;
-      }, w));
+        // The split can be saved before the second pane opens its file.
+        return (text.match(/"k":"l"/g) ?? []).length === 2 && text.split(JSON.stringify(doc)).length - 1 === 2
+          ? text.length : null;
+      }, { id: w, doc }));
       out.layoutChars = savedLayout;
 
       // Nothing the tabs push reaches the server. A held push would be

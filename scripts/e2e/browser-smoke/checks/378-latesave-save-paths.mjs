@@ -52,11 +52,12 @@
 // reply on the first socket, so the `removed` that follows reaches the
 // page there while M1 is unconfirmed, and starts the tab's absence check.
 // Just before Save here the check must have dialed at least once more, all
-// after that `removed`; the `removed` the tab read as missing must have come
-// on one of its sockets or in one of its sync answers; M1 must have been
-// confirmed exactly once, there, and pushed only the once; and nothing may
-// have been pushed on the check's sockets, nor any sync request carried a
-// push or a flush (an attach-only one may go). Save here must send
+// after that `removed`. A named attach refused with `attach-failed` proves
+// absence without confirming M1, which must stay queued. A check that
+// resumes instead must confirm M1 exactly once and hear `removed` on a
+// check socket or in a sync answer. Either way M1 goes out only once,
+// the check's sockets push nothing and no sync request carries a push
+// or a flush (an attach-only one may go). Save here must send
 // exactly one exclusive create, `POST /api/fs {path, is_dir: false, content:
 // T}` with T the tab's text and no overwrite, answered 201 at the page and
 // the relay, and the file must end holding T; after it no push carries M1's
@@ -430,6 +431,13 @@ export function uncertainSaveHere(traffic, m1, hub, withheld) {
   ].sort((a, b) => a.at - b.at);
   const first = removals[0] ?? null;
   const acted = removals.at(-1) ?? null;
+  const errors = [
+    ...traffic.received.filter((f) => f.socket > 1 && f.type === "error")
+      .map((f) => ({ via: `socket ${f.socket}`, at: f.at, reason: f.body?.reason })),
+    ...syncs.filter((r) => Array.isArray(r.answer?.frames)).flatMap((r) =>
+      r.answer.frames.filter((body) => body?.type === "error")
+        .map((body) => ({ via: "sync", at: r.doneAt, reason: body.reason }))),
+  ];
   const pushed = [
     ...entriesOf(pushesOf(traffic)),
     ...entriesOf(syncs.filter((r) => r.body?.push).map((r) => ({ socket: null, type: "sync push", at: r.at, body: r.body.push }))),
@@ -438,6 +446,7 @@ export function uncertainSaveHere(traffic, m1, hub, withheld) {
     m1: { clientID: m1.clientID, seq: m1.seq }, sockets: traffic.sockets.length,
     early: traffic.sockets.filter((s) => s.n > 1 && (first === null || s.at < first.at)).map((s) => s.n),
     removals: removals.map(({ via, at }) => ({ via, at })),
+    refusals: errors.filter((e) => e.reason === "attach-failed").map(({ via, at }) => ({ via, at })).sort((a, b) => a.at - b.at),
     queue: hub?.queue ?? null, queued: (hub?.queue ?? []).some((e) => e.client === m1.clientID && e.seq === m1.seq),
     missing: hub?.reading?.missing ?? null, confirmations: confirmationsOf(traffic, m1), m1Pushes: pushed.length,
     checkPushes: pushesOf(traffic).filter((f) => f.socket > 1).length,
@@ -448,11 +457,17 @@ export function uncertainSaveHere(traffic, m1, hub, withheld) {
   if (seen.sockets < 2) failures.push("the absence check dialed no socket after the first");
   if (seen.early.length) failures.push(`sockets ${seen.early.join(", ")} opened before the removal reached the first`);
   if (first?.socket !== 1) failures.push("the removal did not reach the first socket first");
-  if (acted === null || acted.socket === 1) failures.push("the removal the tab read as missing did not come on the check's connection");
-  if (seen.confirmations.length !== 1 || seen.confirmations[0].via === "socket 1") {
-    failures.push(`M1 was confirmed ${seen.confirmations.length} time(s), not once on the check's connection`);
+  const refused = first !== null && seen.refusals.some((r) => r.at >= first.at);
+  if (refused && removals.every((r) => r.socket === 1) && seen.confirmations.length === 0) {
+    if (errors.some((e) => e.reason !== "attach-failed")) failures.push("the check also heard an error that did not prove absence");
+    if (!seen.queued) failures.push("the refused attach lost the unconfirmed M1 from the queue");
+  } else {
+    if (acted === null || acted.socket === 1) failures.push("the removal the tab read as missing did not come on the check's connection");
+    if (seen.confirmations.length !== 1 || seen.confirmations[0].via === "socket 1") {
+      failures.push(`M1 was confirmed ${seen.confirmations.length} time(s), not once on the check's connection`);
+    }
+    if (seen.queued) failures.push("M1 is still queued after its confirmation");
   }
-  if (seen.queued) failures.push("M1 is still queued after its confirmation");
   if (seen.m1Pushes !== 1) failures.push(`M1 was pushed ${seen.m1Pushes} times`);
   if (seen.checkPushes) failures.push(`the check's sockets carried ${seen.checkPushes} push(es)`);
   const carrying = seen.syncs.filter((s) => !s.read || s.push || s.flush).length;

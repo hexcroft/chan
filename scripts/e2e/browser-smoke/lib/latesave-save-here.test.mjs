@@ -1,8 +1,8 @@
 // Check 378's reading just before Save here, in the leg whose push is
 // uncertain when the file goes, over page records shaped as its recorder
 // keeps them: the removal on the first socket starts the tab's absence
-// check, which must dial again attach-only, hear M1 confirmed once and the
-// removal there, push nothing and send no sync carrying a push or a flush.
+// check. A refusal leaves M1 queued and unconfirmed. A resume confirms M1
+// once and reports the removal. Neither may push or ask for a flush.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -11,6 +11,8 @@ import { uncertainSaveHere } from "../checks/378-latesave-save-paths.mjs";
 const M1 = { clientID: "c1", seq: 1, at: 200 };
 const WITHHELD = ["updates", "push-ok"];
 const MISSING = { queue: [{ client: "c1", seq: 2 }], reading: { missing: true } };
+const QUEUED = { ...MISSING, queue: [{ client: "c1", seq: 1 }, ...MISSING.queue] };
+const REFUSAL = { type: "error", reason: "attach-failed" };
 
 const update = (clientID, seq) => ({ clientID, seq, changes: [[0, " M1"]] });
 
@@ -47,6 +49,94 @@ function resumed() {
     [3, "received", 2_412, { type: "removed" }],
   ]);
 }
+
+function checking() {
+  return record([100, 400], [
+    [1, "sent", 200, { type: "push", updates: [update("c1", 1)] }],
+    [1, "received", 300, { type: "removed" }],
+    [2, "received", 410, { type: "hello" }],
+  ]);
+}
+
+function refused() {
+  const traffic = checking();
+  traffic.received.push({ socket: 2, at: 411, type: "error", body: REFUSAL });
+  return traffic;
+}
+
+test("a refused check socket leaves M1 queued without a confirmation", () => {
+  const { seen, failures } = uncertainSaveHere(refused(), M1, QUEUED, WITHHELD);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(seen.refusals, [{ via: "socket 2", at: 411 }]);
+  assert.deepEqual(seen.confirmations, []);
+  assert.equal(seen.queued, true);
+});
+
+test("an attach-only sync refusal proves absence with M1 still queued", () => {
+  const traffic = checking();
+  traffic.requests.push(sync(500, { path: "doc.md", client: "c1" }, [{ type: "hello" }, REFUSAL]));
+  const { seen, failures } = uncertainSaveHere(traffic, M1, QUEUED, WITHHELD);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(seen.refusals, [{ via: "sync", at: 520 }]);
+  assert.deepEqual(seen.confirmations, []);
+  assert.equal(seen.queued, true);
+});
+
+test("a refused attach cannot retire an unconfirmed M1", () => {
+  const { failures } = uncertainSaveHere(refused(), M1, MISSING, WITHHELD);
+  assert.deepEqual(failures, ["the refused attach lost the unconfirmed M1 from the queue"]);
+});
+
+test("refusals use answer time across transports and still require an attach-only check", () => {
+  const traffic = refused();
+  traffic.requests.push(sync(380, { path: "doc.md", client: "c1", flush: true }, [REFUSAL]));
+  const { seen, failures } = uncertainSaveHere(traffic, M1, QUEUED, WITHHELD);
+  assert.deepEqual(seen.refusals, [{ via: "sync", at: 400 }, { via: "socket 2", at: 411 }]);
+  assert.deepEqual(failures, ["1 sync request(s) carried a push or a flush, or went unread"]);
+});
+
+test("a busy check alongside a refusal leaves absence unproved", () => {
+  const traffic = refused();
+  traffic.requests.push(sync(500, { path: "doc.md", client: "c1" }, [{ type: "error", reason: "path-busy" }]));
+  const { failures } = uncertainSaveHere(traffic, M1, QUEUED, WITHHELD);
+  assert.deepEqual(failures, ["the check also heard an error that did not prove absence"]);
+});
+
+test("a busy path, a refusal on the first socket or one before removal cannot prove absence", () => {
+  for (const frame of [
+    { socket: 2, at: 411, body: { type: "error", reason: "path-busy" } },
+    { socket: 1, at: 411, body: REFUSAL },
+  ]) {
+    const traffic = checking();
+    traffic.received.push({ ...frame, type: "error" });
+    const { seen, failures } = uncertainSaveHere(traffic, M1, QUEUED, WITHHELD);
+    assert.deepEqual(seen.refusals, []);
+    assert.ok(failures.includes("the removal the tab read as missing did not come on the check's connection"));
+  }
+  const early = checking();
+  early.requests.push(sync(250, { path: "doc.md", client: "c1" }, [REFUSAL]));
+  const { seen, failures } = uncertainSaveHere(early, M1, QUEUED, WITHHELD);
+  assert.deepEqual(seen.refusals, [{ via: "sync", at: 270 }]);
+  assert.ok(failures.includes("the removal the tab read as missing did not come on the check's connection"));
+});
+
+test("a refusal cannot excuse M1 confirmed on the first socket", () => {
+  const traffic = refused();
+  traffic.received.push({ socket: 1, at: 250, type: "push-ok", body: { type: "push-ok" } });
+  for (const hub of [MISSING, QUEUED]) {
+    const { failures } = uncertainSaveHere(traffic, M1, hub, WITHHELD);
+    assert.ok(failures.includes("M1 was confirmed 1 time(s), not once on the check's connection"));
+  }
+});
+
+test("a refusal alongside a resumed check cannot excuse a queued or duplicate confirmation", () => {
+  const traffic = resumed();
+  traffic.requests.push(sync(2_500, { path: "doc.md", client: "c1" }, [REFUSAL]));
+  assert.deepEqual(uncertainSaveHere(traffic, M1, MISSING, WITHHELD).failures, []);
+  assert.deepEqual(uncertainSaveHere(traffic, M1, QUEUED, WITHHELD).failures, ["M1 is still queued after its confirmation"]);
+  traffic.received.push({ socket: 3, at: 2_415, type: "updates", body: { type: "updates", updates: [update("c1", 1)] } });
+  assert.deepEqual(uncertainSaveHere(traffic, M1, MISSING, WITHHELD).failures, ["M1 was confirmed 2 time(s), not once on the check's connection"]);
+});
 
 test("a check that dials again, hears M1 confirmed once and the removal there, and sends nothing passes", () => {
   const { seen, failures } = uncertainSaveHere(resumed(), M1, MISSING, WITHHELD);
