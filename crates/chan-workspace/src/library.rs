@@ -313,6 +313,10 @@ impl WorkspaceClaim {
     /// place after the comparison, under the same metadata key, is wiped
     /// and removed with it once this handle has reloaded the registry.
     ///
+    /// Before settlement, the wipe checks unfinished moves at the row's
+    /// stored root, even when `holder` names another directory. A move
+    /// whose private names are in doubt prevents even a discard.
+    ///
     /// With [`UnsavedText::Refuse`], the wipe refuses with
     /// [`ChanError::UnsavedRecoveryText`], having wiped nothing and kept the
     /// row, while the row's editor recovery store holds a record or a part
@@ -353,6 +357,7 @@ impl WorkspaceClaim {
         library.refuse_if_row_live(&row.metadata_key)?;
         let (_lock, _removed) = library.wipe_row_state(
             &row.metadata_key,
+            &row.root_path,
             &holder,
             Wipe::Forget(unsaved),
             &crate::progress::NoProgress,
@@ -377,6 +382,8 @@ pub enum UnsavedText {
     /// nothing.
     Refuse,
     /// Wipe the records with the rest: the person accepts losing that text.
+    /// This cannot discard the only record of where a move put a user's
+    /// file, or a move record the wipe cannot read.
     Discard,
 }
 
@@ -394,7 +401,8 @@ impl UnsavedText {
 
 /// A caller's step that removes, from a workspace's editor recovery store,
 /// the records that hold no text a file lacks, which an older release left
-/// behind, before a forget's guard looks at the store. This crate owns where
+/// behind. A forget that keeps text runs this only once it has ruled out
+/// unfinished moves, before checking for unsaved text. This crate owns where
 /// records are, the caller what one holds (chan-server's
 /// `settle_recovery_records`); a caller with no such step passes one that
 /// does nothing, and its forget refuses over those records too.
@@ -430,9 +438,99 @@ enum Wipe {
     /// staging, as an Everything reset does, under the guard over the
     /// recovery store and the drafts, as a forget that does not discard.
     Everything,
-    /// The same as a forget does, under the guard over the recovery store
-    /// and the drafts unless the text is discarded.
+    /// As Everything, with a discard skipping the check for unsaved
+    /// text. The check for move records still runs.
     Forget(UnsavedText),
+}
+
+/// Settlement can erase one half of an interrupted move. Even a forget
+/// that discards recovery text must keep the only record of where a move
+/// left the user's entry. Only replay can restore that entry.
+fn refuse_over_moves(dir: &Path, stored: &Path, wipe: Wipe) -> Result<()> {
+    use crate::move_replay::{private_findings, root_proves, sealed_parent, PRIVATE_ROLES};
+    use crate::rooted_fs::{PrivateLook, RootedFs};
+
+    let store = match crate::SidecarStore::open_existing(dir.to_path_buf()) {
+        Ok(Some(store)) => store,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "a recovery store cannot be opened");
+            return Err(ChanError::UnsavedRecoveryText {
+                store: dir.to_path_buf(),
+                records: Vec::new(),
+                unreadable: vec!["./".to_string()],
+                drafts: Vec::new(),
+            });
+        }
+    };
+    let mut scan = crate::move_intent::scan_in(&store);
+    // The lock holder can name another directory. Only the registered
+    // root can prove that a private name is absent.
+    let proved_root = |open: &crate::MoveIntent| {
+        let fs = RootedFs::open(stored.to_path_buf(), 0).ok()?;
+        let number = root_proves(&fs, open).ok().flatten()?;
+        Some((fs, number))
+    };
+    for open in &scan.opens {
+        let file = open.record_path();
+        let Some((fs, number)) = proved_root(open) else {
+            scan.unreadable.push(file.clone());
+            for path in PRIVATE_ROLES
+                .into_iter()
+                .filter_map(|role| open.sealed(role))
+            {
+                scan.unreadable.push(format!("{file}: {path}"));
+            }
+            continue;
+        };
+        for finding in private_findings(&fs, open) {
+            if !sealed_parent(open, &finding, &number)
+                || !matches!(finding.look, PrivateLook::Absent { .. })
+            {
+                scan.unreadable.push(format!("{file}: {}", finding.path));
+            }
+        }
+    }
+    for held in &scan.held {
+        let file = held.record_path();
+        if proved_root(held.open()).is_none() {
+            scan.unreadable.push(file.clone());
+        }
+        // Replay has already settled every private name except these.
+        for debt in held.debts() {
+            scan.unreadable.push(format!("{file}: {}", debt.path()));
+        }
+    }
+    let (mut records, mut unreadable) = scan.unresolved(&store);
+    let discard = wipe == Wipe::Forget(UnsavedText::Discard);
+    if unreadable.is_empty() && (records.is_empty() || discard) {
+        return Ok(());
+    }
+
+    // Preserve the ordinary refusal's listing of live and set-aside
+    // records. Keep the first scan's evidence even if the second
+    // read succeeds.
+    if !discard {
+        if let Err(ChanError::UnsavedRecoveryText {
+            records: other,
+            unreadable: unread,
+            ..
+        }) = crate::sidecar_store::refuse_over_unsaved_text(dir, None)
+        {
+            records.extend(other);
+            unreadable.extend(unread);
+        }
+    }
+    records.sort_unstable();
+    records.dedup();
+    unreadable.sort_unstable();
+    unreadable.dedup();
+    Err(ChanError::UnsavedRecoveryText {
+        store: dir.to_path_buf(),
+        records,
+        unreadable,
+        drafts: Vec::new(),
+    })
 }
 
 /// A shared hold on one registry row and on path keys, from
@@ -889,6 +987,11 @@ impl Library {
     /// Returns `Ok(false)` when no registry row matched `root` and
     /// no wipe was attempted.
     ///
+    /// Before settlement, an unfinished move prevents the wipe unless
+    /// text is discarded. Even then the wipe requires readable move
+    /// records, proof of each unfinished move's root and proof that no
+    /// private name is left in doubt.
+    ///
     /// The wipe takes the editor recovery records and the drafts, text that
     /// may be in no file, only with [`UnsavedText::Discard`]. With
     /// [`UnsavedText::Refuse`] it refuses with
@@ -1058,6 +1161,7 @@ impl Library {
         let wiped = self.refuse_if_row_live(metadata_key).and_then(|()| {
             self.wipe_row_state(
                 metadata_key,
+                stored,
                 found.canonical(),
                 Wipe::State,
                 &crate::progress::NoProgress,
@@ -1372,7 +1476,8 @@ impl Library {
         progress: &dyn crate::progress::ProgressCallback,
         settle: SettleRecords<'_>,
     ) -> Result<ResetReport> {
-        let (_lock, removed) = self.wipe_row_state(metadata_key, root, wipe, progress, settle)?;
+        let (_lock, removed) =
+            self.wipe_row_state(metadata_key, stored, root, wipe, progress, settle)?;
         // Hold the writer lock across the registry update so a
         // concurrent open_workspace cannot lazily recreate the state we
         // just wiped, lazily commit a half-formed index/graph dir,
@@ -1402,7 +1507,9 @@ impl Library {
     ///
     /// Every removal of a row's recovery records and drafts comes here: a
     /// forget's unregister, by any route, and an Everything reset. Under the
-    /// writer lock, before anything is wiped, an Everything reset and a
+    /// writer lock, before settlement or any removal, [`refuse_over_moves`]
+    /// checks the move records against the registered root `stored`, even
+    /// on a discard. Before anything is wiped, an Everything reset and a
     /// forget that does not discard the text refuse while the row's recovery
     /// store holds a record or a part of it cannot be read, and while the
     /// row's drafts directory holds a draft that holds text or cannot be
@@ -1416,6 +1523,7 @@ impl Library {
     fn wipe_row_state(
         &self,
         metadata_key: &str,
+        stored: &Path,
         holder: &Path,
         wipe: Wipe,
         progress: &dyn crate::progress::ProgressCallback,
@@ -1427,6 +1535,9 @@ impl Library {
         #[cfg(test)]
         before_wipe_lock();
         let lock = WorkspaceLock::acquire(&workspace_paths.lock, holder)?;
+        if wipe != Wipe::State {
+            refuse_over_moves(&workspace_paths.editor_sessions, stored, wipe)?;
+        }
         match wipe {
             Wipe::State | Wipe::Forget(UnsavedText::Discard) => {}
             Wipe::Everything => crate::sidecar_store::refuse_over_unsaved_text(
@@ -2407,12 +2518,11 @@ mod tests {
     #[test]
     fn populate_state_joins_startup_recovery_before_returning() {
         let (lib, _cfg, root) = lib();
-        lib.register_workspace(root.path()).unwrap();
+        let row = lib.register_workspace(root.path()).unwrap();
         let paths = paths_of(&lib, root.path());
         std::fs::create_dir_all(&paths.graph_dir).unwrap();
         std::fs::write(paths.graph_dir.join("rebuild.inprogress"), b"").unwrap();
-        let (reached, _release) =
-            crate::workspace::arm_open_recovery_pause_for_test(root.path().canonicalize().unwrap());
+        let (reached, _release) = crate::workspace::arm_open_recovery_pause_for_test(row.root_path);
         let mut weak = None;
         populate_state_with(&lib, root.path(), |workspace| {
             reached
@@ -2717,6 +2827,377 @@ mod tests {
             .map_err(|error| error.to_string());
         let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
         assert_eq!(answered, Ok((keys, entries)), "{what}");
+    }
+
+    const WIPE_SRC: &str = "d/a.md";
+    const WIPE_DST: &str = "d/b.md";
+
+    fn wipe_record(path: &str) -> Vec<u8> {
+        format!(r#"{{"path":"{path}","text":"unsaved"}}"#).into_bytes()
+    }
+
+    /// The parent stops this move either with its last link at a private
+    /// name or with both the old and new recovery pairs still present.
+    fn interrupt_for_wipe(child: &crate::move_kill_tests::Child) -> ! {
+        use crate::sidecar_store::Outcome;
+        use crate::{MoveArm, MoveClass, MoveManifest, MovedPart, PartKind};
+        use sha2::{Digest, Sha256};
+
+        let library = Library::open_at(child.config().to_path_buf()).unwrap();
+        let workspace = library.open_workspace(child.root()).unwrap();
+        workspace.stop_open_recovery();
+        let root = workspace.root().to_path_buf();
+        let _volume = move_hooks::volume(&root);
+        let _dispatch = move_hooks::observe(move |hit| {
+            if hit.scope == root {
+                match hit.point {
+                    Point::Classified(arm) => println!("\ndispatch {arm:?}"),
+                    Point::LegTaken(leg) => println!("\ndispatch {leg:?}"),
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+        let _armed = child.arm(&workspace);
+        let mut manifest = MoveManifest::default();
+        if child.scenario() == "pair" {
+            let store = workspace.editor_sessions().unwrap();
+            let image = |bytes: &[u8]| (Sha256::digest(bytes).into(), bytes.len() as u64);
+            for (part, before, after, old_token) in [
+                (
+                    PartKind::Document,
+                    wipe_record(WIPE_SRC),
+                    wipe_record(WIPE_DST),
+                    Some(serde_json::to_string(WIPE_SRC).unwrap()),
+                ),
+                (PartKind::Journal, whole_journal(), whole_journal(), None),
+            ] {
+                let name = crate::move_intent::part_rel(WIPE_SRC, part).unwrap();
+                put(&store.root().join(name), &before);
+                manifest.files.push(MovedPart {
+                    path: WIPE_SRC.into(),
+                    new_path: WIPE_DST.into(),
+                    part,
+                    before: image(&before),
+                    after: image(&after),
+                    old_token,
+                });
+            }
+        }
+        let class = MoveClass::classify(&workspace, WIPE_SRC, WIPE_DST).unwrap();
+        let rename = workspace
+            .plan_rename(WIPE_SRC, WIPE_DST, None, &|| false)
+            .unwrap();
+        let plan = workspace.plan_move(&class, &rename).unwrap();
+        assert_eq!(plan.arm(), MoveArm::Stable);
+        let evidence = plan.read_sources(&workspace, manifest).unwrap();
+        let sealed = plan.seal(&workspace, evidence).unwrap();
+        #[cfg(unix)]
+        let _links = (child.scenario() == "detach").then(crate::no_replace::native_off::scope);
+        let mut published = workspace.publish_move(sealed).unwrap();
+        assert!(matches!(
+            published.install_root(&workspace),
+            Outcome::Done(())
+        ));
+        let mut parts = published.verified_parts(&workspace);
+        while let Some(part) = parts.next_part() {
+            assert!(matches!(parts.install(part.unwrap()), Outcome::Done(())));
+        }
+        panic!("the child passed its move interruption");
+    }
+
+    struct Interrupted {
+        library: Library,
+        root: PathBuf,
+        store: PathBuf,
+        open: crate::MoveIntent,
+        _home: TempDir,
+        _workspace: TempDir,
+    }
+
+    fn interrupted_move(test: &str, scenario: &str) -> Interrupted {
+        use crate::move_kill_tests::{self, KillAt, Scope};
+
+        let (library, home, workspace) = lib();
+        let root = library
+            .register_workspace(workspace.path())
+            .unwrap()
+            .root_path;
+        put(&root.join(WIPE_SRC), b"the only copy");
+        let store = paths_of(&library, &root).editor_sessions;
+        let (scope, point, nth, leg) = match scenario {
+            "detach" => (Scope::Tree, Point::DetachSync, 1, "Link"),
+            "pair" => (Scope::Store, Point::PartInstalled, 2, "Native"),
+            _ => unreachable!(),
+        };
+        let killed = move_kill_tests::kill(
+            &move_kill_tests::test_path(module_path!(), test),
+            scenario,
+            &KillAt { scope, point, nth },
+            &home.path().join("config.toml"),
+            &root,
+        );
+        assert_eq!(killed.dispatch, ["Stable", leg]);
+        let records = crate::SidecarStore::open_existing(store.clone())
+            .unwrap()
+            .unwrap();
+        let mut scan = crate::move_intent::scan_in(&records);
+        assert!(scan.unreadable.is_empty());
+        assert_eq!(scan.opens.len(), 1);
+        Interrupted {
+            library,
+            root,
+            store,
+            open: scan.opens.pop().unwrap(),
+            _home: home,
+            _workspace: workspace,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_wipes_refuse_over_unresolved_moves() {
+        use crate::sidecar_store::Outcome;
+        use crate::{PendingCause, PrivateDebt, PrivateRole};
+        use std::os::unix::fs::MetadataExt;
+
+        if let Some(child) = crate::move_kill_tests::child() {
+            interrupt_for_wipe(&child);
+        }
+        let f = interrupted_move("offline_wipes_refuse_over_unresolved_moves", "detach");
+        let (library, root) = (&f.library, &f.root);
+        let _volume = move_hooks::volume(root);
+        let private = f.open.sealed(PrivateRole::PrivateLeaf).unwrap();
+        let leaf = root.join(&private);
+        let file = format!("moves/{}.json", f.open.intent_id());
+        assert_eq!(std::fs::metadata(&leaf).unwrap().nlink(), 1);
+        let holder = TempDir::new().unwrap();
+        let no_settle = |_: &crate::SidecarStore| panic!("settlement reached a private name");
+        let refused = |answer: Result<bool>, record: &str| {
+            let Err(ChanError::UnsavedRecoveryText {
+                records,
+                unreadable,
+                ..
+            }) = &answer
+            else {
+                panic!("wipe over {record} answered {answer:?}");
+            };
+            assert!(records.iter().any(|path| path == record), "{answer:?}");
+            assert!(
+                unreadable.contains(&format!("{record}: {private}")),
+                "{answer:?}"
+            );
+            assert!(f.store.join(record).is_file());
+            assert_eq!(library.list_workspaces().len(), 1);
+        };
+        let all_refused = |record: &str| {
+            for mode in [UnsavedText::Refuse, UnsavedText::Discard] {
+                refused(library.unregister_workspace(root, mode, &no_settle), record);
+                refused(
+                    library.unregister_workspace_row(root, holder.path(), mode, &no_settle),
+                    record,
+                );
+            }
+            refused(
+                library
+                    .reset_workspace(root, ResetMode::Everything)
+                    .map(|_| true),
+                record,
+            );
+        };
+        let log = move_hooks::log(&[root]);
+        refused(
+            library.unregister_workspace_row(root, holder.path(), UnsavedText::Discard, &no_settle),
+            &file,
+        );
+        assert!(log
+            .entries()
+            .contains(&(Point::PrivateLook, private.clone())));
+        drop(log);
+        all_refused(&file);
+        assert_holds(&leaf, b"the only copy", "the detached file");
+
+        let folder = root.join("d");
+        let saved = root.join("saved");
+        std::fs::rename(&folder, &saved).unwrap();
+        all_refused(&file);
+        std::fs::create_dir(&folder).unwrap();
+        all_refused(&file);
+        {
+            let workspace = library.open_workspace(root).unwrap();
+            workspace.stop_open_recovery();
+            for _ in 0..2 {
+                let replay = workspace.replay_moves().unwrap();
+                assert_eq!(replay.pending.len(), 1, "{replay:?}");
+                let pending = &replay.pending[0];
+                assert_eq!(pending.intent_id(), f.open.intent_id());
+                assert_eq!(pending.cause(), PendingCause::OtherParent);
+                assert_eq!(pending.private_name(), Some(private.as_str()));
+                assert!(f.store.join(&file).is_file());
+            }
+        }
+        assert_holds(
+            &saved.join(leaf.file_name().unwrap()),
+            b"the only copy",
+            "the old parent",
+        );
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::rename(&saved, &folder).unwrap();
+
+        let rescued = root.join("rescued");
+        std::fs::rename(&leaf, &rescued).unwrap();
+        {
+            let _fail = move_hooks::fail_at(root, &private, Point::PrivateLook, 1);
+            refused(
+                library.unregister_workspace(root, UnsavedText::Discard, &no_settle),
+                &file,
+            );
+        }
+
+        // Both private names read absent under the original parent.
+        // The root alone is different.
+        let old = holder.path().join("old");
+        std::fs::rename(root, &old).unwrap();
+        std::fs::create_dir(root).unwrap();
+        std::fs::rename(old.join("d"), &folder).unwrap();
+        all_refused(&file);
+        assert_holds(&old.join("rescued"), b"the only copy", "the old root");
+        std::fs::rename(&folder, old.join("d")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        std::fs::rename(&old, root).unwrap();
+        std::fs::rename(&rescued, &leaf).unwrap();
+
+        let held = {
+            let workspace = library.open_workspace(root).unwrap();
+            workspace.stop_open_recovery();
+            let store = workspace.move_store().unwrap();
+            let debt = PrivateDebt::unproved(private.clone(), PrivateRole::PrivateLeaf);
+            let Outcome::Done(held) = store.hold(&f.open, &[], &[debt]) else {
+                panic!("cannot record the private debt");
+            };
+            assert!(matches!(store.remove_open(&f.open), Outcome::Done(())));
+            held
+        };
+        let envelope = format!("moves-held/{}.json", held.intent_id());
+        all_refused(&envelope);
+        assert_holds(&leaf, b"the only copy", "the held file");
+        std::fs::rename(&leaf, &rescued).unwrap();
+        all_refused(&envelope);
+
+        // The envelope owes no private name once replay has cleared
+        // the debt. The root still matters, the former parent does not.
+        {
+            let workspace = library.open_workspace(root).unwrap();
+            workspace.stop_open_recovery();
+            let store = workspace.move_store().unwrap();
+            assert!(matches!(
+                store.clear_private_debt(&held, &private),
+                Outcome::Done(_)
+            ));
+        }
+        std::fs::remove_dir(&folder).unwrap();
+        {
+            let _fail = move_hooks::fail_at(root, "", Point::DomainRead, 1);
+            let answer = library.unregister_workspace(root, UnsavedText::Discard, &no_settle);
+            assert!(
+                matches!(&answer, Err(ChanError::UnsavedRecoveryText { records, .. }) if records.contains(&envelope)),
+                "{answer:?}"
+            );
+        }
+        assert!(library
+            .unregister_workspace_row(root, holder.path(), UnsavedText::Discard, &no_settle)
+            .unwrap());
+        assert_holds(&rescued, b"the only copy", "the recovered file");
+    }
+
+    #[test]
+    fn offline_settlement_never_runs_over_unresolved_move_evidence() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        if let Some(child) = crate::move_kill_tests::child() {
+            interrupt_for_wipe(&child);
+        }
+        let f = interrupted_move(
+            "offline_settlement_never_runs_over_unresolved_move_evidence",
+            "pair",
+        );
+        let _volume = move_hooks::volume(&f.root);
+        let file = format!("moves/{}.json", f.open.intent_id());
+        let settled = AtomicBool::new(false);
+        let settle = |_: &crate::SidecarStore| settled.store(true, Ordering::SeqCst);
+        let forgot = |mode| f.library.unregister_workspace(&f.root, mode, &settle);
+        let answer = forgot(UnsavedText::Refuse);
+        assert!(
+            matches!(&answer, Err(ChanError::UnsavedRecoveryText { records, .. }) if records.contains(&file)),
+            "{answer:?}"
+        );
+        assert!(!settled.load(Ordering::SeqCst));
+        for path in [WIPE_SRC, WIPE_DST] {
+            let record = f.store.join(format!("v1/documents/{path}.json"));
+            let journal = f.store.join(format!("v1/documents/{path}.journal"));
+            assert_holds(&record, &wipe_record(path), "recovery record");
+            assert_holds(&journal, &whole_journal(), "journal");
+        }
+        assert!(forgot(UnsavedText::Discard).unwrap());
+        assert!(!settled.load(Ordering::SeqCst));
+        assert!(!f.store.exists());
+
+        let (library, _cfg, root) = lib();
+        library.register_workspace(root.path()).unwrap();
+        let store = paths_of(&library, root.path()).editor_sessions;
+        let forget = |mode| library.unregister_workspace(root.path(), mode, &settle);
+        let bad = store.join(OPEN_MOVE_FILE);
+        put(&bad, b"unreadable move");
+        for mode in [UnsavedText::Refuse, UnsavedText::Discard] {
+            let answer = forget(mode);
+            assert!(
+                matches!(&answer, Err(ChanError::UnsavedRecoveryText { unreadable, .. }) if unreadable.as_slice() == [OPEN_MOVE_FILE]),
+                "{answer:?}"
+            );
+            assert_holds(&bad, b"unreadable move", "malformed record");
+            assert!(!settled.load(Ordering::SeqCst));
+        }
+        std::fs::remove_file(bad).unwrap();
+        put(&store.join(DONE_MOVE_FILE), DONE_MOVE.as_bytes());
+        assert!(forget(UnsavedText::Refuse).unwrap());
+        assert!(settled.load(Ordering::SeqCst));
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn a_parked_store_entry_keeps_a_wipe_from_settling_records() {
+        let (library, _cfg, root) = lib();
+        library.register_workspace(root.path()).unwrap();
+        let store = paths_of(&library, root.path()).editor_sessions;
+        let dir = store.join("moves-tmp");
+        let parked = "moves-tmp/alone";
+        let no_settle = |_: &crate::SidecarStore| panic!("settled over a parked entry");
+        let forget = |mode| library.unregister_workspace(root.path(), mode, &no_settle);
+        put(&store.join(parked), b"draft");
+        let refuses = |answer: Result<()>| {
+            assert!(
+                matches!(&answer, Err(ChanError::UnsavedRecoveryText { records, .. }) if records.as_slice() == [parked]),
+                "{answer:?}"
+            );
+            assert_holds(&store.join(parked), b"draft", "parked entry");
+        };
+        refuses(crate::sidecar_store::refuse_over_unsaved_text(&store, None));
+        refuses(forget(UnsavedText::Refuse).map(|_| ()));
+        std::fs::remove_file(store.join(parked)).unwrap();
+        crate::sidecar_store::refuse_over_unsaved_text(&store, None).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        put(&dir, b"not a directory");
+        for mode in [UnsavedText::Refuse, UnsavedText::Discard] {
+            let answer = forget(mode);
+            assert!(
+                matches!(&answer, Err(ChanError::UnsavedRecoveryText { unreadable, .. }) if unreadable.as_slice() == ["moves-tmp/"]),
+                "{answer:?}"
+            );
+        }
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir_all(store.join(parked)).unwrap();
+        assert!(forget(UnsavedText::Discard).unwrap());
+        assert!(!store.exists());
     }
 
     /// What an offline wipe, the metadata archive and the orphan sweep each

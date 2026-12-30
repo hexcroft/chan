@@ -1264,6 +1264,11 @@ pub struct MoveIntent {
 }
 
 impl MoveIntent {
+    /// The record's name under the editor store.
+    pub(crate) fn record_path(&self) -> String {
+        format!("{MOVES}/{}", record_name(self.intent_id()))
+    }
+
     /// The move's id, 32 lowercase hex digits: its record's file is named
     /// by it.
     pub fn intent_id(&self) -> &str {
@@ -2024,6 +2029,11 @@ pub struct HeldMove {
 }
 
 impl HeldMove {
+    /// The envelope's name under the editor store.
+    pub(crate) fn record_path(&self) -> String {
+        format!("{MOVES_HELD}/{}", record_name(self.intent_id()))
+    }
+
     /// The id of the move held: the envelope's file is named by it.
     pub fn intent_id(&self) -> &str {
         self.open.intent_id()
@@ -2281,17 +2291,37 @@ fn read_record(store: &SidecarStore, dir: &str, name: &str, scan: &mut Scan) {
 }
 
 /// What in `store` stands for a move that is not done, by store-relative
-/// name: the file of each open record and of each held envelope, and then
-/// what could not be read ([`Scan::unreadable`]).
+/// name: each open record, held envelope and parked entry, and then
+/// what could not be read.
 pub(crate) fn unresolved_in(store: &SidecarStore) -> (Vec<String>, Vec<String>) {
-    let scan = scan_in(store);
-    let opens = scan.opens.iter().map(MoveIntent::intent_id);
-    let held = scan.held.iter().map(HeldMove::intent_id);
-    let records = opens
-        .map(|id| format!("{MOVES}/{}", record_name(id)))
-        .chain(held.map(|id| format!("{MOVES_HELD}/{}", record_name(id))))
-        .collect();
-    (records, scan.unreadable)
+    scan_in(store).unresolved(store)
+}
+
+impl Scan {
+    /// Name the unfinished moves this scan found and any entry parked
+    /// between two renames, even one whose record is missing. A parked
+    /// history can be a directory, so a listing of files alone is unsafe.
+    pub(crate) fn unresolved(self, store: &SidecarStore) -> (Vec<String>, Vec<String>) {
+        let mut records: Vec<_> = self
+            .opens
+            .iter()
+            .map(MoveIntent::record_path)
+            .chain(self.held.iter().map(HeldMove::record_path))
+            .collect();
+        let mut unreadable = self.unreadable;
+        match store.names_in(MOVES_TMP) {
+            Ok(Some(mut names)) => {
+                names.sort_unstable();
+                records.extend(names.into_iter().map(|name| format!("{MOVES_TMP}/{name}")));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "the directory of parked move entries cannot be listed");
+                unreadable.push(format!("{MOVES_TMP}/"));
+            }
+        }
+        (records, unreadable)
+    }
 }
 
 /// How long a done record is kept after its move completed.
