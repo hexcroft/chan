@@ -6,16 +6,22 @@
 //! ownership, and proves every record it read again durable at its name
 //! before anything is decided from it. Only then is each move settled, in
 //! the sequence the store gave the moves: a done record is reported, a held
-//! envelope is kept and the open record beside it removed, and the open
-//! record of a move that only reserved its private names is settled from
-//! what its private names and its source hold. Every other move is reported
-//! pending, with what it waits for, and nothing of it is changed.
+//! envelope is kept and the open record beside it removed, and an open
+//! record alone is settled from what the move's private names and its two
+//! visible names hold. A move whose entry is at its destination is handed
+//! on to be finished. One whose entry is at its source is ended where it
+//! only reserved its private names, and otherwise only where its record
+//! names no history, no file and no entry of the editor store, whether or
+//! not its rename ever ran, since a replay takes none of them back. One
+//! whose names show neither is held. Every other move is reported pending,
+//! with what it waits for, and nothing more of it is changed.
 //!
-//! A pass never writes, renames or removes anything in the user's tree:
-//! what it finds at a private name is owed, never unlinked. It writes held
-//! envelopes and removes open records, held envelopes that hold nothing
-//! back and done records past their keeping time, through the store's own
-//! calls, and it syncs directories.
+//! In the user's tree a pass unlinks only a placeholder its move's record
+//! witnesses at a private name, by the placeholder's number, and syncs
+//! directories; it renames and links nothing, and what else it finds at a
+//! private name is owed or kept, never unlinked. It writes held envelopes
+//! and removes open records, held envelopes that hold nothing back and
+//! done records past their keeping time, through the store's own calls.
 //!
 //! [`Workspace::replay_moves`]: crate::Workspace::replay_moves
 
@@ -23,18 +29,19 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use crate::error::{ChanError, Result};
-use crate::file_identity::FileNumber;
+use crate::file_identity::{EntryKind3, FileNumber};
 use crate::fs_ops;
 use crate::move_intent::{
-    DoneMapping, HeldMove, LiveOwner, MoveIntent, MoveStore, PrivateDebt, PrivateRole, Scan,
+    DoneMapping, HeldMove, HeldPath, LiveOwner, MoveIntent, MoveStore, PrivateDebt, PrivateRole,
+    Scan,
 };
-use crate::move_private::folder_of;
+use crate::move_private::{folder_of, names_gone, remove_own, NameAt};
 use crate::move_volume::{root_matches, stamp_proves};
-use crate::rooted_fs::{EntryObservation, PrivateLook, RootedFs};
+use crate::rooted_fs::{EntryObservation, PrivateLook, RootedFs, Unproved};
 use crate::sidecar_store::Outcome;
 
-/// A move a replay found never begun, its entry still at its source, and
-/// ended: its open record is gone
+/// A move a replay found with its entry at its source and nothing of it in
+/// the editor store to take back, and ended: its open record is gone
 /// ([`MoveReplay::restored`](crate::MoveReplay::restored)). A private name
 /// the move reserved that held an entry is owed by the move's held
 /// envelope, which the same replay reports.
@@ -122,19 +129,30 @@ pub enum PendingCause {
     /// A record of the move could not be read again, or is no record, or
     /// its open record could not be proved durable at its name.
     Unproved,
-    /// Nothing was decided from what the move is settled from: an open
-    /// record that is no reservation, left for a later replay with nothing
-    /// looked at; a reservation whose private name, source or workspace
-    /// root could not be observed, or whose findings could not be made
-    /// durable (the syncs, and the looks and the observation made again
-    /// after them); or a move whose replay failed at the test hook that
-    /// ends it, reported so in the place of what was found and done for
-    /// it, which stands.
+    /// Nothing was decided from what the move is settled from: a private
+    /// name, the source, the destination or the workspace root could not be
+    /// observed; a placeholder could not be removed and proved gone; what
+    /// was found could not be made durable (the syncs, and the looks and
+    /// the observations made again after them); a private name holds the
+    /// move's entry, which a replay does not take back from there; the
+    /// entry of a move that did more than reserve its private names is at
+    /// its source, and its record names a history, a file or an entry of
+    /// the editor store, which a replay does not take back, whether or not
+    /// the move's rename ever ran; or a move whose replay failed at the
+    /// test hook that ends it, reported so in the place of what was found
+    /// and done for it, which stands. The private name is given where one
+    /// is the cause.
     Unobserved,
     /// A private name of the move is not in the folder its record seals, or
     /// no folder was found on the way to it, or the workspace root is not
     /// the one its record was written under.
     OtherParent,
+    /// A private name of the move holds an entry that is neither the
+    /// move's entry nor the placeholder its record witnesses there (the
+    /// move's entry at its spare is such an entry): the entry is kept, and
+    /// the move is reported so, with that name, by this replay and every
+    /// later one, with nothing of it removed or written.
+    PrivateUnresolved,
     /// The move's done record could not be proved durable at its name.
     DoneUncertain,
     /// The move's held envelope could not be proved durable at its name, or
@@ -166,6 +184,11 @@ pub(crate) struct ReplayPass {
     pub(crate) completed: Vec<DoneMapping>,
     pub(crate) held: Vec<HeldMove>,
     pub(crate) pending: Vec<PendingMove>,
+    /// The moves whose entries were found at their destinations and made
+    /// durable there: each one's open record as the pass read it while it
+    /// owned the move, with the pass's hold on the move, which goes on with
+    /// the record to the value the move is finished through.
+    pub(crate) landed: Vec<(MoveIntent, LiveOwner)>,
 }
 
 impl ReplayPass {
@@ -176,8 +199,17 @@ impl ReplayPass {
         self.completed.append(&mut other.completed);
         self.held.append(&mut other.held);
         self.pending.append(&mut other.pending);
+        self.landed.append(&mut other.landed);
     }
 }
+
+/// The private names a move's record may seal, in the sequence they are
+/// looked at and judged: the private name, the probe name and the spare.
+const PRIVATE_ROLES: [PrivateRole; 3] = [
+    PrivateRole::PrivateLeaf,
+    PrivateRole::ProbeLeaf,
+    PrivateRole::CaseSpare,
+];
 
 /// One private name a move's record names, as a look found it
 /// ([`private_findings`]).
@@ -195,12 +227,7 @@ pub(crate) struct PrivateFinding {
 /// each folder is the one the record seals is [`sealed_parent`]'s to say.
 /// Nothing is changed.
 pub(crate) fn private_findings(fs: &RootedFs, open: &MoveIntent) -> Vec<PrivateFinding> {
-    let roles = [
-        PrivateRole::PrivateLeaf,
-        PrivateRole::ProbeLeaf,
-        PrivateRole::CaseSpare,
-    ];
-    roles
+    PRIVATE_ROLES
         .into_iter()
         .filter_map(|role| {
             let path = open.sealed(role)?;
@@ -223,7 +250,8 @@ pub(crate) fn sealed_parent(
     finding: &PrivateFinding,
     root_number: &FileNumber,
 ) -> bool {
-    let (PrivateLook::Absent { parent } | PrivateLook::Occupied { parent }) = &finding.look else {
+    let (PrivateLook::Absent { parent } | PrivateLook::Occupied { parent, .. }) = &finding.look
+    else {
         return false;
     };
     let (Some(witness), Some((source, destination))) = (open.source_witness(), open.parents())
@@ -319,6 +347,14 @@ impl Group {
 /// Replay every move of `store`, the move store of the workspace whose
 /// root `fs` is, once ([`ReplayPass`]). `Err` only where the pass could not
 /// go on once it read the store: nothing was then taken or decided.
+///
+/// A private name whose first look found no folder on its way, whether
+/// none is there or one was replaced while it was walked, is in another
+/// folder than its record seals and keeps its move pending before any
+/// rule; a folder that is not the one found when the pass walks to it
+/// again, to remove a placeholder or to sync it, is a failure that keeps
+/// the move pending. Neither removes a record or an entry, ends a move or
+/// unlinks a name.
 pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
     let mut pass = ReplayPass::default();
     let scan = store.scan();
@@ -359,7 +395,7 @@ pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
             found
                 .pending
                 .push(owned.pending(PendingCause::Unproved, None));
-            finish(fs, owned, found, &mut pass);
+            finish(fs, owned, found, None, &mut pass);
             continue;
         }
         let Scan {
@@ -368,7 +404,7 @@ pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
         let record = opens.into_iter().chain(dones).next();
         let held = held.into_iter().next();
         if record.is_none() && held.is_none() {
-            finish(fs, owned, found, &mut pass);
+            finish(fs, owned, found, None, &mut pass);
             continue;
         }
         reads.push(Read {
@@ -387,8 +423,9 @@ pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
     });
     let now = SystemTime::now();
     for group in groups {
-        let found = decide(fs, store, &group, now);
-        finish(fs, group.owned, found, &mut pass);
+        let (found, landed) = decide(fs, store, &group, now);
+        let landed = group.record.filter(|_| landed).map(|(open, _)| open);
+        finish(fs, group.owned, found, landed, &mut pass);
     }
     Ok(pass)
 }
@@ -458,11 +495,25 @@ fn proved(store: &MoveStore, reads: Vec<Read>) -> Vec<Group> {
 
 /// End the pass's work on the move `owned`, whose report is `found`: the
 /// point that names the end is reached, and only then is the report taken
-/// into `pass` and the move let go. Where the point fails, the move is
-/// reported pending, unobserved, in place of what was found.
-fn finish(fs: &RootedFs, owned: Owned, found: ReplayPass, pass: &mut ReplayPass) {
+/// into `pass`. The move is then let go or, where it `landed` with that
+/// open record, handed on with the pass's hold on it
+/// ([`ReplayPass::landed`]). Where the point fails, the move is reported
+/// pending, unobserved, in place of what was found, and let go.
+fn finish(
+    fs: &RootedFs,
+    owned: Owned,
+    found: ReplayPass,
+    landed: Option<MoveIntent>,
+    pass: &mut ReplayPass,
+) {
     match move_point!(fs.root(), &owned.src, IntentReplayed) {
-        Ok(()) => pass.append(found),
+        Ok(()) => {
+            pass.append(found);
+            if let Some(open) = landed {
+                pass.landed.push((open, owned.owner));
+                return;
+            }
+        }
         Err(error) => {
             let intent = owned.intent_id.as_str();
             tracing::warn!(intent, %error, "the end of a move's replay failed");
@@ -475,8 +526,10 @@ fn finish(fs: &RootedFs, owned: Owned, found: ReplayPass, pass: &mut ReplayPass)
 }
 
 /// Settle the move `group` holds the records of, from those records and
-/// their barriers alone, and answer what is reported of it.
-fn decide(fs: &RootedFs, store: &MoveStore, group: &Group, now: SystemTime) -> ReplayPass {
+/// their barriers alone, and answer what is reported of it, and whether its
+/// entry landed at its destination, so that it goes on to be finished with
+/// the open record the group holds.
+fn decide(fs: &RootedFs, store: &MoveStore, group: &Group, now: SystemTime) -> (ReplayPass, bool) {
     let mut found = ReplayPass::default();
     let owned = &group.owned;
     let (record, held) = (&group.record, &group.held);
@@ -487,7 +540,7 @@ fn decide(fs: &RootedFs, store: &MoveStore, group: &Group, now: SystemTime) -> R
             found
                 .pending
                 .push(owned.pending(PendingCause::Inconsistent, None));
-            return found;
+            return (found, false);
         }
     }
     // A record whose barrier did not answer decides nothing; a held
@@ -500,9 +553,10 @@ fn decide(fs: &RootedFs, store: &MoveStore, group: &Group, now: SystemTime) -> R
     };
     if let Some(cause) = unproved {
         found.pending.push(owned.pending(cause, None));
-        return found;
+        return (found, false);
     }
 
+    let mut landed = false;
     match (record, held) {
         (Some((done, _)), None) if done.is_done() => {
             match store.prune_owned(done, now) {
@@ -540,24 +594,26 @@ fn decide(fs: &RootedFs, store: &MoveStore, group: &Group, now: SystemTime) -> R
             Outcome::Done(()) => {}
             Outcome::NotDone(_) | Outcome::Unknown(_) => found.held.push(held.clone()),
         },
-        (Some((open, _)), None) if open.is_reservation() => {
-            reserved(fs, store, owned, open, &mut found)
-        }
-        (Some(_), None) => {
-            found
-                .pending
-                .push(owned.pending(PendingCause::Unobserved, None));
+        (Some((open, _)), None) => {
+            // The root is read once for the move, before anything under it
+            // is looked at.
+            let root = root_proves(fs, open);
+            if open.is_reservation() {
+                reserved(fs, store, owned, open, root, &mut found);
+            } else {
+                landed = replayed(fs, store, owned, open, root, &mut found);
+            }
         }
         (None, None) => {}
     }
-    found
+    (found, landed)
 }
 
 /// Settle the open record `open` of a reservation, a move that reserved its
 /// private names and witnessed nothing at them, so that its entry was never
 /// taken from its source and no entry at a private name is proved its own.
 ///
-/// The workspace root is read once and checked first ([`root_proves`]): a
+/// `root`, the workspace root read once and checked first ([`root_proves`]): a
 /// root that is another one than the record names, and one that could not
 /// be read, keep the move pending, and every look and the source are
 /// judged with the number of the root so read. Then every private name is
@@ -578,13 +634,14 @@ fn reserved(
     store: &MoveStore,
     owned: &Owned,
     open: &MoveIntent,
+    root: Result<Option<FileNumber>>,
     found: &mut ReplayPass,
 ) {
     let intent = open.intent_id();
     let mut pending = |cause: PendingCause, private_name: Option<&str>| {
         found.pending.push(owned.pending(cause, private_name));
     };
-    let root_number = match root_proves(fs, open) {
+    let root_number = match root {
         Ok(Some(number)) => number,
         Ok(None) => return pending(PendingCause::OtherParent, None),
         Err(error) => {
@@ -594,21 +651,9 @@ fn reserved(
     };
 
     let findings = private_findings(fs, open);
-    let source = match move_point!(fs.root(), open.src(), ReplaySourceLook) {
-        Ok(()) => fs.observe_entry(open.src(), false),
-        Err(error) => {
-            let context = format!("observing {}", open.src());
-            EntryObservation::Unobserved(ChanError::io_with_context(error, context))
-        }
-    };
-    for finding in &findings {
-        if let PrivateLook::Unobserved(error) = &finding.look {
-            tracing::warn!(intent, %error, "a reserved move's private name was not observed");
-            return pending(PendingCause::Unobserved, Some(&finding.path));
-        }
-        if !sealed_parent(open, finding, &root_number) {
-            return pending(PendingCause::OtherParent, Some(&finding.path));
-        }
+    let source = source_observed(fs, open, false);
+    if let Some((cause, private_name)) = unsealed(open, &findings, &root_number) {
+        return pending(cause, Some(private_name));
     }
     let intact = match &source {
         EntryObservation::Found(number) => {
@@ -640,30 +685,89 @@ fn reserved(
         .filter(|finding| matches!(finding.look, PrivateLook::Occupied { .. }))
         .map(|finding| PrivateDebt::unproved(finding.path.clone(), finding.role))
         .collect();
-    let held = if intact.is_some() && debts.is_empty() {
-        None
-    } else {
-        let paths = match intact {
-            Some(_) => Vec::new(),
-            None => open.pending_paths(),
-        };
-        match store.hold(open, &paths, &debts) {
+    let paths = match intact {
+        Some(_) => Vec::new(),
+        None => open.pending_paths(),
+    };
+    let hold = (intact.is_none() || !debts.is_empty()).then_some((&paths[..], &debts[..]));
+    ended(store, owned, open, hold, intact.is_some(), found);
+}
+
+/// Observe the source of the move `open`, as a folder where `folder` says
+/// so and as a regular file otherwise ([`RootedFs::observe_entry`]), after
+/// the test hook named for that look.
+fn source_observed(fs: &RootedFs, open: &MoveIntent, folder: bool) -> EntryObservation {
+    match move_point!(fs.root(), open.src(), ReplaySourceLook) {
+        Ok(()) => fs.observe_entry(open.src(), folder),
+        Err(error) => {
+            let context = format!("observing {}", open.src());
+            EntryObservation::Unobserved(ChanError::io_with_context(error, context))
+        }
+    }
+}
+
+/// The first private name of `findings` that the open record `open` does
+/// not have in the folder it seals for it, under a live root numbered
+/// `root_number` ([`sealed_parent`]), with why: one not observed, and one
+/// found in another folder or in none. `None` where every name was looked
+/// at in its sealed folder.
+fn unsealed<'a>(
+    open: &MoveIntent,
+    findings: &'a [PrivateFinding],
+    root_number: &FileNumber,
+) -> Option<(PendingCause, &'a str)> {
+    for finding in findings {
+        if let PrivateLook::Unobserved(error) = &finding.look {
+            let intent = open.intent_id();
+            tracing::warn!(intent, %error, "a move's private name was not observed");
+            return Some((PendingCause::Unobserved, &finding.path));
+        }
+        if !sealed_parent(open, finding, root_number) {
+            return Some((PendingCause::OtherParent, &finding.path));
+        }
+    }
+    None
+}
+
+/// End the move `open` by its records. Where `hold` gives them, the move's
+/// held envelope is written first, holding those paths and owing those
+/// private names, and must answer that it is durable before anything else
+/// is done; then the open record is removed. The move is reported restored
+/// where `restored` says it is to be, once that removal answered that the
+/// record is durably gone, and the envelope written is reported held. An
+/// envelope not written keeps the move pending with its open record; an
+/// open record not removed keeps it pending beside its envelope.
+fn ended(
+    store: &MoveStore,
+    owned: &Owned,
+    open: &MoveIntent,
+    hold: Option<(&[HeldPath], &[PrivateDebt])>,
+    restored: bool,
+    found: &mut ReplayPass,
+) {
+    let intent = open.intent_id();
+    let held = match hold {
+        None => None,
+        Some((paths, debts)) => match store.hold(open, paths, debts) {
             Outcome::Done(held) => Some(held),
             Outcome::NotDone(error) | Outcome::Unknown(error) => {
-                tracing::warn!(intent, %error, "a reserved move's held envelope was not written");
-                return pending(PendingCause::HoldUncommitted, None);
+                tracing::warn!(intent, %error, "a move's held envelope was not written");
+                found
+                    .pending
+                    .push(owned.pending(PendingCause::HoldUncommitted, None));
+                return;
             }
-        }
+        },
     };
     let removed = store.remove_open(open);
     match removed {
         Outcome::Done(()) => {
-            if intact.is_some() {
+            if restored {
                 found.restored.push(RestoredMove::of(open));
             }
         }
         Outcome::NotDone(error) | Outcome::Unknown(error) => {
-            tracing::warn!(intent, %error, "a reserved move's open record was not removed");
+            tracing::warn!(intent, %error, "a move's open record was not removed");
             found
                 .pending
                 .push(owned.pending(PendingCause::OpenKept, None));
@@ -672,19 +776,421 @@ fn reserved(
     found.held.extend(held);
 }
 
-/// The barrier of what the private names of `findings` were found to hold:
-/// each folder that holds one of the names is synced once (on Unix; off
-/// Unix a folder's sync is no call), whatever the names hold, and then each
-/// name is looked at again and must hold what its first look found, an
-/// entry or nothing, in the same folder. A name found to hold nothing may
-/// have been emptied by an unlink whose sync never ran; this sync is what
-/// makes its absence durable. A folder that is no longer the one the names
-/// were found in, a sync or a look that fails, and a name that holds
-/// anything else, are the error.
+/// What one name of a move holds, as a replay reads it for that move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holds {
+    /// Nothing.
+    Nothing,
+    /// The entry the move's record witnesses, of the kind the move moves:
+    /// its whole number.
+    Entry(FileNumber),
+    /// At a private name, the placeholder the record witnesses there: the
+    /// whole number of the folder it was found in, and its own.
+    Placeholder {
+        parent: FileNumber,
+        number: FileNumber,
+    },
+    /// Any other entry.
+    Other,
+}
+
+/// Where a move's entry is, from what its two visible names hold
+/// ([`landing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landing {
+    /// The destination holds the entry, numbered so, and the source holds
+    /// nothing.
+    AtDestination(FileNumber),
+    /// The source holds the entry, numbered so, and the destination does
+    /// not.
+    AtSource(FileNumber),
+    /// Anything else.
+    Ambiguous,
+}
+
+/// Settle the open record `open` of a move that is no reservation, from
+/// what its private names and its two visible names hold, the workspace
+/// root read once for it as `root` ([`root_proves`]). Answers whether the
+/// move's entry landed at its destination and was made durable there, so
+/// that the move goes on to be finished ([`ReplayPass::landed`]).
+///
+/// A root that is another one than the record names keeps the move pending
+/// where the record seals a private name, which may hold the entry, with
+/// nothing looked at; where it seals none, the move is held
+/// ([`ambiguous`]). A root that could not be read keeps it pending. Then
+/// every private name is looked at, and the source and the destination
+/// observed, before anything is judged: a name in another folder than the
+/// record seals, or one not observed, and a visible name not observed,
+/// keep the move pending with nothing done.
+///
+/// Then what the private names hold decides, in this order. A name that
+/// holds an entry that is neither the move's entry nor the placeholder the
+/// record witnesses there keeps the move pending, the entry kept, in this
+/// replay and every later one; the move's entry at the spare is such an
+/// entry, since no leg puts it there. Each placeholder the record
+/// witnesses is removed ([`placeholder_removed`]) and then counts as
+/// nothing. A private name that holds the move's entry keeps the move
+/// pending with nothing more done. Then each folder that holds a private
+/// name is synced and each name looked at again, and must hold nothing in
+/// the folder its first look found ([`closing_barrier`]).
+///
+/// Only then does where the entry is decide ([`Landing`]): at its
+/// destination ([`at_destination`]), at its source ([`at_source`]), or
+/// neither ([`ambiguous`]). A failure of any step keeps the move pending,
+/// and is never taken for a decision.
+fn replayed(
+    fs: &RootedFs,
+    store: &MoveStore,
+    owned: &Owned,
+    open: &MoveIntent,
+    root: Result<Option<FileNumber>>,
+    found: &mut ReplayPass,
+) -> bool {
+    let intent = open.intent_id();
+    let root_number = match root {
+        Ok(Some(number)) => number,
+        // Under another root nothing the record seals is judged: a private
+        // name it seals may hold the entry.
+        Ok(None) => {
+            if PRIVATE_ROLES
+                .into_iter()
+                .any(|role| open.sealed(role).is_some())
+            {
+                let pending = owned.pending(PendingCause::OtherParent, None);
+                found.pending.push(pending);
+            } else {
+                ambiguous(store, owned, open, found);
+            }
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(intent, %error, "a move's root was not read");
+            let pending = owned.pending(PendingCause::Unobserved, None);
+            found.pending.push(pending);
+            return false;
+        }
+    };
+
+    let findings = private_findings(fs, open);
+    let source = source_observed(fs, open, open.is_folder());
+    let destination = fs.observe_entry(open.dst(), open.is_folder());
+    if let Some((cause, private_name)) = unsealed(open, &findings, &root_number) {
+        found.pending.push(owned.pending(cause, Some(private_name)));
+        return false;
+    }
+    for observed in [&source, &destination] {
+        if let EntryObservation::Unobserved(error) = observed {
+            tracing::warn!(intent, %error, "a move's visible name was not observed");
+            let pending = owned.pending(PendingCause::Unobserved, None);
+            found.pending.push(pending);
+            return false;
+        }
+    }
+
+    let holds: Vec<(&PrivateFinding, Holds)> = findings
+        .iter()
+        .map(|finding| (finding, private_holds(open, finding, &root_number)))
+        .collect();
+    if let Some((finding, _)) = holds.iter().find(|(_, held)| *held == Holds::Other) {
+        let pending = owned.pending(PendingCause::PrivateUnresolved, Some(&finding.path));
+        found.pending.push(pending);
+        return false;
+    }
+    for (finding, held) in &holds {
+        let Holds::Placeholder { parent, number } = *held else {
+            continue;
+        };
+        if let Err(error) = placeholder_removed(fs, &finding.path, parent, number) {
+            tracing::warn!(intent, %error, "a move's placeholder was not removed");
+            let pending = owned.pending(PendingCause::Unobserved, Some(&finding.path));
+            found.pending.push(pending);
+            return false;
+        }
+    }
+    // A replay does not take the entry back from a private name.
+    if let Some((finding, _)) = holds
+        .iter()
+        .find(|(_, held)| matches!(held, Holds::Entry(_)))
+    {
+        let pending = owned.pending(PendingCause::Unobserved, Some(&finding.path));
+        found.pending.push(pending);
+        return false;
+    }
+
+    // What the private names hold now is made durable before anything is
+    // decided from the visible names.
+    if let Err(error) = closing_barrier(fs, &emptied(findings)) {
+        tracing::warn!(intent, %error, "what a move's private names hold was not made durable");
+        let pending = owned.pending(PendingCause::Unobserved, None);
+        found.pending.push(pending);
+        return false;
+    }
+    let source = visible_holds(open, &source, &root_number);
+    let destination = visible_holds(open, &destination, &root_number);
+    match landing(source, destination) {
+        Landing::AtDestination(number) => at_destination(fs, owned, open, number, found),
+        Landing::AtSource(number) => {
+            at_source(fs, store, owned, open, number, found);
+            false
+        }
+        Landing::Ambiguous => {
+            ambiguous(store, owned, open, found);
+            false
+        }
+    }
+}
+
+/// Whether the live entry numbered `number` is the one the open record
+/// `open` moves, under a live root numbered `root_number`
+/// ([`crate::move_volume::MoveWitness::replays`]).
+fn proves_entry(open: &MoveIntent, number: &FileNumber, root_number: &FileNumber) -> bool {
+    let witness = open.source_witness();
+    witness.is_some_and(|witness| witness.replays(root_number, number))
+}
+
+/// Whether the private name of `finding` holds the placeholder the open
+/// record `open` witnesses there, under a live root numbered
+/// `root_number`: a regular file whose live number proves the number the
+/// record witnesses for that name by the rule that outlives a restart
+/// ([`stamp_proves`]): the record puts the placeholder on its own root's
+/// device, the live file is on the live root's, and the inode or the file
+/// id is the recorded one. A recorded number is never compared with a live
+/// one. Only the private name and the spare are witnessed so.
+fn holds_placeholder(
+    open: &MoveIntent,
+    finding: &PrivateFinding,
+    root_number: &FileNumber,
+) -> bool {
+    let PrivateLook::Occupied {
+        number,
+        kind: EntryKind3::File,
+        ..
+    } = &finding.look
+    else {
+        return false;
+    };
+    let (Some(recorded), Some(witness)) = (open.witness(finding.role), open.source_witness())
+    else {
+        return false;
+    };
+    let rooted = recorded.device() == witness.root_number.device();
+    stamp_proves(&recorded.stamp(), rooted, number, root_number)
+}
+
+/// What the private name of `finding` was found to hold for the move
+/// `open`, under a live root numbered `root_number`: nothing, the
+/// placeholder the record witnesses there ([`holds_placeholder`]), the
+/// move's entry of the kind it moves, at the private name or the probe
+/// name, or anything else.
+fn private_holds(open: &MoveIntent, finding: &PrivateFinding, root_number: &FileNumber) -> Holds {
+    let (parent, number, kind) = match &finding.look {
+        PrivateLook::Occupied {
+            parent,
+            number,
+            kind,
+        } => (*parent, *number, *kind),
+        PrivateLook::Absent { .. } => return Holds::Nothing,
+        // A name not looked at in a folder is not judged here: the caller
+        // has `unsealed` send its move pending, in another parent or
+        // unobserved, before this is called. Were this reached, the move
+        // would stay pending as unresolved with nothing written, where
+        // holding nothing would let the closing barrier and the cases read
+        // the name as empty.
+        PrivateLook::NoParent | PrivateLook::Unobserved(_) => return Holds::Other,
+    };
+    if holds_placeholder(open, finding, root_number) {
+        return Holds::Placeholder { parent, number };
+    }
+    let moved = if open.is_folder() {
+        EntryKind3::Directory
+    } else {
+        EntryKind3::File
+    };
+    let entry = finding.role != PrivateRole::CaseSpare
+        && kind == moved
+        && proves_entry(open, &number, root_number);
+    if entry {
+        Holds::Entry(number)
+    } else {
+        Holds::Other
+    }
+}
+
+/// What the visible name observed as `observation` holds for the move
+/// `open`, under a live root numbered `root_number`. A name listed by its
+/// folder only in another spelling holds nothing for a move of the case
+/// alone, whose source and destination are two spellings of one name: the
+/// listing holds the other one.
+fn visible_holds(
+    open: &MoveIntent,
+    observation: &EntryObservation,
+    root_number: &FileNumber,
+) -> Holds {
+    match observation {
+        EntryObservation::Found(number) if proves_entry(open, number, root_number) => {
+            Holds::Entry(*number)
+        }
+        EntryObservation::Unproved(Unproved::Absent) => Holds::Nothing,
+        EntryObservation::Unproved(Unproved::Spelling) if open.is_case_only() => Holds::Nothing,
+        EntryObservation::Found(_)
+        | EntryObservation::Unproved(_)
+        | EntryObservation::Unobserved(_) => Holds::Other,
+    }
+}
+
+/// Where a move's entry is, from what its source and its destination hold.
+fn landing(source: Holds, destination: Holds) -> Landing {
+    match (source, destination) {
+        (Holds::Nothing, Holds::Entry(number)) => Landing::AtDestination(number),
+        (Holds::Entry(number), destination) if !matches!(destination, Holds::Entry(_)) => {
+            Landing::AtSource(number)
+        }
+        _ => Landing::Ambiguous,
+    }
+}
+
+/// Remove the placeholder a look found at the private name `rel`, the
+/// regular file numbered `number` in the folder numbered `parent`: that
+/// folder is walked to again and must carry the number the look read, the
+/// name is unlinked only while it still holds that file, a name that holds
+/// nothing by then being left ([`remove_own`]), and the folder is synced
+/// and the name looked at again ([`names_gone`]). A folder that is not the
+/// one found, and anything that fails, is the error, with nothing unlinked
+/// or with the unlink made and not proved.
+fn placeholder_removed(
+    fs: &RootedFs,
+    rel: &str,
+    parent: FileNumber,
+    number: FileNumber,
+) -> Result<()> {
+    let folder = folder_of(rel);
+    let context = || format!("removing the placeholder {rel}");
+    let opened = fs.open_folder_exact(folder);
+    let opened = opened.map_err(|error| ChanError::io_with_context(error, context()))?;
+    let Some((dir, _)) = opened.filter(|(_, opened)| *opened == parent) else {
+        return Err(ChanError::Io(format!(
+            "{}: its folder is no longer the one it was found in",
+            context()
+        )));
+    };
+    let at = NameAt {
+        fs,
+        parent: &dir,
+        rel,
+    };
+    move_point!(fs.root(), rel, PlaceholderRemove)
+        .and_then(|()| remove_own(&at, number))
+        .map_err(|error| ChanError::io_with_context(error, context()))?;
+    names_gone(fs, folder, &dir, &[rel])
+}
+
+/// `findings` as each name is to be found once a replay's rules ran on it:
+/// holding nothing, in the folder its first look found it in. A finding
+/// made in no folder is as it was found.
+fn emptied(findings: Vec<PrivateFinding>) -> Vec<PrivateFinding> {
+    let emptied = findings
+        .into_iter()
+        .map(|PrivateFinding { role, path, look }| {
+            let look = match look {
+                PrivateLook::Absent { parent } | PrivateLook::Occupied { parent, .. } => {
+                    PrivateLook::Absent { parent }
+                }
+                look => look,
+            };
+            PrivateFinding { role, path, look }
+        });
+    emptied.collect()
+}
+
+/// The move `open`, whose entry was found at its destination, numbered
+/// `number`, and nowhere else. The folder of the source, or where it is
+/// gone the nearest folder above it, and every directory above it up to
+/// the workspace root are synced; then the destination's folder and every
+/// directory above it are, and the destination is observed again holding
+/// that entry ([`visible_durable`]). A rename that landed is then durable
+/// at both of its names, and the move goes on to be finished: `true`. A
+/// failure keeps the move pending: `false`.
+fn at_destination(
+    fs: &RootedFs,
+    owned: &Owned,
+    open: &MoveIntent,
+    number: FileNumber,
+    found: &mut ReplayPass,
+) -> bool {
+    let durable = nearest_folder(fs, folder_of(open.src()))
+        .and_then(|source| chain_synced(fs, source, open.src()))
+        .and_then(|()| visible_durable(fs, open.dst(), open.is_folder(), number));
+    if let Err(error) = durable {
+        let intent = open.intent_id();
+        tracing::warn!(intent, %error, "a landed move was not made durable");
+        let pending = owned.pending(PendingCause::Unobserved, None);
+        found.pending.push(pending);
+        return false;
+    }
+    true
+}
+
+/// The move `open`, whose entry was found at its source, numbered
+/// `number`, and not at its destination. The source's folder and every
+/// directory above it are synced and the source is observed again holding
+/// that entry ([`visible_durable`]). A move whose record names nothing of
+/// the editor store, no history, no file and no entry the store renames
+/// where it stands, is then ended: its open record is removed
+/// ([`ended`]), and it is restored once that removal is durable. A move
+/// whose record names any of them is kept pending, whether or not its
+/// rename ever ran, since a replay does not take them back; so is one
+/// whose barrier fails.
+fn at_source(
+    fs: &RootedFs,
+    store: &MoveStore,
+    owned: &Owned,
+    open: &MoveIntent,
+    number: FileNumber,
+    found: &mut ReplayPass,
+) {
+    let intent = open.intent_id();
+    if let Err(error) = visible_durable(fs, open.src(), open.is_folder(), number) {
+        tracing::warn!(intent, %error, "a move's source was not made durable");
+        let pending = owned.pending(PendingCause::Unobserved, None);
+        found.pending.push(pending);
+        return;
+    }
+    let took = open.declares_history() || open.parts().next().is_some();
+    if took || open.aliases().next().is_some() {
+        let pending = owned.pending(PendingCause::Unobserved, None);
+        found.pending.push(pending);
+        return;
+    }
+    ended(store, owned, open, None, true, found);
+}
+
+/// The move `open`, whose entry was found neither at its destination alone
+/// nor at its source alone, or under a root that is not the one its record
+/// names: held. Its held envelope, `moves-held/<intent id>.json`, holds
+/// every path the move carries, pending, and is written durable; then its
+/// open record, `moves/<intent id>.json`, is removed ([`ended`]). Nothing
+/// in the user's tree and nothing else in the store is changed.
+fn ambiguous(store: &MoveStore, owned: &Owned, open: &MoveIntent, found: &mut ReplayPass) {
+    let paths = open.pending_paths();
+    ended(store, owned, open, Some((&paths, &[])), false, found);
+}
+
+/// The barrier of what the private names of `findings` are to hold, each
+/// finding saying it: each folder that holds one of the names is synced
+/// once (on Unix; off Unix a folder's sync is no call), whatever the names
+/// hold, and then each name is looked at again and must hold what its
+/// finding says, an entry or nothing, in the folder it names. For a
+/// reservation the findings are the first looks; for any other move they
+/// are what its rules left, each name holding nothing in the folder its
+/// first look found ([`emptied`]), whatever that look found there. A name
+/// found to hold nothing may have been emptied by an unlink whose sync
+/// never ran; this sync is what makes its absence durable. A folder that
+/// is no longer the one the names were found in, a sync or a look that
+/// fails, and a name that holds anything else, are the error.
 fn closing_barrier(fs: &RootedFs, findings: &[PrivateFinding]) -> Result<()> {
     let mut folders: Vec<(&str, FileNumber)> = Vec::new();
     for finding in findings {
-        let (PrivateLook::Absent { parent } | PrivateLook::Occupied { parent }) = finding.look
+        let (PrivateLook::Absent { parent } | PrivateLook::Occupied { parent, .. }) = finding.look
         else {
             return Err(ChanError::Io(format!(
                 "the private name {} was not found in a folder",
@@ -715,7 +1221,7 @@ fn closing_barrier(fs: &RootedFs, findings: &[PrivateFinding]) -> Result<()> {
         let again = fs.look_private(&finding.path);
         let same = match (&finding.look, &again) {
             (PrivateLook::Absent { parent }, PrivateLook::Absent { parent: now })
-            | (PrivateLook::Occupied { parent }, PrivateLook::Occupied { parent: now }) => {
+            | (PrivateLook::Occupied { parent, .. }, PrivateLook::Occupied { parent: now, .. }) => {
                 parent == now
             }
             _ => false,
@@ -732,13 +1238,29 @@ fn closing_barrier(fs: &RootedFs, findings: &[PrivateFinding]) -> Result<()> {
 
 /// The barrier of an entry found at its visible name `rel`, a folder where
 /// `folder` is given, its whole number `number`: the folder that holds the
-/// name and every directory above it up to the workspace root are synced,
-/// nearest first (on Unix; off Unix a directory's sync is no call), and the
-/// name is then observed again holding that very entry. A climb that no
-/// longer meets the directories it synced, a sync that fails, and an
-/// observation that finds anything else, are the error.
+/// name and every directory above it up to the workspace root are synced
+/// ([`chain_synced`]), and the name is then observed again holding that
+/// very entry. A climb that no longer meets the directories it synced, a
+/// sync that fails, and an observation that finds anything else, are the
+/// error.
 fn visible_durable(fs: &RootedFs, rel: &str, folder: bool, number: FileNumber) -> Result<()> {
-    let dirs = folder_of(rel);
+    chain_synced(fs, folder_of(rel), rel)?;
+    match fs.observe_entry(rel, folder) {
+        EntryObservation::Found(again) if again == number => Ok(()),
+        EntryObservation::Found(_) | EntryObservation::Unproved(_) => Err(ChanError::Io(format!(
+            "{rel} no longer holds the entry it was found holding"
+        ))),
+        EntryObservation::Unobserved(error) => Err(error),
+    }
+}
+
+/// The barrier of the names a folder holds or held: the folder at `dirs`,
+/// on the way to the visible name `rel`, and every directory above it up
+/// to the workspace root are synced, nearest first (on Unix; off Unix a
+/// directory's sync is no call). A folder that is not there, a climb that
+/// no longer meets the directories it synced, and a sync that fails, are
+/// the error.
+fn chain_synced(fs: &RootedFs, dirs: &str, rel: &str) -> Result<()> {
     let failed = |error: std::io::Error| {
         ChanError::io_with_context(error, format!("syncing the folders on the way to {rel}"))
     };
@@ -781,12 +1303,28 @@ fn visible_durable(fs: &RootedFs, rel: &str, folder: bool, number: FileNumber) -
             synced = folder_of(synced);
         }
     }
-    match fs.observe_entry(rel, folder) {
-        EntryObservation::Found(again) if again == number => Ok(()),
-        EntryObservation::Found(_) | EntryObservation::Unproved(_) => Err(ChanError::Io(format!(
-            "{rel} no longer holds the entry it was found holding"
-        ))),
-        EntryObservation::Unobserved(error) => Err(error),
+    Ok(())
+}
+
+/// The folder at `dirs`, a root-relative path of directories, or, where no
+/// folder is there, the nearest folder above it that is
+/// ([`RootedFs::open_folder_exact`]): its path, the workspace root's the
+/// last one tried. Nothing is kept open.
+fn nearest_folder<'a>(fs: &RootedFs, dirs: &'a str) -> Result<&'a str> {
+    let mut dirs = dirs;
+    loop {
+        let opened = fs.open_folder_exact(dirs).map_err(|error| {
+            ChanError::io_with_context(error, format!("opening the folder {dirs:?}"))
+        })?;
+        match opened {
+            Some(_) => return Ok(dirs),
+            None if dirs.is_empty() => {
+                return Err(ChanError::Io(
+                    "the workspace root is not a folder".to_string(),
+                ))
+            }
+            None => dirs = folder_of(dirs),
+        }
     }
 }
 

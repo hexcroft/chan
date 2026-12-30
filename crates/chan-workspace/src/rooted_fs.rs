@@ -696,8 +696,10 @@ impl RootedFs {
     /// matches names ([`crate::move_private::look_named`]): on a volume
     /// that folds case, an entry under another spelling of the name answers
     /// for it. The folder's number is answered with what the name holds,
-    /// and nothing is judged of it: no folder is taken for the one a record
-    /// seals here. Nothing is changed, synced or kept open.
+    /// the entry's number and kind where it holds one, and nothing is
+    /// judged of either: no folder is taken for the one a record seals here,
+    /// and no entry for the one a record moves or witnesses. Nothing is
+    /// changed, synced or kept open.
     pub(crate) fn look_private(&self, rel: &str) -> PrivateLook {
         let failed = |error: std::io::Error| {
             let context = format!("looking at the private name {rel}");
@@ -718,7 +720,11 @@ impl RootedFs {
         };
         match crate::move_private::look_named(&at) {
             Ok(None) => PrivateLook::Absent { parent: number },
-            Ok(Some(_)) => PrivateLook::Occupied { parent: number },
+            Ok(Some((entry, kind))) => PrivateLook::Occupied {
+                parent: number,
+                number: entry,
+                kind,
+            },
             Err(error) => failed(error),
         }
     }
@@ -7746,8 +7752,14 @@ pub(crate) enum PrivateLook {
     /// number is `parent`.
     Absent { parent: FileNumber },
     /// The name holds an entry, whatever it is, in the folder at its path,
-    /// whose whole number is `parent`.
-    Occupied { parent: FileNumber },
+    /// whose whole number is `parent`: `number` is the entry's whole
+    /// number, read as every number under the root is
+    /// ([`RootedFs::number_at`]), and `kind` its kind.
+    Occupied {
+        parent: FileNumber,
+        number: FileNumber,
+        kind: EntryKind3,
+    },
     /// The walk to the folder at the name's path found none
     /// ([`RootedFs::open_folder_exact`] answered `None`): a name on the way
     /// holds nothing, a link or anything but a directory, or a folder on

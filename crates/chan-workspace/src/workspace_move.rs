@@ -358,19 +358,7 @@ impl Workspace {
         match published {
             Ok(leg) => {
                 let SealedMove { open, _owner, .. } = sealed;
-                let relations = vec![None; open.sources().count()];
-                Ok(PublishedMove {
-                    open,
-                    leg,
-                    root_installed: false,
-                    position: 0,
-                    ended: false,
-                    relations,
-                    unproved: None,
-                    keys_removed: 0,
-                    sources_removed: false,
-                    owner: _owner,
-                })
+                Ok(PublishedMove::new(open, leg, _owner))
             }
             Err(LegFault::Unpublished(error)) => Err(MoveFault::Unpublished {
                 error,
@@ -414,30 +402,53 @@ impl Workspace {
     /// reported as any other, though its unlink may have been issued. A held
     /// envelope is reported, and the open record of its move removed. A
     /// held envelope that holds nothing back, with no open record beside
-    /// it, is removed. The open record of a move that only reserved its
-    /// private names is settled from what those names and its source hold,
-    /// every name looked at and the source observed before anything is
-    /// judged, and what was found made durable before any record is
-    /// written: each folder that holds one of the names is synced and each
-    /// name looked at again, and a source that holds the move's entry has
-    /// its folder and every directory above it up to the root synced, and
-    /// is observed again. An entry found at a private name is never
-    /// removed: it is owed in a held envelope. Every other move is pending.
-    /// Where the test hook that ends a move's replay fails, the move is
-    /// reported pending, unobserved, in the place of what was found and
-    /// done for it, which stands.
+    /// it, is removed.
+    ///
+    /// An open record alone is settled from what the move's private names
+    /// and its two visible names hold, every name looked at and the source
+    /// and the destination observed before anything is judged, under a
+    /// workspace root that must be the one the record was written under.
+    /// The open record of a move that only reserved its private names is
+    /// settled from what those names and its source hold, and an entry
+    /// found at one of them is owed in a held envelope. Any other move stays
+    /// pending while one of its private names holds an entry that is
+    /// neither its entry nor the placeholder its record witnesses there;
+    /// otherwise each such placeholder is unlinked, its folder synced and
+    /// its name looked at again. What was found is made durable before any
+    /// record is written or the move handed back: each folder that holds
+    /// one of the private names is synced and each name looked at again;
+    /// the visible name that holds the move's entry, and for an entry found
+    /// at its destination the source's folder as well, has its folder and
+    /// every directory above it up to the root synced, and is observed
+    /// again. Then a move whose entry is at its destination alone is handed
+    /// back in [`MoveReplay::resumed`]; one whose entry is at its source
+    /// alone is restored, its open record removed, only where its record
+    /// names no history, no file and no entry of the editor store, whether
+    /// or not its rename ever ran, and is pending otherwise, since a replay
+    /// takes none of them back; and one whose entry is at neither alone, or
+    /// that is under another root and seals no private name, is held, its
+    /// envelope holding every path it carries, and its open record removed.
+    /// An entry found at a private name is never removed. Every other move
+    /// is pending. Where the test hook that ends a move's replay fails, the
+    /// move is reported pending, unobserved, in the place of what was found
+    /// and done for it, which stands.
     ///
     /// The call writes held envelopes and removes open records, held
     /// envelopes and done records, each by the store's own calls; it syncs
-    /// directories of the tree and of the store, and never writes, renames
-    /// or removes anything in the tree. `Err` where the store cannot be
-    /// opened, and where the call could not go on once it read the store:
-    /// nothing was then decided.
+    /// directories of the tree and of the store. In the tree it unlinks a
+    /// placeholder a move's record witnesses at a private name, while the
+    /// name holds it, and nothing else; it renames and links nothing there.
+    /// `Err` where the store cannot be opened, and where the call could not
+    /// go on once it read the store: nothing was then decided.
     pub fn replay_moves(&self) -> Result<MoveReplay> {
         let pass = crate::move_replay::replay(&self.fs, self.move_store()?)?;
+        let resumed = pass.landed.into_iter();
+        let resumed =
+            resumed.map(|(open, owner)| PublishedMove::new(open, MoveLeg::Replayed, owner));
         Ok(MoveReplay {
             unreadable: pass.unreadable,
             live: pass.live,
+            resumed: resumed.collect(),
             restored: pass.restored,
             completed: pass.completed,
             held: pass.held,
@@ -448,9 +459,9 @@ impl Workspace {
 
 /// What one replay of a workspace's moves found and did
 /// ([`Workspace::replay_moves`]). A move is in at most one of `live`,
-/// `restored`, `completed` and `pending`. `held` may also name a move that
-/// is in `restored`, whose private names owe what they hold, or in
-/// `pending` with [`PendingCause::OpenKept`], whose open record was not
+/// `resumed`, `restored`, `completed` and `pending`. `held` may also name a
+/// move that is in `restored`, whose private names owe what they hold, or
+/// in `pending` with [`PendingCause::OpenKept`], whose open record was not
 /// removed beside its envelope.
 #[derive(Debug)]
 pub struct MoveReplay {
@@ -462,8 +473,23 @@ pub struct MoveReplay {
     /// The ids of the moves a value of this process owns: nothing was read
     /// into a decision or done about them.
     pub live: Vec<String>,
-    /// The moves that never began, their entries at their sources, that the
-    /// call ended: each one's open record is gone.
+    /// The moves whose entries a rename of an earlier process took to their
+    /// destinations, each made durable there by this call (the folder of
+    /// its source, or where that folder is gone the nearest folder above it
+    /// that is there, and the folder of its destination, each with every
+    /// directory above it, synced, and the destination observed again
+    /// holding the entry), each handed back as
+    /// a value with its record as the call read it
+    /// ([`MoveLeg::Replayed`]). The caller finishes each as a published
+    /// move is finished, from the root of its histories to its done record
+    /// ([`PublishedMove`]). Each value owns its move until it is dropped:
+    /// meanwhile every replay names the move in `live` and decides nothing
+    /// of it, and dropping it leaves the move to the next replay as it
+    /// stands.
+    pub resumed: Vec<PublishedMove>,
+    /// The moves whose entries the call found at their sources, with nothing
+    /// of them in the editor store to take back, that the call ended: each
+    /// one's open record is gone.
     pub restored: Vec<RestoredMove>,
     /// What each done move did, for every done record the call proved and
     /// did not remove: kept, or due for removal with a removal that did not
@@ -1546,7 +1572,8 @@ pub enum MoveFault {
 }
 
 /// How a move's entry was taken to its destination
-/// ([`Workspace::publish_move`]).
+/// ([`Workspace::publish_move`]), or that a replay found it there
+/// ([`Workspace::replay_moves`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MoveLeg {
     /// By one rename that refuses an existing destination.
@@ -1557,12 +1584,17 @@ pub enum MoveLeg {
     /// By two renames through the move's private name: a move that
     /// changes only the stored case of the entry's name.
     CaseOnly,
+    /// The leg of a value [`Workspace::replay_moves`] handed back: a rename
+    /// of an earlier process took the entry to its destination.
+    Replayed,
 }
 
 /// A move whose entry is at its destination
-/// ([`Workspace::publish_move`]), its record at its name. The value owns
-/// its move in this process as the sealed value did, for as long as it
-/// lives, and finishes it in this order: the root of its histories
+/// ([`Workspace::publish_move`], or [`Workspace::replay_moves`] for a move
+/// an earlier process published), its record at its name. The value owns
+/// its move in this process as the sealed value did, or as the replay
+/// that handed it back did, for as long as it lives, and finishes it in
+/// this order: the root of its histories
 /// ([`install_root`](Self::install_root)), each part
 /// ([`verified_parts`](Self::verified_parts)), the installed switch
 /// ([`mark_installed`](Self::mark_installed)), the files at the source's
@@ -1574,8 +1606,8 @@ pub enum MoveLeg {
 #[derive(Debug)]
 pub struct PublishedMove {
     /// The move's record, as this value last proved it written: the open
-    /// record its sealed value wrote, then the installed one, then the
-    /// done one.
+    /// record its sealed value wrote or its replay proved, then the
+    /// installed one, then the done one.
     open: MoveIntent,
     leg: MoveLeg,
     /// Whether [`install_root`](Self::install_root) answered `Done` in this
@@ -1600,7 +1632,7 @@ pub struct PublishedMove {
     /// file left.
     sources_removed: bool,
     /// The value's hold on its move, in the set of the move store that
-    /// sealed it.
+    /// sealed it or replayed it.
     owner: LiveOwner,
 }
 
@@ -1737,6 +1769,25 @@ fn number_of(spelled: Spelled) -> Option<FileNumber> {
 }
 
 impl PublishedMove {
+    /// The value of the move whose open record is `open`, owned through
+    /// `owner`, its entry taken to its destination by `leg`: nothing of the
+    /// move is finished in it yet.
+    fn new(open: MoveIntent, leg: MoveLeg, owner: LiveOwner) -> Self {
+        let relations = vec![None; open.sources().count()];
+        Self {
+            open,
+            leg,
+            root_installed: false,
+            position: 0,
+            ended: false,
+            relations,
+            unproved: None,
+            keys_removed: 0,
+            sources_removed: false,
+            owner,
+        }
+    }
+
     /// The move's open record.
     pub fn intent(&self) -> &MoveIntent {
         &self.open

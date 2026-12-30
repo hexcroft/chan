@@ -1,53 +1,51 @@
 //! The replay of a workspace's moves: what a pass reads, owns and proves
-//! before it decides, and how it settles a reservation, a move whose seal
-//! was cut short before its placeholder was witnessed. Every test here
-//! runs on a volume a move test picks ([`move_hooks::volume`]) and is Unix
-//! only: a reservation is a record of the Unix shape, and the records the
-//! other tests settle are written on the same volumes. Only some of the
-//! tests make a placeholder.
+//! before it decides; how it settles a reservation, a move whose seal was
+//! cut short before its placeholder was witnessed; and how it settles any
+//! other move from what its private names and its two visible names hold.
+//! Every test here runs on a volume a move test picks
+//! ([`move_hooks::volume`]). A reservation, a witnessed placeholder and a
+//! probe name are of the Unix shape: the tests and the arms that need one
+//! are Unix only, and every other test runs on every platform.
 
-#[cfg(unix)]
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
+use crate::error::ChanError;
+use crate::file_identity::FileNumber;
 use crate::library::Library;
-#[cfg(unix)]
 use crate::move_hooks::{self, Observing, Point, Transition};
 #[cfg(unix)]
 use crate::move_intent::tests::{OPEN_EXT4, OPEN_EXT4_ID};
-#[cfg(unix)]
 use crate::move_kill_tests::{self, Child, Fail, KillAt, Scope};
-#[cfg(unix)]
 use crate::sidecar_store::stages::Stage;
-#[cfg(unix)]
 use crate::sidecar_store::Outcome;
-#[cfg(unix)]
 use crate::{
-    HeldMove, HeldPath, HeldPhase, MoveArm, MoveClass, MoveFault, MoveManifest, MovePlan,
-    MoveReplay, MoveSource, MovedLineage, PendingCause, PrivateRole, RawDomain, SealedMove,
-    SourceKind, SourceState, Workspace,
+    HeldMove, HeldPath, HeldPhase, MoveArm, MoveClass, MoveFault, MoveLeg, MoveManifest, MovePlan,
+    MoveReplay, MoveSource, MovedLineage, PendingCause, PrivateRole, PublishedMove, RawDomain,
+    SealedMove, SourceKind, SourceState, Workspace,
 };
 
 /// The fixture's one file, what it holds, and the names the tests move it
 /// to: into another folder, and to another case of its own name.
-#[cfg(unix)]
 const FILE: &str = "notes/a.md";
-#[cfg(unix)]
 const TEXT: &str = "alpha\n";
-#[cfg(unix)]
 const MOVED: &str = "archive/a.md";
-#[cfg(unix)]
 const CASED: &str = "notes/A.md";
 
-#[cfg(unix)]
+/// The folder the folder moves take, which holds one plain file and no
+/// editor state, and where they take it: from the fixture's folder `notes`
+/// to its folder `archive`, two folders neither of which is the root or
+/// lies under the other.
+const FOLDER: &str = "notes/d";
+const FOLDER_MOVED: &str = "archive/d";
+
 const EPOCH: &str = "00112233445566778899aabbccddeeff";
 
 /// How long a test waits for another thread to reach a step.
@@ -56,7 +54,6 @@ const BOUND: Duration = Duration::from_secs(60);
 
 /// A registered workspace over a directory of its own, closed, that holds
 /// the file `notes/a.md` and an empty folder `archive`.
-#[cfg(unix)]
 struct Tree {
     /// The library's configuration file.
     config: PathBuf,
@@ -68,7 +65,6 @@ struct Tree {
     _home: tempfile::TempDir,
 }
 
-#[cfg(unix)]
 fn tree() -> Tree {
     let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::create_dir(root.path().join("notes")).unwrap();
@@ -89,7 +85,6 @@ fn tree() -> Tree {
     }
 }
 
-#[cfg(unix)]
 impl Tree {
     /// Where the root-relative `rel` is on disk.
     fn disk(&self, rel: &str) -> PathBuf {
@@ -97,7 +92,6 @@ impl Tree {
     }
 }
 
-#[cfg(unix)]
 fn open(library: &Library, root: &Path) -> Arc<Workspace> {
     let workspace = library.open_workspace(root).unwrap();
     workspace.stop_open_recovery();
@@ -153,7 +147,6 @@ impl Fixture {
 
 /// The manifest of a move that carries the fixture's file as a document
 /// with its history, to `to`.
-#[cfg(unix)]
 fn carrying(to: &str) -> MoveManifest {
     MoveManifest {
         lineages: vec![MovedLineage {
@@ -174,7 +167,6 @@ fn carrying(to: &str) -> MoveManifest {
 
 /// Plan the move of the fixture's file to `to`, which must be planned
 /// once, with the stable class, as a recorded move.
-#[cfg(unix)]
 #[track_caller]
 fn planned(workspace: &Workspace, to: &str) -> MovePlan {
     planned_from(workspace, FILE, to)
@@ -182,7 +174,6 @@ fn planned(workspace: &Workspace, to: &str) -> MovePlan {
 
 /// Plan the move of `from` to `to`, which must be planned once, with the
 /// stable class, as a recorded move.
-#[cfg(unix)]
 #[track_caller]
 fn planned_from(workspace: &Workspace, from: &str, to: &str) -> MovePlan {
     let log = move_hooks::log(&[workspace.root()]);
@@ -206,7 +197,6 @@ fn planned_from(workspace: &Workspace, from: &str, to: &str) -> MovePlan {
 }
 
 /// Plan, read and seal the move of the fixture's file to `to`.
-#[cfg(unix)]
 fn seal(workspace: &Workspace, to: &str) -> std::result::Result<SealedMove, MoveFault> {
     let plan = planned(workspace, to);
     let evidence = plan.read_sources(workspace, carrying(to)).unwrap();
@@ -288,7 +278,6 @@ fn uncertain(f: &Fixture, to: &str) -> Box<SealedMove> {
 /// A held envelope as these tests compare it: its move, each path it
 /// holds with the path's new path and phase, and each private name it owes
 /// with its role.
-#[cfg(unix)]
 type Held = (
     String,
     Vec<(String, String, HeldPhase)>,
@@ -296,18 +285,17 @@ type Held = (
 );
 
 /// What a replay answered, as these tests compare it, every list whole.
-#[cfg(unix)]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Summary {
     unreadable: Vec<String>,
     live: Vec<String>,
+    resumed: Vec<(String, MoveLeg)>,
     restored: Vec<(String, String, String)>,
     completed: Vec<String>,
     held: Vec<Held>,
     pending: Vec<(String, PendingCause, Option<String>)>,
 }
 
-#[cfg(unix)]
 fn held_of(held: &HeldMove) -> Held {
     let paths = held.paths().iter();
     let paths = paths.map(|path| (path.path.clone(), path.new_path.clone(), path.phase));
@@ -320,7 +308,6 @@ fn held_of(held: &HeldMove) -> Held {
     )
 }
 
-#[cfg(unix)]
 fn summary(replay: &MoveReplay) -> Summary {
     let restored = replay.restored.iter().map(|restored| {
         let (id, src, dst) = (restored.intent_id(), restored.src(), restored.dst());
@@ -330,9 +317,14 @@ fn summary(replay: &MoveReplay) -> Summary {
         let private = pending.private_name().map(str::to_string);
         (pending.intent_id().to_string(), pending.cause(), private)
     });
+    let resumed = replay.resumed.iter().map(|published| {
+        let id = published.intent().intent_id().to_string();
+        (id, published.leg())
+    });
     Summary {
         unreadable: replay.unreadable.clone(),
         live: replay.live.clone(),
+        resumed: resumed.collect(),
         restored: restored.collect(),
         completed: replay
             .completed
@@ -345,7 +337,6 @@ fn summary(replay: &MoveReplay) -> Summary {
 }
 
 /// The names in `dir`, sorted; a directory that is not there holds none.
-#[cfg(unix)]
 fn listed(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -405,14 +396,12 @@ fn user_tree(tree: &Tree) -> Entries {
 
 /// The names in the store's two directories of move records, `moves` and
 /// `moves-held`.
-#[cfg(unix)]
 fn records(tree: &Tree) -> (Vec<String>, Vec<String>) {
     let (moves, held) = (tree.store.join("moves"), tree.store.join("moves-held"));
     (listed(&moves), listed(&held))
 }
 
 /// The volume of the tree's root, as a move test that picked it reads it.
-#[cfg(unix)]
 fn root_domain(tree: &Tree) -> RawDomain {
     let root = cap_std::fs::Dir::open_ambient_dir(&tree.key, cap_std::ambient_authority());
     let read = crate::move_volume::read_domain(&root.unwrap()).unwrap();
@@ -420,18 +409,78 @@ fn root_domain(tree: &Tree) -> RawDomain {
 }
 
 /// `domain` as the read of another volume of the same filesystem: its
-/// filesystem id, or its UUID, is another.
-#[cfg(unix)]
+/// filesystem id, its UUID, or its GUID and serial number, is another.
 fn elsewhere(domain: RawDomain) -> RawDomain {
     let mut other = domain;
     match &mut other {
         RawDomain::Linux { fsid, .. } => fsid[0] ^= 1,
         RawDomain::Mac { volume_uuid, .. } => volume_uuid.get_or_insert([0; 16])[0] ^= 1,
-        RawDomain::Windows { .. } | RawDomain::Other => {
-            panic!("the root of a Unix test reads a volume of no Unix shape")
-        }
+        RawDomain::Windows {
+            volume_guid,
+            serial,
+            ..
+        } => another_volume(volume_guid, serial),
+        RawDomain::Other => panic!("the root of a move test reads a volume of no known shape"),
     }
     other
+}
+
+/// `domain` as the read of an entry behind another mount: its mount id, or
+/// on macOS its device, is another; on Windows it is on another volume.
+fn behind_another_mount(domain: RawDomain) -> RawDomain {
+    let mut other = domain;
+    match &mut other {
+        RawDomain::Linux { mount_id, .. } => *mount_id = Some(mount_id.map_or(1, |id| id ^ 1)),
+        RawDomain::Mac { dev, .. } => *dev ^= 1,
+        RawDomain::Windows {
+            volume_guid,
+            serial,
+            ..
+        } => another_volume(volume_guid, serial),
+        RawDomain::Other => panic!("the root of a move test reads a volume of no known shape"),
+    }
+    other
+}
+
+/// The GUID and the serial number of another Windows volume than the one
+/// `volume_guid` and `serial` name.
+fn another_volume(volume_guid: &mut Option<String>, serial: &mut u64) {
+    *serial ^= 1;
+    let guid = volume_guid
+        .as_deref()
+        .unwrap_or("00000000-0000-0000-0000-000000000000");
+    *volume_guid = Some(format!("{guid}-elsewhere"));
+}
+
+/// `number` as the number of an entry on another device, or on another
+/// volume: its device, or its volume serial number, is another, and its
+/// inode or its file id the same.
+fn on_another_device(number: FileNumber) -> FileNumber {
+    let stamp = number.stamp();
+    if stamp.dev.is_some() {
+        return number.shifted(1);
+    }
+    let mut id = [0u8; 16];
+    for (at, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&stamp.id[2 * at..2 * at + 2], 16).unwrap();
+    }
+    move_hooks::number_of_id_info(number.device() ^ 1, id)
+}
+
+/// Replace the tree's root directory by a new one at its path, holding the
+/// same entries, each moved into it by a rename.
+fn replace_root(tree: &Tree) {
+    let root = tree.root.path();
+    let mut aside = root.as_os_str().to_owned();
+    aside.push("-replaced");
+    let aside = PathBuf::from(aside);
+    std::fs::rename(root, &aside).unwrap();
+    std::fs::create_dir(root).unwrap();
+    for entry in std::fs::read_dir(&aside).unwrap() {
+        let name = entry.unwrap().file_name();
+        std::fs::rename(aside.join(&name), root.join(&name)).unwrap();
+    }
+    std::fs::remove_dir(&aside).unwrap();
 }
 
 /// The private names of the one move the tree's store has a record of,
@@ -494,7 +543,6 @@ fn names(tree: &Tree, to: &str) -> Names {
 }
 
 /// The bytes of the move `id`'s open record, `None` where there is none.
-#[cfg(unix)]
 fn open_bytes(tree: &Tree, id: &str) -> Option<Vec<u8>> {
     std::fs::read(tree.store.join(format!("moves/{id}.json"))).ok()
 }
@@ -537,15 +585,19 @@ fn role_word(role: PrivateRole) -> String {
 }
 
 /// Say on standard output, as the kill driver reads it, each class a move
-/// under `root` was planned with.
-#[cfg(unix)]
+/// under `root` was planned with and each leg one took.
 fn dispatching(root: &Path) -> Observing {
     let root = root.to_path_buf();
     move_hooks::observe(move |reached| {
         if reached.scope == root {
-            if let Point::Classified(arm) = reached.point {
+            let taken = match reached.point {
+                Point::Classified(arm) => Some(format!("{arm:?}")),
+                Point::LegTaken(leg) => Some(format!("{leg:?}")),
+                _ => None,
+            };
+            if let Some(taken) = taken {
                 let mut out = io::stdout().lock();
-                let _ = write!(out, "\ndispatch {arm:?}\n").and_then(|()| out.flush());
+                let _ = write!(out, "\ndispatch {taken}\n").and_then(|()| out.flush());
             }
         }
         Ok(())
@@ -554,11 +606,15 @@ fn dispatching(root: &Path) -> Observing {
 
 /// What the child of a kill in these tests does: it opens the workspace it
 /// was given, picks the volume of a move test, says each class its moves
-/// are planned with, arms its kill point and runs its scenario: `seal`
-/// seals the move of the fixture's file to `archive/a.md`, `spare` the
-/// change of its name's case to `notes/A.md`, and `replay` replays the
-/// workspace's moves. Every child was to be killed inside its scenario.
-#[cfg(unix)]
+/// are planned with and each leg they take, arms its kill point and runs
+/// its scenario: `seal` seals the move of the fixture's file to
+/// `archive/a.md`, `spare` the change of its name's case to `notes/A.md`,
+/// and `replay` replays the workspace's moves; `document` seals and
+/// publishes the move of the fixture's file to `archive/a.md` as a
+/// document with its history, `file` the same move as a file with no
+/// editor state, and `folder` the move of the folder `notes/d`, with no
+/// editor state, to `archive/d`. Every child was to be killed inside its
+/// scenario.
 fn child_runs(child: &Child) -> ! {
     let library = Library::open_at(child.config().to_path_buf()).unwrap();
     let workspace = open(&library, child.root());
@@ -572,6 +628,9 @@ fn child_runs(child: &Child) -> ! {
             format!("{:?}", seal(&workspace, CASED))
         }
         "replay" => format!("{:?}", workspace.replay_moves().map(|done| summary(&done))),
+        "document" => published(&workspace, FILE, MOVED, carrying(MOVED)),
+        "file" => published(&workspace, FILE, MOVED, MoveManifest::default()),
+        "folder" => published(&workspace, FOLDER, FOLDER_MOVED, MoveManifest::default()),
         other => panic!("no scenario {other}"),
     };
     panic!(
@@ -581,7 +640,6 @@ fn child_runs(child: &Child) -> ! {
 }
 
 /// A point of a seal of the workspace root's tree.
-#[cfg(unix)]
 fn tree_at(point: Point) -> KillAt {
     KillAt {
         scope: Scope::Tree,
@@ -591,12 +649,97 @@ fn tree_at(point: Point) -> KillAt {
 }
 
 /// A point of the store's.
-#[cfg(unix)]
 fn store_at(point: Point) -> KillAt {
     KillAt {
         scope: Scope::Store,
         point,
         nth: 1,
+    }
+}
+
+/// Plan, read and seal the move of `from` to `to` that carries `manifest`,
+/// and publish it: what the publication answered, the value let go.
+fn published(workspace: &Workspace, from: &str, to: &str, manifest: MoveManifest) -> String {
+    let plan = planned_from(workspace, from, to);
+    let evidence = plan.read_sources(workspace, manifest).unwrap();
+    let sealed = plan.seal(workspace, evidence);
+    let sealed =
+        sealed.unwrap_or_else(|fault| panic!("the move of {from} is not sealed: {fault:?}"));
+    let published = workspace.publish_move(sealed);
+    format!("{:?}", published.map(|published| published.leg()))
+}
+
+/// Make the folder the folder moves take, `notes/d`, holding one plain
+/// file.
+fn with_folder(tree: &Tree) {
+    std::fs::create_dir(tree.disk(FOLDER)).unwrap();
+    std::fs::write(tree.disk(FOLDER).join("x.txt"), "a plain file\n").unwrap();
+}
+
+/// The id of the one move the tree's store holds a record of in `moves`.
+#[track_caller]
+fn moved_id(tree: &Tree) -> String {
+    let records: Vec<String> = listed(&tree.store.join("moves"))
+        .into_iter()
+        .filter(|name| !crate::fs_ops::is_made_temp_name(name))
+        .collect();
+    assert_eq!(records.len(), 1, "one move's record: {records:?}");
+    records[0].trim_end_matches(".json").to_string()
+}
+
+/// Run the move the child scenario `scenario` makes on a new tree that also
+/// holds the folder the folder moves take, in a child killed at `at`: the
+/// tree, the move's id, and the class and the legs the child said it took.
+fn killed_move(test: &str, scenario: &str, at: &KillAt) -> (Tree, String, Vec<String>) {
+    let tree = tree();
+    with_folder(&tree);
+    let killed = move_kill_tests::kill(test, scenario, at, &tree.config, tree.root.path());
+    let id = moved_id(&tree);
+    (tree, id, killed.dispatch)
+}
+
+/// What a replay of `workspace` answered, and what finishing each move it
+/// resumed answered, each as [`finished`] says.
+fn replayed_and_finished(workspace: &Workspace) -> (Summary, Vec<String>) {
+    let replay = workspace.replay_moves().unwrap();
+    let found = summary(&replay);
+    let resumed = replay.resumed.into_iter();
+    let finished = resumed.map(|mut published| finished(workspace, &mut published));
+    (found, finished.collect())
+}
+
+/// Finish the resumed move `published`, one that declares no history, as
+/// its caller does: the root of its histories, each part, the installed
+/// switch with no version, every source file and the done record. `<id>:
+/// done` once the done record is written, and otherwise the step that did
+/// not answer `Done` with what it answered.
+fn finished(workspace: &Workspace, published: &mut PublishedMove) -> String {
+    let id = published.intent().intent_id().to_string();
+    let root = published.install_root(workspace);
+    if !matches!(root, Outcome::Done(())) {
+        return format!("{id}: the root of its histories: {root:?}");
+    }
+    let mut parts = published.verified_parts(workspace);
+    while let Some(part) = parts.next_part() {
+        let installed = match part {
+            Ok(part) => parts.install(part),
+            Err(error) => return format!("{id}: a part: {error}"),
+        };
+        if !matches!(installed, Outcome::Done(())) {
+            return format!("{id}: a part: {installed:?}");
+        }
+    }
+    let marked = published.mark_installed(workspace, &std::collections::HashMap::new());
+    if !matches!(marked, Outcome::Done(_)) {
+        return format!("{id}: the installed switch: {marked:?}");
+    }
+    let removed = published.remove_sources(workspace, 32);
+    if !matches!(removed, Outcome::Done(0)) {
+        return format!("{id}: the source files: {removed:?}");
+    }
+    match published.commit(workspace) {
+        Outcome::Done(_) => format!("{id}: done"),
+        other => format!("{id}: the done record: {other:?}"),
     }
 }
 
@@ -1521,95 +1664,24 @@ fn released_work_never_returns_after_a_second_restart() {
 /// a durable reservation, is let go between the pass's first read and its
 /// ownership, and runs to its end, its placeholder witnessed. The pass then
 /// owns the move, reads the witnessed record, and proves and decides from
-/// that one: a witnessed open record is no reservation, so the move is
-/// pending, nothing is written, and the record is the one the seal last
-/// wrote. A record whose name holds bytes that are no record when the pass
-/// reads it again leaves the move pending, unproved, named by the paths
-/// the first read found, with the file as it is and nothing written.
+/// that one: a witnessed open record is no reservation, so its placeholder,
+/// proved by the number the record witnesses, is removed and its source,
+/// which holds the entry, decides, and no envelope is written. A move of a
+/// document with its history stays pending, its record the one the seal
+/// last wrote, though its rename never ran: its record names a history in
+/// the editor store, and a replay ends a move that did more than reserve
+/// its private names only where its record names nothing there; a move of
+/// a file with no editor state is restored, its record gone. A record
+/// whose name holds bytes that are no record when the pass reads it again
+/// leaves the move pending, unproved, named by the paths the first read
+/// found, with the file as it is and nothing written.
 #[cfg(unix)]
 #[test]
 fn a_pass_decides_only_from_what_it_read_while_it_owned_the_intent() {
-    let f = fixture();
-    let plan = planned(&f.workspace, MOVED);
-    let evidence = plan.read_sources(&f.workspace, carrying(MOVED)).unwrap();
-    let root = f.tree.key.clone();
-
-    // The seal waits before its placeholder's create until it is let go.
-    let (at_create, created) = mpsc::channel::<()>();
-    let (go, let_go) = mpsc::channel::<()>();
-    let (at_create, let_go) = (Mutex::new(at_create), Mutex::new(let_go));
-    let scope = root.clone();
-    let _held = move_hooks::observe(move |reached| {
-        if reached.scope != scope || reached.point != Point::PlaceholderCreate {
-            return Ok(());
-        }
-        let _ = at_create.lock().unwrap().send(());
-        match let_go.lock().unwrap().recv_timeout(BOUND) {
-            Ok(()) => Ok(()),
-            Err(waited) => Err(io::Error::other(format!(
-                "the seal was not let go: {waited}"
-            ))),
-        }
-    });
-
-    std::thread::scope(|threads| {
-        let (ended, seal_ended) = mpsc::channel();
-        let (workspace, tree) = (&f.workspace, &f.tree);
-        let sealing = threads.spawn(move || {
-            let sealed = plan.seal(workspace, evidence);
-            let answer = match &sealed {
-                Ok(sealed) => Ok(sealed.intent_id().to_string()),
-                Err(fault) => Err(format!("{fault:?}")),
-            };
-            let written = answer.as_ref().ok().and_then(|id| open_bytes(tree, id));
-            drop(sealed);
-            let _ = ended.send((answer, written));
-        });
-        assert_eq!(
-            created.recv_timeout(BOUND),
-            Ok(()),
-            "the seal reached its placeholder's create"
-        );
-        let id = names(&f.tree, MOVED).id;
-        let reservation = open_bytes(&f.tree, &id);
-
-        // Between the pass's first read and its ownership the seal runs to
-        // its end and drops its value.
-        let (go, seal_ended) = (Mutex::new(go), Mutex::new(seal_ended));
-        let between = Arc::new(Mutex::new(None));
-        let (scope, seen) = (root.clone(), Arc::clone(&between));
-        let observing = move_hooks::observe(move |reached| {
-            if reached.scope == scope && reached.point == Point::ReplayScanned {
-                let _ = go.lock().unwrap().send(());
-                let waited = seal_ended.lock().unwrap().recv_timeout(BOUND);
-                *seen.lock().unwrap() = Some(waited);
-            }
-            Ok(())
-        });
-        let replay = f.workspace.replay_moves().unwrap();
-        drop(observing);
-        sealing.join().unwrap();
-        let between = between.lock().unwrap().take();
-        let Some(Ok((sealed, witnessed))) = between else {
-            panic!("the seal did not end between the pass's two reads: {between:?}");
-        };
-        assert_eq!(sealed, Ok(id.clone()), "the seal ran to its end");
-
-        assert_eq!(
-            summary(&replay),
-            Summary {
-                pending: vec![(id.clone(), PendingCause::Unobserved, None)],
-                ..Summary::default()
-            },
-            "the pass decides from the witnessed record it read while it owned the move"
-        );
-        assert_ne!(witnessed, reservation, "the seal witnessed its placeholder");
-        assert_eq!(
-            (open_bytes(&f.tree, &id), envelope(&f.tree, &id)),
-            (witnessed, None),
-            "the record is the one the seal last wrote, and no envelope is written"
-        );
-    });
+    // A move of a document with its history, and one of a file with no
+    // editor state.
+    decided_from_what_it_owned(true);
+    decided_from_what_it_owned(false);
 
     // The record's name holds bytes that are no record when the pass reads
     // it again under its ownership.
@@ -1652,6 +1724,127 @@ fn a_pass_decides_only_from_what_it_read_while_it_owned_the_intent() {
         "the file is left as it is and no envelope is written"
     );
     assert_eq!(user_tree(&f.tree), tree, "nothing in the tree changed");
+}
+
+/// The seal and the pass of
+/// [`a_pass_decides_only_from_what_it_read_while_it_owned_the_intent`] for
+/// a move of the fixture's file to `archive/a.md`, as a document with its
+/// history where `history` says so, and as a file with no editor state
+/// otherwise.
+#[cfg(unix)]
+fn decided_from_what_it_owned(history: bool) {
+    let f = fixture();
+    let plan = planned(&f.workspace, MOVED);
+    let manifest = if history {
+        carrying(MOVED)
+    } else {
+        MoveManifest::default()
+    };
+    let evidence = plan.read_sources(&f.workspace, manifest).unwrap();
+    let root = f.tree.key.clone();
+
+    // The seal waits before its placeholder's create until it is let go.
+    let (at_create, created) = mpsc::channel::<()>();
+    let (go, let_go) = mpsc::channel::<()>();
+    let (at_create, let_go) = (Mutex::new(at_create), Mutex::new(let_go));
+    let scope = root.clone();
+    let _held = move_hooks::observe(move |reached| {
+        if reached.scope != scope || reached.point != Point::PlaceholderCreate {
+            return Ok(());
+        }
+        let _ = at_create.lock().unwrap().send(());
+        match let_go.lock().unwrap().recv_timeout(BOUND) {
+            Ok(()) => Ok(()),
+            Err(waited) => Err(io::Error::other(format!(
+                "the seal was not let go: {waited}"
+            ))),
+        }
+    });
+
+    std::thread::scope(|threads| {
+        let (ended, seal_ended) = mpsc::channel();
+        let (workspace, tree) = (&f.workspace, &f.tree);
+        let sealing = threads.spawn(move || {
+            let sealed = plan.seal(workspace, evidence);
+            let answer = match &sealed {
+                Ok(sealed) => Ok(sealed.intent_id().to_string()),
+                Err(fault) => Err(format!("{fault:?}")),
+            };
+            let written = answer.as_ref().ok().and_then(|id| open_bytes(tree, id));
+            drop(sealed);
+            let _ = ended.send((answer, written));
+        });
+        assert_eq!(
+            created.recv_timeout(BOUND),
+            Ok(()),
+            "the seal reached its placeholder's create"
+        );
+        let named = names(&f.tree, MOVED);
+        let id = named.id.clone();
+        let reservation = open_bytes(&f.tree, &id);
+
+        // Between the pass's first read and its ownership the seal runs to
+        // its end and drops its value.
+        let (go, seal_ended) = (Mutex::new(go), Mutex::new(seal_ended));
+        let between = Arc::new(Mutex::new(None));
+        let (scope, seen) = (root.clone(), Arc::clone(&between));
+        let observing = move_hooks::observe(move |reached| {
+            if reached.scope == scope && reached.point == Point::ReplayScanned {
+                let _ = go.lock().unwrap().send(());
+                let waited = seal_ended.lock().unwrap().recv_timeout(BOUND);
+                *seen.lock().unwrap() = Some(waited);
+            }
+            Ok(())
+        });
+        let replay = f.workspace.replay_moves().unwrap();
+        drop(observing);
+        sealing.join().unwrap();
+        let between = between.lock().unwrap().take();
+        let Some(Ok((sealed, witnessed))) = between else {
+            panic!("the seal did not end between the pass's two reads: {between:?}");
+        };
+        assert_eq!(sealed, Ok(id.clone()), "the seal ran to its end");
+
+        // A move whose record names a history is not ended by a replay,
+        // though its rename never ran; one whose record names nothing of
+        // the editor store is.
+        let (decided, record) = if history {
+            let pending = vec![(id.clone(), PendingCause::Unobserved, None)];
+            let decided = Summary {
+                pending,
+                ..Summary::default()
+            };
+            (decided, witnessed.clone())
+        } else {
+            let restored = vec![(id.clone(), FILE.to_string(), MOVED.to_string())];
+            let decided = Summary {
+                restored,
+                ..Summary::default()
+            };
+            (decided, None)
+        };
+        assert_eq!(
+            summary(&replay),
+            decided,
+            "history {history}: the pass decides from the witnessed record it read while it \
+             owned the move"
+        );
+        assert_ne!(
+            witnessed, reservation,
+            "history {history}: the seal witnessed its placeholder"
+        );
+        let placeholder = snapshot(&f.tree.disk(&named.private));
+        assert_eq!(
+            (
+                open_bytes(&f.tree, &id),
+                envelope(&f.tree, &id),
+                placeholder
+            ),
+            (record, None, None),
+            "history {history}: the record the seal last wrote, or none, no envelope written, \
+             and the placeholder removed"
+        );
+    });
 }
 
 /// A reservation is restored only once its open record is gone: with the
@@ -1732,17 +1925,26 @@ fn a_reservation_is_restored_only_once_its_open_record_is_gone() {
 
 /// An open record that witnessed what its seal made at its spare, and the
 /// open record of a folder's move, are no reservation, whatever else they
-/// hold: a pass leaves the move pending, unobserved, looks at no private
-/// name and at no source, and writes and removes nothing.
+/// hold: a pass settles each from what its names hold, and writes no
+/// envelope owing what a private name holds. The folder's move, its entry
+/// at its source and its record naming nothing of the editor store, is
+/// restored, its open record gone and nothing in the tree changed. The
+/// change of case has the placeholder at its spare, proved by the number
+/// its record witnesses there, removed, and stays pending, its open record
+/// kept, though its rename never ran: its record names a history in the
+/// editor store, and a replay ends such a move only where its record names
+/// nothing there.
 #[cfg(unix)]
 #[test]
 fn an_open_record_that_witnessed_its_spare_or_moves_a_folder_is_no_reservation() {
     for folder in [false, true] {
         let f = fixture();
+        // The feed that makes the move a change of case alone holds
+        // through its seal and the replay.
+        let _fed = (!folder).then(|| move_hooks::feed_case_only(&f.tree.key, FILE));
         let sealed = if folder {
             seal_folder(&f.workspace)
         } else {
-            let _fed = move_hooks::feed_case_only(&f.tree.key, FILE);
             seal(&f.workspace, CASED)
         };
         let sealed = sealed.unwrap_or_else(|fault| panic!("a folder {folder}: {fault:?}"));
@@ -1765,34 +1967,40 @@ fn an_open_record_that_witnessed_its_spare_or_moves_a_folder_is_no_reservation()
             "a folder {folder}: the record's kind, no placeholder, and its spare's witness"
         );
         let (stored, tree) = (records(&f.tree), user_tree(&f.tree));
+        let spare = record["case_spare"]["leaf"].as_str();
+        let spare = spare.map(|leaf| format!("notes/{leaf}"));
 
-        let log = move_hooks::log(&[f.tree.key.as_path()]);
         let replay = f.workspace.replay_moves().unwrap();
-        let entries = log.entries().into_iter();
-        let looks: Vec<(Point, String)> = entries
-            .filter(|(point, _)| matches!(point, Point::PrivateLook | Point::ReplaySourceLook))
-            .collect();
-        drop(log);
+        let (decided, left, kept) = if folder {
+            let restored = vec![(id.clone(), "notes".to_string(), "archive/notes".to_string())];
+            let decided = Summary {
+                restored,
+                ..Summary::default()
+            };
+            (decided, (None, (vec![], vec![])), tree)
+        } else {
+            let decided = Summary {
+                pending: vec![(id.clone(), PendingCause::Unobserved, None)],
+                ..Summary::default()
+            };
+            let kept = tree.into_iter();
+            let kept = kept.filter(|(rel, _)| Some(rel) != spare.as_ref());
+            (decided, (open, stored), kept.collect())
+        };
         assert_eq!(
-            (summary(&replay), looks),
-            (
-                Summary {
-                    pending: vec![(id.clone(), PendingCause::Unobserved, None)],
-                    ..Summary::default()
-                },
-                vec![]
-            ),
-            "a folder {folder}: the move is pending, and nothing is looked at"
+            summary(&replay),
+            decided,
+            "a folder {folder}: the move is settled from what its names hold"
         );
         assert_eq!(
             (open_bytes(&f.tree, &id), records(&f.tree)),
-            (open, stored),
-            "a folder {folder}: the open record stays and no envelope is written"
+            left,
+            "a folder {folder}: the open record, and no envelope written"
         );
         assert_eq!(
             user_tree(&f.tree),
-            tree,
-            "a folder {folder}: nothing in the tree changed"
+            kept,
+            "a folder {folder}: the tree as it was, the spare's placeholder removed"
         );
     }
 }
@@ -1886,5 +2094,945 @@ fn every_history_and_scene_a_move_carries_is_held_pending() {
             )]
         ),
         "the history's document and the drawing are held pending"
+    );
+}
+
+/// A held decision is made once and made durable before the open record
+/// goes: a document's move killed once it was published, the source's name
+/// then given another program's file, has its entry at its destination and
+/// another entry at its source, which shows neither name alone holding the
+/// entry. The first restart holds the move: its envelope, holding the
+/// document's path, pending, is written and reaches its durable end before
+/// the open record's removal begins. The second restart finds the envelope
+/// alone and reports it held. The same move's replay killed once its
+/// envelope is durable and before its open record's removal leaves the two
+/// side by side: an envelope of other paths for the move is then refused,
+/// the first keeping its bytes, and the next pass removes the open record
+/// and reports the first envelope held.
+#[test]
+fn a_held_decision_is_created_once_and_synced_before_the_open_goes() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "a_held_decision_is_created_once_and_synced_before_the_open_goes",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+
+    let before = move_kill_tests::spawned();
+    let (tree, id, dispatch) = killed_move(&test, "document", &tree_at(Point::Published));
+    assert_eq!(
+        dispatch,
+        ["Stable", "Native"],
+        "the class of the move, and its leg"
+    );
+    let _volume = move_hooks::volume(&tree.key);
+    let other = "another program's file\n";
+    std::fs::write(tree.disk(FILE), other).unwrap();
+    let (envelope, record) = (format!("moves-held/{id}.json"), format!("moves/{id}.json"));
+
+    let found = move_kill_tests::restarts(&tree.config, tree.root.path(), &[], |workspace, _| {
+        let log = move_hooks::log(&[workspace.root(), tree.store.as_path()]);
+        let replay = workspace.replay_moves().unwrap();
+        let entries = log.entries();
+        drop(log);
+        let steps: Vec<(Point, String)> = entries
+            .into_iter()
+            .filter(|(point, item)| {
+                let new = matches!(
+                    point,
+                    Point::Store(
+                        Stage::NewTempSync
+                            | Stage::NewPublish
+                            | Stage::NewDirSync
+                            | Stage::NewClimbSync
+                            | Stage::NewEnd
+                    ) | Point::Durable(Transition::Held)
+                );
+                let removal = *point == Point::Store(Stage::DropReread);
+                (new && *item == envelope) || (removal && *item == record)
+            })
+            .collect();
+        (summary(&replay), steps, records(&tree))
+    });
+
+    let holding = |id: &str| Summary {
+        held: vec![(
+            id.to_string(),
+            vec![(FILE.to_string(), MOVED.to_string(), HeldPhase::Pending)],
+            vec![],
+        )],
+        ..Summary::default()
+    };
+    let name = format!("{id}.json");
+    let step = |stage: Stage| (Point::Store(stage), envelope.clone());
+    assert_eq!(
+        found[0],
+        (
+            holding(&id),
+            vec![
+                step(Stage::NewTempSync),
+                step(Stage::NewPublish),
+                step(Stage::NewDirSync),
+                step(Stage::NewClimbSync),
+                step(Stage::NewEnd),
+                (Point::Durable(Transition::Held), envelope.clone()),
+                (Point::Store(Stage::DropReread), record.clone()),
+            ],
+            (vec![], vec![name.clone()]),
+        ),
+        "the first restart holds the move: the envelope is durable before the open record's \
+         removal begins"
+    );
+    assert_eq!(
+        found[1],
+        (holding(&id), vec![], (vec![], vec![name])),
+        "the second restart finds the envelope alone and reports it held"
+    );
+    let at = |tree: &Tree, rel: &str| std::fs::read(tree.disk(rel)).ok();
+    let kept = (
+        Some(other.as_bytes().to_vec()),
+        Some(TEXT.as_bytes().to_vec()),
+    );
+    assert_eq!(
+        (at(&tree, FILE), at(&tree, MOVED)),
+        kept,
+        "the other program's file at the source and the entry at the destination are kept"
+    );
+
+    // The same move, its replay killed once the envelope is durable and
+    // before the open record's removal begins: the two records stand side
+    // by side.
+    let (tree, id, dispatch) = killed_move(&test, "document", &tree_at(Point::Published));
+    assert_eq!(
+        dispatch,
+        ["Stable", "Native"],
+        "the move the replay is killed in: its class, and its leg"
+    );
+    let _volume = move_hooks::volume(&tree.key);
+    std::fs::write(tree.disk(FILE), other).unwrap();
+    let opened = open_bytes(&tree, &id);
+    let removal = store_at(Point::Store(Stage::DropReread));
+    let killed = move_kill_tests::kill(&test, "replay", &removal, &tree.config, tree.root.path());
+    let envelope = tree.store.join(format!("moves-held/{id}.json"));
+    let written = std::fs::read(&envelope).ok();
+    let name = format!("{id}.json");
+    assert_eq!(
+        (
+            killed.dispatch,
+            records(&tree),
+            open_bytes(&tree, &id),
+            written.is_some()
+        ),
+        (
+            vec![],
+            (vec![name.clone()], vec![name.clone()]),
+            opened.clone(),
+            true
+        ),
+        "the replay killed at its open record's removal leaves the envelope beside the open record"
+    );
+
+    // While the open record stands, an envelope of other paths for the
+    // move is refused, and the first keeps its bytes.
+    let library = Library::open_at(tree.config.clone()).unwrap();
+    let workspace = open(&library, tree.root.path());
+    let store = workspace.move_store().unwrap();
+    let elsewhere: &[HeldPath] = &[];
+    let refused: Vec<String> = store
+        .scan()
+        .opens
+        .iter()
+        .map(|open| match store.hold(open, elsewhere, &[]) {
+            Outcome::NotDone(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            }) => "NotDone(WriteConflict)".to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        (
+            refused,
+            std::fs::read(&envelope).ok(),
+            open_bytes(&tree, &id)
+        ),
+        (
+            vec!["NotDone(WriteConflict)".to_string()],
+            written.clone(),
+            opened
+        ),
+        "an envelope of other paths is refused while the open record stands, the first keeping \
+         its bytes"
+    );
+
+    let replay = workspace.replay_moves().unwrap();
+    assert_eq!(
+        (
+            summary(&replay),
+            records(&tree),
+            std::fs::read(&envelope).ok(),
+            (at(&tree, FILE), at(&tree, MOVED))
+        ),
+        (holding(&id), (vec![], vec![name]), written, kept),
+        "the next pass removes the open record and reports the first envelope held, the tree \
+         as it was"
+    );
+    assert_eq!(
+        move_kill_tests::spawned() - before,
+        3,
+        "the three children this test starts"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn both_visible_names_holding_the_entry_leave_the_move_held() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "both_visible_names_holding_the_entry_leave_the_move_held",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+    let (tree, id, dispatch) = killed_move(&test, "file", &tree_at(Point::NativeRename));
+    assert_eq!(dispatch, ["Stable"]);
+    let _volume = move_hooks::volume(&tree.key);
+    std::fs::hard_link(tree.disk(FILE), tree.disk(MOVED)).unwrap();
+    let entry = snapshot(&tree.disk(FILE)).unwrap();
+    let found = move_kill_tests::restarts(&tree.config, tree.root.path(), &[], |workspace, _| {
+        let replay = workspace.replay_moves().unwrap();
+        assert_eq!(snapshot(&tree.disk(FILE)).as_ref(), Some(&entry));
+        assert_eq!(snapshot(&tree.disk(MOVED)).as_ref(), Some(&entry));
+        (summary(&replay), records(&tree))
+    });
+    let held = Summary {
+        held: vec![(id.clone(), vec![], vec![])],
+        ..Summary::default()
+    };
+    assert_eq!(found[0], (held, (vec![], vec![format!("{id}.json")])));
+    assert_eq!(found[1], (Summary::default(), (vec![], vec![])));
+}
+
+/// One change the identity test makes after its kill and before its
+/// restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    /// None.
+    Nothing,
+    /// Every device of the workspace's volume renumbered by one delta.
+    Renumbered,
+    /// The destination's entry read on another device.
+    EntryDevice,
+    /// The destination's folder read behind another mount.
+    Bind,
+    /// The workspace root read in another subvolume.
+    Subvolume,
+    /// The workspace root read with another filesystem id.
+    Fsid,
+    /// The root directory replaced by a new one that holds the same
+    /// entries.
+    Root,
+    /// A regular file where the moved folder was.
+    FileThere,
+    /// For a regular file's move instead of the folder's: the folder of its
+    /// probe name read behind another mount and on another device.
+    #[cfg(unix)]
+    ProbeParent,
+    /// For a regular file's move instead of the folder's, whose record
+    /// seals its private names: the workspace root read with another
+    /// filesystem id.
+    #[cfg(unix)]
+    SealedFsid,
+}
+
+/// Make `change` to the tree after the kill of the move `id`: the feeds
+/// that make it, held through both restarts.
+fn changed(change: Change, tree: &Tree) -> Vec<move_hooks::Fed> {
+    let key = tree.key.as_path();
+    let number = |rel: &str| {
+        let read = FileNumber::at_path(&tree.disk(rel)).unwrap();
+        read.unwrap_or_else(|| panic!("{rel} holds an entry")).0
+    };
+    match change {
+        Change::Nothing => vec![],
+        Change::Renumbered => vec![move_hooks::renumber(key, 0x1000)],
+        Change::EntryDevice => {
+            let other = on_another_device(number(FOLDER_MOVED));
+            vec![move_hooks::feed_number(key, FOLDER_MOVED, other)]
+        }
+        Change::Bind => {
+            let other = behind_another_mount(root_domain(tree));
+            vec![move_hooks::feed_domain(key, "archive", other)]
+        }
+        Change::Subvolume => {
+            let mut other = root_domain(tree);
+            let RawDomain::Linux { subvol, .. } = &mut other else {
+                panic!("a subvolume is read only on a volume of the Linux shape: {other:?}");
+            };
+            *subvol = Some(subvol.map_or(1, |id| id ^ 1));
+            vec![move_hooks::feed_domain(key, "", other)]
+        }
+        Change::Fsid => vec![move_hooks::feed_domain(
+            key,
+            "",
+            elsewhere(root_domain(tree)),
+        )],
+        Change::Root => {
+            replace_root(tree);
+            vec![]
+        }
+        Change::FileThere => {
+            std::fs::remove_dir_all(tree.disk(FOLDER_MOVED)).unwrap();
+            std::fs::write(tree.disk(FOLDER_MOVED), "a file where the folder was\n").unwrap();
+            vec![]
+        }
+        #[cfg(unix)]
+        Change::ProbeParent => {
+            let mount = behind_another_mount(root_domain(tree));
+            let device = on_another_device(number("archive"));
+            vec![
+                move_hooks::feed_domain(key, "archive", mount),
+                move_hooks::feed_number(key, "archive", device),
+            ]
+        }
+        #[cfg(unix)]
+        Change::SealedFsid => vec![move_hooks::feed_domain(
+            key,
+            "",
+            elsewhere(root_domain(tree)),
+        )],
+    }
+}
+
+/// A move's identity survives a renumbering of devices that is
+/// consistent, and nothing else. A folder's move killed once its rename
+/// returned and before any folder was synced is resumed by the first
+/// restart, with the replay's own leg, and finished there; the second
+/// reports it completed. So it is with every device renumbered. A change
+/// that makes the destination another entry than the record witnesses, or
+/// the root another root, holds the move instead: the first restart writes
+/// an envelope that holds no path, having looked at the source only where
+/// the root is the record's, and the second removes that envelope, which
+/// holds nothing back; neither resumes the move. A regular file's move
+/// killed at the same step, its probe name's folder read behind another
+/// mount and on another device, is pending in another parent with that
+/// name in both restarts, with no envelope and nothing resumed; with the
+/// root read as another root instead, it is pending in another parent with
+/// no name and nothing looked at, since a private name its record seals
+/// may hold the entry. After the last restart the entry is where a resumed
+/// move takes it, at its destination, or else where the kill and the
+/// change left it.
+#[test]
+fn replay_identity_survives_consistent_device_renumbering_only() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "replay_identity_survives_consistent_device_renumbering_only",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+
+    let mut changes = vec![
+        Change::Nothing,
+        Change::Renumbered,
+        Change::EntryDevice,
+        Change::Bind,
+        Change::Fsid,
+        Change::Root,
+        Change::FileThere,
+    ];
+    // A subvolume is read on a volume of the Linux shape alone.
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        changes.push(Change::Subvolume);
+    }
+    #[cfg(unix)]
+    changes.extend([Change::ProbeParent, Change::SealedFsid]);
+    let picked = move_kill_tests::rows(changes.len());
+    assert_eq!(picked.len(), move_kill_tests::row_count(changes.len()));
+    let before = move_kill_tests::spawned();
+    for index in &picked {
+        let change = changes[*index];
+        let scenario = match change {
+            #[cfg(unix)]
+            Change::ProbeParent | Change::SealedFsid => "file",
+            _ => "folder",
+        };
+        let at = tree_at(Point::NativeSourceSync);
+        let (tree, id, dispatch) = killed_move(&test, scenario, &at);
+        assert_eq!(
+            dispatch,
+            ["Stable", "Native"],
+            "{change:?}: the class of the move, and its leg"
+        );
+        let _volume = move_hooks::volume(&tree.key);
+        let open = open_bytes(&tree, &id).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&open).unwrap();
+        let subvolume = !record["src_identity"]["subvol"].is_null();
+        #[cfg(unix)]
+        let probe = (change == Change::ProbeParent).then(|| names(&tree, MOVED).probe);
+        let _changed = changed(change, &tree);
+        let stands =
+            || ["notes", FOLDER, "archive", FOLDER_MOVED].map(|dir| listed(&tree.disk(dir)));
+        let left = stands();
+
+        let found =
+            move_kill_tests::restarts(&tree.config, tree.root.path(), &[], |workspace, _| {
+                let log = move_hooks::log(&[workspace.root()]);
+                let (found, finished) = replayed_and_finished(workspace);
+                let entries = log.entries();
+                let looked = entries
+                    .iter()
+                    .any(|(point, _)| *point == Point::ReplaySourceLook);
+                (found, finished, looked, records(&tree))
+            });
+
+        let one = || vec![format!("{id}.json")];
+        let expected = match change {
+            Change::Nothing | Change::Renumbered => [
+                (
+                    Summary {
+                        resumed: vec![(id.clone(), MoveLeg::Replayed)],
+                        ..Summary::default()
+                    },
+                    vec![format!("{id}: done")],
+                    true,
+                    (one(), vec![]),
+                ),
+                (
+                    Summary {
+                        completed: vec![id.clone()],
+                        ..Summary::default()
+                    },
+                    vec![],
+                    false,
+                    (one(), vec![]),
+                ),
+            ],
+            #[cfg(unix)]
+            Change::ProbeParent | Change::SealedFsid => {
+                // Under the record's root the probe name is looked at, in
+                // a folder its record does not seal; under another root
+                // nothing is.
+                let looked = change == Change::ProbeParent;
+                let pending = vec![(id.clone(), PendingCause::OtherParent, probe.clone())];
+                let kept = || {
+                    let pending = pending.clone();
+                    (
+                        Summary {
+                            pending,
+                            ..Summary::default()
+                        },
+                        vec![],
+                        looked,
+                        (one(), vec![]),
+                    )
+                };
+                [kept(), kept()]
+            }
+            _ => {
+                // The root that is not the record's is judged before
+                // anything under it is looked at; on a volume that records
+                // no subvolume, another subvolume leaves the root the
+                // record's, and the names under it are judged instead.
+                let looked = match change {
+                    Change::Fsid | Change::Root => false,
+                    Change::Subvolume => !subvolume,
+                    _ => true,
+                };
+                [
+                    (
+                        Summary {
+                            held: vec![(id.clone(), vec![], vec![])],
+                            ..Summary::default()
+                        },
+                        vec![],
+                        looked,
+                        (vec![], one()),
+                    ),
+                    (Summary::default(), vec![], false, (vec![], vec![])),
+                ]
+            }
+        };
+        let [first, second] = expected;
+        assert_eq!(found[0], first, "{change:?}: the first restart");
+        assert_eq!(found[1], second, "{change:?}: the second restart");
+        let stand = match change {
+            Change::Nothing | Change::Renumbered => {
+                let listing = |names: &[&str]| -> Vec<String> {
+                    names.iter().map(|name| name.to_string()).collect()
+                };
+                [
+                    listing(&["a.md"]),
+                    listing(&[]),
+                    listing(&["d"]),
+                    listing(&["x.txt"]),
+                ]
+            }
+            _ => left,
+        };
+        assert_eq!(
+            stands(),
+            stand,
+            "{change:?}: where the entry is after the last restart"
+        );
+    }
+    assert_eq!(
+        move_kill_tests::spawned() - before,
+        picked.len(),
+        "the children of the rows this run takes"
+    );
+}
+
+/// An unknown entry at a private name is kept and named: a regular file's
+/// move killed once its record witnessed its placeholder, the placeholder
+/// then replaced by another program's file, is pending with that name in
+/// both restarts, the file and the open record kept. Nothing replaced, and
+/// every device renumbered, the placeholder is proved by the number its
+/// record witnesses, by the rule that outlives a restart: the first restart
+/// removes it and restores the move, and the second finds nothing. Nothing
+/// replaced, and the sync of the private name's folder failing once, the
+/// first restart removes the placeholder and decides nothing more, the open
+/// record kept, and the second restores the move.
+#[cfg(unix)]
+#[test]
+fn an_unknown_entry_at_a_private_name_is_kept_and_named() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "an_unknown_entry_at_a_private_name_is_kept_and_named",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+
+    let rows = ["replaced", "renumbered", "barrier fails"];
+    let picked = move_kill_tests::rows(rows.len());
+    assert_eq!(picked.len(), move_kill_tests::row_count(rows.len()));
+    let before = move_kill_tests::spawned();
+    for index in &picked {
+        let row = rows[*index];
+        let at = store_at(Point::Durable(Transition::Witnessed));
+        let (tree, id, dispatch) = killed_move(&test, "file", &at);
+        assert_eq!(
+            dispatch,
+            ["Stable"],
+            "{row}: the class of the move, and no leg"
+        );
+        let _volume = move_hooks::volume(&tree.key);
+        let names = names(&tree, MOVED);
+        let private = tree.disk(&names.private);
+        let placeholder = snapshot(&private);
+        assert!(
+            placeholder.is_some(),
+            "{row}: the seal's placeholder is at the private name"
+        );
+        if row == "replaced" {
+            // Another program's file, made while the placeholder stands so
+            // that it cannot take the placeholder's inode, is renamed over
+            // it.
+            let beside = tree.disk(&format!("{}.foreign", names.private));
+            std::fs::write(&beside, "another program's file\n").unwrap();
+            std::fs::rename(&beside, &private).unwrap();
+            let inode = |found: Option<(u64, u64, Option<Vec<u8>>)>| found.map(|(_, ino, _)| ino);
+            assert_ne!(
+                inode(snapshot(&private)),
+                inode(placeholder),
+                "{row}: the other program's file at the private name is another inode than the \
+                 placeholder"
+            );
+        }
+        let _renumbered = (row == "renumbered").then(|| move_hooks::renumber(&tree.key, 0x1000));
+        let fails: Vec<Fail> = (row == "barrier fails")
+            .then(|| Fail {
+                scope: Scope::Tree,
+                item: "notes".to_string(),
+                point: Point::PrivateRemoveSync,
+            })
+            .into_iter()
+            .collect();
+        let (open, held_there, source) = (
+            open_bytes(&tree, &id),
+            snapshot(&private),
+            snapshot(&tree.disk(FILE)),
+        );
+
+        let found =
+            move_kill_tests::restarts(&tree.config, tree.root.path(), &fails, |workspace, _| {
+                let found = summary(&workspace.replay_moves().unwrap());
+                (
+                    found,
+                    open_bytes(&tree, &id),
+                    snapshot(&private),
+                    records(&tree),
+                )
+            });
+
+        let restored = || Summary {
+            restored: vec![(id.clone(), FILE.to_string(), MOVED.to_string())],
+            ..Summary::default()
+        };
+        match row {
+            "replaced" => {
+                let kept = || {
+                    let pending = vec![(
+                        id.clone(),
+                        PendingCause::PrivateUnresolved,
+                        Some(names.private.clone()),
+                    )];
+                    (
+                        Summary {
+                            pending,
+                            ..Summary::default()
+                        },
+                        open.clone(),
+                        held_there.clone(),
+                        (vec![format!("{id}.json")], vec![]),
+                    )
+                };
+                assert_eq!(
+                    found[0],
+                    kept(),
+                    "the first restart keeps the other program's file and the open record, and \
+                     names the private name"
+                );
+                assert_eq!(found[1], kept(), "the second restart does the same");
+            }
+            "renumbered" => {
+                assert_eq!(
+                    found[0],
+                    (restored(), None, None, (vec![], vec![])),
+                    "the first restart removes the placeholder it proves by its record and \
+                     restores the move"
+                );
+                assert_eq!(
+                    found[1],
+                    (Summary::default(), None, None, (vec![], vec![])),
+                    "the second restart finds nothing"
+                );
+            }
+            _ => {
+                let undecided = Summary {
+                    pending: vec![(id.clone(), PendingCause::Unobserved, None)],
+                    ..Summary::default()
+                };
+                assert_eq!(
+                    found[0],
+                    (
+                        undecided,
+                        open.clone(),
+                        None,
+                        (vec![format!("{id}.json")], vec![])
+                    ),
+                    "the sync of the private name's folder failing, the first restart removes the \
+                     placeholder, decides nothing more and keeps the open record"
+                );
+                assert_eq!(
+                    found[1],
+                    (restored(), None, None, (vec![], vec![])),
+                    "the second restart restores the move"
+                );
+            }
+        }
+        assert_eq!(
+            (snapshot(&tree.disk(FILE)), snapshot(&tree.disk(MOVED))),
+            (source, None),
+            "{row}: the source keeps its bytes and its number, and nothing is at the destination"
+        );
+    }
+    assert_eq!(
+        move_kill_tests::spawned() - before,
+        picked.len(),
+        "the children of the rows this run takes"
+    );
+}
+
+/// A resumed move is owned until its value goes: a folder's move whose
+/// destination's folder could not be synced is uncertain, its value let
+/// go. A replay whose end of its work on the move fails once hands back
+/// no value, and keeps the move pending with its open record; the next
+/// replay resumes it. While the value lives a third replay names the move
+/// live and decides nothing of it; once it is dropped the next replay
+/// resumes it again. A completed move is never resumed: a resumed value is
+/// finished up to its installed switch, then, between a replay's first
+/// read and its ownership, to its done record and dropped; that replay
+/// reports the move completed, resumes nothing, and leaves the done
+/// record's bytes as they were, the entry at its destination.
+#[test]
+fn a_resumed_move_is_owned_until_its_value_goes() {
+    let tree = tree();
+    with_folder(&tree);
+    let library = Library::open_at(tree.config.clone()).unwrap();
+    let workspace = &open(&library, tree.root.path());
+    let _volume = move_hooks::volume(&tree.key);
+    let plan = planned_from(workspace, FOLDER, FOLDER_MOVED);
+    let evidence = plan
+        .read_sources(workspace, MoveManifest::default())
+        .unwrap();
+    let sealed = plan.seal(workspace, evidence);
+    let sealed = sealed.unwrap_or_else(|fault| panic!("the move is not sealed: {fault:?}"));
+    let id = sealed.intent_id().to_string();
+    let log = move_hooks::log(&[tree.key.as_path()]);
+    let failing = move_hooks::fail_at(&tree.key, "archive", Point::NativeDestSync, 1);
+    let published = workspace.publish_move(sealed);
+    drop(failing);
+    let legs: Vec<(MoveLeg, String)> = log
+        .entries()
+        .into_iter()
+        .filter_map(|(point, item)| match point {
+            Point::LegTaken(leg) => Some((leg, item)),
+            _ => None,
+        })
+        .collect();
+    drop(log);
+    assert_eq!(
+        legs,
+        [(MoveLeg::Native, FOLDER.to_string())],
+        "the move takes one leg"
+    );
+    assert!(
+        matches!(published, Err(MoveFault::Uncertain { .. })),
+        "a move whose destination's folder was not synced is uncertain: {published:?}"
+    );
+    drop(published);
+
+    let resumed = || Summary {
+        resumed: vec![(id.clone(), MoveLeg::Replayed)],
+        ..Summary::default()
+    };
+    let stands = || ["notes", FOLDER, "archive", FOLDER_MOVED].map(|dir| listed(&tree.disk(dir)));
+    let listing =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+    let at_destination = [
+        listing(&["a.md"]),
+        listing(&[]),
+        listing(&["d"]),
+        listing(&["x.txt"]),
+    ];
+    let failing = move_hooks::fail_at(&tree.key, FOLDER, Point::IntentReplayed, 1);
+    let ended = workspace.replay_moves().unwrap();
+    drop(failing);
+    assert_eq!(
+        (summary(&ended), records(&tree), stands()),
+        (
+            Summary {
+                pending: vec![(id.clone(), PendingCause::Unobserved, None)],
+                ..Summary::default()
+            },
+            (vec![format!("{id}.json")], vec![]),
+            at_destination.clone()
+        ),
+        "the end of its replay failing, the landed move is pending with its open record and no \
+         value is handed back"
+    );
+    drop(ended);
+    let first = workspace.replay_moves().unwrap();
+    assert_eq!(
+        summary(&first),
+        resumed(),
+        "the next replay resumes the move"
+    );
+    let second = workspace.replay_moves().unwrap();
+    assert_eq!(
+        summary(&second),
+        Summary {
+            live: vec![id.clone()],
+            ..Summary::default()
+        },
+        "while its value lives, a replay names the move live alone"
+    );
+    drop(first);
+    let third = workspace.replay_moves().unwrap();
+    assert_eq!(
+        summary(&third),
+        resumed(),
+        "once its value is dropped, the move is resumed again"
+    );
+
+    let mut values = third.resumed.into_iter();
+    let (Some(mut published), None) = (values.next(), values.next()) else {
+        panic!("one move is resumed, as asserted above");
+    };
+    let root = published.install_root(workspace);
+    let mut parts = published.verified_parts(workspace);
+    let part = parts
+        .next_part()
+        .map(|part| part.map(|part| part.path().to_string()));
+    let marked = published.mark_installed(workspace, &std::collections::HashMap::new());
+    assert_eq!(
+        (
+            format!("{root:?}"),
+            format!("{part:?}"),
+            format!("{marked:?}")
+        ),
+        (
+            "Done(())".to_string(),
+            "None".to_string(),
+            "Done([])".to_string()
+        ),
+        "the resumed value installs its root, has no part, and writes its installed switch"
+    );
+
+    // Between the next replay's first read and its ownership, the value
+    // removes its sources, writes its done record, and is dropped.
+    let value = Arc::new(Mutex::new(Some(published)));
+    let answered = Arc::new(Mutex::new(None));
+    let done = tree.store.join(format!("moves/{id}.json"));
+    let finishing = {
+        let (scope, value, answered) =
+            (tree.key.clone(), Arc::clone(&value), Arc::clone(&answered));
+        let (workspace, done) = (Arc::clone(workspace), done.clone());
+        move_hooks::observe(move |reached| {
+            if reached.scope != scope || reached.point != Point::ReplayScanned {
+                return Ok(());
+            }
+            let taken = value.lock().unwrap().take();
+            if let Some(mut published) = taken {
+                let removed = published.remove_sources(&workspace, 32);
+                let committed = published.commit(&workspace);
+                drop(published);
+                let ends = (
+                    format!("{removed:?}"),
+                    matches!(committed, Outcome::Done(_)),
+                );
+                *answered.lock().unwrap() = Some((ends, std::fs::read(&done).ok()));
+            }
+            Ok(())
+        })
+    };
+    let fourth = workspace.replay_moves().unwrap();
+    drop(finishing);
+    let answered = answered.lock().unwrap().take();
+    let Some((ends, written)) = answered else {
+        panic!("the value was not finished between the replay's two reads");
+    };
+    assert_eq!(
+        ends,
+        ("Done(0)".to_string(), true),
+        "the value removes its sources and writes its done record"
+    );
+    assert_eq!(
+        summary(&fourth),
+        Summary {
+            completed: vec![id.clone()],
+            ..Summary::default()
+        },
+        "the replay reports the move completed and resumes nothing"
+    );
+    let state = written.as_deref().map(|bytes| {
+        let record: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        record["state"].as_str().map(str::to_string)
+    });
+    assert_eq!(
+        (state, std::fs::read(&done).ok()),
+        (Some(Some("Done".to_string())), written),
+        "the done record is as the value wrote it"
+    );
+    assert_eq!(
+        stands(),
+        at_destination,
+        "the entry is at its destination after the last replay"
+    );
+}
+
+/// A case is decided only once its visible name is durable, and only from
+/// names observed: a folder's move killed before its rename has its entry
+/// at its source, and the first restart, the sync of the source's folder
+/// failing once, decides nothing and keeps the open record; the second
+/// restores the move. Killed once its rename returned and before any
+/// folder was synced, its entry is at its destination, and the first
+/// restart, the sync of the destination's folder failing once, or that of
+/// the source's folder, or the look at the source, resumes nothing, holds
+/// nothing and keeps the open record; the second resumes the move. After
+/// the last restart the entry is at its source where the move is restored
+/// and at its destination where it is resumed.
+#[test]
+fn a_case_is_decided_only_after_its_visible_name_is_durable() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "a_case_is_decided_only_after_its_visible_name_is_durable",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+
+    // Each row: where the move is killed, and the step of the first
+    // restart that fails once, at its item.
+    let rows = [
+        (Point::NativeRename, Point::VisibleSync, "notes"),
+        (Point::NativeSourceSync, Point::VisibleSync, "archive"),
+        (Point::NativeSourceSync, Point::VisibleSync, "notes"),
+        (Point::NativeSourceSync, Point::ReplaySourceLook, FOLDER),
+    ];
+    let picked = move_kill_tests::rows(rows.len());
+    assert_eq!(picked.len(), move_kill_tests::row_count(rows.len()));
+    let before = move_kill_tests::spawned();
+    for index in &picked {
+        let (cut, point, item) = rows[*index];
+        let row = format!("{cut:?}, {point:?} failing at {item}");
+        let (tree, id, dispatch) = killed_move(&test, "folder", &tree_at(cut));
+        assert_eq!(
+            dispatch,
+            ["Stable", "Native"],
+            "{row}: the class of the move, and its leg"
+        );
+        let _volume = move_hooks::volume(&tree.key);
+        let fails = [Fail {
+            scope: Scope::Tree,
+            item: item.to_string(),
+            point,
+        }];
+        let found =
+            move_kill_tests::restarts(&tree.config, tree.root.path(), &fails, |workspace, _| {
+                let found = summary(&workspace.replay_moves().unwrap());
+                (found, records(&tree))
+            });
+        let kept = || (vec![format!("{id}.json")], vec![]);
+        let undecided = Summary {
+            pending: vec![(id.clone(), PendingCause::Unobserved, None)],
+            ..Summary::default()
+        };
+        assert_eq!(
+            found[0],
+            (undecided, kept()),
+            "{row}: the first restart decides nothing"
+        );
+        let listing =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+        let (decided, stand) = if cut == Point::NativeRename {
+            let restored = (id.clone(), FOLDER.to_string(), FOLDER_MOVED.to_string());
+            let restored = Summary {
+                restored: vec![restored],
+                ..Summary::default()
+            };
+            let at_source = [
+                listing(&["a.md", "d"]),
+                listing(&["x.txt"]),
+                listing(&[]),
+                listing(&[]),
+            ];
+            ((restored, (vec![], vec![])), at_source)
+        } else {
+            let resumed = Summary {
+                resumed: vec![(id.clone(), MoveLeg::Replayed)],
+                ..Summary::default()
+            };
+            let at_destination = [
+                listing(&["a.md"]),
+                listing(&[]),
+                listing(&["d"]),
+                listing(&["x.txt"]),
+            ];
+            ((resumed, kept()), at_destination)
+        };
+        assert_eq!(found[1], decided, "{row}: the second restart decides");
+        let stands = ["notes", FOLDER, "archive", FOLDER_MOVED].map(|dir| listed(&tree.disk(dir)));
+        assert_eq!(
+            stands, stand,
+            "{row}: where the entry is after the last restart"
+        );
+    }
+    assert_eq!(
+        move_kill_tests::spawned() - before,
+        picked.len(),
+        "the children of the rows this run takes"
     );
 }
