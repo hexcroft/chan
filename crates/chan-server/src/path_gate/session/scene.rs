@@ -1542,7 +1542,8 @@ mod tests {
     #[tokio::test]
     async fn opted_in_boards_follow_and_legacy_boards_hear_removed() {
         let (_cfg, root, state) = board_state();
-        let _volume = chan_workspace::move_hooks::volume(state.workspace.test_root());
+        let ws = state.workspace.test_workspace().unwrap();
+        let _volume = chan_workspace::move_hooks::volume(ws.root());
         let (address, server) = serve(state.clone()).await;
         let (mut opted, _) = open_board(address, "&move=1&client=board").await;
         let (mut legacy, snapshot) = open_board(address, "").await;
