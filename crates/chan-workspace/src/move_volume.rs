@@ -124,6 +124,10 @@ impl MoveWitness {
 /// platform answers it, with no verdict in it. A value of any shape exists
 /// on every platform, so that each platform's rules are judged on any host.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, feature = "test-hooks")),
+    expect(dead_code, reason = "only the host platform constructs its domain")
+)]
 pub enum RawDomain {
     /// Linux: `fstatfs` and `statx` of the handle.
     Linux {
@@ -213,29 +217,34 @@ pub(crate) fn read_domain(handle: &impl Opened) -> io::Result<RawDomain> {
     }
 }
 
-/// Whether `other` lies in the domain of `root`, every identity that says so
-/// answered on both sides: on Linux one mount id, one filesystem id that is
-/// not zero, and one subvolume id or none on either; on macOS one device, on
-/// local APFS; on Windows one volume GUID and one serial number. Two reads
-/// of different platforms' shapes are never one domain, and a read with an
-/// identity missing is in no domain, its own included.
+/// Whether `other` lies in the domain of `root`. Linux requires the same
+/// device, filesystem type, mount id, nonzero filesystem id and subvolume
+/// id (or none on either side). Local APFS requires the same device and
+/// a root volume UUID that any other UUID must match. Windows requires
+/// one filesystem name, volume GUID and serial number.
 pub(crate) fn same_domain(root: &RawDomain, other: &RawDomain) -> bool {
     match (root, other) {
         (
             RawDomain::Linux {
+                magic,
+                dev,
                 fsid,
                 mount_id,
                 subvol,
                 ..
             },
             RawDomain::Linux {
+                magic: other_magic,
+                dev: other_dev,
                 fsid: other_fsid,
                 mount_id: other_mount,
                 subvol: other_subvol,
                 ..
             },
         ) => {
-            mount_id.is_some()
+            magic == other_magic
+                && dev == other_dev
+                && mount_id.is_some()
                 && mount_id == other_mount
                 && *fsid != [0, 0]
                 && fsid == other_fsid
@@ -246,29 +255,44 @@ pub(crate) fn same_domain(root: &RawDomain, other: &RawDomain) -> bool {
                 fs_type,
                 local,
                 dev,
+                volume_uuid,
                 ..
             },
             RawDomain::Mac {
                 fs_type: other_type,
                 local: other_local,
                 dev: other_dev,
+                volume_uuid: other_uuid,
                 ..
             },
         ) => {
-            dev == other_dev && *local && *other_local && fs_type == "apfs" && other_type == "apfs"
+            dev == other_dev
+                && *local
+                && *other_local
+                && fs_type == "apfs"
+                && other_type == "apfs"
+                && volume_uuid.is_some()
+                && other_uuid.is_none_or(|uuid| Some(uuid) == *volume_uuid)
         }
         (
             RawDomain::Windows {
+                fs_name,
                 volume_guid,
                 serial,
                 ..
             },
             RawDomain::Windows {
+                fs_name: other_name,
                 volume_guid: other_guid,
                 serial: other_serial,
                 ..
             },
-        ) => volume_guid.is_some() && volume_guid == other_guid && serial == other_serial,
+        ) => {
+            fs_name == other_name
+                && volume_guid.is_some()
+                && volume_guid == other_guid
+                && serial == other_serial
+        }
         _ => false,
     }
 }
@@ -369,29 +393,15 @@ pub(crate) fn classify_walks(root: &RawDomain, from: &[RawDomain], to: &[RawDoma
 
 /// Whether a record could name the entries of a move whose reads all lie in
 /// the domain of `root`.
-///
-/// On Linux every read must be on the root's device as well. A record puts
-/// each entry it names on the device of its root, and an entry on another
-/// device under one root lies in another subvolume, or behind another
-/// mount, than the root does, whatever its other identities answer: such a
-/// move takes the fallback.
 fn witnessable(root: &RawDomain, from: &[RawDomain], to: &[RawDomain]) -> bool {
     if label(root).is_none() {
         return false;
     }
     let mut reads = std::iter::once(root).chain(from).chain(to);
-    let mut numbered = || {
-        reads.all(|read| {
-            matches!(read, RawDomain::Linux { ino, .. } | RawDomain::Mac { ino, .. } if *ino != 0)
-        })
-    };
     match root {
-        RawDomain::Linux { dev: root_dev, .. } => {
-            let rooted =
-                |read: &RawDomain| matches!(read, RawDomain::Linux { dev, .. } if dev == root_dev);
-            numbered() && from.iter().chain(to).all(rooted)
-        }
-        RawDomain::Mac { volume_uuid, .. } => volume_uuid.is_some() && numbered(),
+        RawDomain::Linux { .. } | RawDomain::Mac { .. } => reads.all(|read| {
+            matches!(read, RawDomain::Linux { ino, .. } | RawDomain::Mac { ino, .. } if *ino != 0)
+        }),
         RawDomain::Windows { .. } => true,
         RawDomain::Other => false,
     }
@@ -938,7 +948,7 @@ mod windows {
             if len < path.len() {
                 break len;
             }
-            path.resize(len, 0);
+            path.resize(len.saturating_add(1), 0);
         };
         let text = String::from_utf16_lossy(&path[..len]);
         Ok(volume_path_guid(&text))

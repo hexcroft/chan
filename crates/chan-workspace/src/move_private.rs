@@ -468,13 +468,16 @@ pub(crate) fn restore_private(
         }
     } else {
         #[cfg(unix)]
-        no_replace::link_private(
+        match no_replace::link_private(
             from.parent,
             OsStr::new(from.leaf()),
             to.parent,
             OsStr::new(to.leaf()),
-        )
-        .map_err(error)?;
+        ) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(err) => return Err(error(err)),
+        }
     }
     let parent = folder_of(to.rel);
     #[cfg(any(test, feature = "test-hooks"))]

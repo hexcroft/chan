@@ -1532,7 +1532,10 @@ pub(crate) fn open_entry_at(parent: &Dir, leaf: &OsStr) -> io::Result<EntryAt> {
         move_point!(EntryOpen)?;
         let handle = std::fs::File::from(openat(parent, leaf, flags, Mode::empty())?);
         let held = handle.metadata()?;
-        if (held.dev(), held.ino()) != (node.dev, node.ino) {
+        if (held.dev(), held.ino()) != (node.dev, node.ino)
+            || held.file_type().is_dir() != kind.is_dir()
+            || held.file_type().is_file() != kind.is_file()
+        {
             return Err(io::Error::other(ChangedAtOpen));
         }
         Ok(if kind.is_dir() {

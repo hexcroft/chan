@@ -195,11 +195,11 @@ pub fn in_set_aside(file: &str) -> Option<(&str, &str, u64)> {
 ///
 /// A move that is not done holds a wipe back too
 /// ([`MoveStore`](crate::MoveStore)): the record of each open move under
-/// `moves/` and each held envelope under `moves-held/` is listed, and a file
-/// in either directory that is no record, or a directory of the two that
-/// cannot be listed whole, is named as a part that cannot be read. A done
-/// move's record holds nothing back, nor does a file there named as the
-/// atomic writer names its temporaries, which is never opened.
+/// `moves/`, each held envelope under `moves-held/` and every entry parked
+/// under `moves-tmp/` are listed. A malformed record or a directory that
+/// cannot be listed whole is named as unreadable. A done move's record
+/// holds nothing back, nor does an atomic writer's temporary in either
+/// record directory.
 pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()> {
     let mut records = Vec::new();
     let mut unreadable = Vec::new();
@@ -2152,7 +2152,11 @@ impl SidecarStore {
         for (name, bytes) in chunk {
             reads.push(self.prove_read(&folder, &dir_rel, name, bytes));
         }
-        let synced = self.prove_dirs(&folder, &dir_rel);
+        let synced = if reads.iter().any(std::result::Result::is_ok) {
+            self.prove_dirs(&folder, &dir_rel)
+        } else {
+            Ok(())
+        };
         reads
             .into_iter()
             .map(|read| match (read, &synced) {

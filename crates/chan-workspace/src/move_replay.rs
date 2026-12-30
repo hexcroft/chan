@@ -33,7 +33,9 @@ use crate::move_intent::{
 };
 use crate::move_private::{folder_of, look_named, names_gone, remove_own, restore_private, NameAt};
 use crate::move_volume::{root_matches, stamp_proves};
-use crate::rooted_fs::{EntryObservation, PrivateLook, RootedFs, Unproved};
+use crate::rooted_fs::{
+    beside_leaf_within, EntryObservation, PrivateLook, RootedFs, Unproved, NAME_MAX_BYTES,
+};
 use crate::sidecar_store::Outcome;
 
 /// A move a replay found with its entry at its source and nothing of it in
@@ -547,7 +549,7 @@ fn decide(
     let unproved = match (record, held) {
         (_, Some((_, false))) => Some(PendingCause::HoldUncommitted),
         (Some((record, false)), _) if record.is_done() => Some(PendingCause::DoneUncertain),
-        (Some((_, false)), _) => Some(PendingCause::Unproved),
+        (Some((_, false)), None) => Some(PendingCause::Unproved),
         _ => None,
     };
     if let Some(cause) = unproved {
@@ -1119,19 +1121,16 @@ impl Recovery<'_> {
         &mut self,
         dir: &cap_std::fs::Dir,
     ) -> std::result::Result<String, PendingCause> {
-        let leaf = self
-            .open
-            .src()
-            .rsplit('/')
-            .next()
-            .unwrap_or(self.open.src());
+        let src = self.open.src();
+        let (prefix, leaf) = src.split_at(src.rfind('/').map_or(0, |i| i + 1));
         for n in 1..=16 {
-            let name = crate::rooted_fs::beside_leaf(leaf.as_ref(), n);
+            let name = beside_leaf_within(leaf.as_ref(), n, NAME_MAX_BYTES);
             let name = name.into_string().map_err(|_| PendingCause::Unproved)?;
+            let path = format!("{prefix}{name}");
             let at = NameAt {
                 fs: self.fs,
                 parent: dir,
-                rel: &name,
+                rel: &path,
             };
             if look_named(&at)
                 .map_err(|_| PendingCause::Unobserved)?
@@ -1143,9 +1142,6 @@ impl Recovery<'_> {
                 .open
                 .with_beside(name)
                 .map_err(|_| PendingCause::Unproved)?;
-            let path = amended
-                .sealed(PrivateRole::Beside)
-                .ok_or(PendingCause::Unproved)?;
             if !matches!(
                 self.store.record_beside(self.open, &amended),
                 Outcome::Done(())
@@ -1453,10 +1449,19 @@ fn closing_barrier(fs: &RootedFs, findings: &[PrivateFinding]) -> Result<()> {
     for finding in findings {
         let again = fs.look_private(&finding.path);
         let same = match (&finding.look, &again) {
-            (PrivateLook::Absent { parent }, PrivateLook::Absent { parent: now })
-            | (PrivateLook::Occupied { parent, .. }, PrivateLook::Occupied { parent: now, .. }) => {
-                parent == now
-            }
+            (PrivateLook::Absent { parent }, PrivateLook::Absent { parent: now }) => parent == now,
+            (
+                PrivateLook::Occupied {
+                    parent,
+                    number,
+                    kind,
+                },
+                PrivateLook::Occupied {
+                    parent: dir,
+                    number: entry,
+                    kind: ty,
+                },
+            ) => (parent, number, kind) == (dir, entry, ty),
             _ => false,
         };
         if !same {

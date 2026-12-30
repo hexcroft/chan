@@ -3342,16 +3342,15 @@ impl RootedFs {
         };
         match (way.end, self.listed(at, named, next_rel, next)?) {
             (WayEnd::Whole, Listing::Exact) => Ok((way, numbers)),
-            (_, Listing::Respelled) => Err(WalkEnd::Unproved(Unproved::Spelling)),
-            // The listing lacks the name, the file's or a folder's the walk
-            // found nothing at: it is absent only where a look at the name,
-            // made after the listing, finds nothing either. A volume that
-            // holds two spellings equal shows the look an entry its listing
-            // spells another way.
-            (_, Listing::Missing) => {
+            // A sibling in another case may be a distinct name. Only a
+            // lookup tells whether the requested spelling resolves.
+            (_, listing @ (Listing::Missing | Listing::Respelled)) => {
                 let name = std::ffi::OsStr::new(next);
                 match self.number_at(next_rel, || FileNumber::at(at, name)) {
                     Ok(None) => Err(WalkEnd::Unproved(Unproved::Absent)),
+                    Ok(Some(_)) if matches!(listing, Listing::Respelled) => {
+                        Err(WalkEnd::Unproved(Unproved::Spelling))
+                    }
                     Ok(Some(_)) => Err(WalkEnd::Differs(
                         "a name its folder does not list holds an entry",
                     )),
@@ -6329,7 +6328,7 @@ pub(crate) mod name_limits {
 /// refusal: what Linux, the BSDs and macOS take for one name, and no more
 /// UTF-16 units than Windows takes, since a character never needs more
 /// UTF-16 units than UTF-8 bytes.
-const NAME_MAX_BYTES: usize = 255;
+pub(crate) const NAME_MAX_BYTES: usize = 255;
 
 /// How many bytes shorter each try after a name refused as too long is.
 const SHORTEN_STEP: usize = 16;
@@ -6340,7 +6339,11 @@ const SHORTEN_STEP: usize = 16;
 /// a stem of `limit` bytes or more at the start of `leaf` names it still. A
 /// name that is not UTF-8 is read lossily first, which only a name shorter
 /// than `limit` can avoid.
-fn beside_leaf_within(leaf: &std::ffi::OsStr, n: u32, limit: usize) -> std::ffi::OsString {
+pub(crate) fn beside_leaf_within(
+    leaf: &std::ffi::OsStr,
+    n: u32,
+    limit: usize,
+) -> std::ffi::OsString {
     let whole = beside_leaf(leaf, n);
     if whole.len() <= limit {
         return whole;
@@ -7774,8 +7777,8 @@ pub(crate) enum PrivateLook {
 /// Why an observation that was made vouches for no file at its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unproved {
-    /// A folder on the way, or the file's own name, is listed by its folder
-    /// only in another spelling: the same letters in another case.
+    /// A folder on the way, or the file's own name, resolves but is
+    /// listed by its folder only in another case.
     Spelling,
     /// A name on the way holds something that is not a folder, or the last
     /// name something that is not a regular file: a link, a special file,

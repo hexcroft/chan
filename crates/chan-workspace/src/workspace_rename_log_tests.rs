@@ -1858,10 +1858,63 @@ fn a_visit_recomposes_after_the_log_moved() {
     );
 }
 
+/// The first rename rewrites both notes on disk. Until the next rebuild the
+/// graph still names `old` and `old.md` where both notes now link to `a.md`.
+#[test]
+fn an_uncertain_pair_refuses_backlinks_through_an_earlier_rename() {
+    let (_config, root, workspace, _budget) = fixture();
+    plant(
+        root.path(),
+        &[
+            ("old.md", "# old\n"),
+            ("doc.md", "see [[old]]\n"),
+            ("link.md", "see [old](old.md)\n"),
+            ("k.md", "# k\n"),
+            ("other.md", "see [[k]]\n"),
+        ],
+    );
+    workspace.reindex(None).unwrap();
+    one_call(&workspace, "old.md", "a.md");
+    assert_eq!(log_of(&workspace), log(&[("old.md", "a.md")]));
+    assert_eq!(workspace.read_text("doc.md").unwrap(), "see [[./a]]\n");
+    assert_eq!(workspace.read_text("link.md").unwrap(), "see [old](a.md)\n");
+
+    let plans = [
+        planned(&workspace, "a.md", "b.md"),
+        planned(&workspace, "k.md", "k2.md"),
+    ];
+    let mut preview = preview_of(&workspace, &plans);
+    let mut retained = RetainedLinks::new();
+    let _ = issue_retained(&workspace, &mut preview, &mut retained, &plans[0]);
+    let links = noted(&retained);
+    retained.mark_released(&workspace);
+    foreign_record(&workspace, "b.md", "c.md");
+    clear(&workspace);
+
+    let mut composed = compose(&workspace, retained);
+    assert_eq!(composed.uncertain, paths(&["a.md"]));
+    let targets = composed.targets();
+    assert_eq!(composed.conflicts(), named(&["b.md", "doc.md", "link.md"]));
+    assert_eq!(
+        rows(&targets),
+        handed(&[("other.md", "other.md", false, true)])
+    );
+    assert_eq!(
+        links,
+        notes(&[
+            ("a.md", &[]),
+            ("doc.md", &["a.md"]),
+            ("link.md", &["a.md"]),
+            ("other.md", &["k.md"]),
+        ])
+    );
+}
+
 /// An uncertain pair refuses the notes the graph knows to link to it, and
 /// leaves a note that links only to another pair of the move to its visit,
 /// at its own path. A note planning reached only as a destination of the
-/// log is refused too, since the graph answers nothing for it.
+/// log is refused too, as is a note with an edge into the log that cannot
+/// be attributed to a planned pair, even alongside a known edge.
 #[test]
 fn an_uncertain_pair_charges_only_the_notes_that_link_to_it() {
     let (_config, root, workspace, _budget) = fixture();
@@ -1872,6 +1925,7 @@ fn an_uncertain_pair_charges_only_the_notes_that_link_to_it() {
             ("k.md", "# k\n"),
             ("n.md", "see [a](a.md)\n"),
             ("m.md", "see [k](k.md)\n"),
+            ("mixed.md", "see [[k]] and [[o]]\n"),
             ("o.md", "# o\n"),
         ],
     );
@@ -1892,7 +1946,10 @@ fn an_uncertain_pair_charges_only_the_notes_that_link_to_it() {
     let mut composed = compose(&workspace, retained);
     let targets = composed.targets();
     assert_eq!(rows(&targets), handed(&[("m.md", "m.md", false, true)]));
-    assert_eq!(composed.conflicts(), named(&["b.md", "d.md", "n.md"]));
+    assert_eq!(
+        composed.conflicts(),
+        named(&["b.md", "d.md", "mixed.md", "n.md"])
+    );
     assert_eq!(
         composed.path_of(target_at(&targets, "m.md")).as_deref(),
         Some("m.md")

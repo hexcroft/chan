@@ -217,7 +217,7 @@ fn guid(to: Option<&'static str>) -> impl Fn(&mut RawDomain) {
 
 fn device(to: u64) -> impl Fn(&mut RawDomain) {
     move |read| match read {
-        RawDomain::Mac { dev, .. } => *dev = to,
+        RawDomain::Linux { dev, .. } | RawDomain::Mac { dev, .. } => *dev = to,
         other => panic!("{other:?} has no device of this kind"),
     }
 }
@@ -562,7 +562,7 @@ fn mixed_subvol_masks_or_changed_mount_ids_give_no_stable_witness() {
         assert_arm(&found, MoveArm::Fallback, name);
     }
 
-    // The volume UUID is asked of the root alone.
+    // Only the root must answer a volume UUID.
     let fed = every(reads(&mac("apfs", true), &MOVE), uuid(None));
     let fed = but(fed, "", uuid(Some(UUID)));
     let found = classify_fed(&f, &fed, FROM, TO);
@@ -597,6 +597,34 @@ fn mixed_subvol_masks_or_changed_mount_ids_give_no_stable_witness() {
         let found = classify_fed(&f, fed, DEEP_FROM, DEEP_TO);
         assert_arm(&found, MoveArm::Fallback, name);
     }
+}
+
+#[test]
+fn an_apfs_entry_may_omit_the_volume_uuid_but_cannot_contradict_the_root() {
+    let root = mac("apfs", true);
+    let mut child = entry(&root, 1);
+    uuid(Some([0x22; 16]))(&mut child);
+    assert!(!same_domain(&root, &child));
+    uuid(None)(&mut child);
+    assert!(same_domain(&root, &child));
+    assert!(!same_domain(&child, &root));
+}
+
+#[test]
+fn a_linux_domain_requires_matching_device_and_magic() {
+    let root = ext4();
+    let mut child = entry(&root, 1);
+    device(2050)(&mut child);
+    let other_magic = linux(0x9123_683E, None);
+    assert_eq!(
+        [same_domain(&root, &child), same_domain(&root, &other_magic)],
+        [false, false]
+    );
+}
+
+#[test]
+fn a_windows_volume_guid_and_serial_cannot_override_the_filesystem_name() {
+    assert!(!same_domain(&windows("NTFS"), &windows("ReFS")));
 }
 
 #[test]

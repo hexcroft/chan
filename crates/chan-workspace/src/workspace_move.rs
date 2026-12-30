@@ -71,8 +71,8 @@ impl Workspace {
     /// given, as on a volume that holds two spellings of one name equal,
     /// the plan's arm is [`MoveArm::Fallback`] as well, and nothing is
     /// synced: no observation finds an entry through a folder so spelled,
-    /// so a move onto it could never be proved to have landed. An
-    /// observation that cannot be made is an error. On Unix the
+    /// so a move onto it could never be proved to have landed. Any other
+    /// failure to prove the folder is an error. On Unix the
     /// destination's folder and every directory above it up to the
     /// workspace root are then synced, so that folders made for the move
     /// are on stable storage before a record names them. The source
@@ -156,16 +156,16 @@ impl Workspace {
             }
         }
         // The walk reaches a folder under any spelling its volume holds
-        // equal to the stored one, and no observation finds an entry
-        // through a folder so spelled. Whatever else the observation
-        // finds is the checks around it to answer.
+        // equal to the stored one. A record requires the stored spelling
+        // and a fresh proof of the whole path from the root.
         if !to_dirs.is_empty() {
             match fs.observe_entry(to_dirs, true) {
+                EntryObservation::Found(_) => {}
                 EntryObservation::Unproved(Unproved::Spelling) => {
                     return Ok(MovePlan::unrecorded(from, to));
                 }
+                EntryObservation::Unproved(_) => return Err(changed()),
                 EntryObservation::Unobserved(error) => return Err(error),
-                EntryObservation::Found(_) | EntryObservation::Unproved(_) => {}
             }
         }
         #[cfg(unix)]
@@ -242,6 +242,10 @@ impl Workspace {
             fs.dir_number(to_dirs, parent)
                 .map_err(|error| map_cap_err(error, &to_path))?,
         );
+        if parents.0.device() != root_number.device() || parents.1.device() != root_number.device()
+        {
+            return Err(changed());
+        }
 
         let file = cfg!(unix) && !folder;
         let (private_leaf, probe_leaf, case_spare) = if file || case_only {
@@ -785,6 +789,15 @@ impl Observed {
     pub fn number(&self) -> Option<FileNumber> {
         match &self.observation {
             Observation::Read(read) => Some(read.number),
+            _ => None,
+        }
+    }
+
+    /// The stat taken with the observed bytes, or `None` where no file
+    /// was read. This does not look up the path again.
+    pub fn stat(&self) -> Option<&FileStat> {
+        match &self.observation {
+            Observation::Read(read) => Some(&read.stat),
             _ => None,
         }
     }

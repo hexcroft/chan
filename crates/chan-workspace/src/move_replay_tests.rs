@@ -69,7 +69,11 @@ struct Tree {
 }
 
 fn tree() -> Tree {
-    let (home, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    tree_in(tempfile::tempdir().unwrap())
+}
+
+fn tree_in(root: tempfile::TempDir) -> Tree {
+    let home = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("notes")).unwrap();
     std::fs::create_dir(root.path().join("archive")).unwrap();
     std::fs::write(root.path().join(FILE), TEXT).unwrap();
@@ -2269,6 +2273,32 @@ fn a_held_decision_is_created_once_and_synced_before_the_open_goes() {
     );
 }
 
+#[test]
+fn a_proved_hold_decides_even_when_the_matching_open_fails_its_barrier() {
+    let tree = tree();
+    let library = Library::open_at(tree.config.clone()).unwrap();
+    let workspace = open(&library, tree.root.path());
+    let _volume = move_hooks::volume(&tree.key);
+    let plan = planned(&workspace, MOVED);
+    let evidence = plan
+        .read_sources(&workspace, MoveManifest::default())
+        .unwrap();
+    let sealed = plan.seal(&workspace, evidence).unwrap();
+    let id = sealed.intent_id().to_owned();
+    drop(workspace.publish_move(sealed).unwrap());
+    let store = workspace.move_store().unwrap();
+    let open = store.scan().opens.pop().unwrap();
+    store.hold(&open, &[], &[]).into_result().unwrap();
+
+    let point = Point::Store(Stage::ProveDirSync);
+    let log = move_hooks::log(&[&tree.store]);
+    let _failed = move_hooks::fail_at(&tree.store, "moves", point, 1);
+    let replay = workspace.replay_moves().unwrap();
+    assert!(log.entries().contains(&(point, "moves".to_owned())));
+    assert_eq!(summary(&replay), held_empty(&id));
+    assert_eq!(records(&tree), (vec![], vec![format!("{id}.json")]));
+}
+
 #[cfg(unix)]
 #[test]
 fn both_visible_names_holding_the_entry_leave_the_move_held() {
@@ -3080,6 +3110,79 @@ fn a_duplicate_left_by_a_killed_restore_is_removed_and_not_restored_again() {
         };
         assert_eq!(reports, [first, (Summary::default(), None)]);
     }
+}
+
+/// Leave the sealed file at the private name as after a detach. With no
+/// occupant yet, race the restore by taking the source at the link call.
+#[cfg(unix)]
+#[track_caller]
+fn replay_file_beside(tree: &Tree, src: &str, dst: &str, occupied: Option<&str>, copy: &str) {
+    let library = Library::open_at(tree.config.clone()).unwrap();
+    let workspace = open(&library, tree.root.path());
+    let _volume = move_hooks::volume(&tree.key);
+    let plan = planned_from(&workspace, src, dst);
+    let evidence = plan
+        .read_sources(&workspace, MoveManifest::default())
+        .unwrap();
+    drop(plan.seal(&workspace, evidence).unwrap());
+    let names = names(tree, dst);
+    let file = snapshot(&tree.disk(src)).unwrap();
+    let private = tree.disk(&names.private);
+    std::fs::rename(tree.disk(src), &private).unwrap();
+    let _race = if let Some(path) = occupied {
+        std::fs::write(tree.disk(path), "foreign").unwrap();
+        None
+    } else {
+        let key = tree.key.clone();
+        let path = tree.disk(src);
+        Some(move_hooks::observe(move |step| {
+            if step.scope == key && step.point == Point::RestoreSource {
+                std::fs::write(&path, "foreign")?;
+            }
+            Ok(())
+        }))
+    };
+    let log = move_hooks::log(&[&tree.key]);
+    let replay = workspace.replay_moves().unwrap();
+    let steps = log.entries();
+    if occupied != Some(src) {
+        assert!(steps.contains(&(Point::RestoreSource, src.to_owned())));
+    }
+    assert_eq!(summary(&replay), held_empty(&names.id));
+    assert_eq!(replay.held[0].beside(), Some(copy));
+    let beside = format!("notes/{copy}");
+    assert!(steps
+        .iter()
+        .take_while(|(point, _)| *point != Point::BesidePublish)
+        .any(|(point, path)| *point == Point::NumberRead && path == &beside));
+    assert_eq!(snapshot(&tree.disk(&beside)), Some(file));
+    assert_eq!(
+        std::fs::read(tree.disk(occupied.unwrap_or(src))).unwrap(),
+        b"foreign"
+    );
+    assert!(!private.exists());
+    assert!(open_bytes(tree, &names.id).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_collision_at_restore_keeps_the_detached_entry_beside_the_source() {
+    replay_file_beside(&tree(), FILE, MOVED, None, "a copy.md");
+    let test = "a_file_collision_at_restore_keeps_the_detached_entry_beside_the_source";
+    if let Some(base) = crate::workspace::casefold_test_dir(test) {
+        let tree = tree_in(tempfile::TempDir::new_in(base).unwrap());
+        replay_file_beside(&tree, FILE, CASED, Some(CASED), "a copy.md");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_nested_restore_fits_the_copy_name_to_the_folder_limit() {
+    let tree = tree();
+    let src = format!("notes/{}.md", "a".repeat(252));
+    std::fs::rename(tree.disk(FILE), tree.disk(&src)).unwrap();
+    let copy = format!("{} copy.md", "a".repeat(247));
+    replay_file_beside(&tree, &src, MOVED, Some(&src), &copy);
 }
 
 #[cfg(unix)]

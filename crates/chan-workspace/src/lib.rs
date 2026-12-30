@@ -156,6 +156,7 @@ pub use move_intent::{
     DoneMapping, HeldDraft, HeldMove, HeldPath, HeldPhase, Landed, MoveIntent, MoveStore,
     OpenIntents, PrivateDebt, PrivateRole,
 };
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use move_volume::RawDomain;
 pub use move_volume::{MoveArm, MoveClass, MoveWitness};

@@ -629,6 +629,8 @@ fn arm_plain_answers() {
     let observed = f.observe(FILE);
     assert_saw(&observed, Saw::Read, "the fixture's file");
     assert_eq!(observed.bytes(), Some(TEXT.as_bytes()));
+    assert_eq!(observed.stat(), Some(&f.workspace.stat(FILE).unwrap()));
+    assert_eq!(f.observe("notes/none.md").stat(), None);
     let number = number_at_path(&disk.join(FILE));
     assert_eq!(observed.number(), Some(number));
     let read = kept(&observed);
@@ -702,21 +704,14 @@ fn arm_plain_answers() {
         unproved(Unproved::Absent),
         "no folder midway",
     );
-    assert_saw(
-        &f.observe("notes/A.md"),
-        unproved(Unproved::Spelling),
-        "a file in another case",
-    );
-    assert_saw(
-        &f.observe("Notes/a.md"),
-        unproved(Unproved::Spelling),
-        "a folder in another case",
-    );
-    assert_saw(
-        &f.observe("a/B/c/d.md"),
-        unproved(Unproved::Spelling),
-        "a folder midway in another case",
-    );
+    let other_case = if folds(&f) {
+        Unproved::Spelling
+    } else {
+        Unproved::Absent
+    };
+    for path in ["notes/A.md", "Notes/a.md", "a/B/c/d.md"] {
+        assert_saw(&f.observe(path), unproved(other_case), path);
+    }
     assert_saw(
         &f.observe("notes"),
         unproved(Unproved::Kind),
@@ -1513,11 +1508,12 @@ fn arm_drift_between_observations() {
     let aside = f.disk().join("notes.aside");
     std::fs::rename(f.disk().join("notes"), &aside).unwrap();
     std::fs::rename(&aside, f.disk().join("Notes")).unwrap();
-    assert_saw(
-        &f.observe(FILE),
-        Saw::Unproved(Unproved::Spelling),
-        "a folder renamed to another case",
-    );
+    let expected = if folds(&f) {
+        Unproved::Spelling
+    } else {
+        Unproved::Absent
+    };
+    assert_saw(&f.observe(FILE), Saw::Unproved(expected), "renamed folder");
 }
 
 #[test]
@@ -3473,6 +3469,62 @@ fn classification_takes_the_nearest_existing_ancestor_and_rechecks_created_paren
 }
 
 #[test]
+fn planning_rechecks_the_domain_above_the_nearest_existing_folder() {
+    let f = fixture();
+    std::fs::create_dir_all(f.disk().join("x/y")).unwrap();
+    let to = "x/y/b.md";
+    let class = MoveClass::classify(&f.workspace, FILE, to).unwrap();
+    assert_eq!(class.ancestor, "x/y".len());
+    let rename = f.workspace.plan_rename(FILE, to, None, &|| false).unwrap();
+    let _changed = move_hooks::feed_domain(f.root(), "x", elsewhere(&root_domain(&f)));
+    let answer = f.workspace.plan_move(&class, &rename);
+    assert!(
+        matches!(answer, Err(ChanError::WriteConflict { .. })),
+        "{:?}",
+        answer.as_ref().map(MovePlan::arm)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn planning_refuses_a_missing_or_replaced_destination_folder() {
+    for replace in [false, true] {
+        let f = fixture_with_archive(fixture());
+        let folder = f.disk().join("archive");
+        let aside = f.disk().join("aside");
+        let _changed = at_reach(f.root(), Point::ObserveList, 1, move || {
+            std::fs::rename(&folder, &aside).unwrap();
+            if replace {
+                std::fs::write(&folder, b"file").unwrap();
+            }
+        });
+        let answer = plan(&f, FILE, "archive/b.md");
+        assert!(f.disk().join("aside").is_dir());
+        assert!(
+            matches!(answer, Err(ChanError::WriteConflict { .. })),
+            "replace={replace}: {:?}",
+            answer.as_ref().map(MovePlan::arm)
+        );
+    }
+}
+
+#[test]
+fn planning_requires_both_parent_numbers_on_the_roots_device() {
+    let f = fixture_with_archive(fixture());
+    for folder in ["notes", "archive"] {
+        let number = number_at_path(&f.disk().join(folder));
+        let other = move_hooks::number_unix(number.device().wrapping_add(1), 17);
+        let _changed = move_hooks::feed_number(f.root(), folder, other);
+        let answer = plan(&f, FILE, "archive/b.md");
+        assert!(
+            matches!(answer, Err(ChanError::WriteConflict { .. })),
+            "{folder}: {:?}",
+            answer.as_ref().map(MovePlan::arm)
+        );
+    }
+}
+
+#[test]
 fn a_carried_source_seals_its_vouched_image_unless_the_file_proves() {
     let sha = hex(&Sha256::digest(TEXT));
     let sealed_source = |f: &Fixture, vouched: Landed| {
@@ -3945,6 +3997,9 @@ fn assert_respelled(f: &Fixture, folder: &str, now: &str, before: &str) {
 /// a volume, with the folder `archive`.
 fn respelled_paths_take_no_record(fixture: impl Fn() -> Fixture) {
     let f = fixture();
+    for path in ["notes/A.md", "Notes/a.md"] {
+        assert_saw(&f.observe(path), Saw::Unproved(Unproved::Spelling), path);
+    }
     drop(stable(&f, FILE, "archive/a.md"));
 
     // The destination's folder.
@@ -3990,17 +4045,27 @@ fn a_path_spelled_another_way_than_stored_takes_no_record() {
     let f = fixture_with_archive(fixture());
     drop(stable(&f, FILE, TO));
 
-    // A name is reached as it is given and listed only in another
-    // spelling, as a volume that holds the two equal answers: here another
-    // program respells it between the walk to it and its listing.
+    // A terminal name respelled before listing can still resolve on a
+    // folding volume. Otherwise its disappearance is a conflict.
     #[cfg(unix)]
     {
+        let check_terminal = |f: &Fixture, arm: &str| {
+            if folds(f) {
+                assert_takes_no_record(f, FILE, TO, arm);
+            } else {
+                assert!(
+                    matches!(plan(f, FILE, TO), Err(ChanError::WriteConflict { .. })),
+                    "{arm}"
+                );
+            }
+        };
         let arm = "the destination's folder listed only in another spelling";
         let f = fixture_with_archive(fixture());
         let respelling = respelling_at_its_listing(&f, "archive", "archive", "Archive");
-        let reached = assert_takes_no_record(&f, FILE, TO, arm);
+        let log = move_hooks::log(&[f.root()]);
+        check_terminal(&f, arm);
         drop(respelling);
-        assert_nothing_synced(&reached, arm);
+        assert_nothing_synced(&log.entries(), arm);
         assert_respelled(&f, "", "Archive", "archive");
 
         let arm = "the source's folder listed only in another spelling";
@@ -4013,7 +4078,7 @@ fn a_path_spelled_another_way_than_stored_takes_no_record() {
         let arm = "the source's name listed only in another spelling";
         let f = fixture_with_archive(fixture());
         let respelling = respelling_at_its_listing(&f, FILE, FILE, "notes/A.md");
-        assert_takes_no_record(&f, FILE, TO, arm);
+        check_terminal(&f, arm);
         drop(respelling);
         assert_respelled(&f, "notes", "A.md", "a.md");
     }
@@ -4793,6 +4858,81 @@ fn sealed_case_folder(f: &Fixture) -> (Vec<String>, SealedMove) {
 /// Whether the fixture's volume holds two spellings of one name equal.
 fn folds(f: &Fixture) -> bool {
     f.disk().join("NOTES").exists()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_case_sensitive_move_can_change_a_file_or_folder_spelling() {
+    for (from, to) in [("notes/note.md", "notes/NOTE.md"), ("dir", "Dir")] {
+        let f = fixture();
+        if from == "dir" {
+            std::fs::create_dir(f.disk().join(from)).unwrap();
+        } else {
+            std::fs::write(f.disk().join(from), TEXT).unwrap();
+        }
+        let number = number_at_path(&f.disk().join(from));
+        assert!(!f.disk().join(to).try_exists().unwrap());
+        let plan = stable(&f, from, to);
+        let evidence = plan
+            .read_sources(&f.workspace, MoveManifest::default())
+            .unwrap();
+        let sealed = plan.seal(&f.workspace, evidence).unwrap();
+        f.workspace.publish_move(sealed).unwrap();
+        assert_eq!(number_at_path(&f.disk().join(to)), number);
+        assert!(!f.disk().join(from).try_exists().unwrap());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_case_sensitive_move_ignores_a_destination_sibling_in_another_case() {
+    let f = fixture();
+    let sibling = f.disk().join("notes/B.md");
+    std::fs::write(&sibling, b"other").unwrap();
+    let number = number_at_path(&f.disk().join(FILE));
+    drop(published_bare(&f, BESIDE));
+    assert_eq!(number_at_path(&f.disk().join(BESIDE)), number);
+    assert_eq!(std::fs::read(sibling).unwrap(), b"other");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_case_sensitive_move_resumes_beside_a_source_sibling_in_another_case() {
+    let f = fixture();
+    let (from, to) = ("notes/readme.md", "notes/other.md");
+    std::fs::write(f.disk().join(from), TEXT).unwrap();
+    std::fs::write(f.disk().join("notes/Readme.md"), b"other").unwrap();
+    let plan = stable(&f, from, to);
+    let evidence = plan
+        .read_sources(&f.workspace, carrying(from, to, None))
+        .unwrap();
+    let sealed = plan.seal(&f.workspace, evidence).unwrap();
+    let id = sealed.intent_id().to_owned();
+    drop(f.workspace.publish_move(sealed).unwrap());
+    let (f, ()) = f.reopen(|_| ());
+    let replay = f.workspace.replay_moves().unwrap();
+    assert_eq!((replay.resumed.len(), replay.held.len()), (1, 0));
+    assert_eq!(replay.resumed[0].intent().intent_id(), id);
+    assert_eq!(
+        std::fs::read(f.disk().join("notes/Readme.md")).unwrap(),
+        b"other"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_case_sensitive_move_observes_a_deleted_target_beside_another_spelling() {
+    let f = fixture();
+    drop(published_bare(&f, BESIDE));
+    std::fs::write(f.disk().join("notes/B.md"), b"other").unwrap();
+    std::fs::remove_file(f.disk().join(BESIDE)).unwrap();
+    assert_saw(&f.observe(BESIDE), Saw::Unproved(Unproved::Absent), BESIDE);
+    let _fail = move_hooks::fail_at(f.root(), BESIDE, Point::NumberRead, 1);
+    assert_saw(
+        &f.observe(BESIDE),
+        Saw::Unobserved(Unobserved::Fault),
+        BESIDE,
+    );
 }
 
 /// The whole number of the entry at `path`, `None` where nothing is there.
@@ -7864,6 +8004,11 @@ fn each_intent_transition_is_synced_before_its_next_effect() {
     };
     before(Point::Durable(Transition::Sealed), Point::PlaceholderCreate);
     before(Point::Durable(Transition::Witnessed), Point::ProbeLink);
+    before(Point::Durable(Transition::Installed), Point::PairRemove);
+    before(
+        Point::Durable(Transition::Installed),
+        Point::Store(Stage::Unlink),
+    );
     before(Point::Durable(Transition::Completed), Point::Finished);
     // On the record's name, each transition is durable only after the
     // write that makes it: the creation's publication, the sync of its
@@ -9347,6 +9492,7 @@ fn replay_restores_legacy_bytes_and_case_intermediates_and_refuses_damage() {
             (Point::Published, FILE, PartKind::Document, false),
             (Point::Published, FILE, PartKind::Journal, false),
             (Point::PairRemove, BESIDE, PartKind::Document, false),
+            (Point::PairRemove, BESIDE, PartKind::Document, true),
             (Point::SourcesRemoved, BESIDE, PartKind::Document, true),
             (Point::PairRemove, FILE, PartKind::Document, true),
         ] {

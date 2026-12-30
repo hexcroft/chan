@@ -740,14 +740,14 @@ struct PlannedCandidate {
     had_live: bool,
     /// What planning holds of it to compare at its visit.
     identity: Identity,
-    /// The old paths of the planned pairs a link edge of the graph leads
-    /// to from it, a stem counted as its `.md` path.
+    /// The old paths of the planned pairs its links reach, directly or
+    /// through the rename log, a stem counted as its `.md` path.
     links_to: std::collections::BTreeSet<String>,
     /// `links_to` names every planned pair the graph knows it to link to,
     /// for every pair of the move: the planning that listed it was made
     /// before any item of the move was retained, so its plans were all of
-    /// them, and it reached the candidate through a link edge or not as a
-    /// destination. The graph answers nothing for a destination no edge
+    /// them, and every edge found could be attributed to a pair.
+    /// The graph answers nothing for a destination no edge
     /// leads from, and a planning made once an item is retained asks about
     /// the plans left alone.
     vouched: bool,
@@ -5989,17 +5989,25 @@ impl Workspace {
                 .collect();
             for edge in edges {
                 let now = log.get(&edge.src).cloned().unwrap_or(edge.src);
-                let candidate = reached.entry(now).or_default();
-                candidate.backlink = true;
-                // The graph keeps a wiki link's target without its `.md`:
-                // an edge counts for the pair at either spelling.
-                if olds.contains(edge.dst.as_str()) {
-                    candidate.links_to.insert(edge.dst.clone());
-                }
+                let candidate = reached.entry(now).or_insert_with(|| PlannedCandidate {
+                    backlink: true,
+                    vouched: true,
+                    ..PlannedCandidate::default()
+                });
+                // Until reindex, a rewritten note can still point to the
+                // previous name in the graph. Check both spellings of a
+                // wiki target, including their redirects.
                 let with_md = format!("{}.md", edge.dst);
-                if olds.contains(with_md.as_str()) {
-                    candidate.links_to.insert(with_md);
+                let mut matched = false;
+                for name in [&edge.dst, &with_md] {
+                    for old in std::iter::once(name).chain(log.get(name)) {
+                        if olds.contains(old.as_str()) {
+                            candidate.links_to.insert(old.clone());
+                            matched = true;
+                        }
+                    }
                 }
+                candidate.vouched &= matched;
             }
         }
         for (index, plan) in plans.iter().enumerate() {
@@ -6019,7 +6027,10 @@ impl Workspace {
             if held.is_some_and(|held| held.contains(&now)) {
                 continue;
             }
-            candidate.vouched = held.is_none() && (candidate.backlink || !candidate.destination);
+            if !candidate.backlink {
+                candidate.vouched = !candidate.destination;
+            }
+            candidate.vouched &= held.is_none();
             let planned_path = moved_path(&planned, &now).to_owned();
             if !fs_ops::is_indexable_text(&now) && !fs_ops::is_indexable_text(&planned_path) {
                 continue;
