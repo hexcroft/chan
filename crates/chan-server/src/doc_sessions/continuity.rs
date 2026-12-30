@@ -51,6 +51,17 @@ fn may_adopt(proof: Proof, renewed: bool) -> bool {
         || renewed && matches!(proof, Proof::Unproved(Unproved::Identity))
 }
 
+pub(super) fn clean(state: &SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Clean
+            | SessionState::Observing {
+                dirty_since: None,
+                ..
+            }
+    )
+}
+
 fn adoption(carried: &Carried, observed: &Observed) -> Option<Renewal> {
     let proof = Checkpoint::new(None, observed.stat()?.mtime_ns, observed.bytes()?);
     Some(Renewal::new(carried, observed.number()?, &proof))
@@ -86,15 +97,20 @@ pub(super) fn check_load(
     if expected.is_some_and(|epoch| image.as_ref().is_none_or(|image| image.id != epoch)) {
         return Err(AttachError::MoveUnverified);
     }
-    let Some((image, carried)) = image.and_then(|image| {
-        index
-            .carried(path, Some(&image.id))
-            .map(|carried| (image, carried))
-    }) else {
+    let Some(image) = image else {
         if names_history || recovering {
             return Err(refusal(named));
         }
         return Ok(CheckedLoad::default());
+    };
+    // A reuse can have its own acknowledged edits while a redirect for
+    // an earlier occupant is still alive. Recovery belongs to that pair.
+    let Some(carried) = index.carried(path, Some(&image.id)) else {
+        return if names_history {
+            Err(AttachError::MoveUnverified)
+        } else {
+            Ok(CheckedLoad::default())
+        };
     };
     let vouched = image.vouched(&carried);
     let observed = Landed::observe(workspace, path);
@@ -172,7 +188,7 @@ impl DocRegistry {
                         return Err(AttachError::Busy);
                     }
                     let mut st = session.lock_state();
-                    if !matches!(st.session_state, SessionState::Clean) || st.marked_by_move() {
+                    if !clean(&st.session_state) || st.marked_by_move() {
                         return Err(AttachError::Busy);
                     }
                     session.closed.store(true, Ordering::SeqCst);
@@ -261,7 +277,7 @@ impl DocSession {
             }
             _ if names_history
                 && may_adopt(proof, renewed)
-                && matches!(self.lock_state().session_state, SessionState::Clean) =>
+                && clean(&self.lock_state().session_state) =>
             {
                 let evidence = observed.evidence().ok_or(AttachError::MoveUnverified)?;
                 let renewal = adoption(carried, &observed).ok_or(AttachError::MoveUnverified)?;
@@ -390,7 +406,8 @@ impl DocSession {
                     st.continuity_held = false;
                     None
                 }
-                _ if matches!(st.session_state, SessionState::Clean)
+                _ if !st.continuity_held
+                    && clean(&st.session_state)
                     && may_adopt(proof, st.image.renewed(carried).is_some()) =>
                 {
                     adoption(carried, &observed)
@@ -471,7 +488,7 @@ impl DocSession {
                     st.continuity_held = false;
                     None
                 }
-                _ if matches!(st.session_state, SessionState::Clean)
+                _ if clean(&st.session_state)
                     && may_adopt(proof, st.image.renewed(carried).is_some()) =>
                 {
                     adoption(carried, &observed)
@@ -603,4 +620,487 @@ pub(super) fn numbered(
         Renewal::new(carried, number, &proof)
     });
     (stat, renewal)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::super::tests::{fixture, Fixture};
+    use super::*;
+    use chan_workspace::move_hooks::{self, Point};
+    use chan_workspace::sidecar_store::stages::Stage;
+    use std::fs;
+
+    const PATH: &str = "b.md";
+
+    pub(in super::super) fn carry(fx: &Fixture, path: &str, epoch: String) -> Carried {
+        let carry = Carried {
+            epoch,
+            intent_id: "a".repeat(32),
+            landed: Landed::observe(&fx.workspace, path).evidence().unwrap(),
+        };
+        fx.registry.gate.moves.seed("a.md", path, carry.clone());
+        carry
+    }
+
+    fn cold(raw: &str) -> (Fixture, move_hooks::Fed, Carried) {
+        let fx = fixture(&[(PATH, "seed")]);
+        let volume = move_hooks::volume(fx.workspace.root());
+        fs::write(fx.root.path().join(PATH), raw).unwrap();
+        let time = fx.workspace.stat(PATH).unwrap().mtime_ns;
+        let epoch = seed_cold_checkpoint(&fx.workspace, PATH, raw.as_bytes(), time, 0);
+        let carried = carry(&fx, PATH, epoch);
+        (fx, volume, carried)
+    }
+
+    pub(in super::super) async fn probe(
+        fx: &Fixture,
+        path: &str,
+        carry: &Carried,
+        version: u64,
+        text: &str,
+    ) -> Result<DocAttachHandle, AttachError> {
+        fx.registry
+            .attach_wire(
+                &fx.workspace,
+                path,
+                "probe",
+                Some(Resume {
+                    version,
+                    epoch: Some(&carry.epoch),
+                }),
+                Some("reader"),
+                Some(&journal::sha256_hex(text.as_bytes())),
+                false,
+            )
+            .await
+    }
+
+    async fn edit(fx: &Fixture, page: &DocAttachHandle, text: &str) {
+        let image = page.session.lock_state().image.clone();
+        let before = page.session.lock_state().text.clone();
+        page.push_wire_at(
+            Instant::now(),
+            Ok(&fx.workspace),
+            image.version,
+            Some(&image.id),
+            vec![WireUpdate {
+                client_id: "reader".into(),
+                seq: Some((image.version + 1).into()),
+                changes: synthetic_changes(&before, text, "reader", DiffBudget::OffLock),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.session.lock_state().text, text);
+    }
+
+    async fn pass(fx: &Fixture, page: &DocAttachHandle) {
+        page.session.lock_state().flush_now = true;
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+    }
+
+    pub(in super::super) async fn restart(fx: &mut Fixture, path: &str, carry: &Carried) {
+        fx.registry = Arc::new(DocRegistry::new());
+        fx.registry.gate.moves.seed("a.md", path, carry.clone());
+        fx.registry.load_recoveries(&fx.workspace).await;
+    }
+
+    fn saved(fx: &Fixture) -> Vec<Option<Vec<u8>>> {
+        let key = lineage::Key::new(PATH).unwrap();
+        [
+            key.record.as_str(),
+            key.tail.as_str(),
+            "v1/documents/b.md.json",
+            "v1/documents/b.md.journal",
+        ]
+        .into_iter()
+        .map(|item| {
+            let file = fx.workspace.paths().editor_sessions.join(item);
+            file.try_exists().unwrap().then(|| fs::read(file).unwrap())
+        })
+        .collect()
+    }
+
+    fn rewrite(at: &std::path::Path, text: &str, replace: bool) {
+        let modified = fs::metadata(at).unwrap().modified().unwrap();
+        let new = at.with_extension("pending");
+        let target = if replace { new.as_path() } else { at };
+        fs::write(target, text).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(target)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        if replace {
+            fs::rename(new, at).unwrap();
+        }
+    }
+
+    pub(in super::super) fn assert_renewed(fx: &Fixture, path: &str, carried: &Carried) {
+        let image = select_carried(&fx.workspace, path).unwrap().unwrap();
+        assert_eq!(image.id, carried.epoch);
+        let renewal = image.renewed(carried).expect("the persisted renewal");
+        assert_eq!(
+            Landed::observe(&fx.workspace, path).against(&renewal),
+            Proof::Proved
+        );
+    }
+
+    #[tokio::test]
+    async fn a_carried_target_without_its_lineage_answers_move_unverified() {
+        for cause in ["other", "missing", "damaged", "io"] {
+            let (fx, _volume, carried) = cold("base");
+            let root = &fx.workspace.paths().editor_sessions;
+            let key = lineage::Key::new(PATH).unwrap();
+            let record = root.join(&key.record);
+            fs::write(root.join(&key.tail), b"keep this tail").unwrap();
+            match cause {
+                "other" => {
+                    seed_cold_checkpoint(&fx.workspace, PATH, b"base", None, 0);
+                }
+                "missing" => fs::remove_file(&record).unwrap(),
+                "damaged" => fs::write(&record, b"{").unwrap(),
+                _ => {}
+            }
+            fx.registry.ensure_inventory(&fx.workspace).await;
+            let before = saved(&fx);
+            let _failure = (cause == "io")
+                .then(|| move_hooks::fail_at(root, &key.record, Point::Store(Stage::ReadOpen), 1));
+            let result = probe(&fx, PATH, &carried, 0, "base").await;
+            if cause == "io" {
+                assert!(matches!(result, Err(AttachError::Busy)));
+            } else {
+                assert!(
+                    matches!(result, Err(AttachError::MoveUnverified)),
+                    "{cause}"
+                );
+            }
+            assert!(fx.registry.get(PATH).is_none());
+            assert_eq!(saved(&fx), before);
+            assert!(!root.join("lineage/bad").try_exists().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_carried_target_replaced_after_lookup_answers_move_unverified() {
+        let (fx, _volume, carried) = cold("base");
+        let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+        edit(&fx, &page, "ours").await;
+        assert!(matches!(
+            probe(&fx, "a.md", &carried, 1, "ours").await,
+            Err(AttachError::Moved { to, .. }) if to == PATH
+        ));
+        let before = saved(&fx);
+        rewrite(&fx.root.path().join(PATH), "twin", true);
+        assert!(matches!(
+            probe(&fx, PATH, &carried, 1, "ours").await,
+            Err(AttachError::MoveUnverified)
+        ));
+        assert_eq!(page.session.epoch(), carried.epoch);
+        assert_eq!(page.session.attach_count(), 1);
+        assert_eq!(saved(&fx), before);
+    }
+
+    #[tokio::test]
+    async fn a_carried_target_proves_identity_while_it_is_the_landed_file() {
+        for dirty in [true, false] {
+            let (fx, _volume, carried) = cold("base");
+            let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+            if dirty {
+                edit(&fx, &page, "ours").await;
+            }
+            let before = saved(&fx);
+            rewrite(&fx.root.path().join(PATH), "base", true);
+            assert!(matches!(
+                probe(&fx, PATH, &carried, 0, "base").await,
+                Err(AttachError::MoveUnverified)
+            ));
+            assert_eq!(saved(&fx), before);
+            assert_eq!(page.session.attach_count(), 1);
+            assert!(page.session.lock_state().continuity_held);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_carried_target_proves_its_bytes() {
+        for (new, token) in [("edit", true), ("longer", true), ("edit", false)] {
+            let (fx, _volume, carried) = cold("base");
+            let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+            edit(&fx, &page, "ours").await;
+            if !token {
+                page.session.lock_state().flushed_mtime_ns = None;
+            }
+            rewrite(&fx.root.path().join(PATH), new, false);
+            assert!(matches!(
+                probe(&fx, PATH, &carried, 1, "ours").await,
+                Err(AttachError::MoveUnverified)
+            ));
+            assert_eq!(page.session.lock_state().text, "ours");
+            assert_eq!(page.session.attach_count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clean_carried_target_folds_an_external_edit_under_the_attach() {
+        for (published, replace) in [(false, false), (false, true), (true, true)] {
+            let (fx, _volume, carried) = cold("base");
+            let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+            if published {
+                edit(&fx, &page, "ours").await;
+                pass(&fx, &page).await;
+                assert_renewed(&fx, PATH, &carried);
+            }
+            rewrite(&fx.root.path().join(PATH), "edit", replace);
+            let base = if published { "ours" } else { "base" };
+            let result = probe(&fx, PATH, &carried, u64::from(published), base).await;
+            if replace && !published {
+                assert!(matches!(result, Err(AttachError::MoveUnverified)));
+                assert_eq!(page.session.lock_state().text, "base");
+                continue;
+            }
+            let mut attached = result.unwrap();
+            assert!(attached.resumed());
+            let OutItem::Frame(frame) = attached.take_items().try_recv().unwrap() else {
+                panic!("expected the resume");
+            };
+            let answer: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(answer["type"], "updates");
+            assert_eq!(answer["updates"][0]["clientID"], "$disk");
+            assert_eq!(page.session.lock_state().text, "edit");
+            assert_renewed(&fx, PATH, &carried);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clean_carried_target_can_finish_corroborating_an_empty_file() {
+        let (fx, _volume, carried) = cold("base");
+        let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+        rewrite(&fx.root.path().join(PATH), "", false);
+        assert!(matches!(
+            probe(&fx, PATH, &carried, 0, "base").await,
+            Err(AttachError::Busy)
+        ));
+        *page
+            .session
+            .lock_state()
+            .session_state
+            .content_observation_mut()
+            .unwrap() = Instant::now() - CORROBORATE_AFTER - Duration::from_millis(5);
+        assert!(probe(&fx, PATH, &carried, 0, "base")
+            .await
+            .unwrap()
+            .resumed());
+        assert_eq!(page.session.lock_state().text, "");
+        assert_renewed(&fx, PATH, &carried);
+    }
+
+    #[tokio::test]
+    async fn an_unnumbered_publication_cannot_renew_a_move() {
+        for earlier in [true, false] {
+            let (fx, _volume, carried) = cold("base");
+            let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+            if earlier {
+                edit(&fx, &page, "one").await;
+                pass(&fx, &page).await;
+                assert_renewed(&fx, PATH, &carried);
+            }
+            let prior = page.session.lock_state().image.renewal.clone();
+            edit(&fx, &page, "two").await;
+            let fault = move_hooks::fail_at(fx.workspace.root(), PATH, Point::NumberedCompare, 1);
+            pass(&fx, &page).await;
+            drop(fault);
+            assert_eq!(fx.workspace.read_text(PATH).unwrap(), "two");
+            assert_eq!(page.session.lock_state().image.renewal, prior);
+            assert_eq!(
+                select_carried(&fx.workspace, PATH)
+                    .unwrap()
+                    .unwrap()
+                    .renewal,
+                prior
+            );
+            if !earlier {
+                assert!(matches!(
+                    probe(&fx, PATH, &carried, 1, "two").await,
+                    Err(AttachError::MoveUnverified)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_after_the_proof_sends_the_attach_back_to_its_proof() {
+        // Each successful observation lists the name on both walks. Swap
+        // before the final observation or between its read and closing
+        // walk. A swap inside read itself can instead fail the stat check.
+        for (point, after, total) in [(Point::ObserveList, 2, 6), (Point::ObserveRewalk, 1, 3)] {
+            let (fx, _volume, carried) = cold("base");
+            let root = fx.workspace.root().to_path_buf();
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&count);
+            let _hook = move_hooks::observe(move |reached| {
+                if reached.scope == root
+                    && reached.item == PATH
+                    && reached.point == point
+                    && seen.fetch_add(1, Ordering::SeqCst) == after
+                {
+                    rewrite(&root.join(PATH), "base", true);
+                }
+                Ok(())
+            });
+            let result = probe(&fx, PATH, &carried, 0, "base").await.map(drop);
+            assert!(
+                matches!(result, Err(AttachError::MoveUnverified)),
+                "{point:?}: {result:?}"
+            );
+            assert_eq!(count.load(Ordering::SeqCst), total, "{point:?}");
+            assert!(fx.registry.get(PATH).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_and_restarted_carried_targets_prove_from_disk_evidence() {
+        let (mut fx, _volume, carried) = cold("base");
+        let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+        assert!(page.resumed());
+        drop(page);
+        fx.registry.test_reap_detached(PATH);
+        let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+        edit(&fx, &page, "ours").await;
+        pass(&fx, &page).await;
+        drop(page);
+        restart(&mut fx, PATH, &carried).await;
+        let page = probe(&fx, PATH, &carried, 1, "ours").await.unwrap();
+        assert!(page.resumed());
+        assert_renewed(&fx, PATH, &carried);
+        edit(&fx, &page, "next").await;
+        drop(page);
+        let before = saved(&fx);
+        rewrite(&fx.root.path().join(PATH), "twin", true);
+        for _ in 0..2 {
+            restart(&mut fx, PATH, &carried).await;
+            fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+            assert!(fx.registry.get(PATH).is_none());
+            assert!(matches!(
+                probe(&fx, PATH, &carried, 2, "next").await,
+                Err(AttachError::MoveUnverified)
+            ));
+            assert_eq!(saved(&fx), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reused_carried_path_recovers_the_new_historys_edits() {
+        let (mut fx, _volume, carried) = cold("base");
+        rewrite(&fx.root.path().join(PATH), "twin", true);
+        let page = fx
+            .registry
+            .attach_wire(
+                &fx.workspace,
+                PATH,
+                "new",
+                None,
+                Some("reader"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let epoch = page.session.epoch();
+        assert_ne!(epoch, carried.epoch);
+        edit(&fx, &page, "unwritten").await;
+        drop(page);
+        restart(&mut fx, PATH, &carried).await;
+        let current = fx.registry.get(PATH).expect("the new occupant's pair");
+        assert_eq!(current.epoch(), epoch);
+        assert_eq!(current.lock_state().text, "unwritten");
+        assert!(matches!(
+            probe(&fx, PATH, &carried, 0, "base").await,
+            Err(AttachError::MoveUnverified)
+        ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_loads_and_reconciles_never_renew_a_carried_target() {
+        for dirty in [false, true] {
+            let (fx, _volume, carried) = cold("base");
+            let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+            if dirty {
+                edit(&fx, &page, "ours").await;
+            }
+            let before = saved(&fx);
+            rewrite(&fx.root.path().join(PATH), "base", true);
+            if dirty {
+                pass(&fx, &page).await;
+                assert!(page.session.lock_state().last_flush_error.is_some());
+            } else {
+                fx.registry.reconcile_all(&fx.workspace).await;
+                assert!(page.session.lock_state().fold_owed);
+            }
+            assert!(page.session.lock_state().continuity_held);
+            assert_eq!(saved(&fx), before);
+            assert_eq!(fx.workspace.read_text(PATH).unwrap(), "base");
+            let opened = fx.registry.attach(&fx.workspace, PATH, "other", None).await;
+            if dirty {
+                assert!(matches!(opened, Err(AttachError::Task(_))));
+                edit(&fx, &page, "later").await;
+                assert_ne!(saved(&fx), before);
+            } else {
+                let other = opened.unwrap();
+                assert_ne!(other.session.epoch(), carried.epoch);
+                assert!(other.session.lock_state().image.renewal.is_none());
+            }
+            assert!(matches!(
+                probe(&fx, PATH, &carried, 0, "base").await,
+                Err(AttachError::MoveUnverified)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_carried_flush_checks_the_previous_baseline_before_recording_an_intent() {
+        for (raw, changed, checkpoint, token) in [
+            ("a\n", true, true, true),
+            ("a\r\n", true, true, true),
+            ("a\r\n", true, false, true),
+            ("a\r\n", false, false, true),
+            ("a\r\n", false, true, true),
+            ("a\n", false, true, false),
+        ] {
+            let (fx, _volume, carried) = cold(raw);
+            let page = probe(&fx, PATH, &carried, 0, "a\n").await.unwrap();
+            edit(&fx, &page, "t\n").await;
+            let at = fx.root.path().join(PATH);
+            let disk = if changed {
+                raw.replace('a', "b")
+            } else {
+                raw.to_owned()
+            };
+            if changed {
+                rewrite(&at, &disk, false);
+                // The move has just vouched for the pre-seal external edit.
+                carry(&fx, PATH, carried.epoch.clone());
+            }
+            {
+                let mut st = page.session.lock_state();
+                if !checkpoint {
+                    st.image.checkpoint = None;
+                    st.baseline.verbatim = false;
+                }
+                if !token {
+                    st.flushed_mtime_ns = None;
+                }
+            }
+            pass(&fx, &page).await;
+            if changed || !token {
+                assert_eq!(fs::read_to_string(&at).unwrap(), disk);
+                let st = page.session.lock_state();
+                assert!(!st.intent_outstanding);
+                assert!(st.image.renewal.is_none());
+            } else {
+                assert_eq!(fs::read_to_string(&at).unwrap(), "t\n");
+                assert_renewed(&fx, PATH, &carried);
+            }
+        }
+    }
 }

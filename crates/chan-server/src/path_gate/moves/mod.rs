@@ -28,22 +28,90 @@ pub(in crate::path_gate) async fn path_presence(
     workspace: &Arc<Workspace>,
     path: &str,
 ) -> Presence {
+    #[cfg(test)]
+    let fault = presence_fault::take(workspace, path);
     let (workspace, path) = (workspace.clone(), path.to_owned());
-    tokio::task::spawn_blocking(move || {
-        if Observed::root_stands(&workspace).is_err() {
+    let look = move || {
+        let stands = |_again: bool| {
+            #[cfg(test)]
+            if fault
+                == Some(if _again {
+                    presence_fault::Fault::Recheck
+                } else {
+                    presence_fault::Fault::Root
+                })
+            {
+                return false;
+            }
+            Observed::root_stands(&workspace).is_ok()
+        };
+        let classify = || {
+            #[cfg(test)]
+            if fault == Some(presence_fault::Fault::Classify) {
+                return Err(chan_workspace::ChanError::Io(
+                    "classification failed".into(),
+                ));
+            }
+            workspace.classify_workspace_path(&path)
+        };
+        if !stands(false) {
             return Presence::Uncertain;
         }
-        match workspace.classify_workspace_path(&path) {
+        match classify() {
             Ok(WorkspacePath::Regular(_)) => Presence::Regular,
             Ok(WorkspacePath::Directory(_) | WorkspacePath::Special(_)) => Presence::NonRegular,
-            Ok(WorkspacePath::Missing) if Observed::root_stands(&workspace).is_ok() => {
-                Presence::Absent
-            }
+            Ok(WorkspacePath::Missing) if stands(true) => Presence::Absent,
             _ => Presence::Uncertain,
         }
-    })
-    .await
-    .unwrap_or(Presence::Uncertain)
+    };
+    #[cfg(test)]
+    let job = if fault == Some(presence_fault::Fault::Cancelled) {
+        let job = tokio::spawn(std::future::pending());
+        job.abort();
+        job
+    } else {
+        tokio::task::spawn_blocking(look)
+    };
+    #[cfg(not(test))]
+    let job = tokio::task::spawn_blocking(look);
+    job.await.unwrap_or(Presence::Uncertain)
+}
+
+#[cfg(test)]
+pub(in crate::path_gate) mod presence_fault {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::Workspace;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Fault {
+        Classify,
+        Root,
+        Recheck,
+        Cancelled,
+    }
+
+    static NEXT: Mutex<BTreeMap<(PathBuf, String), Fault>> = Mutex::new(BTreeMap::new());
+
+    pub fn inject(workspace: &Workspace, path: &str, fault: Fault) {
+        let old = NEXT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((workspace.root().to_owned(), path.to_owned()), fault);
+        assert_eq!(old, None, "the preceding look never ran");
+    }
+
+    pub(super) fn take(workspace: &Workspace, path: &str) -> Option<Fault> {
+        NEXT.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(workspace.root().to_owned(), path.to_owned()))
+    }
+
+    pub fn assert_consumed(workspace: &Workspace, path: &str) {
+        assert_eq!(take(workspace, path), None, "the look never ran");
+    }
 }
 
 /// Replay precedes the history inventory. In particular, a readable record

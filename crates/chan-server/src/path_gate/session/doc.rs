@@ -1346,11 +1346,16 @@ async fn sync_exchange(
     let workspace = body.flush.then_some(workspace);
     // A reset names no base the push was made on: the push is not tried. The
     // raw push is let go here, decoded or skipped.
-    let decoded = body
-        .push
-        .take()
-        .filter(|_| handle.resumed())
-        .map(|raw| decode_push(&raw));
+    let decoded = body.push.take().filter(|_| handle.resumed()).map(|raw| {
+        #[cfg(test)]
+        state
+            .workspace
+            .docs
+            .attach_probe
+            .decodes
+            .fetch_add(1, Ordering::SeqCst);
+        decode_push(&raw)
+    });
     // The position of the push's answer in the attachment's stream.
     let mut answered_at = None;
     match decoded {
@@ -4083,12 +4088,13 @@ pub(crate) mod tests {
         (client, opening)
     }
 
-    /// A socket's dial of a lost base on the note refused `attach-failed`
+    /// A socket's dial of a lost base on the note refused by the server
     /// with words holding `detail`, then closed: its error's whole message.
     #[cfg(unix)]
     pub(crate) async fn refused_rotation(
         state: Arc<AppState>,
         epoch: &str,
+        reason: &str,
         detail: &str,
     ) -> String {
         let (address, server) = serve(state).await;
@@ -4098,10 +4104,10 @@ pub(crate) mod tests {
         );
         let (mut client, error) = open_note_with(address, &query).await;
         assert_eq!(error["type"], "error", "{error}");
-        assert_eq!(error["reason"], "attach-failed", "{error}");
+        assert_eq!(error["reason"], reason, "{error}");
         let message = error["message"].as_str().unwrap_or_default().to_string();
         assert!(message.contains(detail), "{error}");
-        assert_policy_close(&mut client, "attach-failed").await;
+        assert_policy_close(&mut client, reason).await;
         server.abort();
         message
     }
@@ -4122,21 +4128,29 @@ pub(crate) mod tests {
         content_type: Option<&str>,
         body: String,
     ) -> (axum::http::StatusCode, Value) {
-        use tower::ServiceExt;
-        let mut request = axum::http::Request::post("/api/doc/sync");
-        if let Some(content_type) = content_type {
-            request = request.header(axum::http::header::CONTENT_TYPE, content_type);
-        }
-        let response = crate::router(Arc::clone(state))
-            .oneshot(request.body(axum::body::Body::from(body)).unwrap())
-            .await
-            .unwrap();
+        let response = post_sync_response(state, content_type, body).await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let answer = serde_json::from_slice(&bytes).expect("the sync route answers JSON");
         (status, answer)
+    }
+
+    async fn post_sync_response(
+        state: &Arc<AppState>,
+        content_type: Option<&str>,
+        body: String,
+    ) -> Response {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::post("/api/doc/sync");
+        if let Some(content_type) = content_type {
+            request = request.header(axum::http::header::CONTENT_TYPE, content_type);
+        }
+        crate::router(Arc::clone(state))
+            .oneshot(request.body(axum::body::Body::from(body)).unwrap())
+            .await
+            .unwrap()
     }
 
     async fn assert_push_refused(client: &mut Client, push: &Value, reason: &str) {
@@ -5591,6 +5605,8 @@ pub(crate) mod tests {
         use axum::http::StatusCode;
         use serde_json::json;
 
+        mod moves;
+
         /// The frames of a sync's answer.
         fn frames(answer: &Value) -> Vec<Value> {
             answer["frames"].as_array().cloned().unwrap_or_default()
@@ -6461,23 +6477,10 @@ pub(crate) mod tests {
             assert_eq!(text(&state), "one note\n");
             // The same request again while the fault stands: its attach finds
             // the record slot unsettled and the repair at arrival fails on the
-            // same fault, so it is answered `attach-failed` in the repair's
-            // words, and nothing is applied.
+            // same fault, so the named attach asks for a retry.
             let (status, again) = post_sync(&state, body).await;
-            assert_eq!(
-                (status, frames(&again)),
-                (
-                    StatusCode::OK,
-                    vec![
-                        hello(),
-                        json!({
-                            "type": "error", "reason": "attach-failed",
-                            "message": "doc session read task failed: document history repair failed",
-                        }),
-                    ]
-                ),
-                "{again}"
-            );
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{again}");
+            assert_eq!(again, json!({"error":"path busy","code":"path_busy"}));
             assert_eq!(text(&state), "one note\n");
         }
 
@@ -6686,7 +6689,7 @@ pub(crate) mod tests {
                     hello(),
                     json!({
                         "type": "error", "reason": "attach-failed",
-                        "message": "doc session read task failed: document cannot be rotated",
+                        "message": "io error: not found: a.md",
                     }),
                 ],
             );

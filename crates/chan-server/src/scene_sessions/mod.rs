@@ -2756,7 +2756,8 @@ impl SceneRegistry {
                 .await
                 .map_err(|refused| match refused {
                     Refused::Busy => AttachError::Busy,
-                    Refused::Held(_) => AttachError::MoveUnverified,
+                    Refused::Held(_) if board.is_some() => AttachError::MoveUnverified,
+                    Refused::Held(_) => AttachError::Task("cannot verify the moved drawing".into()),
                     Refused::Failed(never) => match never {},
                 })?;
             if let Some(board) = board {
@@ -6875,6 +6876,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_bound_detached_board_outlives_the_scene_reaper_through_its_grace() {
+        use futures::FutureExt;
+
         let path = "b.excalidraw";
         let fx = fixture(&[(path, &body(json!([])))]);
         let old = bind_board(&fx.registry, &fx.workspace, path, false).await;
@@ -6891,7 +6894,15 @@ mod tests {
         fx.registry.reap_pass();
         assert!(Arc::ptr_eq(&fx.registry.get(path).unwrap(), &session));
         tokio::time::advance(Duration::from_secs(30)).await;
-        fx.registry.reap_pass();
+        // Expiry and reaping are synchronous. Drop the owner on either
+        // side of that call, the only two places it can be suspended.
+        let sweep = || async {
+            fx.registry.reap_pass();
+            std::future::pending::<()>().await;
+        };
+        drop(sweep());
+        assert!(fx.registry.lock_sessions().boards.pins(&session));
+        assert!(sweep().now_or_never().is_none());
         assert!(!fx.registry.lock_sessions().boards.pins(&session));
         assert!(fx.registry.get(path).is_none());
     }

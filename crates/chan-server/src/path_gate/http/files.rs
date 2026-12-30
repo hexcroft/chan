@@ -837,7 +837,7 @@ impl TenantWorkspace {
             Ok(crate::path_gate::doc_sessions::DocRead::Cold { hold, may_label }) => {
                 (hold, may_label)
             }
-            Err(crate::path_gate::Busy) => return crate::error::path_busy_response(),
+            Err(refused) => return admission_refused(refused, &path),
         };
         if let Some(session) = self.scenes.get(&path).filter(|s| !s.is_removed()) {
             let view = session.http_read_view();
@@ -1636,7 +1636,7 @@ impl TenantWorkspace {
             });
             let resolved = match resolving.await {
                 Ok(Ok(resolved)) => resolved,
-                Ok(Err(refused)) => return admission_refused(refused),
+                Ok(Err(refused)) => return admission_refused(refused, &path),
                 Err(failed) => return failed.into_response(),
             };
             match resolved {
@@ -3048,6 +3048,20 @@ pub(super) mod move_settle_hold {
 
     type Key = (PathBuf, String);
 
+    static ERRORS: LazyLock<Mutex<HashMap<Key, axum::response::Response>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) fn fail(root: &Path, rel: &str, response: axum::response::Response) {
+        ERRORS
+            .lock()
+            .unwrap()
+            .insert(super::hold_key(root, rel), response);
+    }
+
+    pub(super) fn failure(root: &Path, rel: &str) -> Option<axum::response::Response> {
+        ERRORS.lock().unwrap().remove(&super::hold_key(root, rel))
+    }
+
     static GATES: LazyLock<Mutex<HashMap<Key, RecordGate>>> = LazyLock::new(Default::default);
 
     /// Hold the next move of `rel` under `root` at its settle, a
@@ -3984,7 +3998,7 @@ async fn write_streamed_text(
 ) -> Result<chan_workspace::Result<DiskWrite>, Response> {
     let stage = TextStage {
         workspace,
-        path,
+        path: path.clone(),
         preconditions,
         expected,
         hosted: None,
@@ -3993,7 +4007,7 @@ async fn write_streamed_text(
         Ok(DiskWrite::Unconfirmed(error)) => Ok(Err(error)),
         Ok(ended) => Ok(Ok(ended)),
         Err(DiskWriteError::Lane(refused)) => Err(refused.into_response()),
-        Err(DiskWriteError::Held(intent)) => Err(crate::error::move_unverified(&intent)),
+        Err(DiskWriteError::Held(intent)) => Err(crate::error::unverified_paths(&intent, &[path])),
         Err(DiskWriteError::Look(failed)) => Err(failed.into_response()),
         Err(DiskWriteError::Task(words)) => Ok(Err(chan_workspace::ChanError::Io(words))),
         Err(DiskWriteError::Stage(error)) => Ok(Err(error)),
@@ -5509,6 +5523,7 @@ pub(crate) async fn document_writer(
             Err(err(StatusCode::PAYLOAD_TOO_LARGE, error.to_string()))
         }
         Ok(Err(AttachError::Busy)) => Err(crate::error::path_busy_response()),
+        Ok(Err(AttachError::MoveUnverified)) => Err(crate::error::unverified_path(path)),
         Ok(Err(error)) => {
             tracing::warn!(path, %error, "could not load document for a writer");
             Err(err(
@@ -5550,7 +5565,7 @@ async fn unconflicted_view(
             None,
         )
         .await
-        .map_err(admission_refused)?;
+        .map_err(|refused| admission_refused(refused, path))?;
     let view = look();
     if let Some(side) = view.conflict_mtime_ns {
         return Err(session_disk_conflict_response(
@@ -6219,7 +6234,7 @@ async fn write_via_session(
         .await
     {
         Ok(held) => held,
-        Err(refused) => return Some(admission_refused(refused)),
+        Err(refused) => return Some(admission_refused(refused, &session.path)),
     };
     write_session_under(
         state,
@@ -6818,7 +6833,7 @@ async fn write_via_scene_session(
         .await
     {
         Ok(lease) => lease,
-        Err(refused) => return (Some(admission_refused(refused)), content),
+        Err(refused) => return (Some(admission_refused(refused, &session.path)), content),
     };
     if !state
         .workspace
@@ -8330,7 +8345,7 @@ async fn stream_workspace_upload(
     // Refused, nothing was made: the slot goes with the parked job.
     let lease = match admitted {
         Ok(lease) => lease,
-        Err(refused) => return admission_refused(refused),
+        Err(refused) => return admission_refused(refused, &names.lock_key),
     };
     let opened = match open_upload(&workspace, &names, held.as_ref(), lease).await {
         Ok(opened) => crate::routes::DropOnPool::new(opened),
@@ -8822,6 +8837,7 @@ fn upload_admission_failure(
     match error {
         UploadAdmitError::Disk(error) => workspace_upload_refusal(rel, &error),
         UploadAdmitError::Busy => crate::error::path_busy_response(),
+        UploadAdmitError::Load(AttachError::MoveUnverified) => crate::error::unverified_path(rel),
         UploadAdmitError::Load(error @ AttachError::RecordTooLarge) => {
             err(StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
         }
@@ -16605,10 +16621,23 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
     )
 }
 
-fn admission_refused(refused: crate::path_gate::Refused<std::convert::Infallible>) -> Response {
+/// Once issued, the rename may have landed even when settlement failed.
+/// A caller must inspect its files before deciding what to do next.
+fn move_issued(mut response: Response) -> Response {
+    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    response
+        .headers_mut()
+        .remove(axum::http::header::RETRY_AFTER);
+    response
+}
+
+fn admission_refused(
+    refused: crate::path_gate::Refused<std::convert::Infallible>,
+    path: &str,
+) -> Response {
     match refused {
         crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
-        crate::path_gate::Refused::Held(intent) => crate::error::move_unverified(&intent),
+        crate::path_gate::Refused::Held(_) => crate::error::unverified_path(path),
         crate::path_gate::Refused::Failed(never) => match never {},
     }
 }
@@ -16634,7 +16663,9 @@ async fn admit_mutation(
         .await
         .map_err(|refused| match refused {
             crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
-            crate::path_gate::Refused::Held(intent) => crate::error::move_unverified(&intent),
+            crate::path_gate::Refused::Held(intent) => {
+                crate::error::unverified_paths(&intent, prefixes)
+            }
             crate::path_gate::Refused::Failed(error) => err_from(&error),
         })
 }
@@ -18901,6 +18932,14 @@ async fn finish_move(
         ),
         None => None,
     };
+    #[cfg(test)]
+    for (plan, answer) in plans.iter().zip(&renames.answers) {
+        if matches!(answer, Ok(true)) {
+            if let Some(error) = move_settle_hold::failure(workspace.root(), plan.from_path()) {
+                return Err(error);
+            }
+        }
+    }
     if let Err(error) = settled {
         return Err(err_from(&error));
     }
@@ -19120,10 +19159,12 @@ impl TenantWorkspace {
                 Ok(renamed) => renamed,
                 Err(answer) => return answer,
             };
+            let issued = matches!(renamed.renames.answers.first(), Some(Ok(true)));
             let (plans, renames, links) =
                 match finish_move(&state, &workspace, renamed, cutoff).await {
                     Ok(finished) => finished,
-                    Err(answer) => return crate::error::move_issued(answer),
+                    Err(answer) if issued => return move_issued(answer),
+                    Err(answer) => return answer,
                 };
             // A move onto another name of its source that needed no rename moved
             // nothing, and answers the empty outcome.
@@ -23296,6 +23337,117 @@ mod doc_divert_tests {
             std::fs::read_to_string(root.path().join("n.md")).unwrap(),
             "two\n"
         );
+    }
+
+    #[cfg(test)]
+    mod removed_look {
+        use super::*;
+        use crate::path_gate::doc_sessions::{job_holds, DocAttachHandle};
+        use crate::path_gate::moves::presence_fault::{assert_consumed, inject, Fault};
+
+        const PATH: &str = "n.md";
+
+        async fn removed(state: &Arc<AppState>) -> DocAttachHandle {
+            let (handle, _) = attached_note(state, "original").await;
+            let workspace = state.workspace.test_workspace().unwrap();
+            std::fs::remove_file(workspace.root().join(PATH)).unwrap();
+            let docs = &state.workspace.docs;
+            docs.reconcile_event(
+                &workspace,
+                WatchEvent::file(
+                    WatchKind::Removed,
+                    PATH,
+                    chan_workspace::WorkspaceGeneration::default(),
+                ),
+            )
+            .await;
+            handle.session().test_backdate_pending_removal();
+            docs.reconcile_pending(&workspace).await;
+            assert!(handle.session().is_removed());
+            handle
+        }
+
+        #[tokio::test]
+        async fn a_resolve_at_a_removed_session_answers_busy_when_the_look_fails() {
+            let (cfg, root, state) = divert_app();
+            let workspace = state.workspace.test_workspace().unwrap();
+            let peer = removed(&state).await;
+            let session = peer.session();
+            let before = || {
+                (
+                    session.authority_view(),
+                    session.epoch(),
+                    session.attach_count(),
+                )
+            };
+            let original = before();
+            for action in ["reload", "overwrite"] {
+                let body = serde_json::json!({"path": PATH, "action": action}).to_string();
+                let busy = || async {
+                    let response =
+                        answered(&state, "POST", "/api/session-conflicts/resolve", &body).await;
+                    assert_eq!(response, path_busy());
+                    assert!(session.is_removed());
+                    assert_eq!(before(), original);
+                    assert!(Arc::ptr_eq(
+                        session,
+                        &state.workspace.docs.get(PATH).unwrap()
+                    ));
+                };
+                for fault in [
+                    Fault::Classify,
+                    Fault::Root,
+                    Fault::Recheck,
+                    Fault::Cancelled,
+                ] {
+                    inject(&workspace, PATH, fault);
+                    busy().await;
+                    assert_consumed(&workspace, PATH);
+                    assert!(!root.path().join(PATH).try_exists().unwrap());
+                }
+                let parked = cfg.path().join("parked");
+                std::fs::rename(root.path(), &parked).unwrap();
+                busy().await;
+                std::fs::create_dir(root.path()).unwrap();
+                busy().await;
+                std::fs::remove_dir(root.path()).unwrap();
+                std::fs::rename(parked, root.path()).unwrap();
+                assert!(!root.path().join(PATH).try_exists().unwrap());
+
+                std::fs::write(root.path().join(PATH), "external").unwrap();
+                inject(&workspace, PATH, Fault::Classify);
+                busy().await;
+                assert_consumed(&workspace, PATH);
+                assert_eq!(std::fs::read(root.path().join(PATH)).unwrap(), b"external");
+                std::fs::remove_file(root.path().join(PATH)).unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn a_write_at_a_retired_path_stays_create_only_when_the_look_fails() {
+            for existing in [true, false] {
+                let (_cfg, root, state) = divert_app();
+                let workspace = state.workspace.test_workspace().unwrap();
+                let peer = removed(&state).await;
+                let leaf = root.path().join(PATH);
+                if existing {
+                    std::fs::write(&leaf, "external").unwrap();
+                } else {
+                    let late = leaf.clone();
+                    job_holds::ADMITTED.set(workspace.root(), PATH, move || {
+                        std::fs::write(late, "external").unwrap();
+                    });
+                }
+                inject(&workspace, PATH, Fault::Classify);
+                let (status, answer) = http(&state, "PUT", "/api/fs/n.md", "mine").await;
+                assert_consumed(&workspace, PATH);
+                assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+                assert_eq!(answer["code"], "write_conflict", "{answer}");
+                assert_eq!(std::fs::read(&leaf).unwrap(), b"external");
+                assert!(peer.terminated());
+                assert!(state.workspace.docs.get(PATH).is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -28733,6 +28885,15 @@ mod raw_body_tests {
 /// write is safe to repeat and cannot land behind the live path. A test
 /// named `known_defect_...` states what should happen and is ignored, saying
 /// what happens instead.
+#[cfg(test)]
+fn expected_move(from: &str, to: &str) -> serde_json::Value {
+    serde_json::json!({
+        "from": {"root": "workspace", "path": from},
+        "to": {"root": "workspace", "path": to},
+        "intent_id": null,
+    })
+}
+
 #[cfg(test)]
 mod text_safety_tests {
     use std::convert::Infallible;
@@ -51585,6 +51746,81 @@ mod text_safety_tests {
     }
 
     #[tokio::test]
+    async fn a_move_failing_after_its_rename_answers_500() {
+        for failure in [
+            crate::error::err_from(&chan_workspace::ChanError::PathAlreadyExists("b.md".into())),
+            crate::error::path_busy_response(),
+            crate::error::path_changed_response("a.md", "b.md", false),
+        ] {
+            let (_cfg, _root, state) = noting_app();
+            let ws = state.workspace.test_workspace().unwrap();
+            let _volume = chan_workspace::move_hooks::force_class(
+                ws.root(),
+                None,
+                chan_workspace::MoveArm::Fallback,
+            );
+            ws.write_text("a.md", "kept").unwrap();
+            let (parts, body) = failure.into_parts();
+            let body = axum::body::to_bytes(body, 4096).await.unwrap();
+            let expected: Value = serde_json::from_slice(&body).unwrap();
+            super::move_settle_hold::fail(
+                ws.root(),
+                "a.md",
+                axum::response::Response::from_parts(parts, Body::from(body)),
+            );
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"a.md","to":"b.md"}"#,
+            )
+            .await;
+            assert_eq!(
+                (status, answer),
+                (StatusCode::INTERNAL_SERVER_ERROR, expected)
+            );
+            assert!(!ws.try_exists("a.md").unwrap());
+            assert_eq!(std::fs::read(ws.root().join("b.md")).unwrap(), b"kept");
+        }
+    }
+
+    #[tokio::test]
+    async fn held_files_refuse_reads_streams_writes_and_overlapping_moves_before_issue() {
+        use crate::path_gate::moves::filter::Coverage;
+        let (_cfg, _root, state) = noting_app();
+        let ws = state.workspace.test_workspace().unwrap();
+        ws.write_text("folder/a.md", "kept").unwrap();
+        ws.create_dir("dest").unwrap();
+        let gate = &state.workspace.gate;
+        let generation = gate.test_generation();
+        assert!(gate.filter.replace(
+            generation,
+            vec![("folder/a.md".into(), Coverage::Held("held".into()))],
+            None
+        ));
+        for (verb, uri, body) in [
+            ("GET", "/api/fs/folder/a.md", ""),
+            ("GET", "/api/fs/folder/a.md?stream=1", ""),
+            ("PUT", "/api/fs/folder/a.md", "new"),
+            ("POST", "/api/move", r#"{"from":"folder","to":"other"}"#),
+            (
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["folder"],"dest_dir":"dest"}"#,
+            ),
+        ] {
+            let (status, answer) = http(&state, verb, uri, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{verb} {uri} {answer}");
+            assert_eq!(answer["code"], "move_unverified", "{verb} {uri} {answer}");
+        }
+        assert_eq!(
+            std::fs::read(ws.root().join("folder/a.md")).unwrap(),
+            b"kept"
+        );
+        assert!(state.workspace.docs.get("folder/a.md").is_none());
+    }
+
+    #[tokio::test]
     async fn move_and_transfer_answers_carry_items() {
         let (_cfg, _root, state) = noting_app();
         let ws = state.workspace.test_workspace().unwrap();
@@ -51592,13 +51828,12 @@ mod text_safety_tests {
         ws.create_dir("empty").unwrap();
         ws.create_dir("dest").unwrap();
         ws.write_text("dest/b.md", "original").unwrap();
-        let item = |from: &str, to: &str| {
-            json!({
-                "from": {"root":"workspace", "path":from},
-                "to": {"root":"workspace", "path":to},
-                "intent_id": null,
-            })
-        };
+        let _volume = chan_workspace::move_hooks::force_class(
+            ws.root(),
+            None,
+            chan_workspace::MoveArm::Fallback,
+        );
+        let item = super::expected_move;
         for (from, to) in [("a.md", "a.md"), ("a.md", "b.md"), ("empty", "sub")] {
             let (status, answer) = http(
                 &state,
@@ -51734,6 +51969,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md", "shelf/a.md"],
                     "conflicts": [],
@@ -51855,6 +52091,7 @@ mod text_safety_tests {
                 ),
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md"],
                     "conflicts": [],
@@ -53006,10 +53243,10 @@ mod text_safety_tests {
                 1,
                 (0, true, true),
                 if uri == "/api/move" {
-                    json!({"renamed": [[page_at, moved_to]], "rewritten": [], "conflicts": []})
+                    json!({"items": [super::expected_move(from, &format!("shelf/{from}"))], "renamed": [[page_at, moved_to]], "rewritten": [], "conflicts": []})
                 } else {
                     let to = format!("shelf/{from}");
-                    json!({"moved": [{"from": from, "to": to}], "skipped": [], "conflicts": []})
+                    json!({"items": [super::expected_move(from, &to)], "moved": [{"from": from, "to": to}], "skipped": [], "conflicts": []})
                 },
             ));
         }
@@ -53522,7 +53759,7 @@ mod text_safety_tests {
             ),
             (
                 StatusCode::OK,
-                json!({ "renamed": [], "rewritten": [], "conflicts": [] }),
+                json!({ "items": [], "renamed": [], "rewritten": [], "conflicts": [] }),
                 true,
                 None,
                 SelfWriteOrigin::Unnoted,
@@ -53591,7 +53828,7 @@ mod text_safety_tests {
             ),
             (
                 StatusCode::OK,
-                json!({ "renamed": [], "rewritten": [], "conflicts": [] }),
+                json!({ "items": [], "renamed": [], "rewritten": [], "conflicts": [] }),
                 Some("hello".to_owned()),
                 false,
                 "Ok(())".to_owned(),
@@ -53599,7 +53836,7 @@ mod text_safety_tests {
                 (SelfWriteOrigin::Unnoted, (0, true, true)),
                 (
                     StatusCode::OK,
-                    json!({ "renamed": [], "rewritten": [], "conflicts": [] }),
+                    json!({ "items": [], "renamed": [], "rewritten": [], "conflicts": [] }),
                     Some("hello".to_owned()),
                     (0, true, true),
                 ),
@@ -54022,6 +54259,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("src", "shelf/dst")],
                     "renamed": [
                         ["src/gone.md", "shelf/dst/gone.md"],
                         ["src/plain.md", "shelf/dst/plain.md"],
@@ -54082,6 +54320,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["shelf/a.md"],
@@ -54123,6 +54362,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["other.md"],
                     "conflicts": [],
@@ -54393,6 +54633,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md", "shelf/a.md"],
                     "conflicts": [],
@@ -54612,6 +54853,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("src", "shelf/src")],
                     "moved": [{ "from": "src", "to": "shelf/src" }],
                     "skipped": [],
                     "conflicts": ["shelf/src/gone.md", "shelf/src/ro.md", "shelf/src/theirs.md"],
@@ -54659,6 +54901,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("x.md", "shelf/x.md"), super::expected_move("y.md", "shelf/y.md")],
                     "moved": [
                         { "from": "x.md", "to": "shelf/x.md" },
                         { "from": "y.md", "to": "shelf/y.md" },
@@ -54785,6 +55028,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("c.md", "shelf/c.md")],
                         "moved": [{ "from": "c.md", "to": "shelf/c.md" }],
                         "skipped": ["shelf/x.md", "shelf/x.md"],
                         "conflicts": [],
@@ -54803,6 +55047,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [],
                         "moved": [
                             { "from": "d/a.md", "to": "shelf/a.md" },
                             { "from": "d/a.md", "to": "shelf/a copy.md" },
@@ -54993,6 +55238,7 @@ mod text_safety_tests {
                 "/api/move",
                 r#"{"from":"a.md","to":"shelf/a.md"}"#,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md", "shelf/a.md"],
                     "conflicts": [],
@@ -55003,6 +55249,7 @@ mod text_safety_tests {
                 "/api/fs/transfer",
                 r#"{"op":"move","sources":["a.md"],"dest_dir":"shelf"}"#,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "moved": [{ "from": "a.md", "to": "shelf/a.md" }],
                     "skipped": [],
                     "conflicts": [],
@@ -55081,6 +55328,7 @@ mod text_safety_tests {
                         (
                             StatusCode::OK,
                             json!({
+                                "items": [super::expected_move("u.md", "v.md")],
                                 "renamed": [["u.md", "v.md"]],
                                 "rewritten": [],
                                 "conflicts": [],
@@ -55153,6 +55401,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]],
                         "rewritten": ["shelf/a.md"],
                         "conflicts": ["index.md"],
@@ -55218,6 +55467,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["index.md", "shelf/a.md"],
@@ -55283,6 +55533,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]],
                         "rewritten": ["n1.md"],
                         "conflicts": ["n2.md", "n3.md", "shelf/a.md"],
@@ -55366,6 +55617,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]],
                         "rewritten": [],
                         "conflicts": ["index.md", "shelf/a.md"],
@@ -55462,6 +55714,7 @@ mod text_safety_tests {
                         StatusCode::OK,
                         None,
                         json!({
+                            "items": [super::expected_move("a.md", "shelf/a.md")],
                             "renamed": [["a.md", "shelf/a.md"]],
                             "rewritten": [],
                             "conflicts": ["index.md", "shelf/a.md"],
@@ -55531,6 +55784,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "u/t.md")],
                         "renamed": [["t.md", "u/t.md"]],
                         "rewritten": ["n.md"],
                         "conflicts": [],
@@ -55594,7 +55848,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         assert_eq!(
@@ -55821,7 +56075,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         assert_eq!(
@@ -55924,7 +56178,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         assert_eq!(
@@ -56133,7 +56387,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         let y = Some("see [t](u/t.md)\n".to_owned());
@@ -56295,7 +56549,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         let shared = (false, StatusCode::OK, true);
@@ -56375,6 +56629,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("u.md", "v.md")],
                         "renamed": [["u.md", "v.md"]],
                         "rewritten": [],
                         "conflicts": [],
@@ -56384,6 +56639,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "shelf/t.md")],
                         "renamed": [["t.md", "shelf/t.md"]],
                         "rewritten": ["n1.md", "n2.md"],
                         "conflicts": [],
@@ -56496,6 +56752,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "shelf/t.md")],
                         "renamed": [["t.md", "shelf/t.md"]],
                         "rewritten": [],
                         "conflicts": ["n.md"],
@@ -56564,6 +56821,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("t.md", "shelf/t.md")],
                     "renamed": [["t.md", "shelf/t.md"]],
                     "rewritten": [],
                     "conflicts": ["n.md"],
@@ -56956,9 +57214,14 @@ mod text_safety_tests {
             let read = |elsewhere: [bool; 4]| if folder_path { ALL } else { elsewhere };
             let seen = |fields, elsewhere| Some((masked(fields, read(elsewhere)), true));
             let moved = |renamed: [&str; 2], rewritten: &[&str], conflicts: &[&str]| {
+                let ends = if renamed[0] == "d/a.md" {
+                    ["d", "e/d"]
+                } else {
+                    renamed
+                };
                 (
                     StatusCode::OK,
-                    json!({ "renamed": [renamed], "rewritten": rewritten, "conflicts": conflicts }),
+                    json!({ "items": [super::expected_move(ends[0], ends[1])], "renamed": [renamed], "rewritten": rewritten, "conflicts": conflicts }),
                 )
             };
             let folder = ["d/a.md", "e/d/a.md"];
@@ -57479,6 +57742,7 @@ mod text_safety_tests {
                 Some((
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "u/t.md")],
                         "renamed": [["t.md", "u/t.md"]],
                         "rewritten": ["n.md"],
                         "conflicts": [],
@@ -57573,6 +57837,7 @@ mod text_safety_tests {
                 Some((
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "u/t.md")],
                         "renamed": [["t.md", "u/t.md"]],
                         "rewritten": [],
                         "conflicts": ["n.md"],
@@ -57811,6 +58076,7 @@ mod text_safety_tests {
             Some((
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("t.md", "u/t.md")],
                     "renamed": [["t.md", "u/t.md"]],
                     "rewritten": rewritten,
                     "conflicts": conflicts,
@@ -57921,6 +58187,7 @@ mod text_safety_tests {
         Some((
             StatusCode::OK,
             json!({
+                "items": [super::expected_move("t.md", "u/t.md")],
                 "renamed": [["t.md", "u/t.md"]],
                 "rewritten": rewritten,
                 "conflicts": conflicts,
@@ -58369,6 +58636,7 @@ mod text_safety_tests {
                     Some((
                         StatusCode::OK,
                         json!({
+                            "items": [super::expected_move("z.md", "z2.md")],
                             "renamed": [["z.md", "z2.md"]],
                             "rewritten": [],
                             "conflicts": [],
@@ -58506,6 +58774,7 @@ mod text_safety_tests {
                     (
                         StatusCode::OK,
                         json!({
+                            "items": [super::expected_move("y.md", "d.md")],
                             "renamed": [["y.md", "d.md"]],
                             "rewritten": [],
                             "conflicts": [],
@@ -59550,6 +59819,7 @@ mod text_safety_tests {
                     Some((
                         StatusCode::OK,
                         json!({
+                            "items": [super::expected_move("t.md", "d/t.md"), super::expected_move("n.md", "d/n.md")],
                             "moved": [
                                 { "from": "t.md", "to": "d/t.md" },
                                 { "from": "n.md", "to": "d/n.md" },
@@ -59637,6 +59907,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("index.md", "notes/index.md")],
                         "renamed": [["index.md", "notes/index.md"]],
                         "rewritten": ["notes/index.md"],
                         "conflicts": [],
@@ -59646,6 +59917,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]],
                         "rewritten": [],
                         "conflicts": ["index.md"],
@@ -59683,6 +59955,7 @@ mod text_safety_tests {
         };
         let move_a = r#"{"from":"a.md","to":"shelf/a.md"}"#;
         let outcome = json!({
+            "items": [super::expected_move("a.md", "shelf/a.md")],
             "renamed": [["a.md", "shelf/a.md"]],
             "rewritten": ["index.md"],
             "conflicts": [],
@@ -59918,6 +60191,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md"],
                     "conflicts": ["second.md", "shelf/a.md"],
@@ -59983,6 +60257,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["index.md", "second.md", "shelf/a.md"],
@@ -60166,6 +60441,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["index.md", "shelf/a.md"],
@@ -60295,6 +60571,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["notes/index.md"],
@@ -61417,6 +61694,27 @@ mod workspace_upload_ordering_tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn held_uploads_publish_nothing_even_over_an_existing_document() {
+        use crate::path_gate::moves::filter::Coverage;
+        let fx = Fixture::new();
+        let gate = &fx.state.workspace.gate;
+        std::fs::write(fx.path("b.md"), "kept").unwrap();
+        assert!(gate.filter.replace(
+            gate.test_generation(),
+            vec![("b.md".into(), Coverage::Held("held".into()))],
+            None,
+        ));
+        let refused = replace(&fx, "b.md", b"new").await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            super::doc_divert_tests::body_json(refused).await["code"],
+            "move_unverified"
+        );
+        assert_eq!(std::fs::read(fx.path("b.md")).unwrap(), b"kept");
+        assert_clean(&fx, &[""], "b.md", Some(false)).await;
+    }
+
     /// A replacing upload of `body` over `rel` in `fx`, answered.
     async fn replace(fx: &Fixture, rel: &str, body: &'static [u8]) -> Response {
         let mut upload = Upload::start(&fx.state, Target::Replace(rel), HeaderMap::new());
@@ -61822,6 +62120,83 @@ mod workspace_upload_ordering_tests {
              cancel's answer, the status, the code, the file, the session's text and \
              version)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_carried_upload_survives_disconnect_only_after_its_claim() {
+        use crate::path_gate::moves::Carried;
+        use chan_workspace::{move_hooks, Landed};
+
+        const REL: &str = "b.md";
+        for (claimed, published) in [(false, false), (true, false), (true, true)] {
+            let fx = Fixture::new();
+            let ws = fx.state.workspace.test_workspace().unwrap();
+            let _volume = move_hooks::volume(ws.root());
+            std::fs::write(fx.path(REL), "old\n").unwrap();
+            let (handle, _frames) = page(&fx, REL).await;
+            let session = handle.session();
+            let gate = &fx.state.workspace.gate;
+            gate.moves.seed(
+                "a.md",
+                REL,
+                Carried {
+                    epoch: session.epoch(),
+                    intent_id: "a".repeat(32),
+                    landed: Landed::observe(&ws, REL).evidence().unwrap(),
+                },
+            );
+            let path_guard = if !claimed {
+                Some(gate.test_hold_key(REL).await)
+            } else {
+                None
+            };
+            let io_guard = if claimed && !published {
+                Some(session.test_io_lock().lock().await)
+            } else {
+                None
+            };
+            let (at, mut reached) = tokio::sync::mpsc::unbounded_channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let wait = std::sync::Mutex::new(wait);
+            let root = ws.root().to_path_buf();
+            let _hook = move_hooks::observe(move |point| {
+                if published
+                    && point.scope == root
+                    && point.item == REL
+                    && point.point == move_hooks::Point::NumberedCompare
+                {
+                    let _ = at.send(());
+                    let _ = wait.lock().unwrap().recv_timeout(HANG_GUARD);
+                }
+                Ok(())
+            });
+            let mut upload = Upload::start(&fx.state, Target::Replace(REL), HeaderMap::new());
+            upload.finish(b"new\n");
+            if published {
+                tokio::time::timeout(HANG_GUARD, reached.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(std::fs::read(fx.path(REL)).unwrap(), b"new\n");
+            } else if claimed {
+                until("the upload is claimed", || {
+                    test_support::finalizing_jobs(&fx.tenant) == 1
+                })
+                .await;
+                assert_eq!(session.http_read_view().authority_version, 0);
+            } else {
+                until("the upload awaits admission", || fx.users(REL) == 2).await;
+            }
+            upload.drop_request().await;
+            drop((path_guard, io_guard, release));
+            assert_clean(&fx, &[""], REL, Some(claimed)).await;
+            assert_eq!(
+                session.http_read_view().authority_version,
+                u64::from(claimed)
+            );
+            let expected = if claimed { "new\n" } else { "old\n" };
+            assert_eq!(std::fs::read_to_string(fx.path(REL)).unwrap(), expected);
+        }
     }
 
     /// `rel`'s file in `fx` with a history stored for it at version 7,
@@ -69434,6 +69809,7 @@ mod typed_op_tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [super::expected_move("a.md", "shelf/a.md")],
                 "renamed": [["a.md", "shelf/a.md"]],
                 "rewritten": ["index.md"],
                 "conflicts": [],
@@ -69505,6 +69881,7 @@ mod typed_op_tests {
                 assert_eq!(
                     body_json(response).await,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]], "rewritten": rewritten, "conflicts": conflicts,
                     })
                 );
@@ -69600,6 +69977,7 @@ mod typed_op_tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [],
                 "moved": [{"from": "copied.bin", "to": "dest/copied.bin"}],
                 "skipped": [],
                 "conflicts": [],
@@ -69630,6 +70008,7 @@ mod typed_op_tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [super::expected_move("moved.md", "dest/moved.md")],
                 "moved": [{"from": "moved.md", "to": "dest/moved.md"}],
                 "skipped": [],
                 "conflicts": [],
@@ -69704,6 +70083,7 @@ mod typed_op_tests {
                     assert_eq!(
                         body_json(response).await,
                         json!({
+                            "items": if op == "move" { json!([super::expected_move(source, target)]) } else { json!([]) },
                             "moved": [{"from": source, "to": target}], "skipped": [], "conflicts": conflicts,
                         })
                     );

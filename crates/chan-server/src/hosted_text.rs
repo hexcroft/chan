@@ -422,7 +422,7 @@ impl Call {
             .docs
             .http_read(&self.key, Some(self.deadline), self.generation)
             .await
-            .map_err(|path_gate::Busy| HostedTextError::Busy)?;
+            .map_err(held_or_busy)?;
         let served = match admitted {
             DocRead::Live(view, evidence) => Served {
                 content: cut(&view.content, offset)?,
@@ -573,7 +573,7 @@ impl Call {
                     .docs
                     .admit_write(&self.key, Some(self.deadline), self.generation)
                     .await
-                    .map_err(|path_gate::Busy| HostedTextError::Busy)?;
+                    .map_err(held_or_busy)?;
                 let written = self
                     .session_write(
                         &workspace,
@@ -1028,6 +1028,7 @@ impl Call {
             AttachError::Busy | AttachError::Frozen => HostedTextError::Busy,
             AttachError::Workspace(error) => other(error),
             error @ (AttachError::MoveUnverified
+            | AttachError::LegacyUnverified
             | AttachError::Moved { .. }
             | AttachError::Task(_)
             | AttachError::Unsettled(_)
@@ -1327,6 +1328,16 @@ fn stale_without_lineage(claims: Option<&AuthorClaims>) -> Option<HostedTextErro
             Some(HostedTextError::Stale { current_base: None })
         }
         _ => None,
+    }
+}
+
+fn held_or_busy(refused: path_gate::Refused<std::convert::Infallible>) -> HostedTextError {
+    match refused {
+        path_gate::Refused::Busy => HostedTextError::Busy,
+        path_gate::Refused::Held(_) => {
+            HostedTextError::Other(LlmError::Core(AttachError::MoveUnverified.to_string()))
+        }
+        path_gate::Refused::Failed(never) => match never {},
     }
 }
 

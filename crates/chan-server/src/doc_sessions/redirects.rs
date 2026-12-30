@@ -45,14 +45,6 @@ impl DocRegistry {
     }
 
     fn lookup(&self, path: &str, epoch: &str) -> Result<(), AttachError> {
-        let Some((to, intent_id)) = self
-            .gate
-            .moves
-            .follow(path, epoch)
-            .map_err(|_| AttachError::MoveUnverified)?
-        else {
-            return Ok(());
-        };
         let index = |path: &str| {
             self.histories
                 .selected_epoch(path)
@@ -64,6 +56,18 @@ impl DocRegistry {
             || index(path)?.as_deref() == Some(epoch)
         {
             return Ok(());
+        }
+        let Some((to, intent_id)) = self
+            .gate
+            .moves
+            .follow(path, epoch)
+            .map_err(|_| AttachError::MoveUnverified)?
+        else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        if let Some(after_hop) = self.attach_probe.after_hop.lock().unwrap().as_mut() {
+            after_hop();
         }
         match self.gate.filter.coverage(&to) {
             Some(Coverage::Held(_)) => return Err(AttachError::MoveUnverified),
@@ -98,5 +102,71 @@ impl DocRegistry {
             }
         }
         Err(AttachError::Busy)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::path_gate) mod probes {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::path_gate) enum At {
+        First,
+        Second,
+        Rotate,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::path_gate) enum Change {
+        Freeze,
+        Mark,
+        Unsettle,
+    }
+
+    #[derive(Default)]
+    pub(in crate::path_gate) struct Probe {
+        pub(in crate::path_gate) change: Mutex<Option<(At, Change)>>,
+        pub(in crate::path_gate) rotations: AtomicUsize,
+        pub(in crate::path_gate) decodes: AtomicUsize,
+        pub(in crate::path_gate) before_settle: Mutex<Option<RecordGate>>,
+        pub(in crate::path_gate) after_hop: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    }
+
+    impl Probe {
+        pub(in crate::path_gate::doc_sessions) fn apply(
+            &self,
+            registry: &DocRegistry,
+            session: &DocSession,
+            slot: Option<&mut SlotHeld>,
+            at: At,
+        ) -> Option<FreezeHold> {
+            if at == At::Rotate {
+                self.rotations.fetch_add(1, Ordering::SeqCst);
+            }
+            let (_, change) = self
+                .change
+                .lock()
+                .unwrap()
+                .take_if(|(when, _)| *when == at)?;
+            match change {
+                Change::Freeze => return Some(registry.freeze()),
+                Change::Mark => {
+                    session.lock_state().move_state = Some(MoveState::Marked {
+                        owner: 7,
+                        left: SessionState::Removed,
+                    });
+                }
+                Change::Unsettle => slot.unwrap().slot.lineage_unsettled = true,
+            }
+            None
+        }
+
+        pub(in crate::path_gate::doc_sessions) async fn wait_before_settle(&self) {
+            let gate = self.before_settle.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.release.await;
+            }
+        }
     }
 }

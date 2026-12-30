@@ -153,6 +153,17 @@ impl MoveTable {
 
     #[cfg(test)]
     pub(in crate::path_gate) fn seed(&self, from: &str, to: &str, carried: Carried) {
+        self.seed_aged(from, to, carried, Duration::ZERO);
+    }
+
+    #[cfg(test)]
+    pub(in crate::path_gate) fn seed_aged(
+        &self,
+        from: &str,
+        to: &str,
+        carried: Carried,
+        age: Duration,
+    ) {
         let mut table = self.lock();
         table.version += 1;
         let order = table.version;
@@ -161,7 +172,7 @@ impl MoveTable {
             Hop {
                 to: to.into(),
                 order,
-                completed: now(),
+                completed: now().saturating_sub(age.as_millis() as u64),
                 carried,
             },
         );

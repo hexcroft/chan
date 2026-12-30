@@ -375,6 +375,28 @@ pub fn err_from(e: &chan_workspace::ChanError) -> Response {
     response
 }
 
+/// A held prefix refuses an operation before it reads or changes a file.
+pub(crate) fn unverified_path(path: &str) -> Response {
+    move_unverified_details(serde_json::json!({"paths": [path]}))
+}
+
+pub(crate) fn move_unverified(intent: &str) -> Response {
+    move_unverified_details(serde_json::json!({"intent_id":intent}))
+}
+
+pub(crate) fn unverified_paths(intent: &str, paths: &[String]) -> Response {
+    move_unverified_details(serde_json::json!({"intent_id":intent, "paths":paths}))
+}
+
+fn move_unverified_details(details: serde_json::Value) -> Response {
+    err_code(
+        StatusCode::CONFLICT,
+        "The move could not be verified. Keep your edits and reopen after recovery.".to_owned(),
+        "move_unverified",
+        details,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,23 +799,4 @@ mod tests {
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert!(msg.contains("non-UTF-8"));
     }
-}
-
-/// Once issued, the rename may have landed even when settlement failed.
-/// A caller must inspect its files before deciding what to do next.
-pub(crate) fn move_issued(mut response: Response) -> Response {
-    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-    response
-        .headers_mut()
-        .remove(axum::http::header::RETRY_AFTER);
-    response
-}
-
-pub(crate) fn move_unverified(intent: &str) -> Response {
-    err_code(
-        StatusCode::CONFLICT,
-        "The move could not be verified. Keep your edits and reopen after recovery.".to_owned(),
-        "move_unverified",
-        serde_json::json!({"intent_id":intent}),
-    )
 }

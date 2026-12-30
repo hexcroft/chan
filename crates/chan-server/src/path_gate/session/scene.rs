@@ -1453,8 +1453,13 @@ mod tests {
         let (address, server) = serve(state).await;
         let (_fresh, first) = open_board(address, "&move=1&client=canvas-1").await;
         let (_again, resume) = open_board(address, "&move=1&client=canvas-1&resume=1").await;
-        for frame in [first, resume] {
-            assert_eq!(frame["client"], "canvas-1");
+        let (_probe, probe) = open_board(address, "&move=1&client=canvas-2&resume=1").await;
+        for (frame, client) in [
+            (first, "canvas-1"),
+            (resume, "canvas-1"),
+            (probe, "canvas-2"),
+        ] {
+            assert_eq!(frame["client"], client);
         }
         for query in ["", "&client=ignored", "&move=0&client=ignored&resume=1"] {
             let (_legacy, frame) = open_board(address, query).await;
@@ -1463,6 +1468,36 @@ mod tests {
         for query in ["&move=1", "&move=1&client=", "&move=1&client=bad.id"] {
             let (frames, close) = whole_exchange(address, &format!("b.excalidraw{query}")).await;
             assert_hello_then_refusal(&frames, close, "attach-failed");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_an_opted_in_drawing_hears_move_unverified_at_a_held_path() {
+        use crate::path_gate::moves::filter::Coverage;
+
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let gate = &state.workspace.gate;
+        for (coverage, legacy, opted_in) in [
+            (
+                Coverage::Held("id".into()),
+                "attach-failed",
+                "move-unverified",
+            ),
+            (Coverage::Pending("group".into()), "path-busy", "path-busy"),
+        ] {
+            assert!(gate.filter.replace(
+                gate.test_generation(),
+                vec![("b.excalidraw".into(), coverage)],
+                None
+            ));
+            for (query, reason) in [("", legacy), ("&move=1&client=canvas", opted_in)] {
+                let (frames, close) =
+                    whole_exchange(address, &format!("b.excalidraw{query}")).await;
+                assert_hello_then_refusal(&frames, close, reason);
+                assert!(state.workspace.scenes.get("b.excalidraw").is_none());
+            }
         }
         server.abort();
     }
@@ -1488,6 +1523,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_scene_attach_at_a_removed_drawing_answers_busy_on_a_failed_look() {
+        use crate::path_gate::moves::presence_fault::{assert_consumed, inject, Fault};
         use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
         let (cfg, root, state) = board_state();
         let (address, server) = serve(Arc::clone(&state)).await;
@@ -1509,22 +1545,43 @@ mod tests {
         state.workspace.scenes.reconcile_pending(&workspace).await;
         assert!(session.is_removed());
 
+        let busy = || async {
+            let (frames, close) =
+                whole_exchange(address, "b.excalidraw&move=1&client=canvas").await;
+            assert_hello_then_refusal(&frames, close, "path-busy");
+            assert!(session.is_removed());
+            assert_eq!(session.attach_count(), 1);
+        };
+        for fault in [
+            Fault::Classify,
+            Fault::Root,
+            Fault::Recheck,
+            Fault::Cancelled,
+        ] {
+            inject(&workspace, path, fault);
+            busy().await;
+            assert_consumed(&workspace, path);
+        }
         let parked = cfg.path().join("parked");
         std::fs::rename(root.path(), &parked).unwrap();
-        let (frames, close) = whole_exchange(address, "b.excalidraw&move=1&client=canvas").await;
-        assert_hello_then_refusal(&frames, close, "path-busy");
-        assert!(session.is_removed());
-        assert_eq!(session.attach_count(), 1);
-
+        busy().await;
+        std::fs::create_dir(root.path()).unwrap();
+        busy().await;
+        std::fs::remove_dir(root.path()).unwrap();
         std::fs::rename(parked, root.path()).unwrap();
         let (mut absent, snapshot) = open_board(address, "&move=1&client=canvas").await;
         assert_eq!(snapshot["client"], "canvas");
         assert_eq!(next_frame(&mut absent).await["type"], "removed");
         assert!(session.is_removed());
+        std::fs::create_dir(root.path().join(path)).unwrap();
+        let (mut directory, _) = open_board(address, "").await;
+        assert_eq!(next_frame(&mut directory).await["type"], "removed");
+        assert!(session.is_removed());
+        std::fs::remove_dir(root.path().join(path)).unwrap();
         std::fs::write(root.path().join(path), seed).unwrap();
         let (_back, _) = open_board(address, "").await;
         assert!(!session.is_removed());
-        assert_eq!(session.attach_count(), 3);
+        assert_eq!(session.attach_count(), 4);
         server.abort();
     }
 

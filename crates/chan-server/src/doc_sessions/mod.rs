@@ -115,6 +115,8 @@ mod lineage;
 mod redirects;
 use crate::path_gate::moves::{path_presence, Presence};
 pub(in crate::path_gate) use lineage::valid_client;
+#[cfg(test)]
+pub(in crate::path_gate) use redirects::probes as attach_probes;
 pub(crate) mod recovery;
 #[cfg(test)]
 mod schedules;
@@ -613,6 +615,8 @@ pub struct DocRegistry {
     notices: Arc<Mutex<Vec<KeptNotice>>>,
     #[cfg(test)]
     build_gate: Mutex<Option<RecordGate>>,
+    #[cfg(test)]
+    pub(in crate::path_gate) attach_probe: attach_probes::Probe,
     #[cfg(test)]
     read_gate: Mutex<Option<RecordGate>>,
     /// The length of a push's deadline, which a test shortens.
@@ -3972,14 +3976,9 @@ pub enum AttachError {
     /// registry's freeze was taken meanwhile, an intent stands in the record
     /// slot once it is repaired, or the pair owes a look before its removal.
     /// No identity changed and nothing was registered, though a settlement
-    /// attempt and a repair may have run before the refusal. A socket hears
-    /// it as `attach-failed` in the words of a [`Self::Task`] failure; the
-    /// sync route answers 503 with the sentence alone. A freeze that a named
-    /// attach meets at its start is refused before any settlement as a
-    /// [`Self::Task`] failure, "document is not ready", as is a slot whose
-    /// repair at arrival fails, "document history repair failed":
-    /// `attach-failed` on both transports. A session a move or a folder's
-    /// delete holds is [`Self::Busy`] to every attach.
+    /// attempt and a repair may have run before the refusal. Named attaches
+    /// report this as [`Self::Busy`] to allow a retry. An unnamed socket
+    /// hears `attach-failed` in the words of a [`Self::Task`] failure.
     #[error("doc session read task failed: {0}")]
     Unsettled(&'static str),
     /// The path gate did not admit the attach in time ([`Busy`]), or a move
@@ -3990,6 +3989,9 @@ pub enum AttachError {
     Busy,
     #[error("The move could not be verified. Keep your edits and reopen after recovery.")]
     MoveUnverified,
+    /// A legacy page does not understand the move-specific reason.
+    #[error("The move could not be verified. Keep your edits and reopen after recovery.")]
+    LegacyUnverified,
     #[error("the document has moved")]
     Moved {
         from: String,
@@ -9906,7 +9908,7 @@ impl DocSession {
                     return io;
                 }
                 let key = FoldKey::of(&st);
-                if renewal.is_some() && !matches!(st.session_state, SessionState::Clean) {
+                if renewal.is_some() && !continuity::clean(&st.session_state) {
                     st.fold_owed = true;
                     return io;
                 }
@@ -14955,6 +14957,8 @@ impl DocRegistry {
             #[cfg(test)]
             build_gate: Mutex::new(None),
             #[cfg(test)]
+            attach_probe: Default::default(),
+            #[cfg(test)]
             read_gate: Mutex::new(None),
             #[cfg(test)]
             push_deadline: Mutex::new(PUSH_RECORD_DEADLINE),
@@ -15457,10 +15461,9 @@ impl DocRegistry {
         path: &str,
         cutoff: Option<tokio::time::Instant>,
         expected: u64,
-    ) -> Result<DocRead, Busy> {
-        let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Read, expected, path, cutoff))
-            .await
-            .map_err(|_| Busy)?;
+    ) -> Result<DocRead, Refused<std::convert::Infallible>> {
+        let (lease, pin) =
+            path_gate::entry(self.admit_pinned(Op::Read, expected, path, cutoff)).await?;
         let hold = PathHold { lease, _pin: pin };
         let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
         let sessions = self.lock_sessions();
@@ -15780,10 +15783,9 @@ impl DocRegistry {
         path: &str,
         cutoff: Option<tokio::time::Instant>,
         expected: u64,
-    ) -> Result<PathHold, Busy> {
-        let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Write, expected, path, cutoff))
-            .await
-            .map_err(|_| Busy)?;
+    ) -> Result<PathHold, Refused<std::convert::Infallible>> {
+        let (lease, pin) =
+            path_gate::entry(self.admit_pinned(Op::Write, expected, path, cutoff)).await?;
         Ok(PathHold { lease, _pin: pin })
     }
 
@@ -16188,6 +16190,25 @@ impl DocRegistry {
         self_writes: &SelfWrites,
         expected: u64,
     ) -> Result<DocAttachHandle, AttachError> {
+        let named = request.client.is_some();
+        self.attach_validated(workspace, path, window_id, request, self_writes, expected)
+            .await
+            .map_err(|error| match error {
+                AttachError::MoveUnverified if !named => AttachError::LegacyUnverified,
+                AttachError::Unsettled(_) if named => AttachError::Busy,
+                other => other,
+            })
+    }
+
+    async fn attach_validated(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        window_id: &str,
+        request: AttachRequest<'_>,
+        self_writes: &SelfWrites,
+        expected: u64,
+    ) -> Result<DocAttachHandle, AttachError> {
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         self.ensure_inventory(workspace).await;
@@ -16199,8 +16220,7 @@ impl DocRegistry {
                 .admit_pinned(Op::Attach, expected, path, request.admit_by)
                 .await
                 .map_err(|error| match error {
-                    Refused::Held(_) if named => AttachError::MoveUnverified,
-                    Refused::Held(_) => AttachError::Task("the move could not be verified".into()),
+                    Refused::Held(_) => AttachError::MoveUnverified,
                     _ => AttachError::Busy,
                 })?;
             if let Some(epoch) = epoch {
@@ -16231,11 +16251,28 @@ impl DocRegistry {
                     }
                 }
             }
-            let carried = self
-                .gate
-                .moves
-                .carried(path, epoch)
-                .or_else(|| self.gate.moves.carried(path, None));
+            // Multiple histories may have reached a reused path. A fresh
+            // open proves the one selected here, not the last arrival.
+            let moves = &self.gate.moves;
+            let carried = match epoch.and_then(|id| moves.carried(path, Some(id))) {
+                Some(target) => Some(target),
+                None => match moves.carried(path, None) {
+                    None => None,
+                    Some(latest) => {
+                        let selected = match self.get(path) {
+                            Some(session) => Some(session.lock_state().image.id.clone()),
+                            None => self
+                                .histories
+                                .selected_epoch(path)
+                                .map_err(|Busy| AttachError::Busy)?,
+                        };
+                        selected
+                            .as_deref()
+                            .and_then(|id| moves.carried(path, Some(id)))
+                            .or(Some(latest))
+                    }
+                },
+            };
             let (lease, session, staged, proof) = match &carried {
                 Some(target) if !proved_removed => {
                     self.prove_carried(workspace, path, guards, request, target)
@@ -16273,15 +16310,24 @@ impl DocRegistry {
                         })?,
                 );
             }
-            if request.client.is_some()
-                && (self.freezes.held() || held.as_ref().is_some_and(|s| s.slot.unsettled()))
-            {
+            let ready = |held: &Option<SlotHeld>| {
+                !self.freezes.held()
+                    && !session.lock_state().held_by_move()
+                    && !held.as_ref().is_some_and(|s| s.slot.unsettled())
+            };
+            #[cfg(test)]
+            let _first =
+                self.attach_probe
+                    .apply(self, &session, held.as_mut(), attach_probes::At::First);
+            if named && !ready(&held) {
                 return Err(AttachError::Busy);
             }
             let mut io = None;
             let mut lost = false;
             if !proved_removed && request.lost(&session.lock_state()) {
                 drop(held);
+                #[cfg(test)]
+                self.attach_probe.wait_before_settle().await;
                 let locked = session.lock_io(lease.share()).await;
                 let (settled, guard) = settle_first(&session, workspace, self_writes, locked).await;
                 io = Some(guard);
@@ -16310,6 +16356,15 @@ impl DocRegistry {
                         return Err(AttachError::MoveUnverified);
                     }
                     lost = true;
+                    #[cfg(test)]
+                    let mut slot = slot;
+                    #[cfg(test)]
+                    let _rotating = self.attach_probe.apply(
+                        self,
+                        &session,
+                        Some(&mut slot),
+                        attach_probes::At::Rotate,
+                    );
                     let slot = session
                         .rotate(workspace, slot, request.client)
                         .await
@@ -16323,7 +16378,11 @@ impl DocRegistry {
                     slot
                 });
             }
-            if named && self.freezes.held() {
+            #[cfg(test)]
+            let _second =
+                self.attach_probe
+                    .apply(self, &session, held.as_mut(), attach_probes::At::Second);
+            if named && !ready(&held) {
                 return Err(AttachError::Busy);
             }
             if proved_removed {
@@ -30365,6 +30424,159 @@ mod tests {
         assert_eq!(fx.registry.sessions_snapshot().len(), 2, "nothing closed");
     }
 
+    #[cfg(test)]
+    mod removed_presence {
+        use super::*;
+        use crate::path_gate::moves::presence_fault::{assert_consumed, inject, Fault};
+
+        const PATH: &str = "a.md";
+
+        async fn removed() -> (Fixture, DocAttachHandle) {
+            let fx = fixture(&[(PATH, "original")]);
+            let (peer, _frames) = attach(&fx, PATH, "w1", None).await;
+            std::fs::remove_file(fx.root.path().join(PATH)).unwrap();
+            peer.session().mark_removed(&fx.workspace, None).await;
+            assert!(peer.session().is_removed());
+            (fx, peer)
+        }
+
+        async fn watch(fx: &Fixture, peer: &DocAttachHandle, owed: bool) {
+            fx.registry
+                .reconcile_event(&fx.workspace, modified(PATH))
+                .await;
+            let session = peer.session();
+            assert!(Arc::ptr_eq(&fx.registry.get(PATH).unwrap(), session));
+            assert!(session.is_removed());
+            assert_eq!(session.lock_state().fold_owed, owed);
+        }
+
+        async fn retire(fx: &Fixture, create_only: bool) {
+            let admitted = path_gate::top_level(fx.registry.disk_writer(
+                &fx.workspace,
+                PATH,
+                path_gate::ROOT_KEY,
+                None,
+                fx.registry.gate.test_generation(),
+            ))
+            .await
+            .unwrap();
+            let DiskAdmission::Writer(writer) = admitted else {
+                panic!("expected a disk writer for the removed session")
+            };
+            assert_eq!(writer.create_only, create_only);
+            assert!(fx.registry.get(PATH).is_none());
+        }
+
+        #[tokio::test]
+        async fn a_watcher_pass_keeps_its_fold_debt_when_the_look_fails() {
+            for fault in [
+                Fault::Classify,
+                Fault::Root,
+                Fault::Recheck,
+                Fault::Cancelled,
+            ] {
+                let (fx, peer) = removed().await;
+                assert!(!peer.session().lock_state().fold_owed);
+                for _ in 0..2 {
+                    inject(&fx.workspace, PATH, fault);
+                    watch(&fx, &peer, true).await;
+                    assert_consumed(&fx.workspace, PATH);
+                }
+                fx.registry.reconcile_pending(&fx.workspace).await;
+                assert!(!peer.session().lock_state().fold_owed);
+                assert!(peer.session().is_removed());
+                inject(&fx.workspace, PATH, fault);
+                retire(&fx, true).await;
+                assert_consumed(&fx.workspace, PATH);
+            }
+        }
+
+        #[tokio::test]
+        async fn path_presence_checks_the_registered_root_before_absence() {
+            use chan_workspace::move_hooks::{observe, Point};
+
+            for replaced in [false, true] {
+                let (fx, peer) = removed().await;
+                let parked = fx._cfg.path().join("parked");
+                std::fs::rename(fx.root.path(), &parked).unwrap();
+                if replaced {
+                    std::fs::create_dir(fx.root.path()).unwrap();
+                }
+                assert_eq!(
+                    path_presence(&fx.workspace, PATH).await,
+                    Presence::Uncertain
+                );
+                watch(&fx, &peer, true).await;
+                // The still-open handle finds a regular file even though
+                // the registered root does not name that handle anymore.
+                std::fs::write(parked.join(PATH), "detached").unwrap();
+                assert_eq!(
+                    path_presence(&fx.workspace, PATH).await,
+                    Presence::Uncertain
+                );
+                watch(&fx, &peer, true).await;
+                retire(&fx, true).await;
+                if replaced {
+                    std::fs::remove_dir(fx.root.path()).unwrap();
+                }
+                std::fs::rename(parked, fx.root.path()).unwrap();
+                assert_eq!(path_presence(&fx.workspace, PATH).await, Presence::Regular);
+            }
+
+            let (fx, peer) = removed().await;
+            let root = fx.workspace.root().to_owned();
+            let failed = observe(move |hit| {
+                if hit.scope == root && hit.item.is_empty() && hit.point == Point::NumberRead {
+                    return Err(std::io::Error::other("root number unavailable"));
+                }
+                Ok(())
+            });
+            assert_eq!(
+                path_presence(&fx.workspace, PATH).await,
+                Presence::Uncertain
+            );
+            watch(&fx, &peer, true).await;
+            drop(failed);
+            assert_eq!(path_presence(&fx.workspace, PATH).await, Presence::Absent);
+            watch(&fx, &peer, false).await;
+            fx.external_write(PATH, "back");
+            retire(&fx, false).await;
+        }
+
+        #[tokio::test]
+        async fn non_regular_entries_clear_fold_debt_but_never_allow_replacement() {
+            for entry in [
+                "directory",
+                #[cfg(unix)]
+                "fifo",
+            ] {
+                let (fx, peer) = removed().await;
+                let leaf = fx.root.path().join(PATH);
+                match entry {
+                    "directory" => std::fs::create_dir(&leaf).unwrap(),
+                    #[cfg(unix)]
+                    "fifo" => assert!(std::process::Command::new("mkfifo")
+                        .arg(&leaf)
+                        .status()
+                        .unwrap()
+                        .success()),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    path_presence(&fx.workspace, PATH).await,
+                    Presence::NonRegular
+                );
+                peer.session().lock_state().fold_owed = true;
+                watch(&fx, &peer, false).await;
+                retire(&fx, true).await;
+                assert_eq!(
+                    path_presence(&fx.workspace, PATH).await,
+                    Presence::NonRegular
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_attach_to_a_removed_session_hears_removed_after_its_catch_up() {
         let fx = fixture(&[("a.md", "hello")]);
@@ -39278,7 +39490,7 @@ mod tests {
                         fx.registry
                             .http_read("notes/a.md", None, gate.test_generation())
                             .await,
-                        Err(Busy)
+                        Err(Refused::Busy)
                     )
                 } else {
                     let attached = fx
@@ -45815,6 +46027,7 @@ mod tests {
             fx: &Fixture,
             state: Arc<crate::state::AppState>,
             page: &DocAttachHandle,
+            reason: &str,
             detail: &str,
         ) -> String {
             let session = page.session();
@@ -45826,7 +46039,7 @@ mod tests {
                 .root()
                 .join(SELECTOR);
             let bytes = std::fs::read(&path).unwrap();
-            let message = refused_rotation(state, &image.id, detail).await;
+            let message = refused_rotation(state, &image.id, reason, detail).await;
             assert!(!page.terminated());
             assert_eq!(session.lock_state().image, image);
             assert_eq!(session.lock_state().text, "one note\nX");
@@ -45844,12 +46057,8 @@ mod tests {
             let (looks, _hook) = super::pair_load::at_every_look(&fx, "a.md", move |_| {
                 std::fs::write(&at, "another writer")
             });
-            let message =
-                check_refusal(&fx, state, &page, "document publication is unresolved").await;
-            assert_eq!(
-                message,
-                "doc session read task failed: document publication is unresolved"
-            );
+            let message = check_refusal(&fx, state, &page, "path-busy", "path busy").await;
+            assert_eq!(message, "path busy");
             assert_eq!(looks.load(Ordering::SeqCst), 1);
             assert_eq!(note(page.session()), Some(IntentNote::MaybePublished));
             assert_eq!(
@@ -45858,8 +46067,8 @@ mod tests {
             );
         }
 
-        /// The sync route's answer to the same lost base: 503 with the
-        /// refusal's words and no frame, the history, its receipts, the
+        /// The sync route's answer to the same lost base: 503 busy with
+        /// no frame, the history, its receipts, the
         /// selector and the standing intent as they were, and the page of
         /// the same client not superseded.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -45894,10 +46103,7 @@ mod tests {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "{answer}"
             );
-            assert_eq!(
-                answer,
-                json!({"error": "document publication is unresolved"})
-            );
+            assert_eq!(answer, json!({"error": "path busy", "code": "path_busy"}));
             assert_eq!(looks.load(Ordering::SeqCst), 1);
             assert!(!page.terminated());
             assert_eq!(session.lock_state().image, image);
@@ -45912,8 +46118,8 @@ mod tests {
 
         /// A lost base whose attach meets the registry's freeze, taken while
         /// the attach settles the standing intent, past the attach's first
-        /// look at the freeze: the sync route answers 503 with the refusal's
-        /// sentence, and the history keeps its identity and its page.
+        /// look at the freeze: the sync route answers 503 busy, and the
+        /// history keeps its identity and its page.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn lineage_extra_freeze_over_sync() {
             let (fx, state, page) = numbered_note().await;
@@ -45943,7 +46149,7 @@ mod tests {
                 (status, &answer),
                 (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"error": "document history is unsettled"})
+                    &json!({"error": "path busy", "code": "path_busy"})
                 ),
                 "{answer}"
             );
@@ -45965,7 +46171,14 @@ mod tests {
             let proof = page.session().lock_state().image.checkpoint.take().unwrap();
             assert_eq!(proof.version, Some(1));
             assert!(proof.matches(fx.workspace.read_text("a.md").unwrap().as_bytes()));
-            check_refusal(&fx, state, &page, "the file changed before rotation").await;
+            check_refusal(
+                &fx,
+                state,
+                &page,
+                "attach-failed",
+                "the file changed before rotation",
+            )
+            .await;
             assert_eq!(note(page.session()), None);
         }
 
@@ -45979,7 +46192,7 @@ mod tests {
                 .await
                 .is_empty());
             let (hook, reads) = super::pair_load::fail_stage(&fx, Stage::ReadOpen, SELECTOR);
-            check_refusal(&fx, state, &page, "injected failure").await;
+            check_refusal(&fx, state, &page, "attach-failed", "injected failure").await;
             drop(hook);
             assert_eq!(reads.load(Ordering::SeqCst), 1);
             assert_eq!(note(page.session()), None);
@@ -46027,7 +46240,7 @@ mod tests {
                 true,
             ))
             .await;
-            assert!(matches!(answer, Err(AttachError::Unsettled(_))));
+            assert!(matches!(answer, Err(AttachError::Busy)));
             assert_eq!(looks.load(Ordering::SeqCst), 1);
             assert!(!handle.terminated());
             assert_eq!(session.epoch(), epoch);
@@ -47557,6 +47770,90 @@ mod tests {
                 upload_within(fx, session, staged, PUSH_RECORD_DEADLINE).await
             }
 
+            #[tokio::test]
+            async fn a_replacing_upload_at_a_carried_target_renews_through_its_own_stage() {
+                use continuity::tests::{assert_renewed, carry, probe, restart};
+                let path = "upload.md";
+                let mut fx = fixture(&[(path, "base")]);
+                let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+                let page = fx
+                    .registry
+                    .attach(&fx.workspace, path, "old", None)
+                    .await
+                    .unwrap();
+                let carried = carry(&fx, path, page.session.epoch());
+                let proved = probe(&fx, path, &carried, 0, "base").await.unwrap();
+                let body = staged(&fx, path, b"uploaded\r\n");
+                assert_eq!(
+                    upload(&fx, &proved.session, body).await,
+                    Ended::Published {
+                        version: 1,
+                        size: 9
+                    }
+                );
+                assert_eq!(temps(&fx), 0);
+                assert_eq!(fx.workspace.read_text(path).unwrap(), "uploaded\n");
+                assert_renewed(&fx, path, &carried);
+                drop((page, proved));
+                restart(&mut fx, path, &carried).await;
+                let opened = probe(&fx, path, &carried, 1, "uploaded\n").await.unwrap();
+                assert!(opened.resumed());
+            }
+
+            #[tokio::test]
+            async fn a_carried_upload_publishes_only_over_the_file_it_judged() {
+                use continuity::tests::{carry, probe};
+                let path = "upload.md";
+                for swap in ["before", "during", "restore"] {
+                    let fx = fixture(&[(path, "base")]);
+                    let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+                    let (page, mut frames) = attach(&fx, path, "old", None).await;
+                    drain(&mut frames);
+                    let carried = carry(&fx, path, page.session.epoch());
+                    let proved = probe(&fx, path, &carried, 0, "base").await.unwrap();
+                    let root = fx.root.path().to_owned();
+                    let saved = root.join("saved");
+                    let at = root.join(path);
+                    if swap != "during" {
+                        std::fs::rename(&at, &saved).unwrap();
+                        std::fs::copy(&saved, &at).unwrap();
+                        let time = std::fs::metadata(&saved).unwrap().modified().unwrap();
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&at)
+                            .unwrap()
+                            .set_modified(time)
+                            .unwrap();
+                    }
+                    let body = staged(&fx, path, b"other");
+                    let restored = Arc::new(AtomicBool::new(false));
+                    if swap == "restore" {
+                        let signal = Arc::clone(&restored);
+                        *proved.session.off_lock_probe.lock().unwrap() =
+                            Some(Box::new(move |_| {
+                                if !signal.swap(true, Ordering::SeqCst) {
+                                    std::fs::rename(&saved, &at).unwrap();
+                                }
+                            }));
+                    } else if swap == "during" {
+                        swap_in_a_twin(&root, path);
+                    }
+                    let before = holds(&proved.session);
+                    assert_eq!(
+                        upload(&fx, &proved.session, body).await,
+                        Ended::Refused("moved"),
+                        "{swap}"
+                    );
+                    assert_eq!(restored.load(Ordering::SeqCst), swap == "restore");
+                    assert_eq!(holds(&proved.session), before);
+                    assert_eq!(proved.session.epoch(), carried.epoch);
+                    assert_eq!(fx.workspace.read_text(path).unwrap(), "base");
+                    assert!(on_record(&fx, path).is_none());
+                    assert!(heard(&mut frames).1.is_empty());
+                    assert_eq!(temps(&fx), 0);
+                }
+            }
+
             /// The atomic writer's temporaries in the root of `fx`.
             fn temps(fx: &Fixture) -> usize {
                 std::fs::read_dir(fx.root.path())
@@ -48709,6 +49006,95 @@ mod tests {
                      session, the record, the file)"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn a_conflicted_carried_target_verifies_its_last_proved_image() {
+            use chan_workspace::move_hooks::{self, Point};
+            use continuity::tests::{assert_renewed, carry, probe};
+            for cause in ["stable", "changed", "drift"] {
+                let name = "conflict.md";
+                let fx = fixture(&[(name, "hello")]);
+                let _volume = move_hooks::volume(fx.workspace.root());
+                let (_page, _frames, session) = protected(&fx, name, Some("other")).await;
+                let carried = carry(&fx, name, session.epoch());
+                let resumed = probe(&fx, name, &carried, 1, "helloX").await.unwrap();
+                assert!(resumed.resumed());
+                assert!(matches!(
+                    session.lock_state().session_state,
+                    SessionState::Conflicted(_)
+                ));
+                if cause == "changed" {
+                    fx.external_write(name, "again");
+                    assert!(matches!(
+                        probe(&fx, name, &carried, 1, "helloX").await,
+                        Err(AttachError::MoveUnverified)
+                    ));
+                    assert_eq!(reload(&session, &fx).await, Resolution::Failed);
+                    assert_eq!(fx.workspace.read_text(name).unwrap(), "again");
+                    assert!(session.lock_state().image.renewal.is_none());
+                    continue;
+                }
+                if cause == "drift" {
+                    let root = fx.workspace.root().to_owned();
+                    let _hook = move_hooks::observe(move |reached| {
+                        if reached.scope == root
+                            && reached.item == name
+                            && reached.point == Point::ObserveOpen
+                        {
+                            std::fs::write(root.join(name), "drift")?;
+                        }
+                        Ok(())
+                    });
+                    let before = on_record(&fx, name);
+                    assert_eq!(overwrite(&session, &fx).await, Ok(Resolution::Stale));
+                    assert_eq!(fx.workspace.read_text(name).unwrap(), "drift");
+                    assert_eq!(on_record(&fx, name), before);
+                    assert!(session.lock_state().image.renewal.is_none());
+                    continue;
+                }
+                assert_eq!(overwrite(&session, &fx).await, Ok(Resolution::Resolved));
+                assert_eq!(fx.workspace.read_text(name).unwrap(), "helloX");
+                assert_renewed(&fx, name, &carried);
+                assert!(probe(&fx, name, &carried, 1, "helloX")
+                    .await
+                    .unwrap()
+                    .resumed());
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unknown_carried_publication_stays_guarded_over_matching_bytes() {
+            use super::flush_intent::{At, WriterSeam};
+            use continuity::tests::{carry, probe};
+            let name = "unknown.md";
+            let fx = fixture(&[(name, "hello")]);
+            let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+            let (_page, _frames, session) = pushed(&fx, name, false).await;
+            let carried = carry(&fx, name, session.epoch());
+            let proved = probe(&fx, name, &carried, 1, "helloX").await.unwrap();
+            let seam = WriterSeam::new(&fx, name, At::Publish, false);
+            session.lock_state().flush_now = true;
+            pass(&fx).await;
+            assert_eq!(seam.fired(), 1);
+            assert_eq!(
+                holds(&session).guard,
+                Some((
+                    journal::Intent::pending(1, "helloX"),
+                    IntentNote::MaybePublished
+                ))
+            );
+            drop(seam);
+            fx.external_write_keeping_mtime(name, "helloX", time_of(&fx, name).unwrap());
+            pass(&fx).await;
+            assert!(holds(&session).guard.is_some());
+            assert!(session.lock_state().continuity_held);
+            assert!(session.lock_state().image.renewal.is_none());
+            assert!(matches!(
+                probe(&fx, name, &carried, 1, "helloX").await,
+                Err(AttachError::MoveUnverified)
+            ));
+            assert_eq!(proved.session.epoch(), carried.epoch);
         }
 
         /// A file swapped in at the name for the one the overwrite judged,
