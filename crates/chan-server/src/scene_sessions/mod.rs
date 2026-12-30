@@ -59,7 +59,10 @@
 //! reaper and the reconcile, each after its own admission to the path, and an
 //! attach that meets it answers busy.
 
+mod movements;
 pub mod scene;
+
+pub(in crate::path_gate) use movements::SceneCarry;
 
 use crate::path_gate::collab_sessions::CloseEnd;
 use chan_library::StopKind;
@@ -92,6 +95,8 @@ use crate::path_gate::doc_sessions::{
     read_cell, read_cell_once_let_go, sweep_record, CellRead, Destination, CELL_RETRY,
     STOP_CELL_WARN_AFTER,
 };
+use crate::path_gate::moves::boards::{Binding, Bindings, Board};
+use crate::path_gate::moves::{path_presence, Presence};
 use crate::path_gate::session::scene::{PeerSceneCursor, ServerFrame};
 #[cfg(test)]
 use crate::path_gate::witness::{self, Entry, Origin, Spawner};
@@ -132,13 +137,21 @@ fn fresh_nonce() -> u64 {
     (rand::thread_rng().next_u32() & 0x7fff_ffff) as u64
 }
 
+#[derive(Default)]
+struct SceneMap {
+    sessions: HashMap<String, Arc<SceneSession>>,
+    boards: Bindings,
+}
+
 /// All live scene sessions, keyed by workspace-relative POSIX path.
 pub struct SceneRegistry {
-    sessions: Mutex<HashMap<String, Arc<SceneSession>>>,
+    sessions: Arc<Mutex<SceneMap>>,
     /// Wakes the flusher out of its tick sleep (detach and forced
     /// flushes want sub-tick latency).
     flush_wake: Notify,
     next_attach_id: AtomicU64,
+    /// Detect a new path between a move's inventory check and its exclusive turn.
+    registrations: AtomicU64,
     /// Held by a removal, a reset, an import and every close for its span,
     /// as the document registry's.
     freezes: Arc<Freezes>,
@@ -157,6 +170,7 @@ pub struct SceneRegistry {
 pub struct SceneSession {
     /// Workspace-relative POSIX path; the registry key.
     pub path: String,
+    movement: Option<movements::Origin>,
     state: Mutex<SceneState>,
     /// Mirror of `state.attaches.len()` maintained on attach/detach,
     /// readable without the state lock.
@@ -194,6 +208,7 @@ pub struct SceneSession {
 }
 
 struct AttachSink {
+    client: Option<String>,
     outbox: mpsc::UnboundedSender<String>,
     window_id: String,
     fence: ReplaceFence,
@@ -335,6 +350,7 @@ pub struct SceneAttachHandle {
     #[cfg(test)]
     origin: Option<Origin>,
     replace_retry: bool,
+    client: Option<String>,
     frames: Option<mpsc::UnboundedReceiver<String>>,
     /// The generation the attach was admitted in. A push takes no admission,
     /// so its acceptance checks that the gate is open in this one: a reset or
@@ -362,6 +378,13 @@ pub enum AttachError {
     /// delete holds by its flag: the socket hears `path-busy` and dials again.
     #[error("path busy")]
     Busy,
+    #[error("client id already bound")]
+    ClientInUse,
+    #[error("cannot verify the moved drawing")]
+    MoveUnverified,
+    /// A proved old-path resume has only this terminal, no registration.
+    #[error("drawing moved")]
+    Moved(String),
     /// The drawing's recovery record would not fit its budget.
     #[error(
         "this drawing is too large to keep a recovery copy of its unsaved changes; \
@@ -420,6 +443,7 @@ fn scene_seed_read(
     ws: &Workspace,
     path: &str,
     recovery: Option<RecoveryRecord>,
+    repair: bool,
 ) -> Result<SceneSeed, ChanError> {
     // As the document seed read: beside a record, a path through a file
     // where a directory was names a gone file.
@@ -428,11 +452,25 @@ fn scene_seed_read(
     } else {
         ws.classify_workspace_path(path)?
     };
+    let regular = matches!(classified, WorkspacePath::Regular(_));
     let (disk, unreadable_disk) = match classified {
         WorkspacePath::Missing => (None, None),
         WorkspacePath::Regular(stat) | WorkspacePath::Directory(stat) => {
             match ws.read_text_with_stat(path) {
                 Ok(read) => (Some(read), None),
+                Err(error)
+                    if repair
+                        && regular
+                        && matches!(
+                            error,
+                            ChanError::Io(_)
+                                | ChanError::NotFound(_)
+                                | ChanError::WorkspaceRootMissing(_)
+                                | ChanError::RootUnavailable { .. }
+                        ) =>
+                {
+                    return Err(error)
+                }
                 Err(error) if recovery.is_some() => (
                     None,
                     Some((unreadable_disk_hash(&stat, &error), stat.mtime_ns)),
@@ -521,7 +559,7 @@ fn update_frame(version: u64, applied: Applied) -> String {
     })
 }
 
-fn snapshot_frame(path: &str, st: &SceneState) -> String {
+fn snapshot_frame(path: &str, st: &SceneState, client: Option<String>) -> String {
     let cursors = st
         .cursors
         .iter()
@@ -535,6 +573,7 @@ fn snapshot_frame(path: &str, st: &SceneState) -> String {
         })
         .collect();
     serialize(&ServerFrame::Snapshot {
+        client,
         path: path.to_string(),
         version: st.version,
         elements: st.scene.elements_snapshot(),
@@ -666,6 +705,7 @@ impl SceneSession {
         };
         Self {
             path: path.to_string(),
+            movement: None,
             state: Mutex::new(SceneState {
                 #[cfg(test)]
                 replace_nonce: None,
@@ -968,6 +1008,7 @@ impl SceneSession {
         disk_echo.note_adopted(disk_hash);
         Self {
             path: path.to_string(),
+            movement: None,
             state: Mutex::new(SceneState {
                 #[cfg(test)]
                 replace_nonce: None,
@@ -1018,7 +1059,11 @@ impl SceneSession {
     /// removes under `record_lock`.
     fn record_capture(&self) -> Option<RecoveryRecord> {
         let mut st = self.lock_state();
-        let _ = std::mem::take(&mut st.recovery_pending);
+        st.recovery_pending = false;
+        self.record_for(&st)
+    }
+
+    fn record_for(&self, st: &SceneState) -> Option<RecoveryRecord> {
         let lifecycle = match &st.session_state {
             SessionState::Clean | SessionState::Removed => return None,
             SessionState::Dirty { .. } => RecoveryState::Dirty,
@@ -1039,7 +1084,7 @@ impl SceneSession {
                 },
             },
         };
-        Some(Self::record_of(&self.path, &st, lifecycle))
+        Some(Self::record_of(&self.path, st, lifecycle))
     }
 
     fn record_of(path: &str, st: &SceneState, lifecycle: RecoveryState) -> RecoveryRecord {
@@ -2017,7 +2062,7 @@ impl SceneSession {
         let frame = if changed {
             flush_frame(&st)
         } else {
-            snapshot_frame(&self.path, &st)
+            snapshot_frame(&self.path, &st, None)
         };
         st.fan(&frame);
         Resolution::Resolved
@@ -2115,7 +2160,7 @@ impl SceneSession {
             return Resolution::Failed;
         }
         let st = self.lock_state();
-        let frame = snapshot_frame(&self.path, &st);
+        let frame = snapshot_frame(&self.path, &st, None);
         st.fan(&frame);
         Resolution::Resolved
     }
@@ -2344,6 +2389,15 @@ impl SceneAttachHandle {
         self.frames.take().expect("scene attach frames taken twice")
     }
 
+    /// Freeze the answer prefix before a direct socket error. A move
+    /// terminal already queued under this lock wins. A later one cannot
+    /// overtake the error while the socket drains earlier answers.
+    pub(super) fn cut_answers(&self, frames: &mut mpsc::UnboundedReceiver<String>) -> bool {
+        let st = self.session.lock_state();
+        frames.close();
+        st.attaches.contains_key(&self.attach_id)
+    }
+
     pub(crate) fn enable_replace_retry(&mut self) {
         self.replace_retry = true;
     }
@@ -2498,6 +2552,12 @@ impl SceneAttachHandle {
 
 impl Drop for SceneAttachHandle {
     fn drop(&mut self) {
+        if let Some(client) = &self.client {
+            self.registry
+                .lock_sessions()
+                .boards
+                .detach(self.generation, client, self.attach_id);
+        }
         let mut st = self.session.lock_state();
         let _removed = st.attaches.remove(&self.attach_id).is_some();
         if st.cursors.remove(&self.attach_id).is_some() {
@@ -2548,9 +2608,10 @@ impl SceneRegistry {
     /// A registry that builds its sessions under the tenant's `gate`.
     pub(crate) fn with_gate(gate: Arc<PathGate>) -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::default(),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
+            registrations: AtomicU64::new(0),
             freezes: Arc::default(),
             gate,
             notices: Mutex::new(Vec::new()),
@@ -2638,7 +2699,7 @@ impl SceneRegistry {
             .clear();
     }
 
-    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<SceneSession>>> {
+    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, SceneMap> {
         // A poisoned registry still contains memory-safe session entries;
         // recover so cleanup and later requests continue from that state.
         self.sessions
@@ -2650,13 +2711,14 @@ impl SceneRegistry {
     /// the reconciler key on this).
     pub fn get(&self, path: &str) -> Option<Arc<SceneSession>> {
         self.lock_sessions()
+            .sessions
             .get(path)
             .filter(|s| !s.closed.load(Ordering::Relaxed))
             .cloned()
     }
 
     fn sessions_snapshot(&self) -> Vec<Arc<SceneSession>> {
-        self.lock_sessions().values().cloned().collect()
+        self.lock_sessions().sessions.values().cloned().collect()
     }
 
     /// [`Self::attach_in`] in the gate's generation read at the call: a
@@ -2668,8 +2730,14 @@ impl SceneRegistry {
         path: &str,
         window_id: &str,
     ) -> Result<SceneAttachHandle, AttachError> {
-        self.attach_in(workspace, path, window_id, self.gate.test_generation())
-            .await
+        self.attach_in(
+            workspace,
+            path,
+            window_id,
+            self.gate.test_generation(),
+            None,
+        )
+        .await
     }
 
     /// Attach to the session for `path`, creating it from disk on the
@@ -2690,8 +2758,9 @@ impl SceneRegistry {
         path: &str,
         window_id: &str,
         expected: u64,
+        board: Option<Board<'_>>,
     ) -> Result<SceneAttachHandle, AttachError> {
-        path_gate::entry(self.attach_admitted(workspace, path, window_id, expected)).await
+        path_gate::entry(self.attach_admitted(workspace, path, window_id, expected, board)).await
     }
 
     async fn attach_admitted(
@@ -2700,10 +2769,12 @@ impl SceneRegistry {
         path: &str,
         window_id: &str,
         expected: u64,
+        board: Option<Board<'_>>,
     ) -> Result<SceneAttachHandle, AttachError> {
         // One spelling of a path, as the document registry keys on.
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
+        let mut retried = false;
         loop {
             // Every attach is admitted to its path, a live session's as a
             // first one's, as a document's is, and registers on a live
@@ -2715,11 +2786,42 @@ impl SceneRegistry {
             // enforces the text gate and valid UTF-8; the scene cap is
             // checked here since a session must never hold a scene its flush
             // could not represent).
-            let lease = self
+            let (lease, ()) = self
                 .gate
-                .admit(Op::Attach, expected, vec![path.to_owned()], None)
+                .admit_fenced(
+                    Op::Attach,
+                    expected,
+                    None,
+                    || Ok::<_, std::convert::Infallible>(vec![path.to_owned()]),
+                    |_| Ok(Some(())),
+                )
                 .await
-                .map_err(|Busy| AttachError::Busy)?;
+                .map_err(|refused| match refused {
+                    Refused::Busy => AttachError::Busy,
+                    Refused::Held(_) if board.is_some() => AttachError::MoveUnverified,
+                    Refused::Held(_) => AttachError::Task("cannot verify the moved drawing".into()),
+                    Refused::Failed(never) => match never {},
+                })?;
+            if let Some(board) = board {
+                let sample = self.lock_sessions().boards.sample(expected, board)?;
+                if let Some(binding) = sample {
+                    let admission = (binding.session.path == *path).then_some(lease);
+                    if let Some(handle) = self
+                        .resume_board(
+                            workspace, path, window_id, expected, board, binding, admission,
+                        )
+                        .await?
+                    {
+                        return Ok(handle);
+                    }
+                    if retried {
+                        return Err(AttachError::Busy);
+                    }
+                    retried = true;
+                    continue;
+                }
+            }
+            let board = board.map(|board| (board, None));
             // A move or a delete holds the session: the canvas dials again and
             // meets the session the hold leaves, with nothing folded in, loaded
             // or registered. From here to its registration the attach holds the
@@ -2736,6 +2838,7 @@ impl SceneRegistry {
             }
             let removed = self
                 .lock_sessions()
+                .sessions
                 .get(path)
                 .filter(|session| session.is_removed())
                 .cloned();
@@ -2743,14 +2846,19 @@ impl SceneRegistry {
                 // A file back at a removed session's path folds in before
                 // the page attaches, under the attach's lease; parity with
                 // doc_sessions.
-                if crate::path_gate::doc_sessions::file_is_back(workspace, path).await {
-                    reconcile_session_under(&session, workspace, lease.share()).await;
+                match path_presence(workspace, path).await {
+                    Presence::Regular => {
+                        reconcile_session_under(&session, workspace, lease.share()).await
+                    }
+                    Presence::Uncertain => return Err(AttachError::Busy),
+                    Presence::Absent | Presence::NonRegular => {}
                 }
             }
             {
-                let sessions = self.lock_sessions();
-                if let Some(session) = sessions.get(path) {
-                    if let Some(handle) = self.register_attach(session.clone(), window_id, expected)
+                let mut map = self.lock_sessions();
+                if let Some(session) = map.sessions.get(path).cloned() {
+                    if let Some(handle) =
+                        self.register_attach(&mut map, session, window_id, expected, board)?
                     {
                         return Ok(handle);
                     }
@@ -2789,7 +2897,7 @@ impl SceneRegistry {
                     }
                     None => None,
                 };
-                let seed = scene_seed_read(&ws, &read_path, recovery)?;
+                let seed = scene_seed_read(&ws, &read_path, recovery, false)?;
                 Ok::<_, ChanError>((build_attached(&read_path, seed), set_aside))
             })
             .await
@@ -2804,21 +2912,30 @@ impl SceneRegistry {
             }
             let session = built?;
 
-            let mut sessions = self.lock_sessions();
-            match sessions.get(path) {
+            let mut map = self.lock_sessions();
+            match map.sessions.get(path) {
                 Some(existing) if !existing.closed.load(Ordering::Relaxed) => {
                     let session = existing.clone();
-                    if let Some(handle) = self.register_attach(session, window_id, expected) {
+                    if let Some(handle) =
+                        self.register_attach(&mut map, session, window_id, expected, board)?
+                    {
                         return Ok(handle);
                     }
                     // Raced a close between the lookups; start over.
                 }
                 _ => {
                     let session = Arc::new(session);
-                    sessions.insert(path.to_string(), session.clone());
                     let handle = self
-                        .register_attach(session, window_id, expected)
+                        .register_attach(
+                            &mut map,
+                            Arc::clone(&session),
+                            window_id,
+                            expected,
+                            board,
+                        )?
                         .expect("fresh session cannot be closed under the map lock");
+                    map.sessions.insert(path.to_string(), session);
+                    self.registrations.fetch_add(1, Ordering::Release);
                     return Ok(handle);
                 }
             }
@@ -2906,18 +3023,24 @@ impl SceneRegistry {
             let (loading, at, job) = (Arc::clone(workspace), path.clone(), lease.share());
             let loaded = match tokio::task::spawn_blocking(move || {
                 let _job = job;
-                load_recovery(&loading, &at, gone)
+                load_recovery(&loading, &at, gone, false)
             })
             .await
             {
-                Ok(loaded) => loaded,
+                Ok(Ok(loaded)) => loaded,
+                Ok(Err(error)) => {
+                    tracing::warn!(path, %error, "loading a scene recovery record failed");
+                    continue;
+                }
                 Err(error) => {
                     tracing::warn!(path, %error, "loading a scene recovery record failed");
                     continue;
                 }
             };
             if let Some(session) = loaded.session {
-                self.lock_sessions().insert(path, Arc::new(session));
+                self.lock_sessions()
+                    .sessions
+                    .insert(path, Arc::new(session));
             }
             notices.extend(loaded.notices);
         }
@@ -2950,17 +3073,24 @@ impl SceneRegistry {
     /// in, which every push of the attachment is accepted in.
     fn register_attach(
         self: &Arc<Self>,
+        map: &mut SceneMap,
         session: Arc<SceneSession>,
         window_id: &str,
         expected: u64,
-    ) -> Option<SceneAttachHandle> {
+        board: Option<(Board<'_>, Option<&Binding>)>,
+    ) -> Result<Option<SceneAttachHandle>, AttachError> {
         let attach_id = self.next_attach_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut st = session.lock_state();
         if session.closed.load(Ordering::Relaxed) {
-            return None;
+            return Ok(None);
         }
-        let _ = tx.send(snapshot_frame(&session.path, &st));
+        if let Some((board, proved)) = board {
+            map.boards
+                .bind(expected, board, &session, attach_id, proved)?;
+        }
+        let client = board.map(|(b, _)| b.client.to_owned());
+        let _ = tx.send(snapshot_frame(&session.path, &st, client.clone()));
         // A failed write and a removal are states, not events: a canvas
         // that attaches after the frame that announced one hears it here.
         if let Some(error) = &st.last_flush_error {
@@ -2972,6 +3102,7 @@ impl SceneRegistry {
         st.attaches.insert(
             attach_id,
             AttachSink {
+                client: client.clone(),
                 outbox: tx,
                 window_id: window_id.to_string(),
                 fence: ReplaceFence::Clear,
@@ -2980,7 +3111,8 @@ impl SceneRegistry {
         drop(st);
         session.attach_count.fetch_add(1, Ordering::Relaxed);
         session.detached_at.store(0, Ordering::Relaxed);
-        Some(SceneAttachHandle {
+        Ok(Some(SceneAttachHandle {
+            client,
             registry: Arc::clone(self),
             session,
             attach_id,
@@ -2989,7 +3121,7 @@ impl SceneRegistry {
             replace_retry: false,
             frames: Some(rx),
             generation: expected,
-        })
+        }))
     }
 
     /// One flusher sweep: flush every session that is due (debounce
@@ -3105,6 +3237,7 @@ impl SceneRegistry {
         #[cfg(test)]
         let _pass = self.gate.test_witness().pass(Spawner::SceneFlusher);
         let now = now_unix_millis();
+        self.lock_sessions().boards.expire();
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
             // next pass looks again.
@@ -3118,10 +3251,12 @@ impl SceneRegistry {
             else {
                 continue;
             };
-            let mut sessions = self.lock_sessions();
-            if !sessions
-                .get(&session.path)
-                .is_some_and(|live| Arc::ptr_eq(live, &session))
+            let mut map = self.lock_sessions();
+            if map.boards.pins(&session)
+                || !map
+                    .sessions
+                    .get(&session.path)
+                    .is_some_and(|live| Arc::ptr_eq(live, &session))
             {
                 continue;
             }
@@ -3137,7 +3272,7 @@ impl SceneRegistry {
                 && now.saturating_sub(detached_at) >= SCENE_DETACH_GRACE.as_millis() as i64
             {
                 session.closed.store(true, Ordering::SeqCst);
-                sessions.remove(&session.path);
+                map.sessions.remove(&session.path);
             }
         }
     }
@@ -3314,10 +3449,12 @@ impl SceneRegistry {
             drop(st);
             let mut map = self.lock_sessions();
             if map
+                .sessions
                 .get(&session.path)
                 .is_some_and(|live| Arc::ptr_eq(live, &session))
             {
-                map.remove(&session.path);
+                map.boards.forget(&session);
+                map.sessions.remove(&session.path);
             }
         }
         closed.unwritten.sort();
@@ -3473,10 +3610,17 @@ impl SceneRegistry {
         .await
     }
 
+    /// An attach admitted before a folder was fenced can register
+    /// between a move's inventory check and its exclusive re-entry.
+    pub(in crate::path_gate) fn registrations(&self) -> u64 {
+        self.registrations.load(Ordering::Acquire)
+    }
+
     /// The paths of the live sessions at `at` or under it as a folder: those
     /// a move of `at` takes.
     pub(crate) fn paths_at_or_under(&self, at: &str) -> Vec<String> {
         self.lock_sessions()
+            .sessions
             .iter()
             .filter(|(path, session)| {
                 !session.closed.load(Ordering::Relaxed)
@@ -3841,7 +3985,9 @@ impl SceneRegistry {
         let leaving = match self.prepare_for_move(path, &lease) {
             Ok(Some(leaving)) => leaving,
             Ok(None) => return (MoveWrite::Nothing, None),
-            Err(Refused::Busy) => panic!("the test's preparation of {path} was busy"),
+            Err(Refused::Busy | Refused::Held(_)) => {
+                panic!("the test's preparation of {path} was busy")
+            }
             Err(Refused::Failed(error)) => {
                 panic!("the test's preparation of {path} failed: {error}")
             }
@@ -4037,53 +4183,50 @@ impl LoadedRecovery {
 
 /// [`SceneRegistry::load_recoveries_with`] for one path, under its lock, on
 /// the blocking pool; the session it builds is the caller's to insert.
-fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> LoadedRecovery {
-    let set_aside = |reason: &str| {
-        if let Err(error) = recovery::set_aside(workspace, RecoveryKind::Scene, path, reason) {
-            tracing::warn!(
-                path,
-                %error,
-                "setting aside an unusable scene recovery record failed; left"
-            );
+fn load_recovery(
+    workspace: &Arc<Workspace>,
+    path: &str,
+    gone: GoneFiles,
+    repair: bool,
+) -> Result<LoadedRecovery, ChanError> {
+    let sweep = || {
+        if repair {
+            recovery::remove(workspace, RecoveryKind::Scene, path)
+        } else {
+            sweep_record(workspace, RecoveryKind::Scene, path);
+            Ok(())
         }
     };
-    let record = match recovery::read(workspace, RecoveryKind::Scene, path) {
-        Ok(recovery::Stored::Record(record)) => record,
-        Ok(recovery::Stored::Skipped) => {
-            sweep_record(workspace, RecoveryKind::Scene, path);
-            return LoadedRecovery::default();
+    let aside = |reason: &str| {
+        let aside = recovery::set_aside(workspace, RecoveryKind::Scene, path, reason)?;
+        Ok(LoadedRecovery {
+            session: None,
+            notices: aside
+                .into_iter()
+                .map(|record| KeptNotice::of(record.notice()))
+                .collect(),
+        })
+    };
+    let record = match recovery::read(workspace, RecoveryKind::Scene, path)? {
+        recovery::Stored::Record(record) => record,
+        recovery::Stored::Skipped => {
+            sweep()?;
+            return Ok(LoadedRecovery::default());
         }
-        Ok(recovery::Stored::Missing) => return LoadedRecovery::default(),
-        Ok(recovery::Stored::Unusable(error)) => {
-            set_aside(&error.to_string());
-            return LoadedRecovery::default();
-        }
-        Ok(recovery::Stored::Unreadable(error)) => {
-            tracing::warn!(
-                path,
-                %error,
-                "a scene recovery record cannot be read; left for a later open"
-            );
-            return LoadedRecovery::default();
-        }
-        Err(error) => {
-            tracing::warn!(path, %error, "reading a scene recovery record failed");
-            return LoadedRecovery::default();
-        }
+        recovery::Stored::Missing => return Ok(LoadedRecovery::default()),
+        recovery::Stored::Unusable(error) => return aside(&error.to_string()),
+        recovery::Stored::Unreadable(error) => return Err(error),
     };
     if matches!(
         record.lifecycle,
         RecoveryState::Clean | RecoveryState::Removed
     ) {
-        sweep_record(workspace, RecoveryKind::Scene, path);
-        return LoadedRecovery::default();
+        sweep()?;
+        return Ok(LoadedRecovery::default());
     }
     let record = match usable_scene_record(path, record) {
         Ok(record) => record,
-        Err(reason) => {
-            set_aside(&reason);
-            return LoadedRecovery::default();
-        }
+        Err(reason) => return aside(&reason),
     };
     // As the document loader: a draft only for a file confirmed missing
     // or whose path runs through a file, and none for a load that leaves
@@ -4091,49 +4234,41 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
     // whatever follows, also where the load goes on to hold the drawing in
     // conflict with the gone file.
     let mut proven = None;
-    match recovery::classify_recorded_file(workspace, path) {
-        Err(error) => {
-            tracing::warn!(
+    if matches!(
+        recovery::classify_recorded_file(workspace, path)?,
+        WorkspacePath::Missing
+    ) {
+        if gone == GoneFiles::Leave {
+            return Ok(LoadedRecovery::default());
+        }
+        let told = |draft| proven = Some(KeptNotice::of(draft));
+        match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
+            Ok(_) => return Ok(LoadedRecovery::told(proven)),
+            Err(error) if repair => return Err(error),
+            Err(error) => tracing::warn!(
                 path,
                 %error,
-                "the file of a scene recovery record cannot be checked; record kept"
-            );
-            return LoadedRecovery::default();
+                "keeping a recovered drawing as a draft failed; loading it in conflict"
+            ),
         }
-        Ok(WorkspacePath::Missing) if gone == GoneFiles::Leave => {
-            tracing::info!(
-                path,
-                "the file of a scene recovery record is gone; record left for an open \
-                 that keeps it as a draft"
-            );
-            return LoadedRecovery::default();
-        }
-        Ok(WorkspacePath::Missing) => {
-            let told = |draft| proven = Some(KeptNotice::of(draft));
-            match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
-                Ok(_) => return LoadedRecovery::told(proven),
-                Err(error) => tracing::warn!(
-                    path,
-                    %error,
-                    "keeping a recovered drawing as a draft failed; loading it in conflict"
-                ),
-            }
-        }
-        Ok(_) => {}
     }
-    let (disk, unreadable_disk, record) = match scene_seed_read(workspace, path, Some(record)) {
-        Ok(seed) => seed,
-        Err(error) => {
-            tracing::warn!(path, %error, "reading a recovered drawing failed; record kept");
-            return LoadedRecovery::told(proven);
-        }
-    };
-    let record = record.expect("the record was read");
-    let session = match SceneSession::from_recovery(path, disk, unreadable_disk, record) {
+    let built = scene_seed_read(workspace, path, Some(record), repair).and_then(
+        |(disk, unreadable_disk, record)| {
+            SceneSession::from_recovery(
+                path,
+                disk,
+                unreadable_disk,
+                record.expect("the record was read"),
+            )
+            .map_err(ChanError::Io)
+        },
+    );
+    let session = match built {
         Ok(session) => session,
+        Err(error) if repair => return Err(error),
         Err(error) => {
             tracing::warn!(path, %error, "a scene recovery record does not load; kept");
-            return LoadedRecovery::told(proven);
+            return Ok(LoadedRecovery::told(proven));
         }
     };
     let settled = match &session.lock_state().session_state {
@@ -4142,8 +4277,8 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
         _ => Some(None),
     };
     let Some(conflict_baseline) = settled else {
-        sweep_record(workspace, RecoveryKind::Scene, path);
-        return LoadedRecovery::told(proven);
+        sweep()?;
+        return Ok(LoadedRecovery::told(proven));
     };
     session
         .detached_at
@@ -4154,10 +4289,10 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
         },
         conflict_baseline: Some(baseline),
     });
-    LoadedRecovery {
+    Ok(LoadedRecovery {
         session: Some(session),
         notices: proven.into_iter().chain(conflict).collect(),
-    }
+    })
 }
 
 /// What a move's write of a session it prepared left
@@ -4509,6 +4644,7 @@ async fn flush_session_locked(
         }
         let self_write = self_writes.reserve_after_preflight(&session.path);
         let ws = Arc::clone(workspace);
+        #[cfg(test)]
         let path = session.path.clone();
         let writer = Arc::clone(session);
         let cover = io.cover();
@@ -4529,35 +4665,24 @@ async fn flush_session_locked(
                 let _ = std::fs::remove_file(&target);
                 let _ = std::fs::create_dir(&target);
             }
-            let written = match ws.write_text_if_unchanged(
-                &path,
-                job.expected_mtime_ns,
-                job.expected_disk.as_deref(),
-                &job.text,
-            ) {
-                Ok(()) => {
-                    let stat = ws.stat(&path);
+            let written = match writer.publish_scene(&ws, &job, false) {
+                Ok(stat) => {
                     #[cfg(test)]
                     if let Some(gate) = &file_write_gate {
                         gate.hold();
                     }
-                    match stat {
-                        Ok(stat) => {
-                            writer.finish_flush(job.epoch, &stat, &job.text);
-                            FlushWrite::Written
-                        }
-                        Err(e) => {
-                            writer.note_flush_failure(e.to_string());
-                            FlushWrite::Failed { committed: true }
-                        }
+                    writer.finish_flush(job.epoch, &stat, &job.text);
+                    FlushWrite::Written
+                }
+                Err(chan_workspace::WriteFailure {
+                    error: ChanError::WriteConflict { current_mtime_ns },
+                    published: chan_workspace::Published::No,
+                }) if attempt == 0 => FlushWrite::Conflict { current_mtime_ns },
+                Err(failure) => {
+                    writer.note_flush_failure(failure.error.to_string());
+                    FlushWrite::Failed {
+                        committed: matches!(failure.published, chan_workspace::Published::Unknown),
                     }
-                }
-                Err(ChanError::WriteConflict { current_mtime_ns }) if attempt == 0 => {
-                    FlushWrite::Conflict { current_mtime_ns }
-                }
-                Err(e) => {
-                    writer.note_flush_failure(e.to_string());
-                    FlushWrite::Failed { committed: false }
                 }
             };
             #[cfg(test)]
@@ -5262,6 +5387,8 @@ pub(crate) async fn characterization_http_trace(
 
 #[cfg(test)]
 mod tests {
+    mod board_moves;
+
     use super::*;
     use serde_json::{json, Value};
     use tempfile::TempDir;
@@ -6170,7 +6297,7 @@ mod tests {
         );
         let (a, b) = (a.unwrap(), b.unwrap());
         assert!(Arc::ptr_eq(a.session(), b.session()));
-        assert_eq!(fx.registry.lock_sessions().len(), 1);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 1);
         assert_eq!(a.session().attach_count(), 2);
     }
 
@@ -6534,7 +6661,7 @@ mod tests {
 
         // Not yet aged: the reaper leaves it.
         fx.registry.reap_pass();
-        assert_eq!(fx.registry.lock_sessions().len(), 1);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 1);
 
         // Aged past grace and clean: reaped, and the next attach
         // starts a fresh session from disk.
@@ -6543,7 +6670,7 @@ mod tests {
             Ordering::Relaxed,
         );
         fx.registry.reap_pass();
-        assert_eq!(fx.registry.lock_sessions().len(), 0);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 0);
         assert!(session.closed.load(Ordering::Relaxed));
         let (hc, mut rxc) = attach(&fx, "b.excalidraw", "w3").await;
         let frames = drain(&mut rxc);
@@ -6567,7 +6694,7 @@ mod tests {
         session.lock_state().flush_now = false;
         fx.registry.reap_pass();
         assert_eq!(
-            fx.registry.lock_sessions().len(),
+            fx.registry.lock_sessions().sessions.len(),
             1,
             "unflushed content must never be reaped away"
         );
@@ -6772,6 +6899,98 @@ mod tests {
             (false, true),
             "(reaped while its record write was in flight, reaped once it ended)"
         );
+    }
+
+    async fn bind_board(
+        registry: &Arc<SceneRegistry>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        resume: bool,
+    ) -> SceneAttachHandle {
+        let mut handle = registry
+            .attach_in(
+                workspace,
+                path,
+                "window",
+                registry.gate.test_generation(),
+                Some(Board {
+                    client: "board",
+                    resume,
+                }),
+            )
+            .await
+            .unwrap();
+        let first = drain(&mut handle.take_frames()).remove(0);
+        assert_eq!(first["type"], "snapshot");
+        assert_eq!(first["client"], "board");
+        assert_eq!(first["path"], path);
+        handle
+    }
+
+    #[tokio::test]
+    async fn a_bound_detached_board_outlives_the_scene_reaper_through_its_grace() {
+        use futures::FutureExt;
+
+        let path = "b.excalidraw";
+        let fx = fixture(&[(path, &body(json!([])))]);
+        let old = bind_board(&fx.registry, &fx.workspace, path, false).await;
+        let current = bind_board(&fx.registry, &fx.workspace, path, true).await;
+        let session = Arc::clone(current.session());
+        tokio::time::pause();
+        drop(old);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        fx.registry.reap_pass();
+        assert!(fx.registry.lock_sessions().boards.pins(&session));
+        drop(current);
+        backdate_detach(&session);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        fx.registry.reap_pass();
+        assert!(Arc::ptr_eq(&fx.registry.get(path).unwrap(), &session));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        // Expiry and reaping are synchronous. Drop the owner on either
+        // side of that call, the only two places it can be suspended.
+        let sweep = || async {
+            fx.registry.reap_pass();
+            std::future::pending::<()>().await;
+        };
+        drop(sweep());
+        assert!(fx.registry.lock_sessions().boards.pins(&session));
+        assert!(sweep().now_or_never().is_none());
+        assert!(!fx.registry.lock_sessions().boards.pins(&session));
+        assert!(fx.registry.get(path).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_board_resuming_with_no_binding_binds_afresh() {
+        let path = "b.excalidraw";
+        let to = "target.excalidraw";
+        let fx = fixture(&[(path, &body(json!([])))]);
+        let initial = bind_board(&fx.registry, &fx.workspace, path, false).await;
+        let first = Arc::clone(initial.session());
+        drop(initial);
+        backdate_detach(&first);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        fx.registry.reap_pass();
+        tokio::time::resume();
+        assert!(!fx.registry.lock_sessions().boards.pins(&first));
+
+        let rebound = bind_board(&fx.registry, &fx.workspace, path, true).await;
+        assert!(!Arc::ptr_eq(rebound.session(), &first));
+        assert!(fx.registry.lock_sessions().boards.pins(rebound.session()));
+        // An ordinary rename has no durable handoff. The initiating window
+        // knows the new spelling from its HTTP response.
+        std::fs::rename(fx.root.path().join(path), fx.root.path().join(to)).unwrap();
+        let moved = bind_board(&fx.registry, &fx.workspace, to, true).await;
+        assert!(!fx.registry.lock_sessions().boards.pins(rebound.session()));
+        assert!(fx.registry.lock_sessions().boards.pins(moved.session()));
+
+        let restarted = Arc::new(SceneRegistry::new());
+        let replacement = body(json!([elem("new", 1, 1, "a1")]));
+        fx.external_write(path, &replacement);
+        let fresh = bind_board(&restarted, &fx.workspace, path, true).await;
+        assert!(fresh.session().authority_view().0.contains("\"new\""));
+        assert!(restarted.lock_sessions().boards.pins(fresh.session()));
     }
 
     /// Age `session`'s detach past the grace so the next reap pass drops it.
@@ -7258,7 +7477,7 @@ mod tests {
         let replaced = Arc::clone(first.session());
         drop(first);
         backdate_detach(&replaced);
-        fx.registry.lock_sessions().remove("b.excalidraw");
+        fx.registry.lock_sessions().sessions.remove("b.excalidraw");
         let (current, _current_frames) = attach(&fx, "b.excalidraw", "w2").await;
         assert!(
             !Arc::ptr_eq(current.session(), &replaced),
@@ -7266,6 +7485,7 @@ mod tests {
         );
         fx.registry
             .lock_sessions()
+            .sessions
             .insert("a pass's snapshot".to_owned(), Arc::clone(&replaced));
         fx.registry.reap_pass();
         assert_eq!(
@@ -8512,7 +8732,7 @@ mod tests {
         assert_eq!(a_frames.last().unwrap()["type"], "closed");
         assert_eq!(a_frames.last().unwrap()["reason"], "reset");
         assert_eq!(drain(&mut rxb).last().unwrap()["type"], "closed");
-        assert_eq!(fx.registry.lock_sessions().len(), 0);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 0);
         assert!(matches!(
             ha.push(vec![], None, None),
             Err(PushError::Closed)
@@ -8602,7 +8822,7 @@ mod tests {
             matches!(err, Some(AttachError::Scene(SceneError::Invalid(_)))),
             "corrupt scene must not seed a session: {err:?}"
         );
-        assert_eq!(fx.registry.lock_sessions().len(), 0);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 0);
     }
 
     // ---- untrusted-filesystem reconcile guards, mirroring the
@@ -8886,10 +9106,13 @@ mod tests {
         let mut handle = fx
             .registry
             .register_attach(
+                &mut fx.registry.lock_sessions(),
                 Arc::clone(&session),
                 "w1",
                 fx.registry.gate.test_generation(),
+                None,
             )
+            .unwrap()
             .expect("a fresh session accepts an attachment");
         let mut rx = handle.take_frames();
         drain(&mut rx);
@@ -11392,6 +11615,7 @@ mod tests {
                 Err(Refused::Failed(ChanError::Io(text))) => format!("failed: {text}"),
                 Err(Refused::Failed(error)) => format!("failed: {error:?}"),
                 Err(Refused::Busy) => "busy".to_string(),
+                Err(Refused::Held(_)) => "held".to_string(),
                 Ok(Some(_)) => "flagged".to_string(),
                 Ok(None) => "nothing".to_string(),
             };

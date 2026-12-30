@@ -760,6 +760,7 @@ async fn admit_promotion(
     match admitted {
         Ok(paths) => Ok(paths),
         Err(Refused::Busy) => Err(path_busy_response()),
+        Err(Refused::Held(intent)) => Err(crate::error::move_unverified(&intent)),
         Err(Refused::Failed(error)) => Err(err_from(&error)),
     }
 }

@@ -105,12 +105,20 @@
 //! admitted again. An attached push takes no lease.
 
 pub mod changes;
+mod continuity;
 #[cfg(test)]
 mod crash_model;
 #[cfg(test)]
 pub(crate) mod held_cell;
 mod journal;
 mod lineage;
+mod moving;
+pub(in crate::path_gate) use moving::DocCarry;
+mod redirects;
+use crate::path_gate::moves::{path_presence, Presence};
+pub(in crate::path_gate) use lineage::valid_client;
+#[cfg(test)]
+pub(in crate::path_gate) use redirects::probes as attach_probes;
 pub(crate) mod recovery;
 #[cfg(test)]
 mod schedules;
@@ -583,6 +591,7 @@ pub(crate) struct HostedEvidence {
 
 /// All live doc sessions, keyed by workspace-relative POSIX path.
 pub struct DocRegistry {
+    registry_version: AtomicU64,
     sessions: Mutex<HashMap<String, Arc<DocSession>>>,
     /// Wakes the flusher out of its tick sleep (detach and forced
     /// flushes want sub-tick latency).
@@ -595,7 +604,7 @@ pub struct DocRegistry {
     /// The tenant's path gate, shared with the drawing registry and the
     /// files route; the history index raises its claims in its fences.
     gate: Arc<PathGate>,
-    histories: lineage::index::Index,
+    pub(in crate::path_gate) histories: lineage::index::Index,
     started: u64,
     /// Set once the history index's inventory has run for this registry
     /// ([`Self::ensure_inventory`]); shared with the task that runs it.
@@ -609,6 +618,8 @@ pub struct DocRegistry {
     #[cfg(test)]
     build_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
+    pub(in crate::path_gate) attach_probe: attach_probes::Probe,
+    #[cfg(test)]
     read_gate: Mutex<Option<RecordGate>>,
     /// The length of a push's deadline, which a test shortens.
     #[cfg(test)]
@@ -621,7 +632,10 @@ pub struct DocSession {
     /// Workspace-relative POSIX path; the registry key.
     pub path: String,
     /// Held through the last job that can still publish a selector.
-    history_pin: Option<lineage::index::Pin>,
+    history_pin: Mutex<Option<lineage::index::Pin>>,
+    /// The first file look is the only one a reaped, never-persisted
+    /// epoch can vouch for. A rotation no longer names that epoch.
+    seed_number: Option<(String, chan_workspace::FileNumber)>,
     histories: lineage::index::Index,
     state: Mutex<DocState>,
     /// Mirror of `state.attaches.len()` maintained on attach/detach,
@@ -643,6 +657,7 @@ pub struct DocSession {
     /// job of a flush's file write owns its guard until the session has
     /// taken in the write.
     io_lock: Arc<tokio::sync::Mutex<()>>,
+    io_turn: AtomicU64,
     /// The record slot: what this session knows of its pair in the
     /// editor-session store ([`RecordSlot`]), under the lock whose guard is
     /// the pair's one owner, held by each record step from its capture
@@ -912,6 +927,7 @@ enum Holds {
 }
 
 /// The record a slot holds.
+#[derive(Clone)]
 struct Recorded {
     /// The id the record names as the one journal that may extend it; none
     /// for a record an older release wrote and for a skipped marker, which
@@ -3692,6 +3708,9 @@ struct DocState {
     /// with or without a watcher's event. Cleared when a reconcile of the
     /// session runs.
     fold_owed: bool,
+    /// A live move's evidence contradicts the file. Outstanding edits
+    /// still belong in the recovery pair while publication is refused.
+    continuity_held: bool,
     /// Whether the record slot owes a look before its pair's removal
     /// ([`RecordSlot::look_owed`]), as the slot's last holder left it:
     /// written as `intent_outstanding` is, and read without the slot by the
@@ -3755,7 +3774,11 @@ enum MoveState {
     /// The move wrote the session and holds it as removed
     /// ([`DocRegistry::write_for_move`]); `left` is the state its mark
     /// replaced.
-    Marked { owner: u64, left: SessionState },
+    Marked {
+        owner: u64,
+        left: SessionState,
+        version: u64,
+    },
 }
 
 impl MoveState {
@@ -3830,6 +3853,7 @@ mod write_budget {
     /// the session from admitting a text that write would refuse. A cap
     /// never reaches a record: the pair stays current while one stands, and
     /// a batch admitted under a cap replays under the record's larger budget.
+    #[derive(Clone)]
     pub(super) struct WriteBudget {
         budget: u64,
         /// The limit of the publication of an open intent's bytes: from the
@@ -3963,14 +3987,9 @@ pub enum AttachError {
     /// registry's freeze was taken meanwhile, an intent stands in the record
     /// slot once it is repaired, or the pair owes a look before its removal.
     /// No identity changed and nothing was registered, though a settlement
-    /// attempt and a repair may have run before the refusal. A socket hears
-    /// it as `attach-failed` in the words of a [`Self::Task`] failure; the
-    /// sync route answers 503 with the sentence alone. A freeze that a named
-    /// attach meets at its start is refused before any settlement as a
-    /// [`Self::Task`] failure, "document is not ready", as is a slot whose
-    /// repair at arrival fails, "document history repair failed":
-    /// `attach-failed` on both transports. A session a move or a folder's
-    /// delete holds is [`Self::Busy`] to every attach.
+    /// attempt and a repair may have run before the refusal. Named attaches
+    /// report this as [`Self::Busy`] to allow a retry. An unnamed socket
+    /// hears `attach-failed` in the words of a [`Self::Task`] failure.
     #[error("doc session read task failed: {0}")]
     Unsettled(&'static str),
     /// The path gate did not admit the attach in time ([`Busy`]), or a move
@@ -3979,6 +3998,18 @@ pub enum AttachError {
     /// sync route answers 503 `path_busy`.
     #[error("path busy")]
     Busy,
+    #[error("The move could not be verified. Keep your edits and reopen after recovery.")]
+    MoveUnverified,
+    /// A legacy page does not understand the move-specific reason.
+    #[error("The move could not be verified. Keep your edits and reopen after recovery.")]
+    LegacyUnverified,
+    #[error("the document has moved")]
+    Moved {
+        from: String,
+        to: String,
+        epoch: String,
+        intent_id: String,
+    },
     /// The registry's editors are frozen (a removal's or a turn-off's hold,
     /// a reset, an import), so a writer's lookup loads no stored history
     /// ([`DocRegistry::http_writer`]): nothing was loaded or pinned. Told in
@@ -5487,7 +5518,8 @@ impl DocSession {
         disk_echo.note_adopted(content_hash(&text));
         Self {
             path: path.to_string(),
-            history_pin: None,
+            history_pin: Mutex::default(),
+            seed_number: None,
             histories: lineage::index::Index::default(),
             state: Mutex::new(DocState {
                 generation: 0,
@@ -5517,6 +5549,7 @@ impl DocSession {
                 intent_outstanding: false,
                 slot_fault: None,
                 fold_owed: false,
+                continuity_held: false,
                 look_owed: false,
                 owed_look: OwedLookTries::default(),
                 protected: false,
@@ -5526,6 +5559,7 @@ impl DocSession {
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            io_turn: AtomicU64::new(0),
             record_slot: Arc::new(tokio::sync::Mutex::new(RecordSlot::absent())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
@@ -5981,7 +6015,8 @@ impl DocSession {
         disk_echo.note_adopted(disk_hash);
         Self {
             path: path.to_string(),
-            history_pin: None,
+            history_pin: Mutex::default(),
+            seed_number: None,
             histories: lineage::index::Index::default(),
             state: Mutex::new(DocState {
                 generation: 0,
@@ -6008,6 +6043,7 @@ impl DocSession {
                 intent_outstanding: false,
                 slot_fault: None,
                 fold_owed: false,
+                continuity_held: false,
                 look_owed: false,
                 owed_look: OwedLookTries::default(),
                 protected: false,
@@ -6017,6 +6053,7 @@ impl DocSession {
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            io_turn: AtomicU64::new(0),
             record_slot: Arc::new(tokio::sync::Mutex::new(RecordSlot::absent())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
@@ -7460,7 +7497,9 @@ impl DocSession {
             cover.holds(&self.path),
             "the io lock's lease covers its path"
         );
-        Covered::new(Arc::clone(&self.io_lock).lock_owned().await, cover)
+        let io = Arc::clone(&self.io_lock).lock_owned().await;
+        self.io_turn.fetch_add(1, Ordering::Release);
+        Covered::new(io, cover)
     }
 
     /// [`Self::lock_io`] for a test that holds the lock outside its
@@ -7685,7 +7724,7 @@ impl DocSession {
     /// [`Self::replace_document`] makes where it decides whether a write is
     /// merged or held against the file.
     pub(crate) fn holds_history(&self) -> bool {
-        self.history_pin.is_some() && self.histories.persisted(&self.path)
+        self.has_history_pin() && self.histories.persisted(&self.path)
     }
 
     /// Apply an HTTP replacement only while automatic persistence is
@@ -7874,7 +7913,7 @@ impl DocSession {
                     && preconditions.authority_version.is_none())
         };
         let unissued = |why: &str| self.unissued(NotRecorded::new(why, None));
-        let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
+        let persisted = self.has_history_pin() && self.histories.persisted(&self.path);
         let merged;
         let (new_text, proof, _io) = if persisted && preconditions.names_nothing() {
             #[cfg(test)]
@@ -7976,7 +8015,7 @@ impl DocSession {
 
         // Freeze this decision before issuing the step. Its own publication
         // can be the first one to put the path in the index.
-        let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
+        let persisted = self.has_history_pin() && self.histories.persisted(&self.path);
         // The file a write that names only a file token, or claims a file
         // time, is held against is looked at again, with the slot held: the
         // look before the first judgment is as old as the diff, and another
@@ -8802,14 +8841,21 @@ impl DocSession {
         // put another file at the name meanwhile. Its job owns the io lock's
         // guard, and one that fails took the guard with it: the upload ends
         // there, the slot let go, and the lock is not waited for again.
-        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let (ws, session) = (Arc::clone(workspace), Arc::clone(self));
+        let carried = self.carried();
         let looked = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
-            upload_job_faults::fail(&ws, &path, upload_job_faults::UploadJob::LookAgain);
-            (judged_file(&ws, &path, &body), body, io)
+            upload_job_faults::fail(&ws, &session.path, upload_job_faults::UploadJob::LookAgain);
+            let mut body = body;
+            (
+                session.upload_checkpoint(&ws, &mut body, carried.as_ref()),
+                body,
+                io,
+                carried,
+            )
         })
         .await;
-        let Ok((looked, body, io)) = looked else {
+        let Ok((looked, body, io, carried)) = looked else {
             drop(held);
             return UploadEnd::Failed;
         };
@@ -9015,7 +9061,7 @@ impl DocSession {
             epoch: target,
             intent,
         };
-        let (written, io) = publish_staged(self, workspace, body, handed, io).await;
+        let (written, io) = publish_staged(self, workspace, body, handed, carried, io).await;
         let published = |applied: Unflushed| UploadEnd::Published {
             version: applied.version,
             epoch: applied.epoch,
@@ -9559,7 +9605,7 @@ impl DocSession {
             }
             return Settle::Unknown;
         }
-        self.finish_flush(&mut held.slot, version, &stat, &text);
+        self.finish_flush(&mut held.slot, version, &stat, &text, None);
         let (held, stepped) = self
             .step_and_clean(held, workspace, Recording::Always)
             .await;
@@ -9846,6 +9892,7 @@ impl DocSession {
         read: FileRead,
         corroborated: bool,
         superseding: Option<&journal::Intent>,
+        renewal: Option<lineage::Renewal>,
         mut io: IoGuard,
     ) -> IoGuard {
         // A read with no text folds nothing: only a conflicted session takes
@@ -9874,6 +9921,10 @@ impl DocSession {
                     return io;
                 }
                 let key = FoldKey::of(&st);
+                if renewal.is_some() && !continuity::clean(&st.session_state) {
+                    st.fold_owed = true;
+                    return io;
+                }
                 if key.dirty && !corroborated && disk_text != st.text {
                     Self::observe_untaken(&mut st, hash, stat.mtime_ns);
                     return io;
@@ -10016,7 +10067,7 @@ impl DocSession {
                 return io;
             }
         };
-        let candidate = match sync_read(looked).await.and_then(|proof| {
+        let mut candidate = match sync_read(looked).await.and_then(|proof| {
             self.lock_state()
                 .disk_history(&disk_text, changes.as_ref(), proof, true)
         }) {
@@ -10027,8 +10078,15 @@ impl DocSession {
                 return io;
             }
         };
+        if let Some(tag) = &renewal {
+            candidate.image.renewal = Some(tag.clone());
+        }
         let checkpoint = candidate.image.checkpoint.clone();
-        if changes.is_some() || !held.slot.found_absent() || self.histories.persisted(&self.path) {
+        if renewal.is_some()
+            || changes.is_some()
+            || !held.slot.found_absent()
+            || self.histories.persisted(&self.path)
+        {
             if key.dirty {
                 held.arm_discard(workspace);
             }
@@ -10061,6 +10119,10 @@ impl DocSession {
                 disk_verbatim,
                 DiskFold::Adopt(changes),
             );
+            if let Some(tag) = renewal {
+                st.image.renewal = Some(tag);
+                st.continuity_held = false;
+            }
             st.image.checkpoint = checkpoint;
             st.recovery_pending = false;
         }
@@ -10111,7 +10173,7 @@ impl DocSession {
             },
         };
         drop(
-            self.merge_disk(workspace, read, corroborated, None, io)
+            self.merge_disk(workspace, read, corroborated, None, None, io)
                 .await,
         );
     }
@@ -10197,6 +10259,15 @@ impl DocSession {
                 .await;
             return;
         }
+        self.remove_clean_held(workspace, held, superseding).await;
+    }
+
+    async fn remove_clean_held(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        held: SlotHeld,
+        superseding: Option<&journal::Intent>,
+    ) {
         let (mut held, end) = self.invalidate_held(held, workspace, None).await;
         match &end {
             StepEnd::NotDone(error) => {
@@ -10565,7 +10636,7 @@ impl DocSession {
                 Err(Refused::Busy) if tokio::time::Instant::now() < tries.deadline => {
                     return Err(DocRefusal::PathBusy)
                 }
-                Err(Refused::Busy) => return Err(busy()),
+                Err(Refused::Busy | Refused::Held(_)) => return Err(busy()),
                 Err(Refused::Failed(error)) => return Err(DocRefusal::Chan(error)),
             };
             io = self.lock_io(admission.lease.share()).await;
@@ -10740,15 +10811,25 @@ impl DocSession {
         let path = self.path.clone();
         // A second read could adopt a different writer's file under a
         // decision made about the intent's disk side.
-        let read = tokio::task::spawn_blocking(move || match carried {
-            Some((intent, look)) => (
-                disk_read_of(*look).unwrap_or(DiskRead::NoLook),
-                Some(intent),
-            ),
-            None => (read_disk(&ws, &path), None),
+        let target = self.carried();
+        let session = Arc::clone(self);
+        let read = tokio::task::spawn_blocking(move || {
+            if let Some(target) = target {
+                return session
+                    .carried_reload(&ws, &target)
+                    .map(|(read, renewal)| (read, None, renewal));
+            }
+            Some(match carried {
+                Some((intent, look)) => (
+                    disk_read_of(*look).unwrap_or(DiskRead::NoLook),
+                    Some(intent),
+                    None,
+                ),
+                None => (read_disk(&ws, &path), None, None),
+            })
         })
         .await;
-        let Ok((read, superseding)) = read else {
+        let Ok(Some((read, superseding, renewal))) = read else {
             return Ok(Resolution::Failed.into());
         };
         let (disk_text, disk_stat, looked) = match read {
@@ -10909,13 +10990,16 @@ impl DocSession {
         let history = self
             .lock_state()
             .disk_history(&disk_text, changes.as_ref(), proof, true);
-        let candidate = match history {
+        let mut candidate = match history {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(path = %self.path, %error, "the reload lacks a proved checkpoint");
                 return Ok(Resolution::Failed.into());
             }
         };
+        if let Some(tag) = &renewal {
+            candidate.image.renewal = Some(tag.clone());
+        }
         let checkpoint = candidate.image.checkpoint.clone();
         let Some(mut held) = self.repair_for_change(held, workspace).await else {
             return Ok(Resolution::Failed.into());
@@ -10949,6 +11033,10 @@ impl DocSession {
                 return Ok(Resolution::Stale.into());
             }
             self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, changes);
+            if let Some(tag) = renewal {
+                st.image.renewal = Some(tag);
+                st.continuity_held = false;
+            }
             st.image.checkpoint = checkpoint;
             st.recovery_pending = false;
             // An intent whose file held what it was captured over goes with
@@ -11482,8 +11570,11 @@ impl DocSession {
         }
         // The draft's lifecycle is held through the flush, its settle and
         // the record step.
-        let (written, captured, io) =
-            flush_with_held(self, workspace, self_writes, side, self_write, held, io).await;
+        let Some((written, captured, io)) =
+            flush_with_held(self, workspace, self_writes, side, self_write, held, io).await
+        else {
+            return Ok(Resolution::Stale.into());
+        };
         let (settled, io) = if !written {
             self.settle_unpublished(workspace, self_writes, io).await
         } else {
@@ -12029,8 +12120,19 @@ impl DocSession {
     /// the workspace's budget for `content`, the bytes the writer published,
     /// never read from `stat`, which is a stat of the path that another
     /// program may have written since the publication, and the caps go.
-    fn finish_flush(&self, slot: &mut RecordSlot, epoch: u64, stat: &FileStat, content: &str) {
+    fn finish_flush(
+        &self,
+        slot: &mut RecordSlot,
+        epoch: u64,
+        stat: &FileStat,
+        content: &str,
+        renewal: Option<lineage::Renewal>,
+    ) {
         let mut st = self.lock_state();
+        if let Some(tag) = renewal {
+            st.image.renewal = Some(tag);
+            st.continuity_held = false;
+        }
         let overwrite = slot.intent.as_ref().is_some_and(|held| held.overwrite);
         if let Some(held) = slot.intent.as_mut() {
             held.note = IntentNote::Published;
@@ -13908,6 +14010,7 @@ fn load_pair(
     loader: Loader,
     notices: &Mutex<Vec<KeptNotice>>,
     index: &lineage::index::Index,
+    observed: &mut Option<chan_workspace::LookedFile>,
 ) -> Loaded {
     if recovery::marked(workspace, path) {
         return load_marked(workspace, path, loader, notices, index);
@@ -14000,7 +14103,11 @@ fn load_pair(
     // through a file where a directory was, frees its path into a draft.
     // One that cannot be looked at keeps its record for a later load; a
     // directory or a special file at the path loads in conflict with it.
-    let classified = match recovery::classify_recorded_file(workspace, path) {
+    let classification = match observed.as_ref() {
+        Some(file) => Ok(WorkspacePath::Regular(file.stat().clone())),
+        None => recovery::classify_recorded_file(workspace, path),
+    };
+    let classified = match classification {
         Ok(classified) => classified,
         Err(error) => {
             tracing::warn!(
@@ -14052,7 +14159,14 @@ fn load_pair(
         _ => false,
     };
     let mut unlooked = false;
-    let (disk, unreadable_disk, looked) = match look_beside_record(workspace, path, &classified) {
+    let read = match observed.take() {
+        Some(file) => match String::from_utf8(file.bytes().to_vec()) {
+            Ok(text) => Ok(PairFile::Read(text, Box::new(file))),
+            Err(_) => return Loaded::Refused(AttachError::MoveUnverified),
+        },
+        None => look_beside_record(workspace, path, &classified),
+    };
+    let (disk, unreadable_disk, looked) = match read {
         Ok(PairFile::Gone) => (None, None, None),
         Ok(PairFile::Unreadable(hash, mtime_ns)) => (None, Some((hash, mtime_ns)), None),
         Ok(PairFile::Read(text, file)) => (Some((text, file.stat().clone())), None, Some(file)),
@@ -14144,7 +14258,7 @@ fn load_pair(
         } else if let Err(error) = file.sync_as_read() {
             return Loaded::Refused(error.into());
         }
-        session.finish_flush(&mut slot, version, file.stat(), &bytes);
+        session.finish_flush(&mut slot, version, file.stat(), &bytes, None);
     }
     let st = session.state.get_mut().unwrap_or_else(|e| e.into_inner());
     let mut changed = false;
@@ -14190,7 +14304,7 @@ fn load_pair(
         let at_head = version == st.image.version;
         match file.sync_as_read() {
             Ok(()) => {
-                session.finish_flush(&mut slot, version, file.stat(), &bytes);
+                session.finish_flush(&mut slot, version, file.stat(), &bytes, None);
                 adopted = true;
                 if at_head {
                     settled = Settled::Clean;
@@ -14518,6 +14632,7 @@ fn build_from_file(
     path: &str,
     seed: Seed,
     slot: RecordSlot,
+    checked: continuity::CheckedLoad,
 ) -> Result<DocSession, AttachError> {
     let Some((text, stat)) = seed.disk else {
         if slot.reapable()
@@ -14545,19 +14660,23 @@ fn build_from_file(
         return Err(AttachError::RecordTooLarge);
     }
     let st = session.state.get_mut().unwrap_or_else(|e| e.into_inner());
-    if let Some(mut history) =
+    let history = if checked.fresh {
+        None
+    } else {
         lineage::History::read(workspace, index, path, lineage::Selector::Clean, &st.text)?
-    {
+    };
+    if let Some(mut history) = history {
         let prior = history
             .image
             .checkpoint
             .as_ref()
             .expect("a clean image proves the file");
-        if prior.sha256 != proof.sha256 || prior.size != proof.size {
+        let edited = prior.sha256 != proof.sha256 || prior.size != proof.size;
+        if edited || checked.renewal.is_some() {
             let next = history
                 .image
                 .version
-                .checked_add(1)
+                .checked_add(u64::from(edited))
                 .filter(|v| *v <= lineage::MAX_VERSION)
                 .ok_or_else(|| AttachError::Task("document version limit reached".into()))?;
             seed.looked
@@ -14565,12 +14684,17 @@ fn build_from_file(
                 .expect("a present file has a look")
                 .sync_as_read()?;
             let committed = history.image.clone();
+            if let Some(renewal) = checked.renewal {
+                history.image.renewal = Some(renewal);
+            }
             history.image.version = next;
             history.image.checkpoint = Some(Checkpoint {
                 version: Some(next),
                 ..proof
             });
-            history.tail = Tail::new(next, &st.text);
+            if edited {
+                history.tail = Tail::new(next, &st.text);
+            }
             let outcome = history.clean(workspace, index, path, || Outcome::Done(()));
             if matches!(outcome, Outcome::Unknown(_)) {
                 // No session owns this path yet. Restore the previous
@@ -14592,6 +14716,11 @@ fn build_from_file(
         st.tail = history.tail;
     } else {
         st.image.checkpoint = Some(proof);
+        session.seed_number = seed
+            .looked
+            .as_ref()
+            .and_then(|file| file.number())
+            .map(|number| (st.image.id.clone(), number));
     }
     let owed = slot.owes(st);
     session.set_record_slot(slot);
@@ -14611,14 +14740,38 @@ fn attach_load(
     notices: &Mutex<Vec<KeptNotice>>,
     index: &lineage::index::Index,
 ) -> Result<DocSession, AttachError> {
+    let checked = continuity::check_load(ws, path, index, None, false)?;
+    load_checked(ws, path, notices, index, checked)
+}
+
+fn load_checked(
+    ws: &Arc<Workspace>,
+    path: &str,
+    notices: &Mutex<Vec<KeptNotice>>,
+    index: &lineage::index::Index,
+    mut checked: continuity::CheckedLoad,
+) -> Result<DocSession, AttachError> {
     #[cfg(test)]
     attach_loads::note(ws.root(), path);
-    match load_pair(ws, path, Loader::Attach, notices, index) {
+    match load_pair(ws, path, Loader::Attach, notices, index, &mut checked.file) {
         Loaded::Refused(error) => Err(error),
         Loaded::Left => Err(AttachError::Task(
             "the document's recovery record is left for a later load".into(),
         )),
-        Loaded::NoPair { slot } => build_from_file(ws, index, path, seed_read(ws, path)?, slot),
+        Loaded::NoPair { slot } => {
+            let seed = match checked.file.take() {
+                Some(file) => Seed {
+                    disk: Some((
+                        String::from_utf8(file.bytes().to_vec())
+                            .map_err(|_| AttachError::MoveUnverified)?,
+                        file.stat().clone(),
+                    )),
+                    looked: Some(file),
+                },
+                None => seed_read(ws, path)?,
+            };
+            build_from_file(ws, index, path, seed, slot, checked)
+        }
         Loaded::Built(session, _) => Ok(*session),
     }
 }
@@ -14705,6 +14858,8 @@ pub(crate) mod job_holds {
     /// In a detached load's job ([`super::DocRegistry::http_writer`]), before
     /// it reads its deadline.
     pub(crate) static LOAD: Hold = Hold::new();
+    /// In the unadmitted read of a reaped editor's file.
+    pub(crate) static REAPED: Hold = Hold::new();
     /// In the job of a disk-path write's look at the folders above its path,
     /// before it looks.
     pub(crate) static FOLDERS: Hold = Hold::new();
@@ -14818,6 +14973,7 @@ impl DocRegistry {
     /// with the drawing registry and the files route.
     pub(crate) fn with_gate(gate: Arc<PathGate>) -> Self {
         Self {
+            registry_version: AtomicU64::new(0),
             sessions: Mutex::new(HashMap::new()),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
@@ -14829,6 +14985,8 @@ impl DocRegistry {
             notices: Arc::default(),
             #[cfg(test)]
             build_gate: Mutex::new(None),
+            #[cfg(test)]
+            attach_probe: Default::default(),
             #[cfg(test)]
             read_gate: Mutex::new(None),
             #[cfg(test)]
@@ -14991,12 +15149,8 @@ impl DocRegistry {
             .clear();
     }
 
-    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<DocSession>>> {
-        // A poisoned registry still contains memory-safe session entries;
-        // recover so cleanup and later requests continue from that state.
-        self.sessions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+    fn lock_sessions(&self) -> redirects::Sessions<'_> {
+        redirects::Sessions::lock(self)
     }
 
     pub(crate) fn indexed_paths(&self, prefixes: &[String]) -> Result<Vec<String>, ChanError> {
@@ -15336,7 +15490,7 @@ impl DocRegistry {
         path: &str,
         cutoff: Option<tokio::time::Instant>,
         expected: u64,
-    ) -> Result<DocRead, Busy> {
+    ) -> Result<DocRead, Refused<std::convert::Infallible>> {
         let (lease, pin) =
             path_gate::entry(self.admit_pinned(Op::Read, expected, path, cutoff)).await?;
         let hold = PathHold { lease, _pin: pin };
@@ -15456,7 +15610,7 @@ impl DocRegistry {
     /// a hosted call puts on this wait ([`Self::http_writer`],
     /// [`Self::disk_writer`]) serves a registry used before its load.
     pub(crate) async fn ensure_inventory(&self, workspace: &Arc<Workspace>) {
-        if self.inventoried.initialized() {
+        if self.gate.filter.unreadable() || self.inventoried.initialized() {
             return;
         }
         let (cell, index, ws) = (
@@ -15496,18 +15650,12 @@ impl DocRegistry {
         expected: u64,
         path: &str,
         cutoff: Option<tokio::time::Instant>,
-    ) -> Result<(Lease, lineage::index::Pin), Busy> {
+    ) -> Result<(Lease, lineage::index::Pin), Refused<std::convert::Infallible>> {
         let plan = || Ok::<_, std::convert::Infallible>(vec![path.to_owned()]);
         let pin = |_: &[String]| Ok(self.histories.try_pin(path));
-        match self
-            .gate
+        self.gate
             .admit_fenced(op, expected, cutoff, plan, pin)
             .await
-        {
-            Ok(admitted) => Ok(admitted),
-            Err(Refused::Busy) => Err(Busy),
-            Err(Refused::Failed(never)) => match never {},
-        }
     }
 
     /// The lease and pin an attach takes, for a test that loads a path as an
@@ -15538,7 +15686,7 @@ impl DocRegistry {
         workspace: &Arc<Workspace>,
         path: &str,
     ) -> Result<HttpHistory, ChanError> {
-        if self.histories.unsettled(path) {
+        if self.histories.unsettled(path) || self.histories.carried(path, None).is_some() {
             return Ok(HttpHistory::Stored);
         }
         let retiring = self.histories.retiring(path);
@@ -15623,7 +15771,10 @@ impl DocRegistry {
             let (guard, pin) = self
                 .admit_pinned(Op::Write, expected, path, cutoff)
                 .await
-                .map_err(|Busy| AttachError::Busy)?;
+                .map_err(|e| match e {
+                    Refused::Held(_) => AttachError::MoveUnverified,
+                    _ => AttachError::Busy,
+                })?;
             if let Some(writer) = self.pin_writer(path) {
                 return Ok(Some(writer));
             }
@@ -15661,7 +15812,7 @@ impl DocRegistry {
         path: &str,
         cutoff: Option<tokio::time::Instant>,
         expected: u64,
-    ) -> Result<PathHold, Busy> {
+    ) -> Result<PathHold, Refused<std::convert::Infallible>> {
         let (lease, pin) =
             path_gate::entry(self.admit_pinned(Op::Write, expected, path, cutoff)).await?;
         Ok(PathHold { lease, _pin: pin })
@@ -15758,6 +15909,7 @@ impl DocRegistry {
             .await
         {
             Ok(admitted) => admitted,
+            Err(Refused::Held(id)) => return Err(Refused::Held(id)),
             Err(Refused::Busy) => return Err(Refused::Busy),
             Err(Refused::Failed(never)) => match never {},
         };
@@ -15831,7 +15983,7 @@ impl DocRegistry {
             if evicted.is_none() {
                 return Ok(Retired::Unsettled);
             }
-            create_only = !file_is_back(workspace, path).await;
+            create_only = path_presence(workspace, path).await != Presence::Regular;
         } else {
             if let Some(mtime_ns) = self.look_at_destination(path, workspace).await? {
                 return Ok(Retired::NameTaken { mtime_ns });
@@ -15920,6 +16072,9 @@ impl DocRegistry {
                 .await
             {
                 Ok(admitted) => admitted,
+                Err(Refused::Held(_)) => {
+                    return Err(UploadAdmitError::Load(AttachError::MoveUnverified))
+                }
                 Err(Refused::Busy) => return Err(UploadAdmitError::Busy),
                 Err(Refused::Failed(never)) => match never {},
             };
@@ -16023,7 +16178,7 @@ impl DocRegistry {
                 return (guard, Err(AttachError::Busy));
             }
             let built = attach_load(&ws, &at, &notices, &index).map(|mut session| {
-                session.history_pin = Some(pin);
+                session.history_pin = Mutex::new(Some(pin));
                 session.histories = index;
                 session
                     .detached_at
@@ -16064,40 +16219,105 @@ impl DocRegistry {
         self_writes: &SelfWrites,
         expected: u64,
     ) -> Result<DocAttachHandle, AttachError> {
+        let named = request.client.is_some();
+        self.attach_validated(workspace, path, window_id, request, self_writes, expected)
+            .await
+            .map_err(|error| match error {
+                AttachError::MoveUnverified if !named => AttachError::LegacyUnverified,
+                AttachError::Unsettled(_) if named => AttachError::Busy,
+                other => other,
+            })
+    }
+
+    async fn attach_validated(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        window_id: &str,
+        request: AttachRequest<'_>,
+        self_writes: &SelfWrites,
+        expected: u64,
+    ) -> Result<DocAttachHandle, AttachError> {
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         self.ensure_inventory(workspace).await;
+        let named = request.client.is_some();
+        let epoch = request.resume.and_then(|r| r.epoch).filter(|_| named);
+        let mut retried = false;
         loop {
             let mut guards = self
                 .admit_pinned(Op::Attach, expected, path, request.admit_by)
                 .await
-                .map_err(|Busy| AttachError::Busy)?;
-            // A move, a folder's delete or a file's on another device holds
-            // the session: the page dials again and meets the session it
-            // leaves. From here to its registration the attach holds the
-            // path's key, under which alone such a hold is set, so no later
-            // look of the attach meets one. A hold outlives the keys of
-            // whoever set it, and from a move's seal, or a delete's turn, to
-            // its settle its fence refuses a second attach at its admission.
-            if self
-                .get(path)
-                .is_some_and(|session| session.lock_state().held_by_move())
-            {
-                return Err(AttachError::Busy);
+                .map_err(|error| match error {
+                    Refused::Held(_) => AttachError::MoveUnverified,
+                    _ => AttachError::Busy,
+                })?;
+            if let Some(epoch) = epoch {
+                self.redirect(path, epoch)?;
             }
+            let mut proved_removed = false;
             if let Some(session) = self.get(path) {
-                if session.is_removed() && file_is_back(workspace, path).await {
-                    let cover = guards.0.share();
-                    guards = self
-                        .evict_removed(&session, workspace, cover, guards)
-                        .await?;
+                if session.lock_state().held_by_move() {
+                    return Err(AttachError::Busy);
+                }
+                if session.is_removed() {
+                    match path_presence(workspace, path).await {
+                        Presence::Regular => {
+                            let cover = guards.0.share();
+                            guards = self
+                                .evict_removed(&session, workspace, cover, guards)
+                                .await
+                                .map_err(|error| {
+                                    if named {
+                                        AttachError::Busy
+                                    } else {
+                                        error.into()
+                                    }
+                                })?;
+                        }
+                        Presence::Uncertain => return Err(AttachError::Busy),
+                        Presence::Absent | Presence::NonRegular => proved_removed = named,
+                    }
                 }
             }
-            let (guard, pin) = guards;
-            let (lease, session) = match self.get(path) {
-                Some(session) => (guard, session),
-                None => self.load_guarded(workspace, path, guard, pin, None).await?,
+            // Multiple histories may have reached a reused path. A fresh
+            // open proves the one selected here, not the last arrival.
+            let moves = &self.gate.moves;
+            let carried = match epoch.and_then(|id| moves.carried(path, Some(id))) {
+                Some(target) => Some(target),
+                None => match moves.carried(path, None) {
+                    None => None,
+                    Some(latest) => {
+                        let selected = match self.get(path) {
+                            Some(session) => Some(session.lock_state().image.id.clone()),
+                            None => self
+                                .histories
+                                .selected_epoch(path)
+                                .map_err(|Busy| AttachError::Busy)?,
+                        };
+                        selected
+                            .as_deref()
+                            .and_then(|id| moves.carried(path, Some(id)))
+                            .or(Some(latest))
+                    }
+                },
             };
+            let (lease, session, staged, proof) = match &carried {
+                Some(target) if !proved_removed => {
+                    self.prove_carried(workspace, path, guards, request, target)
+                        .await?
+                }
+                _ => {
+                    let (guard, pin) = guards;
+                    let (lease, session) = match self.get(path) {
+                        Some(session) => (guard, session),
+                        None => self.load_guarded(workspace, path, guard, pin, None).await?,
+                    };
+                    (lease, session, false, None)
+                }
+            };
+            proved_removed |= named && session.is_removed();
+            let temporary = |error| if named { AttachError::Busy } else { error };
             // Unnamed registration needs no settlement. A named attach
             // takes the slot through the exact point its answer is queued.
             let mut held = if request.client.is_some() {
@@ -16114,23 +16334,36 @@ impl DocRegistry {
                             Instant::now() + self.push_deadline(),
                         )
                         .await
-                        .map_err(|_| AttachError::Task("document history repair failed".into()))?,
+                        .map_err(|_| {
+                            temporary(AttachError::Task("document history repair failed".into()))
+                        })?,
                 );
             }
-            if request.client.is_some()
-                && (self.freezes.held() || held.as_ref().is_some_and(|s| s.slot.unsettled()))
-            {
-                return Err(AttachError::Task("document is not ready".into()));
+            let ready = |held: &Option<SlotHeld>| {
+                !self.freezes.held()
+                    && !session.lock_state().held_by_move()
+                    && !held.as_ref().is_some_and(|s| s.slot.unsettled())
+            };
+            #[cfg(test)]
+            let _first =
+                self.attach_probe
+                    .apply(self, &session, held.as_mut(), attach_probes::At::First);
+            if named && !ready(&held) {
+                return Err(AttachError::Busy);
             }
             let mut io = None;
             let mut lost = false;
-            if request.lost(&session.lock_state()) {
+            if !proved_removed && request.lost(&session.lock_state()) {
                 drop(held);
+                #[cfg(test)]
+                self.attach_probe.wait_before_settle().await;
                 let locked = session.lock_io(lease.share()).await;
                 let (settled, guard) = settle_first(&session, workspace, self_writes, locked).await;
                 io = Some(guard);
                 if settled.stands() {
-                    return Err(AttachError::Unsettled("document publication is unresolved"));
+                    return Err(temporary(AttachError::Unsettled(
+                        "document publication is unresolved",
+                    )));
                 }
                 let slot = session.hold_slot().await;
                 if session.closed.load(Ordering::SeqCst) {
@@ -16139,21 +16372,116 @@ impl DocRegistry {
                 let slot = session
                     .repaired_by(slot, workspace, Instant::now() + self.push_deadline())
                     .await
-                    .map_err(|_| AttachError::Task("document history repair failed".into()))?;
+                    .map_err(|_| {
+                        temporary(AttachError::Task("document history repair failed".into()))
+                    })?;
                 if self.freezes.held() || slot.slot.unsettled() || slot.slot.intent.is_some() {
-                    return Err(AttachError::Unsettled("document history is unsettled"));
+                    return Err(temporary(AttachError::Unsettled(
+                        "document history is unsettled",
+                    )));
                 }
                 held = Some(if request.lost(&session.lock_state()) {
+                    if epoch.is_some_and(|id| self.gate.moves.carried(path, Some(id)).is_some()) {
+                        return Err(AttachError::MoveUnverified);
+                    }
                     lost = true;
-                    session.rotate(workspace, slot, request.client).await?
+                    #[cfg(test)]
+                    let mut slot = slot;
+                    #[cfg(test)]
+                    let _rotating = self.attach_probe.apply(
+                        self,
+                        &session,
+                        Some(&mut slot),
+                        attach_probes::At::Rotate,
+                    );
+                    let slot = session
+                        .rotate(workspace, slot, request.client)
+                        .await
+                        .map_err(|e| match e {
+                            AttachError::Unsettled(_) if named => AttachError::Busy,
+                            other => other,
+                        })?;
+                    self.registry_version.fetch_add(1, Ordering::Release);
+                    slot
                 } else {
                     slot
                 });
             }
+            #[cfg(test)]
+            let _second =
+                self.attach_probe
+                    .apply(self, &session, held.as_mut(), attach_probes::At::Second);
+            if named && !ready(&held) {
+                return Err(AttachError::Busy);
+            }
+            if proved_removed {
+                return Err(ChanError::NotFound(format!("not found: {path}")).into());
+            }
+            // Never hold the slot across the second disk read. Check that
+            // no IO owner or push crossed it before committing the attach.
+            let mut stamp = None;
+            if let (Some(target), Some(proof)) = (&carried, &proof) {
+                drop(held.take());
+                drop(io.take());
+                let before = (
+                    session.lock_state().image.version,
+                    session.io_turn.load(Ordering::Acquire).wrapping_add(1),
+                    self.gate.moves.version(),
+                    self.gate.filter.version(),
+                );
+                if !session
+                    .final_carried(workspace, target, proof, &lease)
+                    .await?
+                {
+                    if retried {
+                        return Err(AttachError::Busy);
+                    }
+                    retried = true;
+                    continue;
+                }
+                stamp = Some(before);
+                if named {
+                    let slot = session.hold_slot().await;
+                    if slot.slot.unsettled() {
+                        return Err(AttachError::Busy);
+                    }
+                    held = Some(slot);
+                }
+            }
             let handle = {
-                let sessions = self.lock_sessions();
-                if request.client.is_some() && self.freezes.held() {
-                    return Err(AttachError::Task("document is not ready".into()));
+                let mut sessions = self.lock_sessions();
+                if named && self.freezes.held() {
+                    return Err(AttachError::Busy);
+                }
+                if let Some(before) = stamp {
+                    let after = (
+                        session.lock_state().image.version,
+                        session.io_turn.load(Ordering::Acquire),
+                        self.gate.moves.version(),
+                        self.gate.filter.version(),
+                    );
+                    if !self.gate.open_in(expected)
+                        || before != after
+                        || if staged {
+                            sessions.contains_key(path)
+                        } else {
+                            !sessions
+                                .get(path)
+                                .is_some_and(|live| Arc::ptr_eq(live, &session))
+                        }
+                    {
+                        if retried {
+                            return Err(AttachError::Busy);
+                        }
+                        retried = true;
+                        continue;
+                    }
+                }
+                if staged {
+                    if sessions.contains_key(path) {
+                        return Err(AttachError::Busy);
+                    }
+                    sessions.insert(path.to_owned(), session.clone());
                 }
                 sessions
                     .get(path)
@@ -16276,7 +16604,7 @@ impl DocRegistry {
             }
             let (held, pin) = match self.admit_pinned(Op::Recover, expected, &path, None).await {
                 Ok(admitted) => admitted,
-                Err(Busy) => {
+                Err(_) => {
                     tracing::warn!(
                         path,
                         "the path was busy; its document recovery record waits for a later open"
@@ -16294,7 +16622,7 @@ impl DocRegistry {
                 let session =
                     load_recovery(&loading, &at, gone, &notices, &index).map(|mut session| {
                         session.histories = index;
-                        session.history_pin = Some(pin);
+                        session.history_pin = Mutex::new(Some(pin));
                         session
                     });
                 (held, session)
@@ -16641,8 +16969,14 @@ impl DocRegistry {
                 && detached_at > 0
                 && now.saturating_sub(detached_at) >= DOC_DETACH_GRACE.as_millis() as i64
             {
+                let reaped = moving::Reaped::capture(&session, &st, expected);
                 session.closed.store(true, Ordering::SeqCst);
                 sessions.remove(&session.path);
+                drop(st);
+                drop(sessions);
+                if let Some(reaped) = reaped {
+                    self.histories.cache(&session.path, reaped);
+                }
             }
         }
     }
@@ -17273,6 +17607,7 @@ impl DocRegistry {
                 st.move_state = Some(MoveState::Marked {
                     owner: leaving.owner,
                     left,
+                    version: st.image.version,
                 });
                 break Ok(MoveWrite::Marked(MoveIo { _io: io }));
             }
@@ -17341,7 +17676,9 @@ impl DocRegistry {
         let leaving = match self.prepare_for_move(path, by, &lease).await {
             Ok(Some(leaving)) => leaving,
             Ok(None) => return (MoveWrite::Nothing, None),
-            Err(Refused::Busy) => panic!("the test's preparation of {path} was busy"),
+            Err(Refused::Busy | Refused::Held(_)) => {
+                panic!("the test's preparation of {path} was busy")
+            }
             Err(Refused::Failed(error)) => {
                 panic!("the test's preparation of {path} failed: {error}")
             }
@@ -17552,9 +17889,12 @@ impl DocRegistry {
         if session.owes_fold_while_held() {
             return;
         }
-        if !file_is_back(workspace, &session.path).await {
-            session.lock_state().fold_owed = false;
-            return;
+        match path_presence(workspace, &session.path).await {
+            Presence::Regular => {}
+            presence => {
+                session.lock_state().fold_owed = presence == Presence::Uncertain;
+                return;
+            }
         }
         let cover = guards.0.share();
         if let Err(error) = self.evict_removed(session, workspace, cover, guards).await {
@@ -17698,7 +18038,15 @@ fn load_recovery(
     notices: &Mutex<Vec<KeptNotice>>,
     index: &lineage::index::Index,
 ) -> Option<DocSession> {
-    match load_pair(workspace, path, Loader::Open(gone), notices, index) {
+    let mut checked = continuity::check_load(workspace, path, index, None, true).ok()?;
+    match load_pair(
+        workspace,
+        path,
+        Loader::Open(gone),
+        notices,
+        index,
+        &mut checked.file,
+    ) {
         Loaded::Refused(_) | Loaded::Left | Loaded::NoPair { .. } => None,
         Loaded::Built(ref session, Settled::Clean)
             if session
@@ -18092,6 +18440,14 @@ async fn flush_session_locked(
                 self_writes.cancel(self_write);
                 return (false, back);
             }
+            Ok((FlushEnd::Reconciled, back)) => {
+                self_writes.cancel(self_write);
+                if session.lock_state().session_state.has_observation() {
+                    return (false, back);
+                }
+                io = back;
+                continue;
+            }
             Err(join) => {
                 // The task panicked, or a stopping runtime cancelled it: its
                 // guard went with it, and the file may hold the text, so the
@@ -18184,34 +18540,44 @@ async fn flush_with_held(
     self_write: SelfWriteReservation,
     held: SlotHeld,
     io: IoGuard,
-) -> (bool, Option<Unflushed>, IoGuard) {
+) -> Option<(bool, Option<Unflushed>, IoGuard)> {
     let Some((job, captured)) = session.begin_overwrite(side) else {
         self_writes.cancel(self_write);
-        return (false, None, io);
+        return Some((false, None, io));
     };
+    let check = session.check_writer(workspace, job).await;
+    let continuity::WriterCheck::Ready(ready) = check else {
+        self_writes.cancel(self_write);
+        if matches!(check, continuity::WriterCheck::Unproved) {
+            session.note_flush_failure(CONFLICT_FLUSH_ERROR.to_string());
+        }
+        return None;
+    };
+    let (job, carried) = *ready;
     let cover = io.cover();
     let task = tokio::spawn(flush_task_held(
         Arc::clone(session),
         Arc::clone(workspace),
         job,
+        carried,
         held,
         io,
     ));
     let (flushed, io) = match task.await {
         Ok((FlushEnd::Write(flushed), io)) => (flushed, io),
-        Ok((FlushEnd::Outrun, io)) => {
+        Ok((FlushEnd::Outrun | FlushEnd::Reconciled, io)) => {
             self_writes.cancel(self_write);
-            return (false, Some(captured), io);
+            return Some((false, Some(captured), io));
         }
         Err(join) => {
             // The task panicked, or a stopping runtime cancelled it: its
             // guard went with it, and the file may hold the text, so the
             // reservation stays.
             session.note_flush_failure(join.to_string());
-            return (false, Some(captured), session.lock_io(cover).await);
+            return Some((false, Some(captured), session.lock_io(cover).await));
         }
     };
-    match flushed {
+    Some(match flushed {
         FlushWrite::Written => (true, Some(captured), io),
         // A write that may have put its text at the name keeps its
         // reservation. A judged publication answers a `WriteConflict` as a
@@ -18221,11 +18587,14 @@ async fn flush_with_held(
             self_writes.cancel(self_write);
             (false, Some(captured), io)
         }
-    }
+    })
 }
 
 /// How a flush's task ([`flush_task`]) ended.
 enum FlushEnd {
+    /// The original CAS predicate failed on an otherwise verified file.
+    /// The reconcile has already consumed that read.
+    Reconciled,
     /// As [`FlushWrite`] says: the writer answered, or the flush failed before
     /// it was called, the failure told.
     Write(FlushWrite),
@@ -18313,6 +18682,19 @@ async fn flush_task(
     attempt: u32,
     io: IoGuard,
 ) -> (FlushEnd, IoGuard) {
+    let (job, carried) = match session.check_writer(&workspace, job).await {
+        continuity::WriterCheck::Ready(ready) => *ready,
+        continuity::WriterCheck::Conflict(file) if attempt == 0 => {
+            let io = continuity::reconcile_observed(&session, &workspace, file, None, io).await;
+            return (FlushEnd::Reconciled, io);
+        }
+        continuity::WriterCheck::Conflict(_)
+        | continuity::WriterCheck::Refused
+        | continuity::WriterCheck::Unproved => {
+            session.note_flush_failure(CONFLICT_FLUSH_ERROR.to_string());
+            return (FlushEnd::Write(FlushWrite::Failed { committed: false }), io);
+        }
+    };
     let Some(intent) = hash_intent(&session, &job).await else {
         return (FlushEnd::Write(FlushWrite::Failed { committed: false }), io);
     };
@@ -18320,7 +18702,7 @@ async fn flush_task(
         Arc::clone(&session.record_slot).lock_owned().await,
         Arc::clone(&session),
     );
-    match record_intent(&session, &workspace, job, intent, held).await {
+    match record_intent(&session, &workspace, job, intent, held, carried).await {
         Ok(publication) => {
             let (flushed, io) = publish(&session, &workspace, publication, attempt, io).await;
             (FlushEnd::Write(flushed), io)
@@ -18340,13 +18722,14 @@ async fn flush_task_held(
     session: Arc<DocSession>,
     workspace: Arc<Workspace>,
     job: FlushJob,
+    carried: Option<crate::path_gate::moves::Carried>,
     held: SlotHeld,
     io: IoGuard,
 ) -> (FlushEnd, IoGuard) {
     let Some(intent) = hash_intent(&session, &job).await else {
         return (FlushEnd::Write(FlushWrite::Failed { committed: false }), io);
     };
-    match record_intent(&session, &workspace, job, intent, held).await {
+    match record_intent(&session, &workspace, job, intent, held, carried).await {
         Ok(publication) => {
             #[cfg(test)]
             session.wait_at_write_gate().await;
@@ -18392,6 +18775,7 @@ async fn record_intent(
     job: FlushJob,
     intent: journal::Intent,
     held: SlotHeld,
+    carried: Option<crate::path_gate::moves::Carried>,
 ) -> Result<Publication, FlushEnd> {
     let FlushJob {
         text,
@@ -18459,6 +18843,7 @@ async fn record_intent(
         return Err(FlushEnd::Write(FlushWrite::Failed { committed: false }));
     }
     Ok(Publication {
+        carried,
         text,
         expected_mtime_ns,
         expected_disk,
@@ -18471,6 +18856,7 @@ async fn record_intent(
 /// What one publication of an intent's bytes is handed: the bytes, the
 /// compare-and-swap they are written under, and the intent they are.
 struct Publication {
+    carried: Option<crate::path_gate::moves::Carried>,
     /// The exact bytes the writer is handed, the text of `epoch`.
     text: Arc<str>,
     expected_mtime_ns: Option<i64>,
@@ -18506,6 +18892,7 @@ async fn publish(
     io: IoGuard,
 ) -> (FlushWrite, IoGuard) {
     let Publication {
+        carried,
         text,
         expected_mtime_ns,
         expected_disk,
@@ -18536,14 +18923,23 @@ async fn publish(
             let _ = std::fs::remove_file(&target);
             let _ = std::fs::create_dir(&target);
         }
-        let answer = match judgment {
-            Some(judgment) => ws.write_text_judged_reported(&path, judgment, &content),
-            None => ws.write_text_if_unchanged_reported(
-                &path,
-                expected_mtime_ns,
-                expected_disk.as_deref(),
-                &content,
-            ),
+        let answer = match (judgment, carried) {
+            (Some(judgment), Some(carried)) => {
+                chan_workspace::Landed::write_judged(&ws, &path, judgment, &content)
+                    .map(|published| continuity::numbered(published, &carried, &content))
+            }
+            (Some(judgment), None) => ws
+                .write_text_judged_reported(&path, judgment, &content)
+                .map(|stat| (stat, None)),
+            (None, Some(_)) => unreachable!("a carried publication always has a judgment"),
+            (None, None) => ws
+                .write_text_if_unchanged_reported(
+                    &path,
+                    expected_mtime_ns,
+                    expected_disk.as_deref(),
+                    &content,
+                )
+                .map(|stat| (stat, None)),
         };
         #[cfg(test)]
         if let Some(gate) = job_gate
@@ -18602,7 +18998,7 @@ async fn publication_answered(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     handed: Handed,
-    answer: Result<FileStat, WriteFailure>,
+    answer: Result<(FileStat, Option<lineage::Renewal>), WriteFailure>,
     attempt: u32,
     io: IoGuard,
 ) -> (FlushWrite, IoGuard) {
@@ -18621,8 +19017,8 @@ async fn publication_answered(
         .as_ref()
         .is_some_and(|held| held.intent == intent);
     match answer {
-        Ok(stat) => {
-            session.finish_flush(&mut held.slot, epoch, &stat, &text);
+        Ok((stat, renewal)) => {
+            session.finish_flush(&mut held.slot, epoch, &stat, &text, renewal);
             if let (_, Err(error)) = session
                 .step_and_clean(held, workspace, Recording::Always)
                 .await
@@ -18696,6 +19092,7 @@ async fn publish_staged(
     workspace: &Arc<Workspace>,
     body: UploadBody,
     handed: Handed,
+    carried: Option<crate::path_gate::moves::Carried>,
     io: IoGuard,
 ) -> (FlushWrite, IoGuard) {
     let ws = Arc::clone(workspace);
@@ -18703,7 +19100,15 @@ async fn publish_staged(
     let cover = io.cover();
     let answered = tokio::task::spawn_blocking(move || {
         let (JudgedBody { staged, judgment }, home) = body.into_published();
-        let answer = ws.publish_staged_text_judged(staged, judgment, &content);
+        let answer = match carried {
+            Some(carried) => {
+                chan_workspace::Landed::publish_staged(&ws, staged, judgment, &content)
+                    .map(|published| continuity::numbered(published, &carried, &content))
+            }
+            None => ws
+                .publish_staged_text_judged(staged, judgment, &content)
+                .map(|stat| (stat, None)),
+        };
         // The share of the body's home goes once the temporary is renamed
         // or removed, on a return and on an unwind alike.
         drop(home);
@@ -19000,7 +19405,7 @@ async fn settle_maybe_published(
     if session.closed.load(Ordering::SeqCst) {
         return (Settle::Unknown, io);
     }
-    if standing.intent.is_pending() {
+    if standing.intent.is_pending() || session.carried().is_some() {
         return settle_guarded(session, workspace, standing, io).await;
     }
     let Some(classed) = looked_and_classed(session, workspace, standing).await else {
@@ -19112,7 +19517,13 @@ async fn settle_guarded(
     }
     let (ws, path) = (Arc::clone(workspace), session.path.clone());
     let intent = standing.intent.clone();
-    let looked = tokio::task::spawn_blocking(move || guarded_look(&ws, &path, &intent)).await;
+    let looked = if let Some(carried) = session.carried() {
+        let session = Arc::clone(session);
+        tokio::task::spawn_blocking(move || session.carried_guarded_look(&ws, &carried, &intent))
+            .await
+    } else {
+        tokio::task::spawn_blocking(move || guarded_look(&ws, &path, &intent)).await
+    };
     let settled = match looked {
         Err(_) | Ok(GuardedLook::NoLook) => Settle::Unknown,
         Ok(GuardedLook::Target(file)) => {
@@ -19196,6 +19607,7 @@ async fn republish(
     session.wait_at_write_gate().await;
     let self_write = self_writes.reserve_after_preflight(&session.path);
     let publication = Publication {
+        carried: None,
         text: standing.bytes,
         expected_mtime_ns,
         expected_disk,
@@ -19274,7 +19686,7 @@ async fn settle_for_reload(
         let (settled, io) = settle_first(session, workspace, self_writes, io).await;
         return (left(settled), io);
     };
-    if standing.intent.is_pending() {
+    if standing.intent.is_pending() || session.carried().is_some() {
         let (settled, io) = settle_guarded(session, workspace, standing, io).await;
         return (left(settled), io);
     }
@@ -19329,20 +19741,6 @@ async fn settle_session(
 ) -> Settle {
     let cover = test_cover(&session.path).await;
     settle_session_under(session, workspace, self_writes, cover).await
-}
-
-/// Whether a regular file is at `path` now, for an attach that found a
-/// removed session there. A look that fails finds none.
-pub(crate) async fn file_is_back(workspace: &Arc<Workspace>, path: &str) -> bool {
-    let (workspace, path) = (Arc::clone(workspace), path.to_string());
-    tokio::task::spawn_blocking(move || {
-        matches!(
-            workspace.classify_workspace_path(&path),
-            Ok(chan_workspace::WorkspacePath::Regular(_))
-        )
-    })
-    .await
-    .unwrap_or(false)
 }
 
 /// A session's file as a reconcile or a reload reads it ([`read_disk`]).
@@ -19668,11 +20066,15 @@ async fn reconcile_session_locked(
     if let Some(standing) = standing_intent(session).await {
         // A judged publication's intent is settled by its own look, never
         // superseded by what a reconcile reads.
-        if standing.intent.is_pending() {
+        if standing.intent.is_pending() || session.carried().is_some() {
             return settle_guarded(session, workspace, standing, io).await.1;
         }
         return reconcile_under_intent(session, workspace, standing, None, io).await;
     }
+    if let Some(carried) = session.carried() {
+        return session.reconcile_carried(workspace, &carried, io).await;
+    }
+    session.lock_state().continuity_held = false;
     let ws = Arc::clone(workspace);
     let stat_path = session.path.clone();
     let stat = match tokio::task::spawn_blocking(move || ws.stat(&stat_path)).await {
@@ -19790,6 +20192,18 @@ async fn reconcile_session_locked(
             return io;
         }
     };
+    reconcile_disk_text(session, workspace, disk_text, disk_stat, looked, None, io).await
+}
+
+async fn reconcile_disk_text(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    disk_text: String,
+    disk_stat: FileStat,
+    looked: Option<Box<chan_workspace::LookedFile>>,
+    renewal: Option<lineage::Renewal>,
+    io: IoGuard,
+) -> IoGuard {
     let disk_verbatim = !disk_text.contains('\r');
     let disk_text = normalize_lf(disk_text);
     let hash = content_hash(&disk_text);
@@ -19801,6 +20215,10 @@ async fn reconcile_session_locked(
         SessionState::Conflicted(_)
     );
     if conflicted {
+        if renewal.is_some() {
+            session.lock_state().fold_owed = true;
+            return io;
+        }
         let read = FileRead {
             text: Some((disk_text, disk_verbatim)),
             stat: disk_stat,
@@ -19815,7 +20233,10 @@ async fn reconcile_session_locked(
         // A file back at a removed session's path is the person's (Save here,
         // a checkout), even when it holds the bytes of the session's last
         // flush: never an echo, so it folds the session back to clean below.
-        if !matches!(st.session_state, SessionState::Removed) && st.disk_echo.contains(hash) {
+        if renewal.is_none()
+            && !matches!(st.session_state, SessionState::Removed)
+            && st.disk_echo.contains(hash)
+        {
             // Our own bytes under a re-stamped mtime (async-committing
             // fs) or a stale read serving a recent flush back: adopt
             // the token so the next CAS write succeeds and keep the
@@ -19915,6 +20336,7 @@ async fn reconcile_session_locked(
             },
             corroborated,
             None,
+            renewal,
             io,
         )
         .await
@@ -20271,7 +20693,7 @@ async fn reconcile_under_intent(
                 }
                 OtherText::Adopt => {
                     session
-                        .merge_disk(workspace, read, false, Some(&superseded), io)
+                        .merge_disk(workspace, read, false, Some(&superseded), None, io)
                         .await
                 }
                 OtherText::Conflict => {
@@ -21145,6 +21567,36 @@ pub(crate) async fn wrote_a_document_before_a_drawings_record<T: Send + 'static>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_redirect_follows_the_last_forward_hop_and_stops_at_a_reused_name() {
+        use crate::path_gate::moves::{Carried, MoveTable};
+        use chan_workspace::Landed;
+        let fx = fixture(&[("a.md", "x")]);
+        let Some(landed) = Landed::observe(&fx.workspace, "a.md").evidence() else {
+            eprintln!("SKIP stable file evidence unavailable");
+            return;
+        };
+        let table = MoveTable::default();
+        let carry = |id: &str| Carried {
+            intent_id: id.into(),
+            epoch: "L".into(),
+            landed: landed.clone(),
+        };
+        table.seed("a.md", "b.md", carry("1"));
+        table.seed("b.md", "c.md", carry("2"));
+        assert_eq!(
+            table.follow("a.md", "L"),
+            Ok(Some(("c.md".into(), "2".into())))
+        );
+        assert!(table.carried("b.md", None).is_none());
+        assert_eq!(table.follow("a.md", "other"), Ok(None));
+        table.seed("c.md", "a.md", carry("3"));
+        assert_eq!(
+            table.follow("b.md", "L"),
+            Ok(Some(("a.md".into(), "3".into())))
+        );
+        assert!(table.carried("a.md", Some("L")).is_some());
+    }
     use super::*;
     use changes::Section;
     use serde_json::{json, Value};
@@ -24684,6 +25136,7 @@ mod tests {
                 Loader::Open(GoneFiles::Draft),
                 &Mutex::default(),
                 index,
+                &mut None,
             );
             assert!(matches!(loaded, Loaded::NoPair { .. }));
             assert!(recovery::pair_absent(store, "a.md").unwrap());
@@ -25303,7 +25756,7 @@ mod tests {
         {
             let mut slot = ha.session().record_slot.lock().await;
             ha.session()
-                .finish_flush(&mut slot, job.epoch, &stat, &job.text);
+                .finish_flush(&mut slot, job.epoch, &stat, &job.text, None);
         }
 
         let st = ha.session().lock_state();
@@ -25364,7 +25817,7 @@ mod tests {
         {
             let mut slot = ha.session().record_slot.lock().await;
             ha.session()
-                .finish_flush(&mut slot, job.epoch, &stat, &job.text);
+                .finish_flush(&mut slot, job.epoch, &stat, &job.text, None);
         }
 
         {
@@ -30011,6 +30464,159 @@ mod tests {
         );
         assert_eq!(fx.workspace.read_text("a.md").unwrap(), "xy");
         assert_eq!(fx.registry.sessions_snapshot().len(), 2, "nothing closed");
+    }
+
+    #[cfg(test)]
+    mod removed_presence {
+        use super::*;
+        use crate::path_gate::moves::presence_fault::{assert_consumed, inject, Fault};
+
+        const PATH: &str = "a.md";
+
+        async fn removed() -> (Fixture, DocAttachHandle) {
+            let fx = fixture(&[(PATH, "original")]);
+            let (peer, _frames) = attach(&fx, PATH, "w1", None).await;
+            std::fs::remove_file(fx.root.path().join(PATH)).unwrap();
+            peer.session().mark_removed(&fx.workspace, None).await;
+            assert!(peer.session().is_removed());
+            (fx, peer)
+        }
+
+        async fn watch(fx: &Fixture, peer: &DocAttachHandle, owed: bool) {
+            fx.registry
+                .reconcile_event(&fx.workspace, modified(PATH))
+                .await;
+            let session = peer.session();
+            assert!(Arc::ptr_eq(&fx.registry.get(PATH).unwrap(), session));
+            assert!(session.is_removed());
+            assert_eq!(session.lock_state().fold_owed, owed);
+        }
+
+        async fn retire(fx: &Fixture, create_only: bool) {
+            let admitted = path_gate::top_level(fx.registry.disk_writer(
+                &fx.workspace,
+                PATH,
+                path_gate::ROOT_KEY,
+                None,
+                fx.registry.gate.test_generation(),
+            ))
+            .await
+            .unwrap();
+            let DiskAdmission::Writer(writer) = admitted else {
+                panic!("expected a disk writer for the removed session")
+            };
+            assert_eq!(writer.create_only, create_only);
+            assert!(fx.registry.get(PATH).is_none());
+        }
+
+        #[tokio::test]
+        async fn a_watcher_pass_keeps_its_fold_debt_when_the_look_fails() {
+            for fault in [
+                Fault::Classify,
+                Fault::Root,
+                Fault::Recheck,
+                Fault::Cancelled,
+            ] {
+                let (fx, peer) = removed().await;
+                assert!(!peer.session().lock_state().fold_owed);
+                for _ in 0..2 {
+                    inject(&fx.workspace, PATH, fault);
+                    watch(&fx, &peer, true).await;
+                    assert_consumed(&fx.workspace, PATH);
+                }
+                fx.registry.reconcile_pending(&fx.workspace).await;
+                assert!(!peer.session().lock_state().fold_owed);
+                assert!(peer.session().is_removed());
+                inject(&fx.workspace, PATH, fault);
+                retire(&fx, true).await;
+                assert_consumed(&fx.workspace, PATH);
+            }
+        }
+
+        #[tokio::test]
+        async fn path_presence_checks_the_registered_root_before_absence() {
+            use chan_workspace::move_hooks::{observe, Point};
+
+            for replaced in [false, true] {
+                let (fx, peer) = removed().await;
+                let parked = fx._cfg.path().join("parked");
+                std::fs::rename(fx.root.path(), &parked).unwrap();
+                if replaced {
+                    std::fs::create_dir(fx.root.path()).unwrap();
+                }
+                assert_eq!(
+                    path_presence(&fx.workspace, PATH).await,
+                    Presence::Uncertain
+                );
+                watch(&fx, &peer, true).await;
+                // The still-open handle finds a regular file even though
+                // the registered root does not name that handle anymore.
+                std::fs::write(parked.join(PATH), "detached").unwrap();
+                assert_eq!(
+                    path_presence(&fx.workspace, PATH).await,
+                    Presence::Uncertain
+                );
+                watch(&fx, &peer, true).await;
+                retire(&fx, true).await;
+                if replaced {
+                    std::fs::remove_dir(fx.root.path()).unwrap();
+                }
+                std::fs::rename(parked, fx.root.path()).unwrap();
+                assert_eq!(path_presence(&fx.workspace, PATH).await, Presence::Regular);
+            }
+
+            let (fx, peer) = removed().await;
+            let root = fx.workspace.root().to_owned();
+            let failed = observe(move |hit| {
+                if hit.scope == root && hit.item.is_empty() && hit.point == Point::NumberRead {
+                    return Err(std::io::Error::other("root number unavailable"));
+                }
+                Ok(())
+            });
+            assert_eq!(
+                path_presence(&fx.workspace, PATH).await,
+                Presence::Uncertain
+            );
+            watch(&fx, &peer, true).await;
+            drop(failed);
+            assert_eq!(path_presence(&fx.workspace, PATH).await, Presence::Absent);
+            watch(&fx, &peer, false).await;
+            fx.external_write(PATH, "back");
+            retire(&fx, false).await;
+        }
+
+        #[tokio::test]
+        async fn non_regular_entries_clear_fold_debt_but_never_allow_replacement() {
+            for entry in [
+                "directory",
+                #[cfg(unix)]
+                "fifo",
+            ] {
+                let (fx, peer) = removed().await;
+                let leaf = fx.root.path().join(PATH);
+                match entry {
+                    "directory" => std::fs::create_dir(&leaf).unwrap(),
+                    #[cfg(unix)]
+                    "fifo" => assert!(std::process::Command::new("mkfifo")
+                        .arg(&leaf)
+                        .status()
+                        .unwrap()
+                        .success()),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    path_presence(&fx.workspace, PATH).await,
+                    Presence::NonRegular
+                );
+                peer.session().lock_state().fold_owed = true;
+                watch(&fx, &peer, false).await;
+                retire(&fx, true).await;
+                assert_eq!(
+                    path_presence(&fx.workspace, PATH).await,
+                    Presence::NonRegular
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -36866,7 +37472,7 @@ mod tests {
                 fx.workspace.remove("a.md").unwrap();
                 assert_eq!(reload(session, &fx).await, Resolution::Resolved);
                 assert!(session.is_removed());
-                assert!(!file_is_back(&fx.workspace, "a.md").await);
+                assert_eq!(path_presence(&fx.workspace, "a.md").await, Presence::Absent);
                 fx.external_write("a.md", replacement);
                 assert_eq!(reload(session, &fx).await, Resolution::Stale);
                 assert!(session.is_removed());
@@ -38926,7 +39532,7 @@ mod tests {
                         fx.registry
                             .http_read("notes/a.md", None, gate.test_generation())
                             .await,
-                        Err(Busy)
+                        Err(Refused::Busy)
                     )
                 } else {
                     let attached = fx
@@ -45463,6 +46069,7 @@ mod tests {
             fx: &Fixture,
             state: Arc<crate::state::AppState>,
             page: &DocAttachHandle,
+            reason: &str,
             detail: &str,
         ) -> String {
             let session = page.session();
@@ -45474,7 +46081,7 @@ mod tests {
                 .root()
                 .join(SELECTOR);
             let bytes = std::fs::read(&path).unwrap();
-            let message = refused_rotation(state, &image.id, detail).await;
+            let message = refused_rotation(state, &image.id, reason, detail).await;
             assert!(!page.terminated());
             assert_eq!(session.lock_state().image, image);
             assert_eq!(session.lock_state().text, "one note\nX");
@@ -45492,12 +46099,8 @@ mod tests {
             let (looks, _hook) = super::pair_load::at_every_look(&fx, "a.md", move |_| {
                 std::fs::write(&at, "another writer")
             });
-            let message =
-                check_refusal(&fx, state, &page, "document publication is unresolved").await;
-            assert_eq!(
-                message,
-                "doc session read task failed: document publication is unresolved"
-            );
+            let message = check_refusal(&fx, state, &page, "path-busy", "path busy").await;
+            assert_eq!(message, "path busy");
             assert_eq!(looks.load(Ordering::SeqCst), 1);
             assert_eq!(note(page.session()), Some(IntentNote::MaybePublished));
             assert_eq!(
@@ -45506,8 +46109,8 @@ mod tests {
             );
         }
 
-        /// The sync route's answer to the same lost base: 503 with the
-        /// refusal's words and no frame, the history, its receipts, the
+        /// The sync route's answer to the same lost base: 503 busy with
+        /// no frame, the history, its receipts, the
         /// selector and the standing intent as they were, and the page of
         /// the same client not superseded.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -45542,10 +46145,7 @@ mod tests {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "{answer}"
             );
-            assert_eq!(
-                answer,
-                json!({"error": "document publication is unresolved"})
-            );
+            assert_eq!(answer, json!({"error": "path busy", "code": "path_busy"}));
             assert_eq!(looks.load(Ordering::SeqCst), 1);
             assert!(!page.terminated());
             assert_eq!(session.lock_state().image, image);
@@ -45560,8 +46160,8 @@ mod tests {
 
         /// A lost base whose attach meets the registry's freeze, taken while
         /// the attach settles the standing intent, past the attach's first
-        /// look at the freeze: the sync route answers 503 with the refusal's
-        /// sentence, and the history keeps its identity and its page.
+        /// look at the freeze: the sync route answers 503 busy, and the
+        /// history keeps its identity and its page.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn lineage_extra_freeze_over_sync() {
             let (fx, state, page) = numbered_note().await;
@@ -45591,7 +46191,7 @@ mod tests {
                 (status, &answer),
                 (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    &json!({"error": "document history is unsettled"})
+                    &json!({"error": "path busy", "code": "path_busy"})
                 ),
                 "{answer}"
             );
@@ -45613,7 +46213,14 @@ mod tests {
             let proof = page.session().lock_state().image.checkpoint.take().unwrap();
             assert_eq!(proof.version, Some(1));
             assert!(proof.matches(fx.workspace.read_text("a.md").unwrap().as_bytes()));
-            check_refusal(&fx, state, &page, "the file changed before rotation").await;
+            check_refusal(
+                &fx,
+                state,
+                &page,
+                "attach-failed",
+                "the file changed before rotation",
+            )
+            .await;
             assert_eq!(note(page.session()), None);
         }
 
@@ -45627,7 +46234,7 @@ mod tests {
                 .await
                 .is_empty());
             let (hook, reads) = super::pair_load::fail_stage(&fx, Stage::ReadOpen, SELECTOR);
-            check_refusal(&fx, state, &page, "injected failure").await;
+            check_refusal(&fx, state, &page, "attach-failed", "injected failure").await;
             drop(hook);
             assert_eq!(reads.load(Ordering::SeqCst), 1);
             assert_eq!(note(page.session()), None);
@@ -45675,7 +46282,7 @@ mod tests {
                 true,
             ))
             .await;
-            assert!(matches!(answer, Err(AttachError::Unsettled(_))));
+            assert!(matches!(answer, Err(AttachError::Busy)));
             assert_eq!(looks.load(Ordering::SeqCst), 1);
             assert!(!handle.terminated());
             assert_eq!(session.epoch(), epoch);
@@ -47205,6 +47812,90 @@ mod tests {
                 upload_within(fx, session, staged, PUSH_RECORD_DEADLINE).await
             }
 
+            #[tokio::test]
+            async fn a_replacing_upload_at_a_carried_target_renews_through_its_own_stage() {
+                use continuity::tests::{assert_renewed, carry, probe, restart};
+                let path = "upload.md";
+                let mut fx = fixture(&[(path, "base")]);
+                let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+                let page = fx
+                    .registry
+                    .attach(&fx.workspace, path, "old", None)
+                    .await
+                    .unwrap();
+                let carried = carry(&fx, path, page.session.epoch());
+                let proved = probe(&fx, path, &carried, 0, "base").await.unwrap();
+                let body = staged(&fx, path, b"uploaded\r\n");
+                assert_eq!(
+                    upload(&fx, &proved.session, body).await,
+                    Ended::Published {
+                        version: 1,
+                        size: 9
+                    }
+                );
+                assert_eq!(temps(&fx), 0);
+                assert_eq!(fx.workspace.read_text(path).unwrap(), "uploaded\n");
+                assert_renewed(&fx, path, &carried);
+                drop((page, proved));
+                restart(&mut fx, path, &carried).await;
+                let opened = probe(&fx, path, &carried, 1, "uploaded\n").await.unwrap();
+                assert!(opened.resumed());
+            }
+
+            #[tokio::test]
+            async fn a_carried_upload_publishes_only_over_the_file_it_judged() {
+                use continuity::tests::{carry, probe};
+                let path = "upload.md";
+                for swap in ["before", "during", "restore"] {
+                    let fx = fixture(&[(path, "base")]);
+                    let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+                    let (page, mut frames) = attach(&fx, path, "old", None).await;
+                    drain(&mut frames);
+                    let carried = carry(&fx, path, page.session.epoch());
+                    let proved = probe(&fx, path, &carried, 0, "base").await.unwrap();
+                    let root = fx.root.path().to_owned();
+                    let saved = root.join("saved");
+                    let at = root.join(path);
+                    if swap != "during" {
+                        std::fs::rename(&at, &saved).unwrap();
+                        std::fs::copy(&saved, &at).unwrap();
+                        let time = std::fs::metadata(&saved).unwrap().modified().unwrap();
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&at)
+                            .unwrap()
+                            .set_modified(time)
+                            .unwrap();
+                    }
+                    let body = staged(&fx, path, b"other");
+                    let restored = Arc::new(AtomicBool::new(false));
+                    if swap == "restore" {
+                        let signal = Arc::clone(&restored);
+                        *proved.session.off_lock_probe.lock().unwrap() =
+                            Some(Box::new(move |_| {
+                                if !signal.swap(true, Ordering::SeqCst) {
+                                    std::fs::rename(&saved, &at).unwrap();
+                                }
+                            }));
+                    } else if swap == "during" {
+                        swap_in_a_twin(&root, path);
+                    }
+                    let before = holds(&proved.session);
+                    assert_eq!(
+                        upload(&fx, &proved.session, body).await,
+                        Ended::Refused("moved"),
+                        "{swap}"
+                    );
+                    assert_eq!(restored.load(Ordering::SeqCst), swap == "restore");
+                    assert_eq!(holds(&proved.session), before);
+                    assert_eq!(proved.session.epoch(), carried.epoch);
+                    assert_eq!(fx.workspace.read_text(path).unwrap(), "base");
+                    assert!(on_record(&fx, path).is_none());
+                    assert!(heard(&mut frames).1.is_empty());
+                    assert_eq!(temps(&fx), 0);
+                }
+            }
+
             /// The atomic writer's temporaries in the root of `fx`.
             fn temps(fx: &Fixture) -> usize {
                 std::fs::read_dir(fx.root.path())
@@ -48357,6 +49048,99 @@ mod tests {
                      session, the record, the file)"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn a_conflicted_carried_target_verifies_its_last_proved_image() {
+            use chan_workspace::move_hooks::{self, Point};
+            use continuity::tests::{assert_renewed, carry, probe};
+            for cause in ["stable", "changed", "drift"] {
+                let name = "conflict.md";
+                let fx = fixture(&[(name, "hello")]);
+                let _volume = move_hooks::volume(fx.workspace.root());
+                let (_page, _frames, session) = protected(&fx, name, Some("other")).await;
+                let carried = carry(&fx, name, session.epoch());
+                let resumed = probe(&fx, name, &carried, 1, "helloX").await.unwrap();
+                assert!(resumed.resumed());
+                assert!(matches!(
+                    session.lock_state().session_state,
+                    SessionState::Conflicted(_)
+                ));
+                if cause == "changed" {
+                    fx.external_write(name, "again");
+                    assert!(matches!(
+                        probe(&fx, name, &carried, 1, "helloX").await,
+                        Err(AttachError::MoveUnverified)
+                    ));
+                    assert_eq!(reload(&session, &fx).await, Resolution::Failed);
+                    assert_eq!(fx.workspace.read_text(name).unwrap(), "again");
+                    assert!(session.lock_state().image.renewal.is_none());
+                    continue;
+                }
+                if cause == "drift" {
+                    let root = fx.workspace.root().to_owned();
+                    let _hook = move_hooks::observe(move |reached| {
+                        if reached.scope == root
+                            && reached.item == name
+                            && reached.point == Point::ObserveOpen
+                        {
+                            std::fs::write(root.join(name), "drift")?;
+                        }
+                        Ok(())
+                    });
+                    let before = on_record(&fx, name);
+                    assert_eq!(overwrite(&session, &fx).await, Ok(Resolution::Stale));
+                    assert_eq!(fx.workspace.read_text(name).unwrap(), "drift");
+                    assert_eq!(on_record(&fx, name), before);
+                    assert_eq!(
+                        session.lock_state().last_flush_error.as_deref(),
+                        Some(CONFLICT_FLUSH_ERROR)
+                    );
+                    assert!(session.lock_state().image.renewal.is_none());
+                    continue;
+                }
+                assert_eq!(overwrite(&session, &fx).await, Ok(Resolution::Resolved));
+                assert_eq!(fx.workspace.read_text(name).unwrap(), "helloX");
+                assert_renewed(&fx, name, &carried);
+                assert!(probe(&fx, name, &carried, 1, "helloX")
+                    .await
+                    .unwrap()
+                    .resumed());
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unknown_carried_publication_stays_guarded_over_matching_bytes() {
+            use super::flush_intent::{At, WriterSeam};
+            use continuity::tests::{carry, probe};
+            let name = "unknown.md";
+            let fx = fixture(&[(name, "hello")]);
+            let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+            let (_page, _frames, session) = pushed(&fx, name, false).await;
+            let carried = carry(&fx, name, session.epoch());
+            let proved = probe(&fx, name, &carried, 1, "helloX").await.unwrap();
+            let seam = WriterSeam::new(&fx, name, At::Publish, false);
+            session.lock_state().flush_now = true;
+            pass(&fx).await;
+            assert_eq!(seam.fired(), 1);
+            assert_eq!(
+                holds(&session).guard,
+                Some((
+                    journal::Intent::pending(1, "helloX"),
+                    IntentNote::MaybePublished
+                ))
+            );
+            drop(seam);
+            fx.external_write_keeping_mtime(name, "helloX", time_of(&fx, name).unwrap());
+            pass(&fx).await;
+            assert!(holds(&session).guard.is_some());
+            assert!(session.lock_state().continuity_held);
+            assert!(session.lock_state().image.renewal.is_none());
+            assert!(matches!(
+                probe(&fx, name, &carried, 1, "helloX").await,
+                Err(AttachError::MoveUnverified)
+            ));
+            assert_eq!(proved.session.epoch(), carried.epoch);
         }
 
         /// A file swapped in at the name for the one the overwrite judged,
@@ -52680,6 +53464,29 @@ mod tests {
                 release: released,
             });
             (at_hold, release)
+        }
+
+        #[tokio::test]
+        async fn a_carried_overwrite_keeps_the_vouched_non_text_file_whole() {
+            let name = "b.md";
+            let fx = fixture(&[(name, BASE)]);
+            let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+            let (_handle, _frames, session) = unreadable(&fx, name).await;
+            let carried = continuity::tests::carry(&fx, name, session.epoch());
+            assert_eq!(
+                session
+                    .overwrite_conflict(
+                        &fx.workspace,
+                        &fx.self_writes,
+                        fx.registry.freezes(),
+                        &ChosenOver::UNNAMED,
+                    )
+                    .await,
+                Ok(Resolution::Resolved)
+            );
+            assert_eq!(original_of(&fx, name), Some(NOT_TEXT.to_vec()));
+            assert_eq!(fx.workspace.read_text(name).unwrap(), MINE);
+            continuity::tests::assert_renewed(&fx, name, &carried);
         }
 
         /// An overwrite over a side its look cannot read as text keeps that
@@ -57798,7 +58605,7 @@ mod tests {
             let loaded = {
                 let st = session.lock_state();
                 (
-                    session.history_pin.is_some() && session.histories.persisted("a.md"),
+                    session.has_history_pin() && session.histories.persisted("a.md"),
                     st.image.version,
                     st.image.checkpoint.as_ref().and_then(|proof| proof.version),
                     matches!(st.session_state, SessionState::Clean),
@@ -60484,7 +61291,7 @@ mod tests {
                 match bounded(fx.registry.prepare_for_move("a.md", far(), &other)).await {
                     Err(Refused::Failed(ChanError::Io(text))) => format!("failed: {text}"),
                     Err(Refused::Failed(other)) => format!("failed: {other:?}"),
-                    Err(Refused::Busy) => "busy".to_string(),
+                    Err(Refused::Busy | Refused::Held(_)) => "busy".to_string(),
                     Ok(Some(_)) => "flagged".to_string(),
                     Ok(None) => "nothing".to_string(),
                 };
@@ -60560,6 +61367,7 @@ mod tests {
                         MoveState::Marked {
                             owner,
                             left: SessionState::Clean,
+                            version: 0,
                         }
                     };
                     let set = format!("{:?}", Some(&held));

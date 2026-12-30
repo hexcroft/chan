@@ -1186,6 +1186,7 @@ pub async fn api_standalone_move(
     .await;
     match result {
         Ok(Ok(())) => Json(MoveResponse {
+            items: Vec::new(),
             renamed: vec![(body.from, body.to)],
             rewritten: vec![],
             conflicts: vec![],
@@ -2505,6 +2506,7 @@ mod tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [],
                 "renamed": [["a.md", "sub/a.md"]],
                 "rewritten": [],
                 "conflicts": [],
@@ -2556,7 +2558,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             body_json(response).await,
-            json!({"moved": [], "skipped": ["x.md"], "conflicts": []})
+            json!({"items": [], "moved": [], "skipped": ["x.md"], "conflicts": []})
         );
 
         // A copy into a collision resolves the Finder-style suffix.
@@ -2570,6 +2572,7 @@ mod tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [],
                 "moved": [{"from": "x.md", "to": "x copy.md"}],
                 "skipped": [],
                 "conflicts": [],
@@ -2591,6 +2594,7 @@ mod tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [],
                 "moved": [{"from": "x.md", "to": "dest/x.md"}],
                 "skipped": [],
                 "conflicts": [],

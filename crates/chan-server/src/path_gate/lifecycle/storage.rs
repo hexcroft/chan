@@ -5632,22 +5632,15 @@ mod tests {
             )
             .await
             .expect("the busy run ends");
-            let recovered = admitted_by(from, Op::Recover);
+            assert_recorded_fill(&state, from, generation + 1);
             assert_eq!(
                 (
                     busy.status(),
-                    recovered,
                     state.workspace.gate.test_generation(),
                     state.workspace.gate.test_open()
                 ),
-                (
-                    StatusCode::CONFLICT,
-                    vec![generation + 1],
-                    generation + 1,
-                    true
-                ),
-                "import {import}: (the busy run's status, the generations of its recoveries, \
-                 the gate's generation, the gate open)"
+                (StatusCode::CONFLICT, generation + 1, true),
+                "import {import}: (the busy run's status, the gate's generation, the gate open)"
             );
 
             drop(kept);
@@ -5689,6 +5682,26 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+    }
+
+    /// Move replay must establish coverage before the loader takes the
+    /// recorded path, both in the generation that owns the fill.
+    fn assert_recorded_fill(state: &AppState, from: usize, generation: u64) {
+        use crate::path_gate::witness::AdmissionRecord;
+        use crate::path_gate::Op;
+        let recovered: Vec<_> = admissions(state)
+            .into_iter()
+            .skip(from)
+            .filter(|record| record.op == Op::Recover)
+            .collect();
+        assert_eq!(
+            recovered,
+            [vec![], vec!["recorded.md".to_owned()]].map(|keys| AdmissionRecord {
+                op: Op::Recover,
+                keys,
+                generation,
+            })
+        );
     }
 
     /// Whether `state`'s cell holds no workspace, read once no ask for the
@@ -5929,7 +5942,6 @@ mod tests {
     /// session holds there, and opens the gate in it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_owed_ask_fills_the_cell_in_a_generation_of_its_own() {
-        use crate::path_gate::Op;
         let test = reset_test_state();
         let state = test.state.clone();
         let generation = state.workspace.gate.test_generation();
@@ -5959,19 +5971,14 @@ mod tests {
         let filled =
             within_the_guard(|| state.workspace.test_workspace().is_ok() && !owed(&state)).await;
         assert!(filled, "no owed ask filled the cell");
-        let recovered: Vec<u64> = admissions(&state)[from..]
-            .iter()
-            .filter(|record| record.op == Op::Recover)
-            .map(|record| record.generation)
-            .collect();
+        assert_recorded_fill(&state, from, generation + 2);
         assert_eq!(
             (
                 state.workspace.gate.test_generation(),
-                state.workspace.gate.test_open(),
-                recovered
+                state.workspace.gate.test_open()
             ),
-            (generation + 2, true, vec![generation + 2]),
-            "(the generation, the gate open, the generations of the owed fill's recoveries)"
+            (generation + 2, true),
+            "(the generation, the gate open)"
         );
     }
 
@@ -6379,6 +6386,11 @@ mod tests {
                     admission(Op::Close, "live.md", generation + 1),
                     admission(Op::Close, "live.md", generation + 1),
                     admission(Op::Close, "live.md", generation + 1),
+                    AdmissionRecord {
+                        op: Op::Recover,
+                        keys: vec![],
+                        generation: generation + 1,
+                    },
                 ]
             );
         }

@@ -4852,12 +4852,22 @@ impl RootedFs {
     /// leaves the system's answer to the rename to stand. Neither look's
     /// handle is held across the commit.
     pub(crate) fn rename_planned(&self, look: &RenameLook) -> Result<bool> {
+        let Some((from, to)) = self.recheck_rename(look)? else {
+            return Ok(false);
+        };
+        self.commit_rename(&look.from, &look.to, &from, &to, look.destination)
+    }
+
+    pub(crate) fn recheck_rename(
+        &self,
+        look: &RenameLook,
+    ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
         let destination =
             self.preflight_rename_checked(&look.from, &look.to, Some(look.destination))?;
         let from_rel = self.rel(&look.from)?;
         let to_rel = self.rel(&look.to)?;
         if from_rel == to_rel && matches!(destination, RenameDestination::Source { .. }) {
-            return Ok(false);
+            return Ok(None);
         }
         if !self.source_is(&from_rel, look.source)? {
             return Err(copy_changed());
@@ -4869,7 +4879,7 @@ impl RootedFs {
         if folder != look.folder {
             return Err(copy_changed());
         }
-        self.commit_rename(&look.from, &look.to, &from_rel, &to_rel, destination)
+        Ok(Some((from_rel, to_rel)))
     }
 
     /// Whether the name `from_rel` holds the entry `recorded`, by one look
@@ -7487,6 +7497,12 @@ impl std::fmt::Debug for LookedFile {
 }
 
 impl LookedFile {
+    /// The number of the same open file whose bytes the look returned.
+    /// An unavailable number cannot establish continuity after a rename.
+    pub fn number(&self) -> Option<FileNumber> {
+        FileNumber::of_handle(&self.file).ok()
+    }
+
     /// The file's bytes as read, unchanged: no UTF-8 check, no line-end
     /// change. Their length is the stat's size.
     pub fn bytes(&self) -> &[u8] {
@@ -7709,6 +7725,54 @@ pub(crate) struct ObservedRead {
     pub(crate) id: crate::file_identity::FileId,
     pub(crate) file: cap_std::fs::File,
     pub(crate) root: ObservedRoot,
+}
+
+impl ObservedRead {
+    /// Recover the folder for a durability barrier. The observation releases
+    /// its directory handles before returning, so that even Windows callers
+    /// can rename a directory while holding the observation.
+    pub(crate) fn into_looked(self, fs: &RootedFs, rel: String) -> Result<LookedFile> {
+        let path = fs_ops::validate_rel(&rel)?;
+        let leaf = path.file_name().ok_or(ChanError::PathEmpty)?.to_os_string();
+        fs.root_stands()?;
+        let (root, number) = fs.root_held();
+        if number != Some(self.root.number) {
+            return Err(copy_changed());
+        }
+        let (folder, _) = fs
+            .open_folder_exact(crate::move_private::folder_of(&rel))
+            .map_err(|error| map_cap_err(error, &path))?
+            .ok_or_else(copy_changed)?;
+        // The volume may resolve a different spelling to the same node.
+        // Require the stored names as well as the file we actually read.
+        match fs.observe_entry(&rel, false) {
+            EntryObservation::Found(number) if number == self.number => {}
+            EntryObservation::Unobserved(error) => return Err(error),
+            _ => return Err(copy_changed()),
+        }
+        if !Arc::ptr_eq(&root, &fs.dir()) || !still_named_at(&folder, &leaf, self.id, &rel)? {
+            return Err(copy_changed());
+        }
+        #[cfg(unix)]
+        let way = way_to(&root, &path, &folder).ok_or_else(copy_changed)?;
+        Ok(LookedFile {
+            rel,
+            bytes: self.bytes,
+            sha256: self.sha256,
+            stat: self.stat,
+            file: self.file,
+            id: self.id,
+            #[cfg(unix)]
+            way: Some(way),
+            #[cfg(unix)]
+            root,
+            #[cfg(unix)]
+            root_path: fs.root_path.clone(),
+            folder,
+            leaf,
+            top: fs.climb_top(),
+        })
+    }
 }
 
 /// The root an observation walked from, as it took it before its first
@@ -7976,7 +8040,7 @@ fn refused_as_text(rel: &str, error: ChanError) -> ChanError {
 /// [`fs_ops::TEXT_SNIFF_BYTES`] do not sniff as text, as its gate's sniff
 /// reads them; then the failure its text read meets in bytes that are not
 /// UTF-8, taken from the same read over the bytes in memory.
-fn text_read_words(rel: &str, bytes: &[u8]) -> Option<ChanError> {
+pub(crate) fn text_read_words(rel: &str, bytes: &[u8]) -> Option<ChanError> {
     let sniffed = &bytes[..bytes.len().min(fs_ops::TEXT_SNIFF_BYTES)];
     if !fs_ops::is_editable_text(rel) && !fs_ops::looks_like_text(sniffed) {
         return Some(ChanError::NotEditableText(rel.to_string()));

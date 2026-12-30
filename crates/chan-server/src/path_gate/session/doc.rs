@@ -178,6 +178,14 @@ pub(crate) const CAPS: &[&str] = &[DURABLE_ACK, LINEAGE];
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum ServerFrame {
+    #[serde(rename = "moved")]
+    Moved {
+        from: String,
+        to: String,
+        epoch: String,
+        intent_id: String,
+        done: bool,
+    },
     /// The first message of every accepted upgrade, sent before the
     /// session is attached. The page counts any frame it can parse as its
     /// socket's first and stops its attach timer there, so a snapshot that
@@ -828,11 +836,26 @@ async fn doc_socket<S>(
         .await
     {
         Ok(handle) => handle,
+        Err(AttachError::Moved {
+            from,
+            to,
+            epoch,
+            intent_id,
+        }) => {
+            let frame = moved_frame(from, to, epoch, intent_id, true);
+            for message in goodbye(frame, 1000, "moved") {
+                if socket.send(message).await.is_err() {
+                    break;
+                }
+            }
+            return;
+        }
         Err(e) => {
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
             // attach, and a busy path's tells it to dial again.
             let reason = match e {
+                AttachError::MoveUnverified => "move-unverified",
                 AttachError::RecordTooLarge => "doc-too-large",
                 AttachError::Busy => "path-busy",
                 _ => "attach-failed",
@@ -1297,22 +1320,19 @@ async fn sync_exchange(
         .await
     {
         Ok(handle) => handle,
-        // A rotation a later attach of the same request can take, blocked by
-        // a cause met once the attach settled the session's publication: the
-        // publication still unresolved or owed, the registry's freeze taken
-        // meanwhile, an intent standing in the repaired slot, or an owed
-        // look. No identity changed and nothing was registered. A freeze met
-        // at the attach's start, and a failed repair at arrival, are task
-        // failures, `attach-failed` below as on the socket.
-        Err(AttachError::Unsettled(sentence)) => {
-            return err(StatusCode::SERVICE_UNAVAILABLE, sentence.to_string());
+        Err(AttachError::Moved {
+            from,
+            to,
+            epoch,
+            intent_id,
+        }) => {
+            frames.push(moved_frame(from, to, epoch, intent_id, true));
+            return frames_answer(&frames);
         }
-        // The path gate did not admit the attach before its budget ran out,
-        // or a move holds the session: nothing was attached, pushed or
-        // flushed.
         Err(AttachError::Busy) => return crate::error::path_busy_response(),
         Err(e) => {
             let reason = match e {
+                AttachError::MoveUnverified => "move-unverified",
                 AttachError::RecordTooLarge => "doc-too-large",
                 _ => "attach-failed",
             };
@@ -1326,11 +1346,16 @@ async fn sync_exchange(
     let workspace = body.flush.then_some(workspace);
     // A reset names no base the push was made on: the push is not tried. The
     // raw push is let go here, decoded or skipped.
-    let decoded = body
-        .push
-        .take()
-        .filter(|_| handle.resumed())
-        .map(|raw| decode_push(&raw));
+    let decoded = body.push.take().filter(|_| handle.resumed()).map(|raw| {
+        #[cfg(test)]
+        state
+            .workspace
+            .docs
+            .attach_probe
+            .decodes
+            .fetch_add(1, Ordering::SeqCst);
+        decode_push(&raw)
+    });
     // The position of the push's answer in the attachment's stream.
     let mut answered_at = None;
     match decoded {
@@ -1386,6 +1411,12 @@ async fn sync_exchange(
         match item {
             OutItem::Frame(frame) => {
                 failed |= answered_at == Some(position) && frame_is(&frame, "push-failed");
+                if frame_is(&frame, "moved") {
+                    frames.push(frame);
+                    over = true;
+                    told = true;
+                    break;
+                }
                 told |= !live && frame_is(&frame, "closed");
                 frames.push(frame);
             }
@@ -1510,6 +1541,23 @@ where
     for frame in goodbye(error_frame(message, reason), 1008, reason) {
         let _ = socket.send(frame).await;
     }
+}
+
+pub(in crate::path_gate) fn moved_frame(
+    from: String,
+    to: String,
+    epoch: String,
+    intent_id: String,
+    done: bool,
+) -> String {
+    serde_json::to_string(&ServerFrame::Moved {
+        from,
+        to,
+        epoch,
+        intent_id,
+        done,
+    })
+    .expect("a moved frame has only strings and a flag")
 }
 
 fn error_frame(message: &str, reason: &'static str) -> String {
@@ -3579,7 +3627,9 @@ pub(crate) mod tests {
     }
 
     /// Serve the doc route over `state` on a loopback port.
-    async fn serve(state: Arc<AppState>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    pub(in crate::path_gate) async fn serve(
+        state: Arc<AppState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let app = axum::Router::new()
             .route("/api/doc/ws", axum::routing::get(api_doc_ws))
             .with_state(state);
@@ -3807,7 +3857,10 @@ pub(crate) mod tests {
         (cfg, root, state)
     }
 
-    async fn dial_query(address: std::net::SocketAddr, query: &str) -> Client {
+    pub(in crate::path_gate) async fn dial_query(
+        address: std::net::SocketAddr,
+        query: &str,
+    ) -> Client {
         let (client, _) =
             tokio_tungstenite::connect_async(format!("ws://{address}/api/doc/ws?{query}"))
                 .await
@@ -3976,7 +4029,7 @@ pub(crate) mod tests {
     /// The edit that appends `x` to the note of [`note_state`].
     const APPEND_X: &str = r#"[{"clientID":"c1","changes":[9,[0,"x"]]}]"#;
 
-    async fn next_frame(client: &mut Client) -> Value {
+    pub(in crate::path_gate) async fn next_frame(client: &mut Client) -> Value {
         let text = text_within(client, std::time::Duration::from_secs(30))
             .await
             .expect("a server frame within the deadline");
@@ -4001,7 +4054,7 @@ pub(crate) mod tests {
         assert_eq!(extra, None, "{what}");
     }
 
-    async fn send_text(client: &mut Client, frame: String) {
+    pub(in crate::path_gate) async fn send_text(client: &mut Client, frame: String) {
         use futures::SinkExt;
         client
             .send(tokio_tungstenite::tungstenite::Message::text(frame))
@@ -4040,12 +4093,13 @@ pub(crate) mod tests {
         (client, opening)
     }
 
-    /// A socket's dial of a lost base on the note refused `attach-failed`
+    /// A socket's dial of a lost base on the note refused by the server
     /// with words holding `detail`, then closed: its error's whole message.
     #[cfg(unix)]
     pub(crate) async fn refused_rotation(
         state: Arc<AppState>,
         epoch: &str,
+        reason: &str,
         detail: &str,
     ) -> String {
         let (address, server) = serve(state).await;
@@ -4055,10 +4109,10 @@ pub(crate) mod tests {
         );
         let (mut client, error) = open_note_with(address, &query).await;
         assert_eq!(error["type"], "error", "{error}");
-        assert_eq!(error["reason"], "attach-failed", "{error}");
+        assert_eq!(error["reason"], reason, "{error}");
         let message = error["message"].as_str().unwrap_or_default().to_string();
         assert!(message.contains(detail), "{error}");
-        assert_policy_close(&mut client, "attach-failed").await;
+        assert_policy_close(&mut client, reason).await;
         server.abort();
         message
     }
@@ -4079,21 +4133,29 @@ pub(crate) mod tests {
         content_type: Option<&str>,
         body: String,
     ) -> (axum::http::StatusCode, Value) {
-        use tower::ServiceExt;
-        let mut request = axum::http::Request::post("/api/doc/sync");
-        if let Some(content_type) = content_type {
-            request = request.header(axum::http::header::CONTENT_TYPE, content_type);
-        }
-        let response = crate::router(Arc::clone(state))
-            .oneshot(request.body(axum::body::Body::from(body)).unwrap())
-            .await
-            .unwrap();
+        let response = post_sync_response(state, content_type, body).await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let answer = serde_json::from_slice(&bytes).expect("the sync route answers JSON");
         (status, answer)
+    }
+
+    async fn post_sync_response(
+        state: &Arc<AppState>,
+        content_type: Option<&str>,
+        body: String,
+    ) -> Response {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::post("/api/doc/sync");
+        if let Some(content_type) = content_type {
+            request = request.header(axum::http::header::CONTENT_TYPE, content_type);
+        }
+        crate::router(Arc::clone(state))
+            .oneshot(request.body(axum::body::Body::from(body)).unwrap())
+            .await
+            .unwrap()
     }
 
     async fn assert_push_refused(client: &mut Client, push: &Value, reason: &str) {
@@ -5072,6 +5134,11 @@ pub(crate) mod tests {
         for rename_fails in [true, false] {
             let (_cfg, root, state) = note_state();
             let workspace = state.workspace.test_workspace().unwrap();
+            let _fallback = chan_workspace::move_hooks::force_class(
+                workspace.root(),
+                None,
+                chan_workspace::MoveArm::Fallback,
+            );
             let (address, server) = serve(state.clone()).await;
             let (mut page, snapshot) = attach_note(address).await;
             let epoch = epoch_of(&snapshot);
@@ -5194,6 +5261,11 @@ pub(crate) mod tests {
         let ten = std::time::Duration::from_secs(10);
         let (_cfg, root, state) = note_state();
         let workspace = state.workspace.test_workspace().unwrap();
+        let _fallback = chan_workspace::move_hooks::force_class(
+            workspace.root(),
+            None,
+            chan_workspace::MoveArm::Fallback,
+        );
         workspace.write_text("other.md", "other\n").unwrap();
         let (address, server) = serve(state.clone()).await;
         let (mut page, snapshot) = attach_note(address).await;
@@ -5547,6 +5619,8 @@ pub(crate) mod tests {
         use super::*;
         use axum::http::StatusCode;
         use serde_json::json;
+
+        mod moves;
 
         /// The frames of a sync's answer.
         fn frames(answer: &Value) -> Vec<Value> {
@@ -6418,23 +6492,10 @@ pub(crate) mod tests {
             assert_eq!(text(&state), "one note\n");
             // The same request again while the fault stands: its attach finds
             // the record slot unsettled and the repair at arrival fails on the
-            // same fault, so it is answered `attach-failed` in the repair's
-            // words, and nothing is applied.
+            // same fault, so the named attach asks for a retry.
             let (status, again) = post_sync(&state, body).await;
-            assert_eq!(
-                (status, frames(&again)),
-                (
-                    StatusCode::OK,
-                    vec![
-                        hello(),
-                        json!({
-                            "type": "error", "reason": "attach-failed",
-                            "message": "doc session read task failed: document history repair failed",
-                        }),
-                    ]
-                ),
-                "{again}"
-            );
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{again}");
+            assert_eq!(again, json!({"error":"path busy","code":"path_busy"}));
             assert_eq!(text(&state), "one note\n");
         }
 
@@ -6643,7 +6704,7 @@ pub(crate) mod tests {
                     hello(),
                     json!({
                         "type": "error", "reason": "attach-failed",
-                        "message": "doc session read task failed: document cannot be rotated",
+                        "message": "io error: not found: a.md",
                     }),
                 ],
             );

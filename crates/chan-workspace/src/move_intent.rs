@@ -470,7 +470,7 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 /// Whether `text` is an id of 128 bits: 32 lowercase hex digits.
-fn is_id(text: &str) -> bool {
+pub(crate) fn is_id(text: &str) -> bool {
     unhex::<16>(text).is_some()
 }
 
@@ -1264,6 +1264,13 @@ pub struct MoveIntent {
 }
 
 impl MoveIntent {
+    /// Private paths whose occupants still have to be proved at replay.
+    pub fn private_paths(&self) -> impl Iterator<Item = String> + '_ {
+        crate::move_replay::PRIVATE_ROLES
+            .into_iter()
+            .filter_map(|role| self.sealed(role))
+    }
+
     /// The record's name under the editor store.
     pub(crate) fn record_path(&self) -> String {
         format!("{MOVES}/{}", record_name(self.intent_id()))
@@ -1301,6 +1308,42 @@ impl MoveIntent {
         self.wire.kind == EntryKind::Dir
     }
 
+    /// Each carried document's source, epoch and destination. The epoch
+    /// stays the same while a replay installs the document's files.
+    pub fn lineages(&self) -> impl Iterator<Item = (&str, &str, &str)> + '_ {
+        self.wire
+            .moved_lineages
+            .iter()
+            .map(|row| (row.path.as_str(), row.epoch.as_str(), row.new_path.as_str()))
+    }
+
+    /// The editor and outstanding state sealed for this source path.
+    pub fn source(&self, path: &str) -> Option<(SourceKind, SourceState)> {
+        let sources = &self.wire.sources;
+        let at = sources
+            .binary_search_by(|row| row.path.as_str().cmp(path))
+            .ok()?;
+        Some((sources[at].kind, sources[at].state))
+    }
+
+    /// The document parts retained by an open record, including files that
+    /// may be between their two names. Each item gives the logical path at
+    /// the source and destination, the part and its original byte length.
+    pub fn history_charges(&self) -> impl Iterator<Item = (&str, &str, PartKind, u64)> + '_ {
+        self.wire
+            .files
+            .iter()
+            .filter(|part| part.part != PartKind::Scene)
+            .map(|part| {
+                (
+                    part.path.as_str(),
+                    part.new_path.as_str(),
+                    part.part,
+                    part.before.len,
+                )
+            })
+    }
+
     /// Whether the move changes only how its entry's name is stored: the
     /// same letters in another case.
     pub(crate) fn is_case_only(&self) -> bool {
@@ -1320,8 +1363,8 @@ impl MoveIntent {
     /// Whether the move declares a history of a document: a moved lineage,
     /// or a part that is a history's record or tail. A move that declares
     /// none moves no root of histories, and its record names no name
-    /// between for one ([`lineage_tmp`](Self::lineage_tmp)).
-    pub(crate) fn declares_history(&self) -> bool {
+    /// between for one.
+    pub fn declares_history(&self) -> bool {
         declares_history(&self.wire)
     }
 
@@ -1638,19 +1681,23 @@ impl MoveIntent {
 
     /// The paths a held envelope of this record holds where nothing is
     /// decided for them, each pending with no draft: every moved lineage's
-    /// document, then every drawing whose scene the move carries, each with
-    /// the path the move gives it.
+    /// document, then every other recovery record the move carries. A
+    /// document written before histories can still have outstanding text.
     pub(crate) fn pending_paths(&self) -> Vec<HeldPath> {
         let wire = &self.wire;
         let lineages = wire.moved_lineages.iter();
         let lineages = lineages.map(|lineage| (&lineage.path, &lineage.new_path));
-        let scenes = wire
-            .files
-            .iter()
-            .filter(|part| part.part == PartKind::Scene);
-        let scenes = scenes.map(|part| (&part.path, &part.new_path));
+        let others = wire.files.iter().filter(|part| {
+            part.part == PartKind::Scene
+                || part.part == PartKind::Document
+                    && wire
+                        .moved_lineages
+                        .binary_search_by(|row| row.path.cmp(&part.path))
+                        .is_err()
+        });
+        let others = others.map(|part| (&part.path, &part.new_path));
         lineages
-            .chain(scenes)
+            .chain(others)
             .map(|(path, new_path)| HeldPath {
                 path: path.clone(),
                 new_path: new_path.clone(),
@@ -1728,7 +1775,7 @@ impl MoveIntent {
     /// path, its path at the destination, and the image the record seals
     /// it as, as a vouched image is ([`Landed`]); `None` for an image the
     /// record's identity cannot name, which no decoded record holds.
-    pub(crate) fn sources(&self) -> impl Iterator<Item = (&str, &str, Option<Landed>)> + '_ {
+    pub fn sources(&self) -> impl Iterator<Item = (&str, &str, Option<Landed>)> + '_ {
         let identity = &self.wire.src_identity;
         let root = root_of(identity).ok();
         self.wire.sources.iter().map(move |source| {
@@ -1899,6 +1946,35 @@ pub struct Landed {
 }
 
 impl Landed {
+    /// The device and file id in the move's recorded domain. The device is
+    /// absent for Windows, whose volume serial belongs to the root.
+    pub fn stamp(&self) -> (Option<u64>, &str) {
+        (self.stamp.dev, &self.stamp.id)
+    }
+
+    /// A verified successor of this image on the same root. Keep the
+    /// device of the original record, which can differ after a restart.
+    pub fn renewed(&self, id: &str, len: &str, sha256: &str) -> Option<Self> {
+        match self.stamp.dev {
+            Some(_) => {
+                decimal::parse(id)?;
+            }
+            None => {
+                unhex::<16>(id)?;
+            }
+        }
+        Some(Self::read(
+            decimal::parse(len)?,
+            unhex(sha256)?,
+            Stamp {
+                dev: self.stamp.dev,
+                id: id.to_owned(),
+            },
+            self.rooted,
+            self.root.clone(),
+        ))
+    }
+
     /// The file's length in bytes.
     pub fn size(&self) -> u64 {
         self.len
@@ -1940,6 +2016,7 @@ impl Landed {
 /// completed, and where each document history under the entry went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DoneMapping {
+    order: u64,
     intent_id: String,
     src: String,
     dst: String,
@@ -1956,6 +2033,11 @@ struct MovedHistory {
 }
 
 impl DoneMapping {
+    /// The durable order of this move, independent of clock changes.
+    pub fn order(&self) -> u64 {
+        self.order
+    }
+
     /// The mapping of the done record `done`; `None` for a record that is
     /// not done.
     pub(crate) fn of(done: &MoveIntent) -> Option<Self> {
@@ -1974,6 +2056,7 @@ impl DoneMapping {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
+            order: done.order(),
             intent_id: done.wire.intent_id.clone(),
             src: done.wire.src.clone(),
             dst: done.wire.dst.clone(),
@@ -2136,6 +2219,10 @@ impl PrivateDebt {
     /// at the name.
     pub fn is_witnessed(&self) -> bool {
         self.witness.is_some()
+    }
+
+    pub(crate) fn witness(&self) -> Option<&Stamp> {
+        self.witness.as_ref()
     }
 }
 
@@ -3499,6 +3586,15 @@ impl MoveStore {
             Durable(crate::move_hooks::Transition::HeldAdvanced)
         );
         settled(reached, &rel, next)
+    }
+
+    /// Remove only the editor files a retiring decision authorizes. The
+    /// caller owns both keys until a subsequent [`Self::release_path`].
+    /// Repeating the call after a partial removal also syncs every absence.
+    pub fn retire_parts(&self, held: &HeldMove, path: &str) -> Result<()> {
+        let _claim = self.claim(held.intent_id())?;
+        self.prove(&held.record_path(), &held.bytes).into_result()?;
+        held.remove_parts(self.records(), path)
     }
 
     /// Record that the path `path` of the held envelope `held` is released,

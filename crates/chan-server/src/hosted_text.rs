@@ -422,7 +422,7 @@ impl Call {
             .docs
             .http_read(&self.key, Some(self.deadline), self.generation)
             .await
-            .map_err(|path_gate::Busy| HostedTextError::Busy)?;
+            .map_err(held_or_busy)?;
         let served = match admitted {
             DocRead::Live(view, evidence) => Served {
                 content: cut(&view.content, offset)?,
@@ -573,7 +573,7 @@ impl Call {
                     .docs
                     .admit_write(&self.key, Some(self.deadline), self.generation)
                     .await
-                    .map_err(|path_gate::Busy| HostedTextError::Busy)?;
+                    .map_err(held_or_busy)?;
                 let written = self
                     .session_write(
                         &workspace,
@@ -876,6 +876,7 @@ impl Call {
             Ok(DiskWrite::Frozen | DiskWrite::Busy | DiskWrite::LaneEnded) => HostedTextError::Busy,
             Ok(DiskWrite::Abandoned) => HostedTextError::Cancelled,
             Err(DiskWriteError::Lane(_)) => HostedTextError::Busy,
+            Err(DiskWriteError::Held(intent)) => held_or_busy(path_gate::Refused::Held(intent)),
             Err(
                 DiskWriteError::Look(FolderLookFailed::Look(error)) | DiskWriteError::Stage(error),
             ) => other(error),
@@ -1027,7 +1028,10 @@ impl Call {
         match error {
             AttachError::Busy | AttachError::Frozen => HostedTextError::Busy,
             AttachError::Workspace(error) => other(error),
-            error @ (AttachError::Task(_)
+            error @ (AttachError::MoveUnverified
+            | AttachError::LegacyUnverified
+            | AttachError::Moved { .. }
+            | AttachError::Task(_)
             | AttachError::Unsettled(_)
             | AttachError::RecordTooLarge) => {
                 HostedTextError::Other(LlmError::Core(error.to_string()))
@@ -1328,6 +1332,16 @@ fn stale_without_lineage(claims: Option<&AuthorClaims>) -> Option<HostedTextErro
     }
 }
 
+fn held_or_busy(refused: path_gate::Refused<std::convert::Infallible>) -> HostedTextError {
+    match refused {
+        path_gate::Refused::Busy => HostedTextError::Busy,
+        path_gate::Refused::Held(_) => {
+            HostedTextError::Other(LlmError::Core(AttachError::MoveUnverified.to_string()))
+        }
+        path_gate::Refused::Failed(never) => match never {},
+    }
+}
+
 /// A workspace error as chan-llm converts one.
 fn other(error: ChanError) -> HostedTextError {
     HostedTextError::Other(LlmError::from(error))
@@ -1515,16 +1529,24 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_transfer(None)
+    }
+
+    fn fixture_with_transfer(tenant: Option<crate::bulk_transfer::BulkTransferTenant>) -> Fixture {
         let cfg = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         library.register_workspace(root.path()).unwrap();
         let workspace = library.open_workspace(root.path()).unwrap();
-        let state = Arc::new(crate::state::test_support::workspace_app_state(
+        let mut state = crate::state::test_support::workspace_app_state(
             library,
             root.path().to_path_buf(),
             Arc::clone(&workspace),
-        ));
+        );
+        if let Some(tenant) = tenant {
+            state.bulk_transfer = tenant;
+        }
+        let state = Arc::new(state);
         let adapter = HostedAdapter::test_new(Arc::downgrade(&state));
         Fixture {
             _cfg: cfg,
@@ -5275,7 +5297,7 @@ mod tests {
                     .await;
                 match admitted {
                     Ok(admitted) => Ok(matches!(admitted, DiskAdmission::Writer(_))),
-                    Err(Refused::Busy) => Err(HostedTextError::Busy),
+                    Err(Refused::Busy | Refused::Held(_)) => Err(HostedTextError::Busy),
                     Err(Refused::Failed(error)) => Err(super::other(error)),
                 }
             })
@@ -5709,7 +5731,10 @@ mod tests {
     /// call's flag and deadline until the deadline has passed, as a job the
     /// pool starts late: busy, nothing written and no write temporary left.
     async fn a_commit_job_past_the_deadline() -> Arm {
-        let fx = Arc::new(fixture());
+        // Other tests can occupy both transfer workers past this call's
+        // deadline. Here the commit job itself must reach the hold.
+        let (_lane, tenant) = crate::bulk_transfer::test_support::isolated_tenant();
+        let fx = Arc::new(fixture_with_transfer(Some(tenant)));
         fx.put("j.md", "cold\n");
         let (step, reached, release) = held_step();
         crate::path_gate::http::files::issue_point_hold::set_before(

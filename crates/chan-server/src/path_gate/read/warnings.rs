@@ -68,7 +68,23 @@ fn recovery_warnings(
         .recovery_notices_on_disk(workspace)
         .into_iter()
         .chain(tenant.scenes.recovery_notices_on_disk(workspace))
+        .chain(tenant.recovery.notices())
         .map(|notice| match notice {
+            RecoveryNotice::MoveStuck {
+                intent,
+                path,
+                destination,
+            } => WorkspaceWarning {
+                kind: "move_recovery_stuck",
+                message: if destination.is_empty() {
+                    format!("Move recovery cannot read {path}.")
+                } else {
+                    format!("Move recovery stalled for {intent} ({path} to {destination}).")
+                },
+                path,
+                draft_name: None,
+                source: None,
+            },
             RecoveryNotice::Conflict { path } => WorkspaceWarning {
                 kind: "recovered_conflict",
                 message: "unsaved text recovered after a restart conflicts with the file on \

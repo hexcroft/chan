@@ -375,6 +375,28 @@ pub fn err_from(e: &chan_workspace::ChanError) -> Response {
     response
 }
 
+/// A held prefix refuses an operation before it reads or changes a file.
+pub(crate) fn unverified_path(path: &str) -> Response {
+    move_unverified_details(serde_json::json!({"paths": [path]}))
+}
+
+pub(crate) fn move_unverified(intent: &str) -> Response {
+    move_unverified_details(serde_json::json!({"intent_id":intent}))
+}
+
+pub(crate) fn unverified_paths(intent: &str, paths: &[String]) -> Response {
+    move_unverified_details(serde_json::json!({"intent_id":intent, "paths":paths}))
+}
+
+fn move_unverified_details(details: serde_json::Value) -> Response {
+    err_code(
+        StatusCode::CONFLICT,
+        "The move could not be verified. Keep your edits and reopen after recovery.".to_owned(),
+        "move_unverified",
+        details,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

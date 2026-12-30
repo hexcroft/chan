@@ -803,6 +803,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     }
     // Ordinary admissions wait for the records above: the gate opens before
     // the flushers and reconcilers start and before the first request.
+    state.workspace.recovery.open(&state.workspace);
     state.workspace.gate.enable();
     // A standalone serve's close holds this tenant's editors through the
     // cell, as a host's close holds them through the tenant's artifacts.

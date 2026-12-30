@@ -2719,3 +2719,15 @@ fn two_files_at_one_path_make_every_cleared_pair_uncertain() {
         None
     );
 }
+
+#[test]
+fn an_outstanding_rename_blocks_composition_even_without_retained_notes() {
+    let (_config, root, workspace, _budget) = fixture();
+    plant(root.path(), &[("a.md", "a\n")]);
+    let plans = [planned(&workspace, "a.md", "b.md")];
+    let preview = preview_of(&workspace, &plans);
+    let held = preview.stands().unwrap();
+    let links = RewritePlan::compose(&workspace, RetainedLinks::new()).unwrap_err();
+    assert!(held.finish().is_some());
+    assert!(RewritePlan::compose(&workspace, links).is_ok());
+}

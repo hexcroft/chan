@@ -837,7 +837,7 @@ impl TenantWorkspace {
             Ok(crate::path_gate::doc_sessions::DocRead::Cold { hold, may_label }) => {
                 (hold, may_label)
             }
-            Err(crate::path_gate::Busy) => return crate::error::path_busy_response(),
+            Err(refused) => return admission_refused(refused, &path),
         };
         if let Some(session) = self.scenes.get(&path).filter(|s| !s.is_removed()) {
             let view = session.http_read_view();
@@ -1420,11 +1420,13 @@ impl TenantWorkspace {
                     {
                         return Ok(Resolution::Closed.into());
                     }
-                    if session.is_removed()
-                        && crate::path_gate::doc_sessions::file_is_back(&workspace, &session.path)
-                            .await
-                    {
-                        return Ok(Resolution::Stale.into());
+                    if session.is_removed() {
+                        use crate::path_gate::moves::{path_presence, Presence};
+                        match path_presence(&workspace, &session.path).await {
+                            Presence::Regular => return Ok(Resolution::Stale.into()),
+                            Presence::Uncertain => return Err(crate::error::path_busy_response()),
+                            Presence::Absent | Presence::NonRegular => {}
+                        }
                     }
                     let editors = state.workspace.docs.freezes();
                     // A resolution that let its admission go to try its draft's
@@ -1601,21 +1603,18 @@ impl TenantWorkspace {
                 let (action, chosen) = (body.action, chosen);
                 async move {
                     // Admitted to the path for its io lock and its flush.
-                    let Ok(lease) = state
+                    let lease = state
                         .workspace
                         .gate
-                        .admit(
+                        .admit_checked(
                             crate::path_gate::Op::Resolve,
                             expected,
                             vec![session.path.clone()],
                             None,
                         )
-                        .await
-                    else {
-                        return None;
-                    };
+                        .await?;
                     let editors = state.workspace.scenes.freezes();
-                    Some(match action {
+                    Ok(match action {
                         ConflictResolutionAction::Reload => {
                             session
                                 .reload_conflict_under(&workspace, editors, &chosen, lease)
@@ -1635,11 +1634,9 @@ impl TenantWorkspace {
                     })
                 }
             });
-            // None: the path gate did not admit the resolve in time, and nothing
-            // was resolved.
             let resolved = match resolving.await {
-                Ok(Some(resolved)) => resolved,
-                Ok(None) => return crate::error::path_busy_response(),
+                Ok(Ok(resolved)) => resolved,
+                Ok(Err(refused)) => return admission_refused(refused, &path),
                 Err(failed) => return failed.into_response(),
             };
             match resolved {
@@ -2223,6 +2220,8 @@ pub(crate) enum DiskWrite {
 /// typed, so the route answers it as it answers the step that failed
 /// ([`write_streamed_text`]) and a hosted call maps it to its own answer.
 pub(crate) enum DiskWriteError {
+    /// A move still owns the path. The client must keep its copy.
+    Held(String),
     /// The transfer lane refused the write's slot ([`reserve_text_feed`]):
     /// nothing was looked at or made.
     Lane(LaneRefusal),
@@ -2972,7 +2971,7 @@ pub(crate) mod move_gap_hold {
 }
 
 /// Holds a move under its exclusive lease, on the route's task once its
-/// verification passed ([`verify_turned`]) and both ends of every item are
+/// verification passed (`move_batch::MoveBatch`) and both ends of every item are
 /// noted ([`note_move_ends`]), before its rename job is spawned: once per
 /// item, in request order, keyed by the item's source. The move holds there
 /// the tree exclusive and its sealed keys, its claim's fences and each
@@ -3027,7 +3026,7 @@ pub(crate) mod move_exclusive_hold {
     }
 }
 
-/// Holds a move at its settle, on the route's task in [`finish_move`] where
+/// Holds a move at its settle, on the route's task in `move_batch::MoveBatch` where
 /// its rename job returned: once per item whose rename answered true or
 /// false, in request order, keyed by the item's source, before the notes of
 /// the items not renamed are withdrawn and before any session is settled.
@@ -3048,6 +3047,20 @@ pub(super) mod move_settle_hold {
     use crate::path_gate::doc_sessions::RecordGate;
 
     type Key = (PathBuf, String);
+
+    static ERRORS: LazyLock<Mutex<HashMap<Key, axum::response::Response>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) fn fail(root: &Path, rel: &str, response: axum::response::Response) {
+        ERRORS
+            .lock()
+            .unwrap()
+            .insert(super::hold_key(root, rel), response);
+    }
+
+    pub(super) fn failure(root: &Path, rel: &str) -> Option<axum::response::Response> {
+        ERRORS.lock().unwrap().remove(&super::hold_key(root, rel))
+    }
 
     static GATES: LazyLock<Mutex<HashMap<Key, RecordGate>>> = LazyLock::new(Default::default);
 
@@ -3084,7 +3097,7 @@ pub(super) mod move_settle_hold {
     }
 }
 
-/// Runs a test's step inside a move's rename job ([`rename_plans`]), on the
+/// Runs a test's step inside a move's rename job (`move_batch::MoveBatch`), on the
 /// blocking pool under the move's exclusive lease, once a source's rename
 /// answered true or false and before the next rename, the lease's downgrade
 /// and the record: for a fault inside the job, a step that panics there, or
@@ -3120,7 +3133,7 @@ pub(super) mod move_renamed_step {
     }
 }
 
-/// Runs a test's step inside a move's rename job ([`rename_plans`]), on the
+/// Runs a test's step inside a move's rename job (`move_batch::MoveBatch`), on the
 /// blocking pool under the move's lease turned shared, once the lease's
 /// downgrade is done and before the record: once for each plan whose rename
 /// answered true, in the order renamed, keyed by that plan's source, while
@@ -3764,10 +3777,10 @@ const DELETE_SETTLE_SLICE: std::time::Duration = std::time::Duration::from_milli
 /// to each step that waits for it. Every admission the move makes ends by
 /// it: the first one and the one after a changed plan, the one deadline of
 /// its flags, each try of its exclusive re-entry, the shared re-entry of
-/// each replan of its link rewrite ([`replan_links`]) and each note of its
+/// each replan of its link rewrite (`move_batch::MoveBatch`) and each note of its
 /// link rewrite, an admission whose deadline is not in the future answering
 /// busy before any try; a rollback keeps one admission wait of its own past
-/// it, to take its folders back ([`roll_back_move`]). The seal's job looks
+/// it, to take its folders back (`move_batch::MoveBatch`). The seal's job looks
 /// at it as it starts and with each entry of a folder source's walk, and
 /// the planning of the link rewrite, in the seal's job and in each replan,
 /// asks it before each of its graph batches and each look at a note, the
@@ -3985,7 +3998,7 @@ async fn write_streamed_text(
 ) -> Result<chan_workspace::Result<DiskWrite>, Response> {
     let stage = TextStage {
         workspace,
-        path,
+        path: path.clone(),
         preconditions,
         expected,
         hosted: None,
@@ -3994,6 +4007,7 @@ async fn write_streamed_text(
         Ok(DiskWrite::Unconfirmed(error)) => Ok(Err(error)),
         Ok(ended) => Ok(Ok(ended)),
         Err(DiskWriteError::Lane(refused)) => Err(refused.into_response()),
+        Err(DiskWriteError::Held(intent)) => Err(crate::error::unverified_paths(&intent, &[path])),
         Err(DiskWriteError::Look(failed)) => Err(failed.into_response()),
         Err(DiskWriteError::Task(words)) => Ok(Err(chan_workspace::ChanError::Io(words))),
         Err(DiskWriteError::Stage(error)) => Ok(Err(error)),
@@ -4204,15 +4218,19 @@ async fn open_text(
         let admitted = state
             .workspace
             .gate
-            .admit(
+            .admit_checked(
                 crate::path_gate::Op::Write,
                 stage.expected,
                 keys,
                 stage.cutoff(cutoff),
             )
             .await;
-        let Ok(lease) = admitted else {
-            return Ok(Err(DiskWrite::Busy));
+        let lease = match admitted {
+            Ok(lease) => lease,
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(DiskWriteError::Held(intent))
+            }
+            Err(_) => return Ok(Err(DiskWrite::Busy)),
         };
         let hold = state.workspace.provisional.hold(&folders.missing);
         let (opened_tx, opened) = tokio::sync::oneshot::channel();
@@ -4635,6 +4653,10 @@ async fn publish_text(
                 return Err(DiskWriteError::Stage(taken));
             }
             Err(crate::path_gate::Refused::Busy) if attempts < DISK_WRITE_ADMISSIONS => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                remove_staged(staged).await;
+                return Err(DiskWriteError::Held(intent));
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 remove_staged(staged).await;
                 return Ok(DiskWrite::Busy);
@@ -5501,6 +5523,7 @@ pub(crate) async fn document_writer(
             Err(err(StatusCode::PAYLOAD_TOO_LARGE, error.to_string()))
         }
         Ok(Err(AttachError::Busy)) => Err(crate::error::path_busy_response()),
+        Ok(Err(AttachError::MoveUnverified)) => Err(crate::error::unverified_path(path)),
         Ok(Err(error)) => {
             tracing::warn!(path, %error, "could not load document for a writer");
             Err(err(
@@ -5532,19 +5555,17 @@ async fn unconflicted_view(
     if view.conflict_mtime_ns.is_none() {
         return Ok(view);
     }
-    let Ok(lease) = state
+    let lease = state
         .workspace
         .gate
-        .admit(
+        .admit_checked(
             crate::path_gate::Op::Write,
             expected,
             vec![path.to_owned()],
             None,
         )
         .await
-    else {
-        return Err(crate::error::path_busy_response());
-    };
+        .map_err(|refused| admission_refused(refused, path))?;
     let view = look();
     if let Some(side) = view.conflict_mtime_ns {
         return Err(session_disk_conflict_response(
@@ -6201,18 +6222,19 @@ async fn write_via_session(
     content: &str,
     expected: u64,
 ) -> Option<Response> {
-    let Ok(held) = state
+    let held = match state
         .workspace
         .gate
-        .admit(
+        .admit_checked(
             crate::path_gate::Op::Write,
             expected,
             vec![session.path.clone()],
             None,
         )
         .await
-    else {
-        return Some(crate::error::path_busy_response());
+    {
+        Ok(held) => held,
+        Err(refused) => return Some(admission_refused(refused, &session.path)),
     };
     write_session_under(
         state,
@@ -6799,18 +6821,19 @@ async fn write_via_scene_session(
     content: String,
     expected: u64,
 ) -> (Option<Response>, String) {
-    let Ok(lease) = state
+    let lease = match state
         .workspace
         .gate
-        .admit(
+        .admit_checked(
             crate::path_gate::Op::Write,
             expected,
             vec![session.path.clone()],
             None,
         )
         .await
-    else {
-        return (Some(crate::error::path_busy_response()), content);
+    {
+        Ok(lease) => lease,
+        Err(refused) => return (Some(admission_refused(refused, &session.path)), content),
     };
     if !state
         .workspace
@@ -8312,7 +8335,7 @@ async fn stream_workspace_upload(
         () = parked.cancelled() => {
             return render_upload::<UploadFileResponse>(parked.abandon(), err_from, stalled);
         }
-        admitted = gate.admit(
+        admitted = gate.admit_checked(
             op,
             expected,
             vec![names.folder.clone(), names.lock_key.clone()],
@@ -8320,8 +8343,9 @@ async fn stream_workspace_upload(
         ) => admitted,
     };
     // Refused, nothing was made: the slot goes with the parked job.
-    let Ok(lease) = admitted else {
-        return crate::error::path_busy_response();
+    let lease = match admitted {
+        Ok(lease) => lease,
+        Err(refused) => return admission_refused(refused, &names.lock_key),
     };
     let opened = match open_upload(&workspace, &names, held.as_ref(), lease).await {
         Ok(opened) => crate::routes::DropOnPool::new(opened),
@@ -8813,6 +8837,7 @@ fn upload_admission_failure(
     match error {
         UploadAdmitError::Disk(error) => workspace_upload_refusal(rel, &error),
         UploadAdmitError::Busy => crate::error::path_busy_response(),
+        UploadAdmitError::Load(AttachError::MoveUnverified) => crate::error::unverified_path(rel),
         UploadAdmitError::Load(error @ AttachError::RecordTooLarge) => {
             err(StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
         }
@@ -14626,6 +14651,9 @@ async fn hold_for_delete(
     let drawings = match state.workspace.scenes.hold_delete(keys, held).await {
         Ok(drawings) => drawings,
         Err(crate::path_gate::Refused::Busy) => return Err(crate::error::path_busy_response()),
+        Err(crate::path_gate::Refused::Held(intent)) => {
+            return Err(crate::error::move_unverified(&intent))
+        }
         Err(crate::path_gate::Refused::Failed(error)) => return Err(err_from(&error)),
     };
     if if_empty && (!documents.can_discard() || session_holds_text(state, path)) {
@@ -15099,6 +15127,9 @@ async fn flag_for_delete(
         match state.workspace.docs.prepare_for_move(key, by, held).await {
             Ok(Some(leaving)) => flags.documents.push(leaving),
             Ok(None) => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(crate::error::move_unverified(&intent))
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
             }
@@ -15107,6 +15138,9 @@ async fn flag_for_delete(
         match state.workspace.scenes.prepare_for_move(key, held) {
             Ok(Some(leaving)) => flags.drawings.push(leaving),
             Ok(None) => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(crate::error::move_unverified(&intent))
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
             }
@@ -16587,6 +16621,27 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
     )
 }
 
+/// Once issued, the rename may have landed even when settlement failed.
+/// A caller must inspect its files before deciding what to do next.
+fn move_issued(mut response: Response) -> Response {
+    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    response
+        .headers_mut()
+        .remove(axum::http::header::RETRY_AFTER);
+    response
+}
+
+fn admission_refused(
+    refused: crate::path_gate::Refused<std::convert::Infallible>,
+    path: &str,
+) -> Response {
+    match refused {
+        crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
+        crate::path_gate::Refused::Held(_) => crate::error::unverified_path(path),
+        crate::path_gate::Refused::Failed(never) => match never {},
+    }
+}
+
 /// Admit `op` to a mutation of `prefixes`, with `exact` held beside them by
 /// their keys alone, by `cutoff` if it comes first, in the generation
 /// `expected`, through the tenant's one entry
@@ -16608,6 +16663,9 @@ async fn admit_mutation(
         .await
         .map_err(|refused| match refused {
             crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
+            crate::path_gate::Refused::Held(intent) => {
+                crate::error::unverified_paths(&intent, prefixes)
+            }
             crate::path_gate::Refused::Failed(error) => err_from(&error),
         })
 }
@@ -16691,6 +16749,7 @@ async fn prepare_destination(
         Ok(Destination::Occupied) => Ok(true),
         Ok(Destination::Frozen) => Err(editors_frozen_response(what)),
         Err(crate::path_gate::Refused::Busy) => Err(crate::error::path_busy_response()),
+        Err(crate::path_gate::Refused::Held(intent)) => Err(crate::error::move_unverified(&intent)),
         Err(crate::path_gate::Refused::Failed(error)) => Err(err_from(&error)),
     }
 }
@@ -16839,7 +16898,7 @@ struct TurnedMove {
     plans: Vec<chan_workspace::RenamePlan>,
     /// As [`MoveHold`]'s: every live document session at an indexable text
     /// path when the move planned, and the session at each source it marked,
-    /// by path, held weak; a replan replaces it ([`replan_links`]).
+    /// by path, held weak; a replan replaces it (`move_batch::MoveBatch`).
     planned_live: std::collections::HashMap<String, std::sync::Weak<DocSession>>,
     provisional: Option<crate::path_gate::ProvisionalHold>,
     fenced: crate::path_gate::FencedPaths,
@@ -16871,7 +16930,7 @@ fn settle_tokens(
 /// each a fresh one whose deadline is its own admission wait or, given a
 /// `cutoff`, the earlier of the two, nothing done between two but the next.
 /// A move gives its cutoff ([`MOVE_CUTOFF`]), so once that has passed each
-/// answers busy before it tries ([`rename_sealed_move`]); a folder's delete
+/// answers busy before it tries (`move_batch::MoveBatch`); a folder's delete
 /// gives none ([`delete_folder`], [`delete_staged`]). The tokens and the
 /// fences stand throughout. The last one's [`Busy`](crate::path_gate::Busy)
 /// is the answer.
@@ -16891,583 +16950,17 @@ async fn reenter_for_renames(
     }
 }
 
-/// What a move looks at under its exclusive lease before its renames, on
-/// the route's task with no await between the re-entry's answer and it, in
-/// this order: a close of the editors under way, answered as frozen
-/// ([`editors_frozen_response`]); each token whose write marked its session,
-/// the documents' then the drawings', which must still own that mark
-/// ([`crate::path_gate::doc_sessions::Leaving::owns_mark`]); the lease, which must hold
-/// the key of both ends of every item; and the tenant's inventory at or under
-/// both ends of every item, which must be a subset of the sealed keys
-/// ([`TenantWorkspace::inventory_stands`]). A lost mark, an end not held and an
-/// inventory that does not stand answer 409 `path_changed` naming the first
-/// item's two ends and saying nothing was moved
-/// ([`crate::error::path_changed_response`]); a lost mark and an end not
-/// held are a broken invariant of the server, and are logged at error. An
-/// inventory that fails is answered as its error ([`err_from`]).
-fn verify_turned(
-    state: &AppState,
-    turned: &TurnedMove,
-    exclusive: &crate::path_gate::ExclusiveLease,
-) -> Result<(), Box<Response>> {
-    if editors_closing(state) {
-        return Err(Box::new(editors_frozen_response("move")));
-    }
-    let changed = || {
-        let (from, to) = turned
-            .plans
-            .first()
-            .map_or(("", ""), |plan| (plan.from_path(), plan.to_path()));
-        Box::new(crate::error::path_changed_response(from, to, true))
-    };
-    let lost = turned
-        .documents
-        .iter()
-        .filter(|taken| taken.marked)
-        .map(|taken| (taken.token.path(), taken.token.owns_mark()))
-        .chain(
-            turned
-                .drawings
-                .iter()
-                .filter(|taken| taken.marked)
-                .map(|taken| (taken.token.path(), taken.token.owns_mark())),
-        )
-        .find_map(|(path, owned)| (!owned).then_some(path));
-    if let Some(path) = lost {
-        tracing::error!(%path, "a move's token no longer owns the mark its write set");
-        return Err(changed());
-    }
-    let ends: Vec<String> = turned
-        .plans
-        .iter()
-        .flat_map(|plan| [plan.from_path().to_owned(), plan.to_path().to_owned()])
-        .collect();
-    // Before the inventory: an end that is no sealed key would fail it first.
-    if let Some(end) = ends.iter().find(|end| !exclusive.holds(end)) {
-        tracing::error!(%end, "a move's exclusive lease does not hold an end of its items");
-        return Err(changed());
-    }
-    match state
-        .workspace
-        .inventory_stands(&ends, turned.fenced.sealed_keys())
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(changed()),
-        Err(error) => Err(Box::new(err_from(&error))),
-    }
-}
+mod move_batch;
 
-/// What a move's rename job did ([`rename_plans`]): the answer of each
-/// plan's rename, in request order, up to and including the first one
-/// refused, the plans after it not attempted; and, where any rename answered
-/// true, the link rewrite of exactly those renames, recorded once in the
-/// order renamed: its plan and the notes it visits, planned before the
-/// renames and projected through those recorded ([`MoveRewrite`]).
-struct MoveRenames {
-    answers: Vec<chan_workspace::Result<bool>>,
-    rewrite: Option<MoveRewrite>,
-}
-
-impl MoveRenames {
-    /// The answer to the first refused rename of `plans`, the plans
-    /// `answers` answer, where one was refused. What the plan looked
-    /// at and the rename found otherwise (the source no longer the entry it
-    /// recorded, gone, or no longer a file or a folder; the folder the
-    /// destination is named in gone or another; the destination's class
-    /// changed, or the destination come to lie inside the source) is an entry
-    /// changed on disk since the move was prepared: 409 `path_changed` naming
-    /// the item's two ends ([`crate::error::path_changed_response`]), saying
-    /// nothing was moved where no rename before it answered true. Every other
-    /// error, a name taken (409 with no code) and an I/O error among them, is
-    /// answered as itself ([`err_from`]).
-    fn refusal(&self, plans: &[chan_workspace::RenamePlan]) -> Option<Response> {
-        use chan_workspace::ChanError as C;
-        let (index, plan, error) =
-            plans
-                .iter()
-                .zip(&self.answers)
-                .enumerate()
-                .find_map(|(index, (plan, answer))| {
-                    answer.as_ref().err().map(|error| (index, plan, error))
-                })?;
-        Some(match error {
-            C::WriteConflict { .. }
-            | C::NotFound(_)
-            | C::SpecialFile { .. }
-            | C::DestinationInsideSource(_) => {
-                let nothing_moved = !self.answers[..index]
-                    .iter()
-                    .any(|answer| matches!(answer, Ok(true)));
-                crate::error::path_changed_response(plan.from_path(), plan.to_path(), nothing_moved)
-            }
-            error => err_from(error),
-        })
-    }
-}
-
-/// The link rewrite of a move's recorded renames ([`rename_plans`]): `plan`,
-/// the rewrite plan the record answered, and `targets`, the notes to visit,
-/// planned before the renames and projected through exactly those recorded
-/// ([`chan_workspace::RewritePreview::project`]), sorted by path, one per
-/// path, each with the identity its planning took.
-struct MoveRewrite {
-    plan: chan_workspace::RewritePlan,
-    targets: Vec<chan_workspace::RewriteTarget>,
-}
-
-/// A move's rename job, on the blocking pool, which owns the move's
-/// exclusive lease, its plans, `reservation`, the publication of its record
-/// that its comparison reserved, `preview`, its link rewrite as planned
-/// before the renames, a handle of its workspace and `renamed`, and nothing
-/// else of the move. In this order: each plan's rename in request order
-/// ([`chan_workspace::Workspace::rename_planned`]), each answer kept, ending
-/// at the first one refused, a test build running the step a test set for a
-/// source once its rename answered true or false (`move_renamed_step`); then
-/// the lease turned shared
-/// ([`ExclusiveLease::downgrade`](crate::path_gate::ExclusiveLease::downgrade)),
-/// always, whatever the renames answered; then, under the shared lease,
-/// each plan whose rename answered true told to `renamed` in the order
-/// renamed, a test build then running the step a test set for each of their
-/// sources in that order, the publication still reserved
-/// (`move_downgraded_step`), and those renames, and only those, recorded
-/// once in that order
-/// ([`chan_workspace::Workspace::record_renames`]), whose answer is their
-/// link rewrite's plan; then the reservation dropped, once the record has
-/// returned, or with no record where no rename answered true, so the rename
-/// log's revision stays odd from the comparison to the record: no other
-/// planning stands and no rebuild clears the log between them
-/// ([`chan_workspace::RenameReservation`]); then, where renames were
-/// recorded, still under the shared lease and the move's fences, each note
-/// planning recorded in place of pinning it opened again as its pin where
-/// it is still the file planning read
-/// ([`chan_workspace::RewritePreview::reopen_after_record`]), asked whether
-/// `cutoff`, the move's ([`MOVE_CUTOFF`]), has passed before each record and
-/// each read and leaving unpinned every record left once it has, and the
-/// preview projected through exactly those renames
-/// ([`chan_workspace::RewritePreview::project`]), which reads no file, into
-/// the notes the rewrite visits; otherwise the preview is let go with its
-/// pins. Planning records a note only on the Windows folder path, so
-/// elsewhere the reopen has nothing to do. It answers the shared lease, the
-/// plans and what the renames did. It walks no tree, reads no note but a
-/// recorded one, looks at no freeze and takes no folder back.
-fn rename_plans(
-    workspace: &chan_workspace::Workspace,
-    exclusive: crate::path_gate::ExclusiveLease,
-    plans: Vec<chan_workspace::RenamePlan>,
-    reservation: chan_workspace::RenameReservation,
-    mut preview: chan_workspace::RewritePreview,
-    mut renamed: impl FnMut(&chan_workspace::RenamePlan),
-    cutoff: tokio::time::Instant,
-) -> (
-    crate::path_gate::Lease,
-    Vec<chan_workspace::RenamePlan>,
-    MoveRenames,
-) {
-    let mut answers = Vec::with_capacity(plans.len());
-    for plan in &plans {
-        let answer = workspace.rename_planned(plan);
-        // A test's step for this source runs here, inside the job.
-        #[cfg(test)]
-        if answer.is_ok() {
-            move_renamed_step::run(workspace.root(), plan.from_path());
-        }
-        let refused = answer.is_err();
-        answers.push(answer);
-        if refused {
-            break;
-        }
-    }
-    let lease = exclusive.downgrade();
-    let recorded: Vec<&chan_workspace::RenamePlan> = plans
-        .iter()
-        .zip(&answers)
-        .filter(|(_, answer)| matches!(answer, Ok(true)))
-        .map(|(plan, _)| plan)
-        .collect();
-    for plan in &recorded {
-        renamed(plan);
-    }
-    // A test's step for each source renamed runs here, inside the job, the
-    // lease shared and the publication still reserved.
-    #[cfg(test)]
-    for plan in &recorded {
-        move_downgraded_step::run(workspace.root(), plan.from_path());
-    }
-    let plan = (!recorded.is_empty()).then(|| workspace.record_renames(&recorded));
-    // The publication reserved at the comparison ends once the record has
-    // returned, or here with no record where nothing was renamed.
-    drop(reservation);
-    let rewrite = match plan {
-        Some(plan) => {
-            let passed = || tokio::time::Instant::now() >= cutoff;
-            preview.reopen_after_record(workspace, &recorded, &passed);
-            Some(MoveRewrite {
-                plan,
-                targets: preview.project(&recorded),
-            })
-        }
-        None => {
-            drop(preview);
-            None
-        }
-    };
-    (lease, plans, MoveRenames { answers, rewrite })
-}
-
-/// A move whose rename job returned ([`rename_sealed_move`]), for its settle
-/// ([`finish_move`]): the lease the job turned shared; the move in its
-/// fenced state, its plans taken out; the notes of both ends of each item,
-/// in request order; the plans and what the renames did. Declared so that a
-/// value dropped whole lets go of the lease first and of the fenced value
-/// last.
-struct MoveRenamed {
-    lease: crate::path_gate::Lease,
-    turned: TurnedMove,
-    notes: Vec<[crate::self_writes::SelfWriteReservation; 2]>,
-    plans: Vec<chan_workspace::RenamePlan>,
-    renames: MoveRenames,
-}
-
-/// A sealed move from its turn to its rename job's answer, the same on both
-/// routes, `op` the route's operation and `label` its rename job's, in this
-/// order; `cutoff`, the move's ([`MOVE_CUTOFF`]), is handed on to its
-/// exclusive re-entry, its replan, its rename job and its rollback, and caps
-/// nothing here itself. The turn ([`MoveHold::turn`]): from here to the
-/// renames the move holds its claim's fences, its tokens, `preview`, its link
-/// rewrite as its seal planned it ([`seal_move`]), and the session objects
-/// that planning captured ([`planned_sessions`]), held weak, so it keeps no
-/// session alive, alone. A test build's gap seam, once per item
-/// (`move_gap_hold`). Then, in a loop: the exclusive re-entry
-/// ([`reenter_for_renames`]), whose last busy answer, its cutoff passed among
-/// the causes, lets the preview go, is rolled back ([`roll_back_move`]) and
-/// is answered 503 `path_busy`; the verification ([`verify_turned`]), on this
-/// task with no await since the re-entry, whose refusal lets the exclusive
-/// lease and the preview go at once, is rolled back and is the answer; and
-/// the comparison, on this task with no await since the verification
-/// ([`RewritePreview::stands`](chan_workspace::RewritePreview::stands)),
-/// which, where nothing changed the rename log since the preview read it,
-/// reserves the publication of the move's record and ends the loop with the
-/// exclusive lease and that reservation. Where the log moved (a reservation,
-/// a record or a rebuild's clear since the planning, or a publication
-/// reserved as it ran), the exclusive lease goes, nothing renamed and nothing
-/// noted, the link rewrite is planned again over the same plans under a
-/// shared re-entry, the session objects captured again
-/// ([`replan_links`]), and the loop goes back to the exclusive re-entry with
-/// that planning. No replan renews the cutoff, so once it has passed the next
-/// re-entry answers busy before it tries and the loop ends. A replan that
-/// fails holds nothing of the gate by its answer: the move is rolled back
-/// here, and the answer is the replan's, 503 `path_busy` for a busy re-entry
-/// or a planning that failed and the failed task for a job that did not
-/// return. Both ends of every item noted for `window` ([`note_move_ends`]),
-/// under the exclusive lease, each next to its rename. A test build's
-/// exclusive seam, once per item (`move_exclusive_hold`), the one await made
-/// under that lease. Then the rename job ([`rename_plans`]), handed the lease
-/// through a holder ([`DropOnPool`](crate::routes::DropOnPool)), the reservation, the
-/// preview and the cutoff, `renamed` told of each plan it renamed. A job the
-/// pool never ran gives the lease back, which is let go here at once, never
-/// by its holder's own drop, and the reservation and the preview go with the
-/// job; every note is withdrawn, the move rolled back, and the answer is the
-/// failed task. A job that panicked took the lease, the reservation and the
-/// preview with its unwind: every note is withdrawn, the turned move dropped
-/// (every flag and mark taken back, the folders left where they are, the
-/// fences lowered last), and the answer is the failed task.
-#[allow(clippy::too_many_arguments)]
-async fn rename_sealed_move(
-    state: &Arc<AppState>,
-    workspace: &Arc<chan_workspace::Workspace>,
-    hold: MoveHold,
-    mut preview: chan_workspace::RewritePreview,
-    items: &[TransferItem],
-    window: Option<&str>,
-    op: crate::path_gate::Op,
-    label: &'static str,
-    renamed: impl FnMut(&chan_workspace::RenamePlan) + Send + 'static,
-    cutoff: tokio::time::Instant,
-) -> Result<MoveRenamed, Response> {
-    let mut turned = hold.turn();
-    #[cfg(test)]
-    for item in items {
-        move_gap_hold::run(workspace.root(), &item.from).await;
-    }
-    let (exclusive, reservation) = loop {
-        let exclusive = match reenter_for_renames(&turned.fenced, op, Some(cutoff)).await {
-            Ok(exclusive) => exclusive,
-            Err(crate::path_gate::Busy) => {
-                drop(preview);
-                roll_back_move(workspace, turned, op, cutoff).await;
-                return Err(crate::error::path_busy_response());
-            }
-        };
-        if let Err(refusal) = verify_turned(state, &turned, &exclusive) {
-            drop(exclusive);
-            drop(preview);
-            roll_back_move(workspace, turned, op, cutoff).await;
-            return Err(*refusal);
-        }
-        if let Some(reservation) = preview.stands() {
-            break (exclusive, reservation);
-        }
-        // The rename log moved since the planning read it: the link rewrite
-        // is planned again outside the exclusive lease.
-        drop(exclusive);
-        preview = match replan_links(state, workspace, &mut turned, preview, op, cutoff).await {
-            Ok(replanned) => replanned,
-            Err(answer) => {
-                roll_back_move(workspace, turned, op, cutoff).await;
-                return Err(answer);
-            }
-        };
-    };
-    let notes = note_move_ends(&state.self_writes, items, window);
-    #[cfg(test)]
-    for item in items {
-        move_exclusive_hold::run(workspace.root(), &item.from).await;
-    }
-    let plans = std::mem::take(&mut turned.plans);
-    let renaming = crate::routes::DropOnPool::new(exclusive).into_pool_job(label, {
-        let workspace = Arc::clone(workspace);
-        move |exclusive| {
-            rename_plans(
-                &workspace,
-                exclusive,
-                plans,
-                reservation,
-                preview,
-                renamed,
-                cutoff,
-            )
-        }
-    });
-    match renaming.await {
-        Ok((lease, plans, renames)) => Ok(MoveRenamed {
-            lease,
-            turned,
-            notes,
-            plans,
-            renames,
-        }),
-        Err(crate::routes::PoolJobFailed { failed, held }) => {
-            let never_ran = match held {
-                Some(held) => {
-                    drop(held.into_inner());
-                    true
-                }
-                None => false,
-            };
-            withdraw_unmoved_notes(&state.self_writes, notes, None);
-            if never_ran {
-                roll_back_move(workspace, turned, op, cutoff).await;
-            } else {
-                drop(turned);
-            }
-            Err(failed.into_response())
-        }
-    }
-}
-
-/// The way back of a turned move that renamed nothing: its last exclusive
-/// admission busy, its verification refused, a replan of its link rewrite
-/// whose shared re-entry was busy, whose planning failed or whose job did
-/// not return ([`replan_links`], rolled back by [`rename_sealed_move`]), or
-/// a rename job the pool never ran. Each token is settled as not moved, the
-/// documents' then the drawings'. Where the move made folders, and only there,
-/// the fenced value re-enters shared for `op`, up to [`DISK_WRITE_ADMISSIONS`]
-/// admissions, each a fresh one ending by the later of `cutoff`, the move's
-/// ([`MOVE_CUTOFF`]), and one admission wait from the rollback's start, so a
-/// move its cutoff refused still has one try to take them back and one with
-/// time left keeps up to three; and one job of the blocking pool, handed
-/// that lease through a holder ([`DropOnPool`](crate::routes::DropOnPool)), takes
-/// them back ([`take_back_folders`]). A last admission busy leaves them, and
-/// so does a take-back job that does not return, each logged at warn: one
-/// the pool never ran gives its lease back, which is let go here at once,
-/// never by its holder's own drop, and one that panicked took its lease with
-/// its unwind. Then the provisional registration goes, and the fenced value
-/// last, which lowers the fences; on an unwind or a drop of the task too,
-/// the fenced value goes last. What the move's first write flushed and what
-/// its sweep retired or evicted stand.
-async fn roll_back_move(
-    workspace: &Arc<chan_workspace::Workspace>,
-    turned: TurnedMove,
-    op: crate::path_gate::Op,
-    cutoff: tokio::time::Instant,
-) {
-    let until = cutoff.max(tokio::time::Instant::now() + crate::path_gate::ADMISSION_WAIT);
-    // `fenced` is bound first, so an unwind or a dropped task lowers the
-    // fences after everything else this takes apart is gone.
-    let TurnedMove {
-        fenced,
-        documents,
-        drawings,
-        folders,
-        plans: _,
-        planned_live: _,
-        provisional,
-    } = turned;
-    settle_tokens(documents, drawings, |_| false);
-    let deepest = folders.last().map(|owned| owned.path().to_owned());
-    if let Some(deepest) = deepest {
-        let mut reentered = None;
-        for _ in 0..DISK_WRITE_ADMISSIONS {
-            if let Ok(lease) = fenced.reenter(op, Some(until)).await {
-                reentered = Some(lease);
-                break;
-            }
-        }
-        match reentered {
-            Some(lease) => {
-                let taken_back = crate::routes::DropOnPool::new(lease)
-                    .into_pool_job("take back a move's folders", {
-                        let workspace = Arc::clone(workspace);
-                        move |lease| {
-                            // The folders stay held until their removal ends.
-                            let _lease = lease;
-                            take_back_folders(&workspace, &folders, "move");
-                        }
-                    })
-                    .await;
-                if let Err(crate::routes::PoolJobFailed { held, .. }) = taken_back {
-                    if let Some(held) = held {
-                        drop(held.into_inner());
-                    }
-                    tracing::warn!(
-                        path = %deepest,
-                        "a move that renamed nothing kept the folders it made: their take-back \
-                         did not return"
-                    );
-                }
-            }
-            None => tracing::warn!(
-                path = %deepest,
-                "a move that renamed nothing kept the folders it made: their paths stayed busy"
-            ),
-        }
-    }
-    drop(provisional);
-    drop(fenced);
-}
-
-/// Plan a turned move's link rewrite again, for its comparison before its
-/// renames ([`rename_sealed_move`]), once the rename log has moved since
-/// `stale`, its last planning, read it: a planning that met a publication
-/// reserved as it ran, or a reservation, a record or a rebuild's clear made
-/// since, may visit notes the log no longer leads to and miss notes it now
-/// leads to. The caller has let its exclusive lease go. In this order:
-/// `stale` let go, its pins with it; one shared re-entry of the move's
-/// sealed keys as the fences' owner for `op`
-/// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)), one admission
-/// whose deadline is the earlier of one admission wait and `cutoff`, the
-/// move's ([`MOVE_CUTOFF`]), so once that has passed it answers busy before
-/// it tries; then one job of the blocking pool, which holds a share of the
-/// re-entered lease until it ends and is handed the move's plans, taken out
-/// of `turned` and given back with its answer, plans the link rewrite over
-/// those plans as the seal plans it
-/// ([`chan_workspace::Workspace::preview_rewrite`]): every live document
-/// session and the session at each source `turned` marked are captured
-/// again as the job plans, held weak ([`planned_sessions`]), a note one of
-/// them is at is live, and its cancel is whether the cutoff has passed;
-/// then the re-entered lease goes. The answer is the new
-/// planning, whose captured session objects replace `turned`'s, and at its
-/// end the move holds nothing of the gate but its fences. It does not renew
-/// the cutoff.
-///
-/// A busy re-entry and a planning that failed, the cutoff's cancel among
-/// the causes and any other error logged at warn, answer 503 `path_busy`;
-/// a job that did not return answers its failed task, the plans gone with
-/// it. Neither replaces `turned`'s captured session objects. Every `Err`
-/// comes with the re-entered lease and the job's share let go, holding
-/// nothing of the gate, and leaves the rollback to the caller
-/// ([`roll_back_move`]), which consumes `turned` and re-enters the same
-/// sealed keys, which a lease still held here would hold back.
-async fn replan_links(
-    state: &AppState,
-    workspace: &Arc<chan_workspace::Workspace>,
-    turned: &mut TurnedMove,
-    stale: chan_workspace::RewritePreview,
-    op: crate::path_gate::Op,
-    cutoff: tokio::time::Instant,
-) -> Result<chan_workspace::RewritePreview, Response> {
-    // The earlier planning's pins go first: the move plans again and needs
-    // none of them, and the re-entry may wait up to one admission, through
-    // which they would keep their descriptors open.
-    drop(stale);
-    let Ok(lease) = turned.fenced.reenter(op, Some(cutoff)).await else {
-        return Err(crate::error::path_busy_response());
-    };
-    let plans = std::mem::take(&mut turned.plans);
-    // As the seal's: the sources whose sessions the move's write marked.
-    let marked: Vec<String> = turned
-        .documents
-        .iter()
-        .filter(|taken| taken.marked)
-        .map(|taken| taken.token.path().to_owned())
-        .collect();
-    let replanned = run_blocking("replan a move's links", {
-        let (workspace, sessions) = (Arc::clone(workspace), Arc::clone(&state.workspace.docs));
-        // The job holds a share of the lease, so the sealed keys stay held
-        // until its planning ends.
-        let cover = lease.share();
-        move || {
-            let _cover = cover;
-            // As the seal's planning: the live sessions and those the move
-            // marked, captured again as this planning begins.
-            let captured = planned_sessions(&sessions, &marked);
-            let live = |path: &str| captured.contains_key(path);
-            let passed = || tokio::time::Instant::now() >= cutoff;
-            let planned = workspace.preview_rewrite(&plans, &live, &passed);
-            (plans, planned.map(|preview| (preview, captured)))
-        }
-    })
-    .await;
-    drop(lease);
-    let (plans, planned) = replanned.map_err(IntoResponse::into_response)?;
-    turned.plans = plans;
-    let (preview, planned_live) = planned.map_err(|error| {
-        if !matches!(error, chan_workspace::ChanError::Cancelled) {
-            tracing::warn!(
-                %error,
-                "a move's link rewrite could not be planned again: nothing was moved"
-            );
-        }
-        crate::error::path_busy_response()
-    })?;
-    turned.planned_live = planned_live;
-    Ok(preview)
-}
-
-/// Write every live document and drawing session at a source path, or
-/// under one of them as a folder, before a move renames them, each under its
-/// path's lock; the answer holds those locks, for the caller to keep through
-/// its seal, which it turns right after ([`MoveHold::turn`]). A session that
-/// still holds text its file lacks after that (a conflict, a conflict over
-/// its file's removal, a write that failed) refuses the whole move
-/// ([`unwritten_edits_refusal`]), and so does one whose file is not yet
-/// proven to hold its text ([`unproven_text_refusal`]), so a moved file
-/// never leaves behind an edit its pages were told was taken.
-///
-/// A push takes no path lock. So before anything is written, each session
-/// is flagged, in the order of the keys, a path's document before its
-/// drawing: a document under its record slot by one deadline for the batch,
-/// the earlier of one admission wait from the start of the flags and
-/// `cutoff`, the move's ([`MOVE_CUTOFF`]), after any push that holds the slot
-/// ([`DocRegistry::prepare_for_move`](crate::path_gate::doc_sessions::DocRegistry::prepare_for_move)),
-/// and a drawing under its state lock alone, which a canvas's push holds to
-/// its end, with no wait
-/// ([`SceneRegistry::prepare_for_move`](crate::path_gate::scene_sessions::SceneRegistry::prepare_for_move)).
-/// A push read after its flag is refused `moving` and stays unsent in its
-/// page or canvas, which dials again and meets the session once the move
-/// settles it, and one committed before it is in the moved file. A slot not
-/// had by the deadline answers 503 `path_busy` with nothing written. Once
-/// every session is written, each is written again by its token, under its
-/// io lock, until it holds no text its file lacks: its flag becomes its mark
-/// in the same look at its state, its io lock held apart from its token,
-/// and the hold records that the token's write marked it. No session at a
-/// path the file left keeps an edit there. A refusal takes every flag and
-/// mark back.
+/// Flag all sources before flushing any of them. A stable source carries
+/// its record, including a conflict. A fallback source must prove all its
+/// edits reached disk before any member of the batch can move.
 async fn write_sessions_a_move_takes(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     items: &[TransferItem],
     locked: MutationPaths,
+    classes: &[chan_workspace::MoveClass],
     destination: RenameDestination,
     cutoff: tokio::time::Instant,
 ) -> Result<MoveHold, Response> {
@@ -17484,10 +16977,22 @@ async fn write_sessions_a_move_takes(
         })
         .cloned()
         .collect();
+    let stable = |path: &str| {
+        items.iter().zip(classes).find_map(|(item, class)| {
+            (class.arm() == chan_workspace::MoveArm::Stable
+                && crate::path_gate::collab_sessions::at_or_under(path, &item.from))
+            .then(|| format!("{}{}", item.to, &path[item.from.len()..]))
+        })
+    };
+    let fallback: Vec<_> = paths
+        .iter()
+        .filter(|path| stable(path).is_none())
+        .cloned()
+        .collect();
     state
         .workspace
         .docs
-        .check_cold_sources(workspace, &paths)
+        .check_cold_sources(workspace, &fallback)
         .await
         .map_err(|error| err_from(&error))?;
     let mut hold = MoveHold {
@@ -17514,6 +17019,9 @@ async fn write_sessions_a_move_takes(
         {
             Ok(Some(leaving)) => hold.documents.push(Taken::new(leaving)),
             Ok(None) => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(crate::error::move_unverified(&intent))
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
             }
@@ -17526,6 +17034,9 @@ async fn write_sessions_a_move_takes(
         {
             Ok(Some(leaving)) => hold.drawings.push(Taken::new(leaving)),
             Ok(None) => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(crate::error::move_unverified(&intent))
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
             }
@@ -17536,7 +17047,7 @@ async fn write_sessions_a_move_takes(
     // lacks and marks no session.
     let mut unwritten = Vec::new();
     let mut unproven = Vec::new();
-    for path in &paths {
+    for path in &fallback {
         let lease = &hold.paths.lease;
         let doc_unwritten = state
             .workspace
@@ -17567,6 +17078,27 @@ async fn write_sessions_a_move_takes(
     let mut documents = hold.documents.iter_mut().peekable();
     let mut drawings = hold.drawings.iter_mut().peekable();
     for path in &paths {
+        if let Some(to) = stable(path) {
+            documents.next_if(|taken| taken.token.path() == path.as_str());
+            if let Some(taken) = drawings.next_if(|taken| taken.token.path() == path.as_str()) {
+                if !state
+                    .workspace
+                    .scenes
+                    .checkpoint_move(
+                        &taken.token,
+                        &to,
+                        workspace,
+                        &state.self_writes,
+                        &hold.paths.lease,
+                    )
+                    .await
+                    .map_err(|error| err_from(&error))?
+                {
+                    unwritten.push(path.clone());
+                }
+            }
+            continue;
+        }
         let mut held_back = false;
         if let Some(taken) = documents.next_if(|taken| taken.token.path() == path.as_str()) {
             match state
@@ -17625,7 +17157,7 @@ async fn write_sessions_a_move_takes(
 }
 
 /// The session objects a move's planning of its link rewrite captures
-/// ([`seal_move`], [`replan_links`]), each held weak by its path: every live
+/// ([`seal_move`], `move_batch::MoveBatch`), each held weak by its path: every live
 /// document session the registry holds at an indexable text path
 /// ([`DocRegistry::live_sessions`](crate::path_gate::doc_sessions::DocRegistry::live_sessions)),
 /// and the session the registry holds at each path of `marked` that is
@@ -17688,7 +17220,7 @@ fn planned_sessions(
 /// session object go into `hold`, for the move's renames and the take-back
 /// of its folders where it renames nothing, and the answer is the planned
 /// link rewrite, for the move's comparison before its renames
-/// ([`rename_sealed_move`]). A folder already there is another program's:
+/// (`move_batch::MoveBatch`). A folder already there is another program's:
 /// it confers nothing, and the move goes on into it.
 ///
 /// The job ends the move with nothing renamed at the first of these, takes
@@ -17874,7 +17406,7 @@ fn unread_entries_refusal(from: &str, unread: usize) -> Response {
 
 /// Note both ends of each of `items` for the watcher, for the request's
 /// `window`, under the move's exclusive lease right before its rename job
-/// ([`rename_sealed_move`]): a rename emits a name event at each
+/// (`move_batch::MoveBatch`): a rename emits a name event at each
 /// end on most kernels (a Removed at the source and a Created at the
 /// destination), and a note taken after the rename would race the watcher
 /// (see [`api_write_file`]). A named window receives the name events with
@@ -17934,10 +17466,10 @@ struct MovedLinks {
 /// paths, once the move has let its admission go, by `cutoff`, the move's
 /// ([`MOVE_CUTOFF`]), each note admitted in `generation`, the one the move
 /// was admitted in. The notes are `rewrite`'s targets, planned before the
-/// renames and projected through those recorded ([`MoveRewrite`]); the
+/// renames and projected through those recorded (`move_batch::MoveBatch`); the
 /// notes planning met live that no target names, from `planned_live`, the
 /// session objects planning captured, held weak by path, less those at a
-/// file a renamed item moved ([`finish_move`]); and the live documents the
+/// file a renamed item moved (`move_batch::MoveBatch`); and the live documents the
 /// registry holds as the pass begins, read once, before any target is taken
 /// ([`DocRegistry::live_sessions`](crate::path_gate::doc_sessions::DocRegistry::live_sessions)),
 /// each at an indexable text path neither names, one attached since
@@ -18017,13 +17549,17 @@ struct MovedLinks {
 async fn rewrite_moved_links(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
-    rewrite: MoveRewrite,
+    mut rewrite: chan_workspace::ComposedPlan,
     planned_live: std::collections::HashMap<String, std::sync::Weak<DocSession>>,
     generation: u64,
     cutoff: tokio::time::Instant,
 ) -> Result<MovedLinks, Response> {
     use chan_workspace::RewriteStep;
-    let MoveRewrite { plan, targets } = rewrite;
+    let targets = rewrite.targets();
+    let mut links = MovedLinks {
+        conflicts: rewrite.conflicts(),
+        ..MovedLinks::default()
+    };
     // The live documents the registry holds as the pass begins, read once
     // for the whole pass and let go before its first visit.
     let attached = state.workspace.docs.live_sessions();
@@ -18046,7 +17582,10 @@ async fn rewrite_moved_links(
             // at it is what its visit compares, and one planning met none
             // at has nothing.
             let captured = planned_live.get(target.planned_at()).cloned();
-            live.push((path, captured.map(Expected::Live)));
+            live.push((
+                path,
+                captured.map(|session| Expected::Live(session, Some(target))),
+            ));
         } else if target.pin_node().is_some() {
             // The live notes come first, and a pinned note a live document
             // is at as the pass begins is one; its visit still judges the
@@ -18064,10 +17603,14 @@ async fn rewrite_moved_links(
             cold.push((path, None));
         }
     }
+    // The composed plan omits refused targets. A later attachment cannot
+    // give an unpinned or uncertain note the proof planning lacked.
     let mut named: std::collections::HashSet<String> = live
         .iter()
         .chain(&cold)
-        .map(|(path, _)| path.clone())
+        .map(|(path, _)| path)
+        .chain(&links.conflicts)
+        .cloned()
         .collect();
     // Each note planning met live that no target names, by the object
     // planning met there, which its visit compares even so: one closed,
@@ -18075,7 +17618,7 @@ async fn rewrite_moved_links(
     // session planning did not meet.
     for (path, captured) in planned_live {
         if named.insert(path.clone()) {
-            live.push((path, Some(Expected::Live(captured))));
+            live.push((path, Some(Expected::Live(captured, None))));
         }
     }
     // Every live document at a path neither a target nor planning's live
@@ -18085,7 +17628,7 @@ async fn rewrite_moved_links(
         if chan_workspace::fs_ops::is_indexable_text(&session.path)
             && !named.contains(&session.path)
         {
-            let met = Expected::Live(Arc::downgrade(&session));
+            let met = Expected::Live(Arc::downgrade(&session), None);
             live.push((session.path.clone(), Some(met)));
         }
     }
@@ -18095,8 +17638,7 @@ async fn rewrite_moved_links(
     // in the workspace crate.
     live.sort_by(|(a, _), (b, _)| a.cmp(b));
     cold.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let rewrite = Arc::new(plan);
-    let mut links = MovedLinks::default();
+    let rewrite = Arc::new(std::sync::Mutex::new(rewrite));
     let mut notes = live.into_iter().chain(cold);
     while let Some((path, expected)) = notes.next() {
         if tokio::time::Instant::now() >= cutoff {
@@ -18213,7 +17755,10 @@ enum Expected {
     /// object, compared by address, which no other session can take while
     /// this reference lasts. Another object, a session closed and attached
     /// again since, holds a head neither planning nor the pass met.
-    Live(std::sync::Weak<DocSession>),
+    Live(
+        std::sync::Weak<DocSession>,
+        Option<chan_workspace::RewriteTarget>,
+    ),
     /// The note is not live and this target holds its identity pin: the
     /// visit's judgment of the name must answer the pin's node, which no
     /// other file can have while the pin holds the file open. Its visit first
@@ -18421,7 +17966,7 @@ enum NoteRewrite {
 async fn rewrite_note(
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
-    rewrite: Arc<chan_workspace::RewritePlan>,
+    rewrite: Arc<std::sync::Mutex<chan_workspace::ComposedPlan>>,
     path: String,
     mut expected: Expected,
     generation: u64,
@@ -18476,7 +18021,22 @@ async fn rewrite_note(
     else {
         return Ok(NoteRewrite::Busy);
     };
-    if let Expected::Live(captured) = &expected {
+    // No session lock is held while sampling the redirect log. A writer
+    // that has downgraded but not recorded yet leaves an odd revision.
+    let rewrite = {
+        let mut composed = rewrite.lock().unwrap_or_else(|e| e.into_inner());
+        let target = match &expected {
+            Expected::Live(_, target) => target.as_ref(),
+            Expected::Pinned(target) => Some(target),
+        };
+        if composed.revalidate(&workspace).is_none()
+            || target.is_some_and(|target| composed.path_of(target).as_deref() != Some(&path))
+        {
+            return Ok(NoteRewrite::Unmatched);
+        }
+        Arc::new(composed.plan().clone())
+    };
+    if let Expected::Live(captured, _) = &expected {
         let lookup = state
             .workspace
             .docs
@@ -18659,8 +18219,10 @@ async fn rewrite_through_session(
         let Some(epoch) = view.epoch else {
             return NoteRewrite::Unmatched;
         };
-        let Some(text) = rewrite.rewrite(path, &view.content) else {
-            return NoteRewrite::Visited(chan_workspace::RewriteStep::Unchanged);
+        let text = match rewrite.rewrite_live(path, &view.content) {
+            Ok(Some(text)) => text,
+            Ok(None) => return NoteRewrite::Visited(chan_workspace::RewriteStep::Unchanged),
+            Err(_) => return NoteRewrite::Unmatched,
         };
         let version = view.authority_version;
         let written = replace_held_at(
@@ -18709,172 +18271,6 @@ fn no_regular_file_at(
         C::SpecialFile { path: special, .. } => special != workspace.root(),
         _ => false,
     }
-}
-
-/// The end of a move once its rename job has answered (`renamed`), the same
-/// on both routes, on the route's task under the lease the job turned shared,
-/// the fences still raised, in this order: a test build's settle seam, once
-/// per item whose rename answered true or false (`move_settle_hold`); the
-/// notes of each item whose rename did not answer true withdrawn
-/// ([`withdraw_unmoved_notes`]); `gone`, every sealed key at or under the
-/// source of a plan whose rename answered true and found its destination
-/// absent, the source's name being vacated even where a later look sees a
-/// file another program made there, while a rename onto another name of the
-/// source leaves it reachable; the session objects planning captured kept
-/// only at paths no item whose rename answered true moved, since the
-/// session at a moved file's old path is the one the move removed, and the
-/// moved file is visited at its new path by its pin; each token settled
-/// with whether its path is in `gone`; each path of `gone` retired under the
-/// lease
-/// ([`DocRegistry::retire_removed`](crate::path_gate::doc_sessions::DocRegistry::retire_removed)),
-/// every path tried and the last error kept; where no rename answered true,
-/// the folders the move made taken back by one job of the blocking pool that
-/// holds a share of the lease ([`take_back_folders`]), awaited, a job that
-/// does not return leaving them, logged at warn. Then the release: the
-/// provisional registration, the lease (its keys, then the tree), and the
-/// fenced value last, whose claim lowers the fences; a task that unwinds or
-/// is dropped before then lowers the fences last too. None of this reads
-/// `cutoff`, the move's ([`MOVE_CUTOFF`]). Then, where the job recorded
-/// renames, their links are rewritten with nothing of the move held, the
-/// notes those that were planned before the renames and projected through
-/// those recorded ([`MoveRewrite`]), and every live document the registry
-/// holds once the move has let go, first those a live session held when the
-/// move planned or holds then: each note planning took as live or pinned,
-/// each note planning met live that no planned note names and whose file no
-/// renamed item moved, and each live document neither names, visited in a
-/// task of its own under an admission of its own key with its history pin,
-/// in the generation the move's lease was admitted in, read just before
-/// that lease goes, a live one compared with the session object planning
-/// met at it, taken out of the turned move, or the pass met there, and
-/// written through that object as one `$links` update where the registry
-/// still holds it, a pinned one first
-/// loaded from its stored history where one holds it with no live session, by
-/// an admission of its own let go before the note's, compared with its pin
-/// and written through the live session the registry holds at it, one so
-/// loaded among them, else on the disk where no history holds it, and every
-/// other one listed unvisited, by the cutoff, whatever the settle answered
-/// and whatever was refused after them ([`rewrite_moved_links`]). The answer
-/// is, in this order of precedence: the settle's error; the first refused
-/// rename's answer ([`MoveRenames::refusal`]), with no partial array, the
-/// items before it moved, settled, recorded and rewritten; the failed task of
-/// a note's visit or of its job of the rewrite. Otherwise it is the plans,
-/// the renames and the rewrite's lists, for the route to answer from.
-async fn finish_move(
-    state: &Arc<AppState>,
-    workspace: &Arc<chan_workspace::Workspace>,
-    renamed: MoveRenamed,
-    cutoff: tokio::time::Instant,
-) -> Result<(Vec<chan_workspace::RenamePlan>, MoveRenames, MovedLinks), Response> {
-    // `fenced` is bound first, so an unwind or a dropped task lowers the
-    // fences after everything else this takes apart is gone.
-    let MoveRenamed {
-        turned:
-            TurnedMove {
-                fenced,
-                documents,
-                drawings,
-                folders,
-                plans: _,
-                mut planned_live,
-                provisional,
-            },
-        lease,
-        notes,
-        plans,
-        mut renames,
-    } = renamed;
-    #[cfg(test)]
-    for (plan, answer) in plans.iter().zip(&renames.answers) {
-        if answer.is_ok() {
-            move_settle_hold::run(workspace.root(), plan.from_path()).await;
-        }
-    }
-    withdraw_unmoved_notes(&state.self_writes, notes, Some(&renames.answers));
-    let gone: std::collections::BTreeSet<String> = plans
-        .iter()
-        .zip(&renames.answers)
-        .filter(|(plan, answer)| {
-            matches!(answer, Ok(true)) && plan.destination_class() == RenameDestination::Absent
-        })
-        .flat_map(|(plan, _)| {
-            fenced
-                .sealed_keys()
-                .iter()
-                .filter(move |path| {
-                    crate::path_gate::collab_sessions::at_or_under(path, plan.from_path())
-                })
-                .cloned()
-        })
-        .collect();
-    // The session planning met at a file a renamed item moved is the one
-    // the move removed at its old path: the moved file is visited at its
-    // new path by its pin, never by that object. A folder item's own pair
-    // names a folder, which holds no document session.
-    let moved: std::collections::HashSet<&str> = plans
-        .iter()
-        .zip(&renames.answers)
-        .filter(|(_, answer)| matches!(answer, Ok(true)))
-        .flat_map(|(plan, _)| plan.renamed().iter().map(|(old, _)| old.as_str()))
-        .collect();
-    planned_live.retain(|path, _| !moved.contains(path.as_str()));
-    settle_tokens(documents, drawings, |path| gone.contains(path));
-    // Finish all successful entries even when one history needs repair,
-    // each under the move's lease.
-    let mut settled = Ok(());
-    for path in &gone {
-        if let Err(error) = state
-            .workspace
-            .docs
-            .retire_removed(path, workspace, &lease)
-            .await
-        {
-            settled = Err(error);
-        }
-    }
-    // Once an item is renamed, the folders the move made hold it.
-    if !folders.is_empty()
-        && !renames
-            .answers
-            .iter()
-            .any(|answer| matches!(answer, Ok(true)))
-    {
-        let taken_back = run_blocking("take back a move's folders", {
-            let (workspace, cover) = (Arc::clone(workspace), lease.share());
-            move || {
-                // The folders stay held until their removal ends.
-                let _cover = cover;
-                take_back_folders(&workspace, &folders, "move");
-            }
-        })
-        .await;
-        if taken_back.is_err() {
-            tracing::warn!(
-                "a move that renamed nothing kept the folders it made: their take-back did not \
-                 return"
-            );
-        }
-    }
-    // The rewrite's notes are admitted in the generation the move was.
-    let generation = lease.generation();
-    // The sessions are settled and their histories retired: the claim goes
-    // last, so no moment holds neither the lease nor the fences.
-    drop(provisional);
-    drop(lease);
-    drop(fenced);
-    let links = match renames.rewrite.take() {
-        Some(rewrite) => Some(
-            rewrite_moved_links(state, workspace, rewrite, planned_live, generation, cutoff).await,
-        ),
-        None => None,
-    };
-    if let Err(error) = settled {
-        return Err(err_from(&error));
-    }
-    if let Some(refusal) = renames.refusal(&plans) {
-        return Err(refusal);
-    }
-    let links = links.transpose()?.unwrap_or_default();
-    Ok((plans, renames, links))
 }
 
 /// The refusal of a move over `paths`, whose live sessions hold no edit their
@@ -18966,8 +18362,8 @@ impl TenantWorkspace {
     /// ([`admit_move`]); the preflight; the write of every live session the
     /// move takes ([`write_sessions_a_move_takes`]); the seal
     /// ([`seal_move`]); the renames, with the tree held exclusive
-    /// ([`rename_sealed_move`]); the settle and the link rewrite
-    /// ([`finish_move`]). A path moved onto itself moves nothing.
+    /// (`move_batch::MoveBatch`); the settle and the link rewrite
+    /// (`move_batch::MoveBatch`). A path moved onto itself moves nothing.
     ///
     /// Refused with nothing moved: an admit that is not this tenant's own
     /// for this operation; a query or a body that names a draft or a
@@ -19009,11 +18405,23 @@ impl TenantWorkspace {
         let cutoff =
             move_cutoff_length::get(workspace.root()).map_or(cutoff, |length| received + length);
         crate::routes::run_to_end("move", async move {
+            let requested = (from.clone(), to.clone());
+            let (from, to) = match move_batch::spellings(&workspace, from, to).await {
+                Ok(names) => names,
+                Err(failed) => return failed.into_response(),
+            };
             let admitted = admit_move(&state, &workspace, &from, &to, cutoff, expected).await;
             let (paths, folders) = match admitted {
                 Ok(admitted) => admitted,
                 Err(refusal) => return refusal,
             };
+            // The admission covers the names resolved before it waited.
+            // A respelling in that window needs a new admission.
+            match move_batch::spellings(&workspace, requested.0, requested.1).await {
+                Ok((source, dest)) if source == from && dest == to => {}
+                Ok(_) => return crate::error::path_changed_response(&from, &to, true),
+                Err(failed) => return failed.into_response(),
+            }
             let destination = match run_blocking("plan move", {
                 let (workspace, cover) = (Arc::clone(&workspace), paths.lease.share());
                 let (from, to) = (from.clone(), to.clone());
@@ -19042,62 +18450,23 @@ impl TenantWorkspace {
                 Err(refusal) => return refusal,
             };
             let items = [TransferItem { from, to }];
-            let mut hold = match write_sessions_a_move_takes(
+            let batch = move_batch::MoveBatch::new(
                 &state,
                 &workspace,
-                &items,
-                paths,
-                destination,
-                cutoff,
-            )
-            .await
-            {
-                Ok(hold) => hold,
-                Err(refusal) => return refusal,
-            };
-            let preview = match seal_move(
-                &state,
-                &mut hold,
-                &workspace,
-                &items,
-                destination,
-                missing,
-                cutoff,
-            )
-            .await
-            {
-                Ok(preview) => preview,
-                Err(refusal) => return refusal,
-            };
-            let renamed = match rename_sealed_move(
-                &state,
-                &workspace,
-                hold,
-                preview,
-                &items,
                 window.window(),
                 crate::path_gate::Op::Move,
-                "move",
-                |_: &chan_workspace::RenamePlan| {},
                 cutoff,
-            )
-            .await
-            {
-                Ok(renamed) => renamed,
-                Err(answer) => return answer,
-            };
-            let (plans, renames, links) =
-                match finish_move(&state, &workspace, renamed, cutoff).await {
-                    Ok(finished) => finished,
-                    Err(answer) => return answer,
-                };
-            // A move onto another name of its source that needed no rename moved
-            // nothing, and answers the empty outcome.
-            let renamed = match (plans.first(), renames.answers.first()) {
-                (Some(plan), Some(Ok(true))) => plan.renamed().to_vec(),
-                _ => Vec::new(),
+            );
+            let move_batch::Answer {
+                items,
+                renamed,
+                links,
+            } = match batch.run(&items, paths, destination, missing).await {
+                Ok(answer) => answer,
+                Err(refusal) => return refusal,
             };
             Json(MoveResponse {
+                items,
                 renamed,
                 rewritten: links.rewritten,
                 conflicts: links.conflicts,
@@ -19159,7 +18528,6 @@ impl TenantWorkspace {
         };
         let op = body.op;
         let body = Arc::new(body);
-        let self_writes = Arc::clone(&state.self_writes);
         let source_w = window.window().map(str::to_string);
 
         // A copy moves bytes and is admitted to the transfer lane. A move is not,
@@ -19220,65 +18588,23 @@ impl TenantWorkspace {
                     Ok(checked) => checked,
                     Err(response) => return response,
                 };
-                crate::routes::run_to_end("transfer", async move {
-                    let mut hold = match write_sessions_a_move_takes(
+                crate::routes::run_to_end("move", async move {
+                    let batch = move_batch::MoveBatch::new(
                         &state,
                         &workspace,
-                        &plan.items,
-                        paths,
-                        RenameDestination::Absent,
-                        cutoff,
-                    )
-                    .await
-                    {
-                        Ok(hold) => hold,
-                        Err(refusal) => return refusal,
-                    };
-                    let preview = match seal_move(
-                        &state,
-                        &mut hold,
-                        &workspace,
-                        &plan.items,
-                        RenameDestination::Absent,
-                        missing,
-                        cutoff,
-                    )
-                    .await
-                    {
-                        Ok(preview) => preview,
-                        Err(refusal) => return refusal,
-                    };
-                    let noted_for = source_w.clone();
-                    let renamed = match rename_sealed_move(
-                        &state,
-                        &workspace,
-                        hold,
-                        preview,
-                        &plan.items,
                         source_w.as_deref(),
                         crate::path_gate::Op::Transfer,
-                        "transfer",
-                        move |renamed: &chan_workspace::RenamePlan| {
-                            // The files a folder's rename moved are noted for
-                            // the request's window, as its two ends are.
-                            for (from, to) in renamed.renamed() {
-                                self_writes.note_from(from, noted_for.as_deref());
-                                self_writes.note_from(to, noted_for.as_deref());
-                            }
-                        },
                         cutoff,
-                    )
-                    .await
+                    );
+                    let move_batch::Answer { items, links, .. } = match batch
+                        .run(&plan.items, paths, RenameDestination::Absent, missing)
+                        .await
                     {
-                        Ok(renamed) => renamed,
-                        Err(answer) => return answer,
-                    };
-                    let (_, _, links) = match finish_move(&state, &workspace, renamed, cutoff).await
-                    {
-                        Ok(finished) => finished,
-                        Err(answer) => return answer,
+                        Ok(answer) => answer,
+                        Err(refusal) => return refusal,
                     };
                     Json(TransferResponse {
+                        items,
                         moved: plan.items,
                         skipped: plan.skipped,
                         conflicts: links.conflicts,
@@ -19815,6 +19141,7 @@ fn publish_copies(
         }
     }
     Json(TransferResponse {
+        items: Vec::new(),
         moved: std::mem::take(&mut plan.items),
         skipped: std::mem::take(&mut plan.skipped),
         conflicts: Vec::new(),
@@ -19840,9 +19167,20 @@ impl TransferPlan {
             Err(chan_workspace::ChanError::PathEmpty) => String::new(),
             Err(error) => return Err(error),
         };
+        let moving = body.op == TransferOp::Move;
+        let dest_dir = if moving {
+            move_batch::stored(workspace, dest_dir)
+        } else {
+            dest_dir
+        };
         for src in &body.sources {
             let from = session_path(src)?;
-            if body.op == TransferOp::Move && parent_dir(&from) == dest_dir {
+            let from = if moving {
+                move_batch::stored(workspace, from)
+            } else {
+                from
+            };
+            if moving && parent_dir(&from) == dest_dir {
                 plan.skipped.push(src.clone());
                 continue;
             }
@@ -23255,6 +22593,117 @@ mod doc_divert_tests {
             std::fs::read_to_string(root.path().join("n.md")).unwrap(),
             "two\n"
         );
+    }
+
+    #[cfg(test)]
+    mod removed_look {
+        use super::*;
+        use crate::path_gate::doc_sessions::{job_holds, DocAttachHandle};
+        use crate::path_gate::moves::presence_fault::{assert_consumed, inject, Fault};
+
+        const PATH: &str = "n.md";
+
+        async fn removed(state: &Arc<AppState>) -> DocAttachHandle {
+            let (handle, _) = attached_note(state, "original").await;
+            let workspace = state.workspace.test_workspace().unwrap();
+            std::fs::remove_file(workspace.root().join(PATH)).unwrap();
+            let docs = &state.workspace.docs;
+            docs.reconcile_event(
+                &workspace,
+                WatchEvent::file(
+                    WatchKind::Removed,
+                    PATH,
+                    chan_workspace::WorkspaceGeneration::default(),
+                ),
+            )
+            .await;
+            handle.session().test_backdate_pending_removal();
+            docs.reconcile_pending(&workspace).await;
+            assert!(handle.session().is_removed());
+            handle
+        }
+
+        #[tokio::test]
+        async fn a_resolve_at_a_removed_session_answers_busy_when_the_look_fails() {
+            let (cfg, root, state) = divert_app();
+            let workspace = state.workspace.test_workspace().unwrap();
+            let peer = removed(&state).await;
+            let session = peer.session();
+            let before = || {
+                (
+                    session.authority_view(),
+                    session.epoch(),
+                    session.attach_count(),
+                )
+            };
+            let original = before();
+            for action in ["reload", "overwrite"] {
+                let body = serde_json::json!({"path": PATH, "action": action}).to_string();
+                let busy = || async {
+                    let response =
+                        answered(&state, "POST", "/api/session-conflicts/resolve", &body).await;
+                    assert_eq!(response, path_busy());
+                    assert!(session.is_removed());
+                    assert_eq!(before(), original);
+                    assert!(Arc::ptr_eq(
+                        session,
+                        &state.workspace.docs.get(PATH).unwrap()
+                    ));
+                };
+                for fault in [
+                    Fault::Classify,
+                    Fault::Root,
+                    Fault::Recheck,
+                    Fault::Cancelled,
+                ] {
+                    inject(&workspace, PATH, fault);
+                    busy().await;
+                    assert_consumed(&workspace, PATH);
+                    assert!(!root.path().join(PATH).try_exists().unwrap());
+                }
+                let parked = cfg.path().join("parked");
+                std::fs::rename(root.path(), &parked).unwrap();
+                busy().await;
+                std::fs::create_dir(root.path()).unwrap();
+                busy().await;
+                std::fs::remove_dir(root.path()).unwrap();
+                std::fs::rename(parked, root.path()).unwrap();
+                assert!(!root.path().join(PATH).try_exists().unwrap());
+
+                std::fs::write(root.path().join(PATH), "external").unwrap();
+                inject(&workspace, PATH, Fault::Classify);
+                busy().await;
+                assert_consumed(&workspace, PATH);
+                assert_eq!(std::fs::read(root.path().join(PATH)).unwrap(), b"external");
+                std::fs::remove_file(root.path().join(PATH)).unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn a_write_at_a_retired_path_stays_create_only_when_the_look_fails() {
+            for existing in [true, false] {
+                let (_cfg, root, state) = divert_app();
+                let workspace = state.workspace.test_workspace().unwrap();
+                let peer = removed(&state).await;
+                let leaf = root.path().join(PATH);
+                if existing {
+                    std::fs::write(&leaf, "external").unwrap();
+                } else {
+                    let late = leaf.clone();
+                    job_holds::ADMITTED.set(workspace.root(), PATH, move || {
+                        std::fs::write(late, "external").unwrap();
+                    });
+                }
+                inject(&workspace, PATH, Fault::Classify);
+                let (status, answer) = http(&state, "PUT", "/api/fs/n.md", "mine").await;
+                assert_consumed(&workspace, PATH);
+                assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+                assert_eq!(answer["code"], "write_conflict", "{answer}");
+                assert_eq!(std::fs::read(&leaf).unwrap(), b"external");
+                assert!(peer.terminated());
+                assert!(state.workspace.docs.get(PATH).is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -28686,6 +28135,26 @@ mod raw_body_tests {
         assert!(complete, "the feed delivers its completion marker");
         assert_eq!(result.unwrap(), 42);
     }
+}
+
+#[cfg(test)]
+mod move_tests;
+
+/// Fixtures for the flush-before-rename policy must exercise that arm
+/// even where the host's filesystem can carry a document history.
+#[cfg(test)]
+fn fallback_moves(state: &AppState) -> chan_workspace::move_hooks::Fed {
+    let ws = state.workspace.test_workspace().unwrap();
+    chan_workspace::move_hooks::force_class(ws.root(), None, chan_workspace::MoveArm::Fallback)
+}
+
+#[cfg(test)]
+fn expected_move(from: &str, to: &str) -> serde_json::Value {
+    serde_json::json!({
+        "from": {"root": "workspace", "path": from},
+        "to": {"root": "workspace", "path": to},
+        "intent_id": null,
+    })
 }
 
 /// Text safety of the files route beside live document sessions: a classic
@@ -35009,6 +34478,7 @@ mod text_safety_tests {
     async fn move_and_transfer_retire_the_checked_subtrees_including_duplicate_basenames() {
         for op in ["rename", "move", "copy"] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let source = cold_history(&workspace, "one/notes/sub/a.md");
             let source_id = source();
@@ -35157,6 +34627,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_refused_move_preserves_the_removed_destination_handle() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("to.md", "old").unwrap();
         let (old, _, _) = attach_page(&state, "to.md", "old").await;
@@ -35787,6 +35258,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unloaded_recovery_pair_blocks_source_removal_before_publication() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let path = "notes/sub/a.md";
         workspace.write_text(path, "base").unwrap();
@@ -35999,6 +35471,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("to").unwrap();
             let live = cold_history(&workspace, "from/live.md");
@@ -36052,6 +35525,32 @@ mod text_safety_tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_onto_a_hard_link_still_checks_the_planned_source() {
+        for changed in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.workspace.test_workspace().unwrap();
+            workspace.write_text("source.md", "same").unwrap();
+            let src = root.path().join("source.md");
+            let dst = root.path().join("alias.md");
+            std::fs::hard_link(&src, &dst).unwrap();
+            let (moving, held) = held_move(&state, "source.md", "alias.md").await;
+            if changed {
+                std::fs::write(&src, "changed").unwrap();
+            }
+            let (status, answer) = release_move(moving, held).await;
+            if changed {
+                assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+                assert_eq!(answer["code"], "path_changed", "{answer}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["items"], json!([]));
+            }
+            assert_eq!(std::fs::read(src).unwrap(), std::fs::read(dst).unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_move_refuses_a_destination_that_switched_between_alias_and_absence() {
         for was_alias in [false, true] {
             let (_cfg, root, state) = divert_app();
@@ -36081,6 +35580,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_collision_does_not_reselect_a_name_or_retire_the_failed_source() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("to").unwrap();
         let first = cold_history(&workspace, "first.md");
@@ -36115,6 +35615,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_move_keeps_the_claim_and_retires_unloaded_source_descendants() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let source = cold_history(&workspace, "from/sub/a.md");
         let destination = cold_history(&workspace, "to/sub/a.md");
@@ -36153,6 +35654,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_within_the_flush_delay_takes_the_confirmed_edit_with_the_file() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
@@ -36210,7 +35712,7 @@ mod text_safety_tests {
     /// A page's edit of `path`, written "hello" first, to "helloY", which
     /// the session confirmed and has not written yet: the page and its
     /// frames.
-    async fn confirmed_unwritten_edit(
+    pub(super) async fn confirmed_unwritten_edit(
         state: &Arc<AppState>,
         path: &str,
     ) -> (DocAttachHandle, UnboundedReceiver<String>) {
@@ -36245,6 +35747,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_folder_move_takes_the_confirmed_edits_under_it_with_its_files() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let _pages = [
@@ -36292,6 +35795,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_drawing_moved_within_the_flush_delay_takes_its_confirmed_elements_with_it() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
         let mut canvas = state
@@ -36330,6 +35834,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_over_edits_it_cannot_write_is_refused_and_moves_nothing() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         workspace.write_text("t.md", "plain").unwrap();
@@ -36503,7 +36008,7 @@ mod text_safety_tests {
     /// seconds of the test's clock at most (`tokio::time::timeout`: a paused
     /// clock in a test that pauses it): a move answered first fails the test
     /// with its answer at once.
-    async fn at_move_seam<F>(
+    pub(super) async fn at_move_seam<F>(
         seam: &str,
         from: &str,
         at: tokio::sync::oneshot::Receiver<()>,
@@ -36624,6 +36129,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for window in ["before the rename", "after the rename"] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let epoch = page.session().epoch().to_string();
@@ -36707,6 +36213,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_move_whose_folder_becomes_a_file_does_not_tell_its_session_removed() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
         let (moving, held) = held_move(&state, "d/a.md", "b.md").await;
         std::fs::remove_dir_all(root.path().join("d")).unwrap();
@@ -36741,6 +36248,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for window in ["before the rename", "after the rename"] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("d.excalidraw", BOARD).unwrap();
             let mut canvas = state
@@ -36847,6 +36355,7 @@ mod text_safety_tests {
         };
 
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let epoch = page.session().epoch().to_string();
@@ -36961,6 +36470,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_whose_rename_fails_leaves_the_sessions_it_wrote_as_they_were() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("b.md", "other").unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
@@ -37061,6 +36571,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -37126,7 +36637,7 @@ mod text_safety_tests {
     /// What `page`'s push of `text` at the end of its session's text, at the
     /// session's version and object, answers, as its Debug form without the
     /// position.
-    async fn push_at_end(
+    pub(super) async fn push_at_end(
         page: &DocAttachHandle,
         workspace: &Arc<chan_workspace::Workspace>,
         text: &str,
@@ -37219,6 +36730,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             state
@@ -37324,6 +36836,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             workspace.write_text(path, BOARD).unwrap();
@@ -37441,6 +36954,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             if let Some(cutoff) = cutoff {
                 super::move_cutoff_length::set(workspace.root(), cutoff);
@@ -37553,6 +37067,7 @@ mod text_safety_tests {
     async fn a_refused_move_frees_every_flag() {
         let refused = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (conflicted, _conflicted_frames) = confirmed_unwritten_edit(&state, "c.md").await;
@@ -37591,6 +37106,7 @@ mod text_safety_tests {
         };
         let late = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, held) = held_move(&state, "a.md", "b.md").await;
@@ -37706,15 +37222,14 @@ mod text_safety_tests {
     /// source and its destination alone; it makes the folders, shallowest
     /// first, before its rename, and nothing is held once it answers: three
     /// admission attempts, the move's, its exclusive re-entry's for its
-    /// rename and its link rewrite's of the moved file. A move into a folder
-    /// that exists holds no folder's key: with the
-    /// test holding the key of that folder, it answers 200 without waiting
-    /// for it.
+    /// rename and its link rewrite's of the moved file. An existing parent
+    /// is locked only on re-entry, by its exact key.
     #[tokio::test(start_paused = true)]
     async fn a_move_makes_the_folders_it_lacks_under_their_keys() {
         use super::doc_divert_tests::{answered, asked_to_make};
         use std::sync::atomic::Ordering;
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::fs::create_dir(root.join("top")).unwrap();
@@ -37774,39 +37289,28 @@ mod text_safety_tests {
 
         workspace.write_text("c.md", "into top\n").unwrap();
         let folder = state.workspace.gate.test_hold_key("top").await;
-        let (status, _, answer) = answered(
-            &state,
-            "POST",
-            "/api/move",
-            r#"{"from":"c.md","to":"top/c.md"}"#,
-        )
-        .await;
-        let users = state.workspace.gate.test_users("top");
+        let (moving, release) = held_move_answered(&state, "c.md", "top/c.md").await;
+        assert_eq!(state.workspace.gate.test_users("top"), 1);
+        release.send(()).unwrap();
+        let result = moving.await.unwrap();
+        assert_eq!(result, super::doc_divert_tests::path_busy());
+        assert_eq!(workspace.read_text("c.md").unwrap(), "into top\n");
+        assert!(!root.join("top/c.md").exists());
         drop(folder);
-        assert_eq!(
-            (
-                status,
-                std::fs::read_to_string(root.join("top/c.md")).ok(),
-                users
-            ),
-            (StatusCode::OK, Some("into top\n".to_owned()), 1),
-            "(the status, the moved file, top's holders and waiters after it) with the test \
-             holding top's key: {answer}"
-        );
     }
 
     /// A transfer's move into a folder that does not exist holds, at the
     /// deepest mkdir, the root's key, the key of each folder it makes, of
     /// each source and of each destination, each by its one admission alone
     /// and no other key, with a fence on its sources and its destinations
-    /// alone, and moves both files into the folders it made: four admission
-    /// attempts, the transfer's, its exclusive re-entry's for its renames and
-    /// its link rewrite's of each moved file.
+    /// alone. Each of the two items then takes one exclusive re-entry
+    /// and one admission to rewrite links.
     #[tokio::test(start_paused = true)]
     async fn a_transfers_move_makes_the_folders_it_lacks_under_their_keys() {
         use super::doc_divert_tests::{answered, asked_to_make, entries_in};
         use std::sync::atomic::Ordering;
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("a.md", "a\n").unwrap();
@@ -37857,7 +37361,7 @@ mod text_safety_tests {
                 ]),
                 Some(([1; 7], 7, [false, false, false, true, true, true, true])),
                 true,
-                4,
+                5,
             ),
             "(the status, moved, (the holders and waiters of each of {keys:?}, the keys in use, \
              the keys a fence covers) at the deepest mkdir, asked to make new, admission \
@@ -37905,6 +37409,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37956,6 +37461,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, asked_to_make, entries_in};
         let theirs = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37984,6 +37490,7 @@ mod text_safety_tests {
         };
         let not_empty = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -38016,6 +37523,7 @@ mod text_safety_tests {
         };
         let later_item = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -38127,6 +37635,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -38183,6 +37692,7 @@ mod text_safety_tests {
         use crate::path_gate::Op;
         let frozen_answer = parts_of(super::editors_frozen_response("move")).await;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         let (moving, release) = held_move_answered(&state, "a.md", "new/a.md").await;
@@ -38259,6 +37769,7 @@ mod text_safety_tests {
         ] {
             let once = {
                 let (_cfg, _root, state) = divert_app();
+                let _fallback = super::fallback_moves(&state);
                 let workspace = state.workspace.test_workspace().unwrap();
                 let root = workspace.root().to_path_buf();
                 workspace.write_text("a.md", "a\n").unwrap();
@@ -38291,6 +37802,7 @@ mod text_safety_tests {
             };
             let twice = {
                 let (_cfg, _root, state) = divert_app();
+                let _fallback = super::fallback_moves(&state);
                 let workspace = state.workspace.test_workspace().unwrap();
                 let root = workspace.root().to_path_buf();
                 workspace.write_text("a.md", "a\n").unwrap();
@@ -38378,6 +37890,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), cutoff);
             workspace.write_text("a.md", "a\n").unwrap();
@@ -38432,6 +37945,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -38489,6 +38003,7 @@ mod text_safety_tests {
     async fn a_move_planned_again_keeps_its_first_deadline() {
         use super::doc_divert_tests::{answered, path_busy, until_queued};
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("s.md", "s\n").unwrap();
@@ -38560,6 +38075,7 @@ mod text_safety_tests {
     async fn two_moves_into_one_new_folder_both_move_their_files() {
         use super::doc_divert_tests::{answered, entries_in};
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("a.md", "a\n").unwrap();
@@ -38623,6 +38139,7 @@ mod text_safety_tests {
     async fn a_link_that_leads_nowhere_on_a_moves_way_answers_as_each_route_does() {
         use super::doc_divert_tests::answered;
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::os::unix::fs::symlink("nowhere", root.join("dl")).unwrap();
@@ -38655,11 +38172,15 @@ mod text_safety_tests {
                 .expect_err("a missing source is refused")
         };
         let absent_moved = answer_to(&missing_source("dl/x.md")).await;
-        let absent_transferred = answer_to(&missing_source("dl/absent.md")).await;
+        let absent_transferred = (
+            StatusCode::NOT_FOUND,
+            None,
+            json!({"error":"io error: no entry to move at absent.md"}),
+        );
         let (page_c, _frames_c) = confirmed_unwritten_edit(&state, "c.md").await;
         workspace.write_text("d.md", "d\n").unwrap();
         let absent_moved_under = answer_to(&missing_source("k/x.md")).await;
-        let absent_transferred_under = answer_to(&missing_source("j/absent.md")).await;
+        let absent_transferred_under = absent_transferred.clone();
         for (planned_at, folder) in [
             ("n/x.md", "n"),
             ("m/d.md", "m"),
@@ -38796,6 +38317,7 @@ mod text_safety_tests {
         use std::sync::atomic::Ordering;
         let refused = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             let (conflicted, _frames) = confirmed_unwritten_edit(&state, "c.md").await;
@@ -38821,6 +38343,7 @@ mod text_safety_tests {
         };
         let taken = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -38961,6 +38484,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -43666,7 +43190,7 @@ mod text_safety_tests {
                 drop(admitted);
                 Some(false)
             }
-            Err(crate::path_gate::Refused::Busy) => Some(true),
+            Err(crate::path_gate::Refused::Busy | crate::path_gate::Refused::Held(_)) => Some(true),
             Err(crate::path_gate::Refused::Failed(_)) => None,
         }
     }
@@ -51543,6 +51067,158 @@ mod text_safety_tests {
         drain(frames).iter().any(|frame| frame["type"] == "removed")
     }
 
+    #[tokio::test]
+    async fn a_move_failing_after_its_rename_answers_500() {
+        for failure in [
+            crate::error::err_from(&chan_workspace::ChanError::PathAlreadyExists("b.md".into())),
+            crate::error::path_busy_response(),
+            crate::error::path_changed_response("a.md", "b.md", false),
+        ] {
+            let (_cfg, _root, state) = noting_app();
+            let ws = state.workspace.test_workspace().unwrap();
+            let _volume = chan_workspace::move_hooks::force_class(
+                ws.root(),
+                None,
+                chan_workspace::MoveArm::Fallback,
+            );
+            ws.write_text("a.md", "kept").unwrap();
+            let (parts, body) = failure.into_parts();
+            let body = axum::body::to_bytes(body, 4096).await.unwrap();
+            let expected: Value = serde_json::from_slice(&body).unwrap();
+            super::move_settle_hold::fail(
+                ws.root(),
+                "a.md",
+                axum::response::Response::from_parts(parts, Body::from(body)),
+            );
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"a.md","to":"b.md"}"#,
+            )
+            .await;
+            assert_eq!(
+                (status, answer),
+                (StatusCode::INTERNAL_SERVER_ERROR, expected)
+            );
+            assert!(!ws.try_exists("a.md").unwrap());
+            assert_eq!(std::fs::read(ws.root().join("b.md")).unwrap(), b"kept");
+        }
+    }
+
+    #[tokio::test]
+    async fn held_files_refuse_reads_streams_writes_and_overlapping_moves_before_issue() {
+        use crate::path_gate::moves::filter::Coverage;
+        let (_cfg, _root, state) = noting_app();
+        let ws = state.workspace.test_workspace().unwrap();
+        ws.write_text("folder/a.md", "kept").unwrap();
+        ws.create_dir("dest").unwrap();
+        let gate = &state.workspace.gate;
+        let generation = gate.test_generation();
+        assert!(gate.filter.replace(
+            generation,
+            vec![("folder/a.md".into(), Coverage::Held("held".into()))],
+            None
+        ));
+        for (verb, uri, body) in [
+            ("GET", "/api/fs/folder/a.md", ""),
+            ("GET", "/api/fs/folder/a.md?stream=1", ""),
+            ("PUT", "/api/fs/folder/a.md", "new"),
+            ("POST", "/api/move", r#"{"from":"folder","to":"other"}"#),
+            (
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["folder"],"dest_dir":"dest"}"#,
+            ),
+        ] {
+            let (status, answer) = http(&state, verb, uri, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{verb} {uri} {answer}");
+            assert_eq!(answer["code"], "move_unverified", "{verb} {uri} {answer}");
+        }
+        assert_eq!(
+            std::fs::read(ws.root().join("folder/a.md")).unwrap(),
+            b"kept"
+        );
+        assert!(state.workspace.docs.get("folder/a.md").is_none());
+    }
+
+    #[tokio::test]
+    async fn move_and_transfer_answers_carry_items() {
+        let (_cfg, _root, state) = noting_app();
+        let ws = state.workspace.test_workspace().unwrap();
+        ws.write_text("a.md", "text").unwrap();
+        ws.create_dir("empty").unwrap();
+        ws.create_dir("dest").unwrap();
+        ws.write_text("dest/b.md", "original").unwrap();
+        let _volume = chan_workspace::move_hooks::force_class(
+            ws.root(),
+            None,
+            chan_workspace::MoveArm::Fallback,
+        );
+        let item = super::expected_move;
+        for (from, to) in [("a.md", "a.md"), ("a.md", "b.md"), ("empty", "sub")] {
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/move",
+                &json!({"from":from,"to":to}).to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let want = if from == to {
+                json!([])
+            } else {
+                json!([item(from, to)])
+            };
+            assert_eq!(answer["items"], want);
+        }
+        for op in ["move", "copy"] {
+            let sources = if op == "move" {
+                json!(["b.md", "sub", "dest/b.md"])
+            } else {
+                json!(["dest/b.md"])
+            };
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/fs/transfer",
+                &json!({"op":op,"sources":sources,"dest_dir":"dest"}).to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            if op == "move" {
+                assert_eq!(answer["skipped"], json!(["dest/b.md"]));
+                let to = answer["moved"][0]["to"].as_str().unwrap();
+                assert_ne!(to, "dest/b.md");
+                assert_eq!(
+                    answer["items"],
+                    json!([item("b.md", to), item("sub", "dest/sub")])
+                );
+            } else {
+                assert_eq!(answer["items"], json!([]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stable_move_answers_with_its_durable_intent() {
+        let (_cfg, _root, state) = noting_app();
+        let ws = state.workspace.test_workspace().unwrap();
+        ws.write_text("a.md", "text").unwrap();
+        let _volume = chan_workspace::move_hooks::volume(ws.root());
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"b.md"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let done = ws.move_store().unwrap().done_mappings().unwrap();
+        assert_eq!(done.len(), 1, "{answer}");
+        assert_eq!(answer["items"][0]["intent_id"], done[0].intent_id());
+    }
+
     /// A move from its seal to its answer. Under the move's exclusive lease,
     /// once its seal is done and before its rename job, both ends are noted
     /// for the window that asked, and nothing is at the destination or in the
@@ -51556,6 +51232,7 @@ mod text_safety_tests {
     async fn a_move_renames_what_it_planned_records_it_and_then_rewrites_its_links() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -51608,6 +51285,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md", "shelf/a.md"],
                     "conflicts": [],
@@ -51638,14 +51316,15 @@ mod text_safety_tests {
     /// window that asked. At its settle seam, once its rename job returned,
     /// the file is at its destination and the rename log maps the pair, while
     /// the page has heard no `removed` and the note that links to the file
-    /// still names its old path; the gate holds the move's two keys and the
-    /// tree, its lease turned shared, and the fence. Let go, the move answers
+    /// still names its old path. The gate holds the endpoints, both parent
+    /// keys, the downgraded tree lease and the fence. Let go, the move answers
     /// the pair, the page hears `removed`, the note names the new path, and
     /// nothing is held.
     #[tokio::test]
     async fn a_move_held_on_its_task_is_unrenamed_at_its_gap_and_renamed_untold_at_its_settle() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -51725,10 +51404,11 @@ mod text_safety_tests {
                     ],
                     renames(&[("a.md", "shelf/a.md")]),
                     false,
-                    (2, false, false),
+                    (4, false, false),
                 ),
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md"],
                     "conflicts": [],
@@ -51759,6 +51439,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, path_busy};
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("other.md", "other\n").unwrap();
@@ -51845,6 +51526,7 @@ mod text_safety_tests {
     async fn a_tick_a_reap_and_a_report_in_a_moves_gap_leave_its_session_held() {
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
@@ -51961,7 +51643,7 @@ mod text_safety_tests {
     /// The move of `from` to `to` through the move route, held at its gap
     /// seam as [`held_move`] holds one: its task, which answers the status,
     /// the `Retry-After` header and the body, and the seam's release.
-    async fn held_move_answered(
+    pub(super) async fn held_move_answered(
         state: &Arc<AppState>,
         from: &str,
         to: &str,
@@ -51991,7 +51673,7 @@ mod text_safety_tests {
     /// the move's own write of its session took), no fence is raised and the
     /// one key in use is the test's. With that lease let go five milliseconds
     /// into its second admission, the move answers 200. With the key of the
-    /// first folder it made taken by the test, it answers 503 six admission
+    /// destination folder taken by the test, it answers 503 six admission
     /// waits after it was let go, three of them its take-back's, and the
     /// folder is left; inside the take-back's first admission the page's
     /// push is taken while its fence is raised, and once answered no fence
@@ -52008,6 +51690,7 @@ mod text_safety_tests {
         let ten = std::time::Duration::from_secs(10);
         {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             state
                 .workspace
@@ -52078,6 +51761,7 @@ mod text_safety_tests {
         }
         {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             state
                 .workspace
                 .docs
@@ -52114,6 +51798,7 @@ mod text_safety_tests {
         }
         {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             state
                 .workspace
@@ -52121,9 +51806,9 @@ mod text_safety_tests {
                 .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, release) = held_move_answered(&state, "a.md", "new/sub/a.md").await;
-            let folder = tokio::time::timeout(ten, state.workspace.gate.test_hold_key("new"))
+            let folder = tokio::time::timeout(ten, state.workspace.gate.test_hold_key("new/sub"))
                 .await
-                .expect("the test takes new's key while the move waits at its gap");
+                .expect("the test takes new/sub's key while the move waits at its gap");
             let start = tokio::time::Instant::now();
             assert!(release.send(()).is_ok(), "the move waits at its gap");
             tokio::time::sleep_until(start + ADMISSION_WAIT * 7 / 2).await;
@@ -52149,7 +51834,7 @@ mod text_safety_tests {
                     ("Ok(())".to_owned(), false),
                     (true, true),
                 ),
-                "with new's key taken by the test: (the answer, its wait, (the page's push, no \
+                "with new/sub's key taken by the test: (the answer, its wait, (the page's push, no \
                  fence) inside the take-back's first admission, (new/sub left, no fence) once \
                  answered)"
             );
@@ -52166,6 +51851,7 @@ mod text_safety_tests {
     async fn a_move_whose_cutoff_passes_in_its_gap_answers_path_busy_with_no_try() {
         use super::doc_divert_tests::path_busy;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         state
             .workspace
@@ -52229,6 +51915,7 @@ mod text_safety_tests {
         let mut answers = Vec::new();
         for held in [false, true] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             state
                 .workspace
                 .docs
@@ -52293,6 +51980,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::path_busy;
         use crate::path_gate::{Op, ADMISSION_WAIT};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let cutoff = ADMISSION_WAIT * 5 / 2;
         super::move_cutoff_length::set(workspace.root(), cutoff);
@@ -52348,6 +52036,7 @@ mod text_safety_tests {
         let ten = std::time::Duration::from_secs(10);
         let raced = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/b.excalidraw", BOARD).unwrap();
@@ -52396,6 +52085,7 @@ mod text_safety_tests {
         };
         let tried = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/b.excalidraw", BOARD).unwrap();
@@ -52453,6 +52143,7 @@ mod text_safety_tests {
         };
         let lowered = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (_page, _frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/new.md", "new\n").unwrap();
@@ -52514,15 +52205,15 @@ mod text_safety_tests {
     /// A transfer renames with the tenant's tree exclusive and settles with
     /// that lease turned shared. At the first item's rename no other
     /// admission is had, the source's key has its one user and no rename is
-    /// recorded yet. At each item's settle seam both files are in their
-    /// folder and the rename log maps both pairs, while another admission is
-    /// had beside the move, each sealed key has its one user, the tree is
-    /// held, a fence is raised, and the page heard no `removed`. Let go, the
-    /// transfer answers 200 and nothing is held.
+    /// recorded yet. At each settle seam only the published prefix is in
+    /// the destination and the log. Another admission can proceed while
+    /// the current item's keys are held. The first page hears `removed`
+    /// before the second settlement, with both items still fenced.
     #[tokio::test]
     async fn a_transfer_renames_with_the_tree_exclusive_and_settles_with_it_shared() {
         use crate::path_gate::Op;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
@@ -52606,14 +52297,23 @@ mod text_safety_tests {
             }
         }
         let (status, answer) = release_move(moving, settle_b).await;
-        let settled = (
+        let first = (
+            [false, true, true, false],
+            renames(&[("a.md", "shelf/a.md")]),
+            true,
+            [1, 0, 1, 0],
+            false,
+            false,
+            false,
+        );
+        let second = (
             [false, false, true, true],
             renames(&[("a.md", "shelf/a.md"), ("b.md", "shelf/b.md")]),
             true,
-            [1; 4],
+            [0, 1, 0, 1],
             false,
             false,
-            false,
+            true,
         );
         assert_eq!(
             (
@@ -52624,7 +52324,7 @@ mod text_safety_tests {
             ),
             (
                 Some((true, 1, None)),
-                vec![settled.clone(), settled],
+                vec![first, second],
                 StatusCode::OK,
                 (0, true, true),
             ),
@@ -52647,6 +52347,7 @@ mod text_safety_tests {
         let sub = ["new/sub".to_owned()];
         let renamed = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let folders = &state.workspace.provisional;
@@ -52697,6 +52398,7 @@ mod text_safety_tests {
         );
         let refused = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let (moving, release) = held_move(&state, "a.md", "new/sub/a.md").await;
@@ -52713,6 +52415,7 @@ mod text_safety_tests {
         };
         let unmade = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let before = state.workspace.provisional.mark();
@@ -52784,6 +52487,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, page_at).await;
@@ -52880,10 +52584,10 @@ mod text_safety_tests {
                 1,
                 (0, true, true),
                 if uri == "/api/move" {
-                    json!({"renamed": [[page_at, moved_to]], "rewritten": [], "conflicts": []})
+                    json!({"items": [super::expected_move(from, &format!("shelf/{from}"))], "renamed": [[page_at, moved_to]], "rewritten": [], "conflicts": []})
                 } else {
                     let to = format!("shelf/{from}");
-                    json!({"moved": [{"from": from, "to": to}], "skipped": [], "conflicts": []})
+                    json!({"items": [super::expected_move(from, &to)], "moved": [{"from": from, "to": to}], "skipped": [], "conflicts": []})
                 },
             ));
         }
@@ -52911,6 +52615,7 @@ mod text_safety_tests {
             .build()
             .unwrap();
         let (_cfg, root, state) = runtime.block_on(async { divert_app() });
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (at, release) = super::move_exclusive_hold::hold(workspace.root(), "a.md");
@@ -52969,6 +52674,7 @@ mod text_safety_tests {
     async fn a_folders_move_walks_its_source_in_its_seal_alone() {
         use chan_workspace::workspace::listing_limit_test_hooks::walks_built;
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d/sub/b.md", "b\n").unwrap();
@@ -53030,6 +52736,7 @@ mod text_safety_tests {
     async fn a_transfer_stops_at_its_first_refused_rename_and_keeps_what_it_moved() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page_a, mut frames_a) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -53187,6 +52894,7 @@ mod text_safety_tests {
     async fn a_move_whose_settle_fails_has_recorded_its_rename_and_rewritten_its_links() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
@@ -53276,6 +52984,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for (arm, to, step) in arms {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -53370,6 +53079,7 @@ mod text_safety_tests {
         use crate::self_writes::SelfWriteOrigin;
         use std::os::unix::fs::MetadataExt as _;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("source.md", "same\n").unwrap();
         std::fs::hard_link(root.path().join("source.md"), root.path().join("alias.md")).unwrap();
@@ -53396,7 +53106,7 @@ mod text_safety_tests {
             ),
             (
                 StatusCode::OK,
-                json!({ "renamed": [], "rewritten": [], "conflicts": [] }),
+                json!({ "items": [], "renamed": [], "rewritten": [], "conflicts": [] }),
                 true,
                 None,
                 SelfWriteOrigin::Unnoted,
@@ -53418,6 +53128,7 @@ mod text_safety_tests {
     async fn a_path_moved_onto_itself_is_answered_before_its_sessions_are_written() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let (status, answer) = http(
@@ -53465,7 +53176,7 @@ mod text_safety_tests {
             ),
             (
                 StatusCode::OK,
-                json!({ "renamed": [], "rewritten": [], "conflicts": [] }),
+                json!({ "items": [], "renamed": [], "rewritten": [], "conflicts": [] }),
                 Some("hello".to_owned()),
                 false,
                 "Ok(())".to_owned(),
@@ -53473,7 +53184,7 @@ mod text_safety_tests {
                 (SelfWriteOrigin::Unnoted, (0, true, true)),
                 (
                     StatusCode::OK,
-                    json!({ "renamed": [], "rewritten": [], "conflicts": [] }),
+                    json!({ "items": [], "renamed": [], "rewritten": [], "conflicts": [] }),
                     Some("hello".to_owned()),
                     (0, true, true),
                 ),
@@ -53494,6 +53205,7 @@ mod text_safety_tests {
     async fn a_transfer_that_names_a_source_twice_or_inside_another_is_refused_first() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d2/a.md", "a2\n").unwrap();
@@ -53572,7 +53284,7 @@ mod text_safety_tests {
 
     /// A transfer plans every item before it renames any: a batch one of
     /// whose sources is missing is refused 404 with nothing moved, after one
-    /// admission. The other source is in its place holding its page's edit,
+    /// admission. Classification leaves the other source unflushed,
     /// nothing is in the destination folder, the session is not removed and
     /// takes its next push, and no end of that source names the window that
     /// asked. What a plan refuses is answered as itself: a folder moved into
@@ -53583,6 +53295,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::entries_in;
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -53620,11 +53333,11 @@ mod text_safety_tests {
             ),
             (
                 StatusCode::NOT_FOUND,
-                Some("helloY".to_owned()),
+                Some("hello".to_owned()),
                 Some(Vec::new()),
                 false,
                 "Ok(())".to_owned(),
-                SelfWriteOrigin::Windowless,
+                SelfWriteOrigin::Unnoted,
                 SelfWriteOrigin::Unnoted,
                 1,
                 StatusCode::BAD_REQUEST,
@@ -53649,6 +53362,7 @@ mod text_safety_tests {
     async fn a_move_whose_cutoff_passed_before_its_seal_makes_no_folder() {
         use super::doc_divert_tests::{answered, path_busy};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         state
             .workspace
@@ -53713,6 +53427,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, asked_to_make, path_busy};
         use std::sync::atomic::Ordering;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d/sub/b.md", "b\n").unwrap();
@@ -53780,6 +53495,7 @@ mod text_safety_tests {
             }
         }
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
         workspace.write_text("d/locked/c.md", "c\n").unwrap();
@@ -53829,6 +53545,7 @@ mod text_safety_tests {
     async fn a_moves_link_rewrite_counts_each_note_by_what_it_found() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("keep.md", "kept\n").unwrap();
@@ -53896,6 +53613,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("src", "shelf/dst")],
                     "renamed": [
                         ["src/gone.md", "shelf/dst/gone.md"],
                         ["src/plain.md", "shelf/dst/plain.md"],
@@ -53930,6 +53648,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_moves_rewrite_whose_folder_sync_fails_is_a_conflict() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -53956,6 +53675,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["shelf/a.md"],
@@ -53974,6 +53694,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_live_note_the_graph_does_not_know_is_rewritten_as_links_by_a_move() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("other.md", "see [a](a.md)\n").unwrap();
@@ -53997,6 +53718,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["other.md"],
                     "conflicts": [],
@@ -54019,6 +53741,7 @@ mod text_safety_tests {
     async fn a_transfer_notes_the_files_a_moved_folder_held_for_its_window() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.create_dir("shelf").unwrap();
@@ -54086,6 +53809,7 @@ mod text_safety_tests {
 
         let linked = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             workspace.write_text("keep.md", "kept\n").unwrap();
@@ -54120,6 +53844,7 @@ mod text_safety_tests {
 
         let inside = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             std::fs::create_dir_all(root.path().join("d/sub")).unwrap();
@@ -54153,6 +53878,7 @@ mod text_safety_tests {
 
         let failed = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("d/a.md", "a\n").unwrap();
             let at = root.path().to_path_buf();
@@ -54224,6 +53950,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_moves_link_rewrite_runs_after_its_settle_with_each_note_under_its_own_key() {
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -54267,6 +53994,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md", "shelf/a.md"],
                     "conflicts": [],
@@ -54293,6 +54021,7 @@ mod text_safety_tests {
     async fn a_move_whose_rename_job_does_not_return_records_nothing_and_withdraws_its_notes() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -54317,7 +54046,7 @@ mod text_safety_tests {
                 status,
                 answer["error"]
                     .as_str()
-                    .is_some_and(|error| error.starts_with("move task panicked: ")),
+                    .is_some_and(|error| error.starts_with("publish move task panicked: ")),
                 [read("a.md"), read("shelf/a.md"), read("index.md")],
                 recorded_renames(&workspace),
                 heard_removed(&mut frames),
@@ -54366,6 +54095,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::entries_in;
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -54440,6 +54170,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfers_move_answers_its_link_rewrites_conflicts() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("keep.md", "kept\n").unwrap();
@@ -54486,6 +54217,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("src", "shelf/src")],
                     "moved": [{ "from": "src", "to": "shelf/src" }],
                     "skipped": [],
                     "conflicts": ["shelf/src/gone.md", "shelf/src/ro.md", "shelf/src/theirs.md"],
@@ -54502,6 +54234,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfer_of_two_notes_records_both_renames_and_rewrites_each_link() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -54533,6 +54266,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("x.md", "shelf/x.md"), super::expected_move("y.md", "shelf/y.md")],
                     "moved": [
                         { "from": "x.md", "to": "shelf/x.md" },
                         { "from": "y.md", "to": "shelf/y.md" },
@@ -54561,6 +54295,7 @@ mod text_safety_tests {
     async fn a_destination_folder_turned_link_out_of_the_root_is_answered_as_itself() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.create_dir("shelf").unwrap();
@@ -54620,6 +54355,7 @@ mod text_safety_tests {
     async fn a_transfers_overlap_check_looks_at_the_items_a_move_moves_in_order() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("c.md", "c\n").unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
@@ -54659,6 +54395,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("c.md", "shelf/c.md")],
                         "moved": [{ "from": "c.md", "to": "shelf/c.md" }],
                         "skipped": ["shelf/x.md", "shelf/x.md"],
                         "conflicts": [],
@@ -54677,6 +54414,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [],
                         "moved": [
                             { "from": "d/a.md", "to": "shelf/a.md" },
                             { "from": "d/a.md", "to": "shelf/a copy.md" },
@@ -54707,6 +54445,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_that_renames_nothing_leaves_the_links_its_rename_log_maps() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
@@ -54774,6 +54513,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_destination_folder_gone_before_a_moves_seal_with_none_to_make_is_not_found() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -54867,6 +54607,7 @@ mod text_safety_tests {
                 "/api/move",
                 r#"{"from":"a.md","to":"shelf/a.md"}"#,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md", "shelf/a.md"],
                     "conflicts": [],
@@ -54877,6 +54618,7 @@ mod text_safety_tests {
                 "/api/fs/transfer",
                 r#"{"op":"move","sources":["a.md"],"dest_dir":"shelf"}"#,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "moved": [{ "from": "a.md", "to": "shelf/a.md" }],
                     "skipped": [],
                     "conflicts": [],
@@ -54892,6 +54634,7 @@ mod text_safety_tests {
                 .unwrap();
             let answer = runtime.block_on(async {
                 let (_cfg, root, state) = divert_app();
+                let _fallback = super::fallback_moves(&state);
                 let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("keep.md", "kept\n").unwrap();
                 workspace
@@ -54955,6 +54698,7 @@ mod text_safety_tests {
                         (
                             StatusCode::OK,
                             json!({
+                                "items": [super::expected_move("u.md", "v.md")],
                                 "renamed": [["u.md", "v.md"]],
                                 "rewritten": [],
                                 "conflicts": [],
@@ -54992,6 +54736,7 @@ mod text_safety_tests {
     async fn a_note_whose_key_is_held_past_its_wait_is_a_conflict_and_the_rewrite_goes_on() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -55027,6 +54772,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]],
                         "rewritten": ["shelf/a.md"],
                         "conflicts": ["index.md"],
@@ -55057,6 +54803,7 @@ mod text_safety_tests {
     async fn a_busy_note_with_less_than_a_wait_left_is_a_conflict_at_the_cutoff() {
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let cutoff = ADMISSION_WAIT * 3 / 10;
         super::move_cutoff_length::set(workspace.root(), cutoff);
@@ -55092,6 +54839,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["index.md", "shelf/a.md"],
@@ -55116,6 +54864,7 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_cutoff_that_passes_at_a_note_leaves_it_and_every_later_note_in_conflicts() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["n1.md", "n2.md", "n3.md"] {
@@ -55157,6 +54906,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]],
                         "rewritten": ["n1.md"],
                         "conflicts": ["n2.md", "n3.md", "shelf/a.md"],
@@ -55185,6 +54935,7 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_notes_job_still_running_at_the_cutoff_is_a_conflict_and_ends_by_itself() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -55240,6 +54991,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]],
                         "rewritten": [],
                         "conflicts": ["index.md", "shelf/a.md"],
@@ -55271,6 +55023,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for arm in ["passed at the settle", "unanswered"] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -55336,6 +55089,7 @@ mod text_safety_tests {
                         StatusCode::OK,
                         None,
                         json!({
+                            "items": [super::expected_move("a.md", "shelf/a.md")],
                             "renamed": [["a.md", "shelf/a.md"]],
                             "rewritten": [],
                             "conflicts": ["index.md", "shelf/a.md"],
@@ -55373,6 +55127,7 @@ mod text_safety_tests {
     async fn an_incomplete_plan_refuses_the_move_before_any_rename() {
         use super::doc_divert_tests::{answered, path_busy};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -55405,6 +55160,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "u/t.md")],
                         "renamed": [["t.md", "u/t.md"]],
                         "rewritten": ["n.md"],
                         "conflicts": [],
@@ -55441,6 +55197,7 @@ mod text_safety_tests {
             ("an unrelated file renamed", "z.md", "z2.md"),
         ] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -55468,7 +55225,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         assert_eq!(
@@ -55497,6 +55254,7 @@ mod text_safety_tests {
 
         let ten = std::time::Duration::from_secs(10);
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -55645,7 +55403,10 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_plan_sees_a_rename_recorded_after_its_downgrade() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
+        // Keep planning disjoint from the first move's root key.
+        workspace.create_dir("u").unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
         workspace.index_file("t.md").unwrap();
@@ -55695,7 +55456,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         assert_eq!(
@@ -55730,6 +55491,7 @@ mod text_safety_tests {
     async fn links_plan_reads_one_graph_snapshot() {
         use chan_workspace::{EdgeKind, NodeKind};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
@@ -55798,7 +55560,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         assert_eq!(
@@ -55894,6 +55656,7 @@ mod text_safety_tests {
             ("a new b.md indexed", true),
         ] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
@@ -55940,6 +55703,7 @@ mod text_safety_tests {
         }
 
         let (_cfg, root, state) = noting_app_with_wide_index_channel();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
@@ -56007,7 +55771,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         let y = Some("see [t](u/t.md)\n".to_owned());
@@ -56103,6 +55867,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_plan_and_replan_hold_a_shared_lease() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -56169,7 +55934,7 @@ mod text_safety_tests {
         let moved = |from: &str, to: &str, rewritten: &[&str]| {
             (
                 StatusCode::OK,
-                json!({ "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
+                json!({ "items": [super::expected_move(from, to)], "renamed": [[from, to]], "rewritten": rewritten, "conflicts": [] }),
             )
         };
         let shared = (false, StatusCode::OK, true);
@@ -56207,6 +55972,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unrelated_rename_completes_between_candidates() {
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         for note in ["n1.md", "n2.md"] {
@@ -56249,6 +56015,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("u.md", "v.md")],
                         "renamed": [["u.md", "v.md"]],
                         "rewritten": [],
                         "conflicts": [],
@@ -56258,6 +56025,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "shelf/t.md")],
                         "renamed": [["t.md", "shelf/t.md"]],
                         "rewritten": ["n1.md", "n2.md"],
                         "conflicts": [],
@@ -56283,6 +56051,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for dropped_at in ["gap", "rewrite"] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -56341,6 +56110,7 @@ mod text_safety_tests {
     async fn a_name_replaced_after_its_identity_check_is_kept() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -56370,6 +56140,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "shelf/t.md")],
                         "renamed": [["t.md", "shelf/t.md"]],
                         "rewritten": [],
                         "conflicts": ["n.md"],
@@ -56403,6 +56174,7 @@ mod text_safety_tests {
             at_hold: impl FnOnce(&std::path::Path) -> R,
         ) -> ((StatusCode, Value), Option<String>, R) {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -56438,6 +56210,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("t.md", "shelf/t.md")],
                     "renamed": [["t.md", "shelf/t.md"]],
                     "rewritten": [],
                     "conflicts": ["n.md"],
@@ -56681,6 +56454,7 @@ mod text_safety_tests {
             note: &str,
         ) -> Pinned {
             let (_cfg, root, state, workspace, _selected) = app(select, notes);
+            let _fallback = super::fallback_moves(&state);
             let live = std::cell::Cell::new(None);
             let answer = answered_at_seams(
                 workspace.root(),
@@ -56706,6 +56480,7 @@ mod text_safety_tests {
         // answer, e/d/a.md, the gate).
         async fn replaced(select: bool, replace: Replace, how: Reuse, read: [bool; 4]) -> Replaced {
             let (_cfg, root, state, workspace, _selected) = app(select, &[("d/a.md", NOTE)]);
+            let _fallback = super::fallback_moves(&state);
             let slot = Slot::default();
             super::move_downgraded_step::set(
                 workspace.root(),
@@ -56737,6 +56512,7 @@ mod text_safety_tests {
         async fn refused_transfer(select: bool, read: [bool; 4]) -> Refused {
             let (_cfg, root, state, workspace, _selected) =
                 app(select, &[("t.md", "t\n"), ("d/a.md", BOTH)]);
+            let _fallback = super::fallback_moves(&state);
             workspace.index_file("d/a.md").unwrap();
             let slot = Slot::default();
             super::move_downgraded_step::set(
@@ -56830,9 +56606,14 @@ mod text_safety_tests {
             let read = |elsewhere: [bool; 4]| if folder_path { ALL } else { elsewhere };
             let seen = |fields, elsewhere| Some((masked(fields, read(elsewhere)), true));
             let moved = |renamed: [&str; 2], rewritten: &[&str], conflicts: &[&str]| {
+                let ends = if renamed[0] == "d/a.md" {
+                    ["d", "e/d"]
+                } else {
+                    renamed
+                };
                 (
                     StatusCode::OK,
-                    json!({ "renamed": [renamed], "rewritten": rewritten, "conflicts": conflicts }),
+                    json!({ "items": [super::expected_move(ends[0], ends[1])], "renamed": [renamed], "rewritten": rewritten, "conflicts": conflicts }),
                 )
             };
             let folder = ["d/a.md", "e/d/a.md"];
@@ -57195,6 +56976,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_rewrite_a_live_head_as_links() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let old = "alpha\nsee [t](t.md) here\ngamma\n";
         workspace.write_text("t.md", "t\n").unwrap();
@@ -57353,6 +57135,7 @@ mod text_safety_tests {
                 Some((
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "u/t.md")],
                         "renamed": [["t.md", "u/t.md"]],
                         "rewritten": ["n.md"],
                         "conflicts": [],
@@ -57419,6 +57202,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unconfirmed_links_write_is_a_conflict() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -57447,6 +57231,7 @@ mod text_safety_tests {
                 Some((
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("t.md", "u/t.md")],
                         "renamed": [["t.md", "u/t.md"]],
                         "rewritten": [],
                         "conflicts": ["n.md"],
@@ -57555,6 +57340,7 @@ mod text_safety_tests {
         // One push while the write is held.
         let one_push = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = hold_before_slot(&page);
@@ -57580,6 +57366,7 @@ mod text_safety_tests {
         // A push at every hold until the move answers.
         let a_push_each_time = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), std::time::Duration::from_secs(3));
             let (page, _frames, _) = attach_page(&state, "n.md", "w-page").await;
@@ -57617,6 +57404,7 @@ mod text_safety_tests {
         // A push that makes the link's change while the write is held.
         let a_push_that_rewrites = {
             let (_cfg, _root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = hold_before_slot(&page);
@@ -57652,6 +57440,7 @@ mod text_safety_tests {
         // The session closed and attached again before the note's admission.
         let another_object = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "n.md");
@@ -57685,6 +57474,7 @@ mod text_safety_tests {
             Some((
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("t.md", "u/t.md")],
                     "renamed": [["t.md", "u/t.md"]],
                     "rewritten": rewritten,
                     "conflicts": conflicts,
@@ -57795,6 +57585,7 @@ mod text_safety_tests {
         Some((
             StatusCode::OK,
             json!({
+                "items": [super::expected_move("t.md", "u/t.md")],
                 "renamed": [["t.md", "u/t.md"]],
                 "rewritten": rewritten,
                 "conflicts": conflicts,
@@ -57815,6 +57606,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_reach_dirty_and_unindexed_backlinks() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("d.md", "d\n").unwrap();
@@ -57915,6 +57707,7 @@ mod text_safety_tests {
         // No hold.
         let unheld = {
             let (_cfg, root, state, _page, mut frames) = opened().await;
+            let _fallback = super::fallback_moves(&state);
             let moved = move_answer(move_t(&state)).await;
             (
                 moved,
@@ -57926,6 +57719,7 @@ mod text_safety_tests {
         // A page attached at the new path while the rewrite is held there.
         let attached = {
             let (_cfg, root, state, _page, _frames) = opened().await;
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "u/t.md");
             let moving = move_t(&state);
@@ -57953,6 +57747,7 @@ mod text_safety_tests {
         // there.
         let renamed_over = {
             let (_cfg, root, state, _page, _frames) = opened().await;
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "u/t.md");
             let moving = move_t(&state);
@@ -58022,6 +57817,7 @@ mod text_safety_tests {
         // One pin, given to `a.md`.
         let unpinned = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let _budget = budget(&workspace, 1);
             let moved = move_answer(move_t(&state)).await;
@@ -58032,6 +57828,7 @@ mod text_safety_tests {
         // A page attached to `b.md` at the move's gap.
         let attached = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let _budget = budget(&workspace, 1);
             let (mut at, release) = super::move_gap_hold::hold(workspace.root(), "t.md");
@@ -58139,6 +57936,7 @@ mod text_safety_tests {
         let mut at_gap = Vec::new();
         for indexed in [true, false] {
             let (_cfg, root, state, first, _first_frames) = opened(indexed).await;
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_gap_hold::hold(workspace.root(), "t.md");
             let moving = move_t(&state);
@@ -58170,6 +57968,7 @@ mod text_safety_tests {
         // the session closed and attached again at the settle.
         let replanned = {
             let (_cfg, root, state, first, _first_frames) = opened(false).await;
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("z.md", "z\n").unwrap();
             let (mut at_gap, gap) = super::move_gap_hold::hold(workspace.root(), "t.md");
@@ -58243,6 +58042,7 @@ mod text_safety_tests {
                     Some((
                         StatusCode::OK,
                         json!({
+                            "items": [super::expected_move("z.md", "z2.md")],
                             "renamed": [["z.md", "z2.md"]],
                             "rewritten": [],
                             "conflicts": [],
@@ -58285,6 +58085,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for (text, reaped) in [(NOTE, true), (PLAIN, false)] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", text).unwrap();
@@ -58347,6 +58148,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_destination_with_no_file_and_a_removed_session_is_in_neither_list() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("y.md", "y\n").unwrap();
@@ -58380,6 +58182,7 @@ mod text_safety_tests {
                     (
                         StatusCode::OK,
                         json!({
+                            "items": [super::expected_move("y.md", "d.md")],
                             "renamed": [["y.md", "d.md"]],
                             "rewritten": [],
                             "conflicts": [],
@@ -58441,6 +58244,7 @@ mod text_safety_tests {
         for indexed in [true, false] {
             for at_visit in [AtVisit::Nothing, AtVisit::AttachedAgain, AtVisit::Reaped] {
                 let (_cfg, root, state) = noting_app();
+                let _fallback = super::fallback_moves(&state);
                 let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("t.md", "t\n").unwrap();
                 workspace.write_text("n.md", NOTE).unwrap();
@@ -58577,6 +58381,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_live_note_attached_after_planning_is_rewritten() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("c.md", "see [t](t.md)\n").unwrap();
@@ -58700,6 +58505,7 @@ mod text_safety_tests {
         // No session at `c.md`: its visit compares its pin.
         let pinned = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let parked = park_history_look(&workspace);
             readings(&state, root.path(), move_t(&state), parked).await
@@ -58708,6 +58514,7 @@ mod text_safety_tests {
         // The session planning met at `c.md` closed before its visit.
         let live = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames, _) = attach_page(&state, "c.md", "w-page").await;
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "c.md");
@@ -58802,6 +58609,7 @@ mod text_safety_tests {
         const NOTE: &str = "see [t](d/t.md)\n";
         const NOT_UTF8: &[u8] = b"see \xff\xfe\n";
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("x.md", "x\n").unwrap();
         workspace.create_dir("d").unwrap();
@@ -58925,6 +58733,7 @@ mod text_safety_tests {
         // A load parked in its job before it reads its deadline.
         let loading = {
             let (_cfg, root, state) = noted(&["d.md", "e.md", "l.md"]);
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             store_history(&workspace, "d.md");
             let (_page, _frames, _) = attach_page(&state, "l.md", "w-page").await;
@@ -58949,6 +58758,7 @@ mod text_safety_tests {
         // An issued job held in its step past the cutoff.
         let issued = {
             let (_cfg, root, state) = noted(&["c.md"]);
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (reached, release, step) = parked();
             super::move_rewrite_step::set(workspace.root(), "c.md", Box::new(step));
@@ -59000,6 +58810,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_pinned_note_a_page_attached_to_after_planning_is_visited_among_the_live_notes() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("a.md", "[t](t.md)\n").unwrap();
@@ -59060,6 +58871,7 @@ mod text_safety_tests {
         type Counts = Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, usize>>>;
         const NOTE: &str = "see [t](t.md)\n";
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         for note in ["a.md", "b.md", "c.md"] {
@@ -59197,6 +59009,7 @@ mod text_safety_tests {
         // The rename of `n.md` refused.
         let (left_at, refused) = {
             let (_cfg, root, state) = transferring();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("l.md", NOTE).unwrap();
             workspace.index_file("l.md").unwrap();
@@ -59340,6 +59153,7 @@ mod text_safety_tests {
         // first note it visits.
         let cut = {
             let (_cfg, _root, state) = transferring();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), std::time::Duration::from_secs(3));
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "d/n.md");
@@ -59424,6 +59238,7 @@ mod text_safety_tests {
                     Some((
                         StatusCode::OK,
                         json!({
+                            "items": [super::expected_move("t.md", "d/t.md"), super::expected_move("n.md", "d/n.md")],
                             "moved": [
                                 { "from": "t.md", "to": "d/t.md" },
                                 { "from": "n.md", "to": "d/n.md" },
@@ -59462,6 +59277,7 @@ mod text_safety_tests {
     async fn a_note_another_move_renames_meanwhile_is_a_conflict_and_that_moves_rewrite_takes_it() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -59511,6 +59327,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("index.md", "notes/index.md")],
                         "renamed": [["index.md", "notes/index.md"]],
                         "rewritten": ["notes/index.md"],
                         "conflicts": [],
@@ -59520,6 +59337,7 @@ mod text_safety_tests {
                 (
                     StatusCode::OK,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]],
                         "rewritten": [],
                         "conflicts": ["index.md"],
@@ -59557,6 +59375,7 @@ mod text_safety_tests {
         };
         let move_a = r#"{"from":"a.md","to":"shelf/a.md"}"#;
         let outcome = json!({
+            "items": [super::expected_move("a.md", "shelf/a.md")],
             "renamed": [["a.md", "shelf/a.md"]],
             "rewritten": ["index.md"],
             "conflicts": [],
@@ -59564,6 +59383,7 @@ mod text_safety_tests {
 
         let clean = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -59614,6 +59434,7 @@ mod text_safety_tests {
 
         let typed = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace
@@ -59686,6 +59507,7 @@ mod text_safety_tests {
     async fn a_moves_rewrite_whose_request_left_goes_on_to_its_end() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -59752,6 +59574,7 @@ mod text_safety_tests {
     async fn a_close_of_the_editors_found_at_a_note_ends_the_moves_rewrite() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["index.md", "second.md"] {
@@ -59792,6 +59615,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": ["index.md"],
                     "conflicts": ["second.md", "shelf/a.md"],
@@ -59817,6 +59641,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_close_of_the_editors_found_at_the_first_note_lists_every_note_in_order() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["index.md", "second.md"] {
@@ -59857,6 +59682,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["index.md", "second.md", "shelf/a.md"],
@@ -59901,6 +59727,7 @@ mod text_safety_tests {
         // A live note the rewrite leaves as it is, visited first.
         let live = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", PLAIN).unwrap();
@@ -59930,6 +59757,7 @@ mod text_safety_tests {
         // its text as it is, the first of the pinned notes.
         let pinned = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("v.md", LINKED).unwrap();
@@ -59998,6 +59826,7 @@ mod text_safety_tests {
     async fn a_closed_gate_admits_no_note_of_a_moves_rewrite() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -60040,6 +59869,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["index.md", "shelf/a.md"],
@@ -60069,6 +59899,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfers_refused_rename_outranks_a_lost_job_of_its_link_rewrite() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
@@ -60141,6 +59972,7 @@ mod text_safety_tests {
     async fn a_rewrite_that_may_have_landed_keeps_its_note() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace
@@ -60169,6 +60001,7 @@ mod text_safety_tests {
             (
                 StatusCode::OK,
                 json!({
+                    "items": [super::expected_move("a.md", "shelf/a.md")],
                     "renamed": [["a.md", "shelf/a.md"]],
                     "rewritten": [],
                     "conflicts": ["notes/index.md"],
@@ -61291,6 +61124,27 @@ mod workspace_upload_ordering_tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn held_uploads_publish_nothing_even_over_an_existing_document() {
+        use crate::path_gate::moves::filter::Coverage;
+        let fx = Fixture::new();
+        let gate = &fx.state.workspace.gate;
+        std::fs::write(fx.path("b.md"), "kept").unwrap();
+        assert!(gate.filter.replace(
+            gate.test_generation(),
+            vec![("b.md".into(), Coverage::Held("held".into()))],
+            None,
+        ));
+        let refused = replace(&fx, "b.md", b"new").await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            super::doc_divert_tests::body_json(refused).await["code"],
+            "move_unverified"
+        );
+        assert_eq!(std::fs::read(fx.path("b.md")).unwrap(), b"kept");
+        assert_clean(&fx, &[""], "b.md", Some(false)).await;
+    }
+
     /// A replacing upload of `body` over `rel` in `fx`, answered.
     async fn replace(fx: &Fixture, rel: &str, body: &'static [u8]) -> Response {
         let mut upload = Upload::start(&fx.state, Target::Replace(rel), HeaderMap::new());
@@ -61696,6 +61550,83 @@ mod workspace_upload_ordering_tests {
              cancel's answer, the status, the code, the file, the session's text and \
              version)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_carried_upload_survives_disconnect_only_after_its_claim() {
+        use crate::path_gate::moves::Carried;
+        use chan_workspace::{move_hooks, Landed};
+
+        const REL: &str = "b.md";
+        for (claimed, published) in [(false, false), (true, false), (true, true)] {
+            let fx = Fixture::new();
+            let ws = fx.state.workspace.test_workspace().unwrap();
+            let _volume = move_hooks::volume(ws.root());
+            std::fs::write(fx.path(REL), "old\n").unwrap();
+            let (handle, _frames) = page(&fx, REL).await;
+            let session = handle.session();
+            let gate = &fx.state.workspace.gate;
+            gate.moves.seed(
+                "a.md",
+                REL,
+                Carried {
+                    epoch: session.epoch(),
+                    intent_id: "a".repeat(32),
+                    landed: Landed::observe(&ws, REL).evidence().unwrap(),
+                },
+            );
+            let path_guard = if !claimed {
+                Some(gate.test_hold_key(REL).await)
+            } else {
+                None
+            };
+            let io_guard = if claimed && !published {
+                Some(session.test_io_lock().lock().await)
+            } else {
+                None
+            };
+            let (at, mut reached) = tokio::sync::mpsc::unbounded_channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let wait = std::sync::Mutex::new(wait);
+            let root = ws.root().to_path_buf();
+            let _hook = move_hooks::observe(move |point| {
+                if published
+                    && point.scope == root
+                    && point.item == REL
+                    && point.point == move_hooks::Point::NumberedCompare
+                {
+                    let _ = at.send(());
+                    let _ = wait.lock().unwrap().recv_timeout(HANG_GUARD);
+                }
+                Ok(())
+            });
+            let mut upload = Upload::start(&fx.state, Target::Replace(REL), HeaderMap::new());
+            upload.finish(b"new\n");
+            if published {
+                tokio::time::timeout(HANG_GUARD, reached.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(std::fs::read(fx.path(REL)).unwrap(), b"new\n");
+            } else if claimed {
+                until("the upload is claimed", || {
+                    test_support::finalizing_jobs(&fx.tenant) == 1
+                })
+                .await;
+                assert_eq!(session.http_read_view().authority_version, 0);
+            } else {
+                until("the upload awaits admission", || fx.users(REL) == 2).await;
+            }
+            upload.drop_request().await;
+            drop((path_guard, io_guard, release));
+            assert_clean(&fx, &[""], REL, Some(claimed)).await;
+            assert_eq!(
+                session.http_read_view().authority_version,
+                u64::from(claimed)
+            );
+            let expected = if claimed { "new\n" } else { "old\n" };
+            assert_eq!(std::fs::read_to_string(fx.path(REL)).unwrap(), expected);
+        }
     }
 
     /// `rel`'s file in `fx` with a history stored for it at version 7,
@@ -67100,11 +67031,11 @@ mod workspace_copy_tests {
     /// A copy's destination folder is held by its key as the path names it,
     /// whatever the body's spelling, and only where a copy has an item: a
     /// copy into `./to/` holds the key `to`, one user while it publishes;
-    /// with the test holding that key, a copy of no source into `to` and a
-    /// move into `to` each answer 200 without waiting for it.
+    /// holding that key allows an empty copy but blocks the move's rename.
     #[tokio::test(start_paused = true)]
-    async fn a_copy_holds_its_folders_key_by_its_path_and_a_move_holds_none() {
+    async fn copies_and_move_publications_take_the_stored_parent_key() {
         let fx = Fixture::new();
+        let _fallback = super::fallback_moves(&fx.state);
         let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("b.md", "two\n").unwrap();
@@ -67125,9 +67056,14 @@ mod workspace_copy_tests {
             let body = json!({"op": "move", "sources": ["b.md"], "dest_dir": "to"}).to_string();
             async move { request(&state, "POST", "/api/fs/transfer", &body).await }
         });
-        until_yielding("the move is answered", || moving.is_finished()).await;
-        let (status, _, _) = moving.await.unwrap();
-        let moved = (status, workspace.read_text("to/b.md").ok());
+        let (status, retry, body) = moving.await.unwrap();
+        let moved = (
+            status,
+            retry,
+            body["code"].clone(),
+            workspace.read_text("b.md").ok(),
+        );
+        assert!(!workspace.try_exists("to/b.md").unwrap());
         let still_held = fx.users("to");
         drop(key);
         assert_eq!(
@@ -67135,7 +67071,12 @@ mod workspace_copy_tests {
             (
                 (StatusCode::OK, Some(1)),
                 (StatusCode::OK, json!([])),
-                (StatusCode::OK, Some("two\n".to_owned())),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".into()),
+                    json!("path_busy"),
+                    Some("two\n".to_owned())
+                ),
                 1,
             ),
             "((the status, the folder key's users while it publishes) of a copy into ./to/, (the \
@@ -69300,6 +69241,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_move_admits_its_names_twice_and_each_note_it_rewrites() {
         let (_cfg, root, state) = linked_notes();
+        let _fallback = super::fallback_moves(&state);
         let generation = state.workspace.gate.test_generation();
         let body = json!({"from": "a.md", "to": "shelf/a.md"});
         let response = send(&state, "POST", "/api/move", Some(body)).await;
@@ -69308,6 +69250,7 @@ mod typed_op_tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [super::expected_move("a.md", "shelf/a.md")],
                 "renamed": [["a.md", "shelf/a.md"]],
                 "rewritten": ["index.md"],
                 "conflicts": [],
@@ -69329,7 +69272,7 @@ mod typed_op_tests {
             admissions(&state),
             [
                 admission(Op::Move, &["a.md", "shelf/a.md"], generation),
-                admission(Op::Move, &["a.md", "shelf/a.md"], generation),
+                admission(Op::Move, &["", "a.md", "shelf", "shelf/a.md"], generation),
                 admission(Op::Write, &["index.md"], generation),
                 admission(Op::Write, &["shelf/a.md"], generation),
             ]
@@ -69341,13 +69284,13 @@ mod typed_op_tests {
     async fn a_moves_admissions_carry_its_request_and_refused_before_its_rename_it_moves_nothing() {
         for k in 0..=4 {
             let (_cfg, root, state) = linked_notes();
+            let _fallback = super::fallback_moves(&state);
             let gate = &state.workspace.gate;
             let generation = gate.test_generation();
             let log = gate.test_witness();
-            let rename = admission(Op::Move, &["a.md", "shelf/a.md"], generation);
             let grants = [
-                rename.clone(),
-                rename,
+                admission(Op::Move, &["a.md", "shelf/a.md"], generation),
+                admission(Op::Move, &["", "a.md", "shelf", "shelf/a.md"], generation),
                 admission(Op::Write, &["index.md"], generation),
                 admission(Op::Write, &["shelf/a.md"], generation),
             ];
@@ -69379,6 +69322,7 @@ mod typed_op_tests {
                 assert_eq!(
                     body_json(response).await,
                     json!({
+                        "items": [super::expected_move("a.md", "shelf/a.md")],
                         "renamed": [["a.md", "shelf/a.md"]], "rewritten": rewritten, "conflicts": conflicts,
                     })
                 );
@@ -69466,6 +69410,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_transfer_admits_its_batch_and_re_enters_it_once() {
         let (_cfg, root, state) = transfer_sources();
+        let _fallback = super::fallback_moves(&state);
         let generation = state.workspace.gate.test_generation();
         let body = json!({"op": "copy", "sources": ["copied.bin"], "dest_dir": "dest"});
         let response = send(&state, "POST", "/api/fs/transfer", Some(body)).await;
@@ -69474,6 +69419,7 @@ mod typed_op_tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [],
                 "moved": [{"from": "copied.bin", "to": "dest/copied.bin"}],
                 "skipped": [],
                 "conflicts": [],
@@ -69504,6 +69450,7 @@ mod typed_op_tests {
         assert_eq!(
             body_json(response).await,
             json!({
+                "items": [super::expected_move("moved.md", "dest/moved.md")],
                 "moved": [{"from": "moved.md", "to": "dest/moved.md"}],
                 "skipped": [],
                 "conflicts": [],
@@ -69517,7 +69464,11 @@ mod typed_op_tests {
             admissions(&state)[copy.len()..],
             [
                 admission(Op::Transfer, &["dest/moved.md", "moved.md"], generation),
-                admission(Op::Transfer, &["dest/moved.md", "moved.md"], generation),
+                admission(
+                    Op::Transfer,
+                    &["", "dest", "dest/moved.md", "moved.md"],
+                    generation
+                ),
                 admission(Op::Write, &["dest/moved.md"], generation),
             ]
         );
@@ -69534,13 +69485,17 @@ mod typed_op_tests {
         ] {
             for k in 0..=count {
                 let (_cfg, root, state) = transfer_sources();
+                let _fallback = super::fallback_moves(&state);
                 let gate = &state.workspace.gate;
                 let generation = gate.test_generation();
                 let log = gate.test_witness();
                 let mut grants = if op == "copy" {
                     vec![admission(Op::Transfer, &[source, "dest", target], generation); 2]
                 } else {
-                    vec![admission(Op::Transfer, &[target, source], generation); 2]
+                    vec![
+                        admission(Op::Transfer, &[target, source], generation),
+                        admission(Op::Transfer, &["", "dest", target, source], generation),
+                    ]
                 };
                 if op == "move" {
                     grants.push(admission(Op::Write, &[target], generation));
@@ -69578,6 +69533,7 @@ mod typed_op_tests {
                     assert_eq!(
                         body_json(response).await,
                         json!({
+                            "items": if op == "move" { json!([super::expected_move(source, target)]) } else { json!([]) },
                             "moved": [{"from": source, "to": target}], "skipped": [], "conflicts": conflicts,
                         })
                     );

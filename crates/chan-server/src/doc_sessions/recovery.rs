@@ -246,7 +246,11 @@ impl RecoveryRecord {
         self
     }
 
-    fn validate_identity(&self, kind: RecoveryKind, path: &str) -> Result<(), ChanError> {
+    pub(super) fn validate_identity(
+        &self,
+        kind: RecoveryKind,
+        path: &str,
+    ) -> Result<(), ChanError> {
         if self.format != RECOVERY_FORMAT {
             return Err(ChanError::Io(format!(
                 "unsupported editor-session recovery format {}",
@@ -358,13 +362,13 @@ impl SkippedRecovery {
 }
 
 /// A record's path in the workspace's editor-session store.
-fn recovery_path(kind: RecoveryKind, path: &str) -> Result<String, ChanError> {
+pub(super) fn recovery_path(kind: RecoveryKind, path: &str) -> Result<String, ChanError> {
     chan_workspace::fs_ops::validate_rel(path)?;
     Ok(format!("{}/{}.json", records_dir(kind), path))
 }
 
 /// A document's journal's path in the store, beside its record.
-fn journal_path(path: &str) -> Result<String, ChanError> {
+pub(super) fn journal_path(path: &str) -> Result<String, ChanError> {
     chan_workspace::fs_ops::validate_rel(path)?;
     Ok(format!(
         "{}/{path}.journal",
@@ -576,11 +580,34 @@ pub(super) fn existing_store(workspace: &Workspace) -> Result<Option<SidecarStor
 /// store entry whose name spells neither is left out, and so is what the
 /// store could not read.
 pub(crate) fn list(workspace: &Workspace, kind: RecoveryKind) -> Result<Vec<String>, ChanError> {
+    list_records(workspace, kind, false)
+}
+
+/// A repair can reopen the tenant only after a complete inventory.
+pub(crate) fn list_for_repair(
+    workspace: &Workspace,
+    kind: RecoveryKind,
+) -> Result<Vec<String>, ChanError> {
+    list_records(workspace, kind, true)
+}
+
+fn list_records(
+    workspace: &Workspace,
+    kind: RecoveryKind,
+    strict: bool,
+) -> Result<Vec<String>, ChanError> {
     let dir = records_dir(kind);
     let Some(store) = existing_store(workspace)? else {
         return Ok(Vec::new());
     };
     let listing = store.list(&dir)?;
+    if strict {
+        if let Some(file) = listing.unreadable.first() {
+            return Err(ChanError::Io(format!(
+                "cannot list editor recovery at {file}"
+            )));
+        }
+    }
     Ok(listed_paths(kind, &dir, &listing.records))
 }
 
@@ -1695,7 +1722,7 @@ pub(super) fn stabilize_load(workspace: &Workspace, path: &str) -> Result<bool, 
 /// beside what is known of the record ([`journal::judge`]). Nothing is
 /// moved, removed or written. An error is the path's own: it is not a
 /// workspace path.
-fn read_pair_in(store: &SidecarStore, path: &str) -> Result<Pair, ChanError> {
+pub(super) fn read_pair_in(store: &SidecarStore, path: &str) -> Result<Pair, ChanError> {
     let record_rel = recovery_path(RecoveryKind::Document, path)?;
     let journal_rel = journal_path(path)?;
     let record = match store.read_strict(&record_rel, RECOVERY_RECORD_LIMIT) {
@@ -4785,7 +4812,14 @@ mod tests {
                 index.inventory(&workspace).unwrap();
                 index.retirement_owed("a.md");
                 let notices = Mutex::new(Vec::new());
-                let answer = load_pair(&workspace, "a.md", Loader::Attach, &notices, &index);
+                let answer = load_pair(
+                    &workspace,
+                    "a.md",
+                    Loader::Attach,
+                    &notices,
+                    &index,
+                    &mut None,
+                );
                 if record.as_ref().is_some_and(|r| !settled(r)) {
                     assert!(matches!(answer, Loaded::Refused(_)));
                     assert_eq!(live(&workspace, "json"), before);

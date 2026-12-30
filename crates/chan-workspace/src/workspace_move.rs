@@ -122,11 +122,11 @@ impl Workspace {
             )));
         }
         if class.arm == MoveArm::Fallback || look.is_noop() {
-            return Ok(MovePlan::unrecorded(from, to));
+            return Ok(MovePlan::unrecorded(from, to, look.is_noop()));
         }
         let case_only = fs.is_case_change(look)?;
         if !case_only && look.destination() != RenameDestination::Absent {
-            return Ok(MovePlan::unrecorded(from, to));
+            return Ok(MovePlan::unrecorded(from, to, true));
         }
         let folder = look.is_folder();
         let changed = || ChanError::WriteConflict {
@@ -162,7 +162,7 @@ impl Workspace {
             match fs.observe_entry(to_dirs, true) {
                 EntryObservation::Found(_) => {}
                 EntryObservation::Unproved(Unproved::Spelling) => {
-                    return Ok(MovePlan::unrecorded(from, to));
+                    return Ok(MovePlan::unrecorded(from, to, false));
                 }
                 EntryObservation::Unproved(_) => return Err(changed()),
                 EntryObservation::Unobserved(error) => return Err(error),
@@ -212,7 +212,7 @@ impl Workspace {
             // The rename every entry gets moves an entry given in another
             // spelling than the stored one; a record would refuse it.
             EntryObservation::Unproved(Unproved::Spelling) => {
-                return Ok(MovePlan::unrecorded(from, to));
+                return Ok(MovePlan::unrecorded(from, to, false));
             }
             EntryObservation::Unproved(_) => return Err(changed()),
             EntryObservation::Unobserved(error) => return Err(error),
@@ -272,6 +272,7 @@ impl Workspace {
         Ok(MovePlan {
             from,
             to,
+            noop: false,
             sealing: Some(Sealing {
                 folder,
                 case_only,
@@ -446,10 +447,24 @@ impl Workspace {
     /// go on once it read the store: nothing was then decided.
     pub fn replay_moves(&self) -> Result<MoveReplay> {
         let pass = crate::move_replay::replay(&self.fs, self.move_store()?)?;
+        Ok(MoveReplay::from_pass(pass))
+    }
+}
+
+impl MoveReplay {
+    /// Retry one recorded intent under its own endpoint fences. No other
+    /// move is read, reproved or advanced. The caller removes a fully
+    /// released envelope after processing the release in memory.
+    pub fn retry(workspace: &Workspace, intent_id: &str) -> Result<Self> {
+        crate::move_replay::retry(&workspace.fs, workspace.move_store()?, intent_id)
+            .map(Self::from_pass)
+    }
+
+    fn from_pass(pass: crate::move_replay::ReplayPass) -> Self {
         let resumed = pass.landed.into_iter();
         let resumed =
             resumed.map(|(open, owner)| PublishedMove::new(open, MoveLeg::Replayed, owner));
-        Ok(MoveReplay {
+        MoveReplay {
             unreadable: pass.unreadable,
             live: pass.live,
             resumed: resumed.collect(),
@@ -457,7 +472,7 @@ impl Workspace {
             completed: pass.completed,
             held: pass.held,
             pending: pass.pending,
-        })
+        }
     }
 }
 
@@ -709,6 +724,28 @@ pub enum Proof {
 }
 
 impl Observed {
+    /// The file read, with its original handle and bytes, for a caller that
+    /// needs a durability barrier. Opens its folder again but reads no file.
+    /// As for an ordinary look, the barrier rechecks the name and the path.
+    pub fn into_looked(self, workspace: &Workspace) -> Result<crate::LookedFile> {
+        match self.observation {
+            Observation::Read(read) => read.into_looked(&workspace.fs, self.rel),
+            Observation::Unobserved(_, error) => Err(error),
+            Observation::Unproved(why) => Err(ChanError::Io(format!(
+                "no file read at {}: its observation found {}",
+                self.rel,
+                found(why)
+            ))),
+        }
+    }
+
+    /// Whether this read is of the file previously judged, unwritten by
+    /// that judgment's comparison, and with the same whole file number.
+    pub fn matches_judgment(&self, judgment: &FileJudgment) -> bool {
+        matches!(&self.observation, Observation::Read(read)
+            if judgment.still_holds(&read.id) && judgment.matches_number(read.number))
+    }
+
     /// Check that the path `workspace`'s root is registered at still holds
     /// the directory the workspace opened: the root still answers, and the
     /// path's file number, read now with no link followed at its last
@@ -820,6 +857,12 @@ impl Observed {
             read.number.device() == root.number.device(),
             RootFields::live(&root.domain, &root.number),
         ))
+    }
+
+    /// The same refusal a text read would give for the observed bytes,
+    /// without reopening the path. No refusal for text or an unread file.
+    pub fn text_error(&self) -> Option<ChanError> {
+        crate::rooted_fs::text_read_words(&self.rel, self.bytes()?)
     }
 
     /// The bytes of the file this observation read, unchanged, or `None`
@@ -939,6 +982,7 @@ pub struct MovePlan {
     /// The source and the destination, root-relative as they are stored.
     from: String,
     to: String,
+    noop: bool,
     /// What a recorded move seals; `None` for a move that takes no record.
     sealing: Option<Sealing>,
 }
@@ -1080,12 +1124,20 @@ pub struct SourceEvidence {
 
 impl MovePlan {
     /// The plan of a move that takes no record.
-    fn unrecorded(from: String, to: String) -> Self {
+    fn unrecorded(from: String, to: String, noop: bool) -> Self {
         Self {
             from,
             to,
+            noop,
             sealing: None,
         }
+    }
+
+    /// Whether planning proved the rename unnecessary. A second name
+    /// for the source can be a hard link or a change of stored case.
+    /// Only the former can skip both the flush and the rename.
+    pub fn is_noop(&self) -> bool {
+        self.noop
     }
 
     /// The refusal of a plan that takes no record to be read for or
@@ -1781,6 +1833,210 @@ fn number_of(spelled: Spelled) -> Option<FileNumber> {
     }
 }
 
+fn held_conflict() -> ChanError {
+    ChanError::WriteConflict {
+        current_mtime_ns: None,
+    }
+}
+
+/// Every spelling a carried file can occupy, walking the alias legs
+/// backwards from the destination, children before parents.
+fn carried_names(new: &str, aliases: &[(&str, &str, &str)]) -> Vec<String> {
+    let mut rel = new.to_string();
+    let mut names = vec![rel.clone()];
+    for &(from, to, tmp) in aliases.iter().rev() {
+        if let Some(rest) = rel
+            .strip_prefix(to)
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+        {
+            names.push(format!("{tmp}{rest}"));
+            rel = format!("{from}{rest}");
+            names.push(rel.clone());
+        }
+    }
+    names
+}
+
+impl HeldMove {
+    fn locations(&self, path: &crate::HeldPath, kind: PartKind) -> Result<Vec<String>> {
+        let open = self.open();
+        let new = part_rel(&path.new_path, kind)?;
+        let mut names = carried_names(&new, &open.aliases().collect::<Vec<_>>());
+        if matches!(kind, PartKind::Lineage | PartKind::Tail) {
+            if let Some(tmp) = open.lineage_tmp() {
+                let root = lineage_root(open.dst(), open.is_folder())?;
+                let rest = new.strip_prefix(&root).ok_or_else(held_conflict)?;
+                names.push(format!("{tmp}{rest}"));
+            }
+        }
+        let old = part_rel(&path.path, kind)?;
+        if !names.contains(&old) {
+            names.push(old);
+        }
+        Ok(names)
+    }
+
+    /// Read one part of a pending path through the move's hashes. The
+    /// answer gives its location and its original bytes, even for a copy
+    /// whose path token has already changed. Every copy must agree. None
+    /// means the move declared no such part and every location was empty.
+    pub fn read_part(
+        &self,
+        store: &crate::SidecarStore,
+        path: &str,
+        kind: PartKind,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        let row = self
+            .paths()
+            .iter()
+            .find(|p| p.path == path && p.phase == crate::HeldPhase::Pending)
+            .ok_or_else(held_conflict)?;
+        let part = self
+            .open()
+            .parts()
+            .find(|p| p.path() == path && p.part() == kind);
+        let mut answer = None;
+        let mut listed = Vec::new();
+        let mut folded = Vec::new();
+        for name in self.locations(row, kind)? {
+            let spelling = store.spelled(&name)?;
+            let Some(number) = number_of(spelling) else {
+                continue;
+            };
+            if !exact_part(store, &name, spelling)? {
+                folded.push(number);
+                continue;
+            }
+            listed.push(number);
+            let part = part.as_ref().ok_or_else(held_conflict)?;
+            let StrictRead::Bytes(bytes) = store.read_strict(&name, RECOVERY_RECORD_LIMIT)? else {
+                return Err(held_conflict());
+            };
+            let bytes = if part.is_before(&bytes) {
+                bytes
+            } else {
+                inverted(part, &bytes)?
+            };
+            answer = Some((name, bytes));
+        }
+        if part.is_some() && answer.is_none() || folded.iter().any(|n| !listed.contains(n)) {
+            return Err(held_conflict());
+        }
+        Ok(answer)
+    }
+
+    pub(crate) fn remove_parts(&self, store: &crate::SidecarStore, path: &str) -> Result<()> {
+        let row = self
+            .paths()
+            .iter()
+            .find(|p| p.path == path && p.phase == crate::HeldPhase::Retiring)
+            .ok_or_else(held_conflict)?;
+        for kind in [
+            PartKind::Document,
+            PartKind::Scene,
+            PartKind::Journal,
+            PartKind::Tail,
+            PartKind::Lineage,
+        ] {
+            let part = self
+                .open()
+                .parts()
+                .find(|p| p.path() == path && p.part() == kind);
+            let locations = self.locations(row, kind)?;
+            for name in &locations {
+                if !exact_part(store, name, store.spelled(name)?)? {
+                    continue;
+                }
+                let part = part.as_ref().ok_or_else(held_conflict)?;
+                let StrictRead::Bytes(bytes) = store.read_strict(name, RECOVERY_RECORD_LIMIT)?
+                else {
+                    return Err(held_conflict());
+                };
+                if !part.is_before(&bytes) && !part.is_after(&bytes) {
+                    return Err(held_conflict());
+                }
+                store.remove_checked(name, &bytes).into_result()?;
+            }
+            for name in locations {
+                store.prove_absent(&name).into_result()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear one private debt only once a fresh walk in the sealed parent
+    /// proves it absent or proves another occupant. A reservation has no
+    /// witness, so an occupied reservation always keeps its locator.
+    pub fn clear_resolved_debt(&self, workspace: &Workspace) -> Result<Self> {
+        use crate::move_replay::{private_findings, root_proves, sealed_parent};
+        use crate::rooted_fs::PrivateLook;
+        let fs = &workspace.fs;
+        let root = root_proves(fs, self.open())?.ok_or_else(held_conflict)?;
+        for finding in private_findings(fs, self.open()) {
+            let Some(debt) = self.debts().iter().find(|d| d.path() == finding.path) else {
+                continue;
+            };
+            if !sealed_parent(self.open(), &finding, &root) {
+                continue;
+            }
+            let parent = match finding.look {
+                PrivateLook::Absent { parent } => parent,
+                PrivateLook::Occupied { parent, number, .. }
+                    if debt.witness().is_some_and(|stamp| {
+                        number.device() == root.device() && number.stamp().id != stamp.id
+                    }) =>
+                {
+                    parent
+                }
+                _ => continue,
+            };
+            let folder = folder_of(debt.path());
+            let Some((dir, number)) = fs.open_folder_exact(folder)? else {
+                continue;
+            };
+            if number != parent {
+                continue;
+            }
+            move_point!(fs.root(), folder, PrivateRemoveSync)?;
+            fs_ops::sync_dir_observed(&dir)?;
+            let same = match (finding.look, fs.look_private(debt.path())) {
+                (PrivateLook::Absent { .. }, PrivateLook::Absent { parent: now }) => now == parent,
+                (
+                    PrivateLook::Occupied { number, .. },
+                    PrivateLook::Occupied {
+                        parent: now,
+                        number: other,
+                        ..
+                    },
+                ) => now == parent && number == other,
+                _ => false,
+            };
+            if same {
+                return workspace
+                    .move_store()?
+                    .clear_private_debt(self, debt.path())
+                    .into_result();
+            }
+        }
+        Err(held_conflict())
+    }
+}
+
+/// A folded lookup is never a license to unlink the other spelling.
+/// Check each component of an occupied path, including the directory
+/// under which a case-only folder move carries a whole subtree.
+fn exact_part(store: &crate::SidecarStore, name: &str, spelling: Spelled) -> Result<bool> {
+    if !matches!(spelling, Spelled::Listed { .. }) {
+        return Ok(false);
+    }
+    for (at, _) in name.match_indices('/') {
+        if store.aliases(&name[..at])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Undo a move of the editor store after its user entry was proved
 /// durable at the source. An interruption can leave any prefix of these
 /// steps visible. Prove the entire source set before deleting even the
@@ -1950,18 +2206,8 @@ fn restore_carried(
     let conflict = || ChanError::WriteConflict {
         current_mtime_ns: None,
     };
-    let mut rel = new.to_string();
-    let mut names = vec![rel.clone()];
-    for &(from, to, tmp) in aliases.iter().rev() {
-        if let Some(rest) = rel
-            .strip_prefix(to)
-            .filter(|r| r.is_empty() || r.starts_with('/'))
-        {
-            names.push(format!("{tmp}{rest}"));
-            rel = format!("{from}{rest}");
-            names.push(rel.clone());
-        }
-    }
+    let names = carried_names(new, aliases);
+    let rel = names.last().expect("the destination is always a candidate");
     let mut holder = None;
     let origin = number_of(store.spelled(old)?);
     let mut number = origin;
@@ -1979,7 +2225,7 @@ fn restore_carried(
         }
     }
     let name = holder.ok_or_else(conflict)?;
-    if name == &rel && origin != number {
+    if name == rel && origin != number {
         return Err(conflict());
     }
     let StrictRead::Bytes(bytes) = store.read_strict(name, RECOVERY_RECORD_LIMIT)? else {
@@ -2265,6 +2511,18 @@ impl PublishedMove {
         related.collect()
     }
 
+    /// The exact document and drawing keys the next removal pass may
+    /// touch. The cursor can advance partway even on a failed barrier.
+    pub fn remaining_sources(&self, limit: usize) -> Vec<String> {
+        let parts: Vec<_> = self.open.parts().collect();
+        source_keys(&self.open)
+            .iter()
+            .skip(self.keys_removed)
+            .take(limit)
+            .filter_map(|key| parts.get(*key.first()?).map(|part| part.path().to_owned()))
+            .collect()
+    }
+
     /// Remove the files the move took from the source's names in the
     /// editor store, at most `keys` documents or drawings in this call, in
     /// the record's sequence, each document's record and then its journal.
@@ -2535,7 +2793,7 @@ impl VerifiedParts<'_> {
         if let Err(error) = published.owned(self.workspace, "verifying the parts of") {
             return Some(Err(error));
         }
-        if !published.root_installed {
+        if !published.root_installed && published.open.declares_history() {
             return Some(Err(ChanError::Io(format!(
                 "verifying the parts of {}: the root of its histories is not installed",
                 published.open.src()
@@ -3953,10 +4211,16 @@ fn composed(
         }
         view.retain(|(old, _)| !uncertain.contains(old));
     }
-    let plan = super::RewritePlan::new(
+    let mut plan = super::RewritePlan::new(
         effective,
         view.iter().map(|(old, projected)| (old, projected)),
     );
+    for old in &uncertain {
+        plan.uncertain_links.insert(old.clone());
+        if let Some(stem) = old.strip_suffix(".md") {
+            plan.uncertain_links.insert(stem.to_owned());
+        }
+    }
     Composition { plan, uncertain }
 }
 

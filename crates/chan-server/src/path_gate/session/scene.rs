@@ -34,6 +34,7 @@ use serde_json::Value;
 
 #[cfg(test)]
 use crate::extract::Query;
+use crate::path_gate::moves::boards::Board;
 use crate::path_gate::op::{Admit, Admitted, SceneSocket};
 use crate::path_gate::scene_sessions::scene::SceneError;
 use crate::path_gate::scene_sessions::{AttachError, PushError};
@@ -57,6 +58,10 @@ pub struct SceneQuery {
     w: String,
     /// Only "1" opts into retrying a push across a whole-scene write.
     replace_retry: Option<String>,
+    #[serde(rename = "move")]
+    follow_move: Option<String>,
+    client: Option<String>,
+    resume: Option<String>,
     /// The file root the dial names. A session serves the workspace root
     /// alone, as `names_another_root` says.
     #[serde(default)]
@@ -149,6 +154,8 @@ pub(crate) enum ServerFrame {
     /// surface the resolve UI immediately.
     #[serde(rename = "snapshot")]
     Snapshot {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
         path: String,
         version: u64,
         elements: Vec<Value>,
@@ -253,6 +260,15 @@ pub(crate) enum ServerFrame {
     /// flushing and takes no push until a file is back at the path.
     #[serde(rename = "removed")]
     Removed,
+    /// A provisional handoff or a proved old-path redirect. Terminal.
+    #[serde(rename = "moved")]
+    Moved {
+        from: String,
+        to: String,
+        client: String,
+        intent_id: String,
+        done: bool,
+    },
     /// Protocol error (malformed frame, bad element payload, oversized
     /// scene, a push into a session whose file is gone or that a move of its
     /// file holds), followed by the server closing this attachment.
@@ -384,13 +400,35 @@ async fn scene_ws(
     state
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
+    let board = if query.follow_move.as_deref() == Some("1") {
+        let Some(client) = query
+            .client
+            .as_deref()
+            .filter(|id| crate::path_gate::doc_sessions::valid_client(id))
+        else {
+            error_close(&mut socket, "invalid client id", "attach-failed").await;
+            return;
+        };
+        Some(Board {
+            client,
+            resume: query.resume.as_deref() == Some("1"),
+        })
+    } else {
+        None
+    };
     let mut handle = match state
         .workspace
         .scenes
-        .attach_in(&workspace, &query.path, &query.w, expected)
+        .attach_in(&workspace, &query.path, &query.w, expected, board)
         .await
     {
         Ok(handle) => handle,
+        Err(AttachError::Moved(frame)) => {
+            let _ = socket.send(Message::text(frame)).await;
+            let close = crate::routes::editor_close_frame(&state, false, "drawing moved");
+            let _ = socket.send(Message::Close(Some(close))).await;
+            return;
+        }
         Err(e) => {
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
@@ -400,6 +438,8 @@ async fn scene_ws(
             let reason = match e {
                 AttachError::RecordTooLarge => "doc-too-large",
                 AttachError::Busy => "path-busy",
+                AttachError::ClientInUse => "client-id-in-use",
+                AttachError::MoveUnverified => "move-unverified",
                 _ => "attach-failed",
             };
             error_close(&mut socket, &e.to_string(), reason).await;
@@ -442,10 +482,14 @@ async fn scene_ws(
                     Ok(Message::Text(text)) => match serde_json::from_str::<ClientFrame>(&text) {
                         Ok(ClientFrame::Push { elements, app_state, files }) => {
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
+                            #[cfg(test)]
+                            if let Some((read, resume)) = tests::PUSH_WAIT.take() {
+                                let _ = read.send(());
+                                let _ = resume.await;
+                            }
                             if let Err(e) = handle.push(elements, app_state, files) {
-                                error_close(&mut socket, &e.to_string(), push_error_reason(&e))
-                                    .await;
-                                break;
+                                ordered_error(&state, &mut socket, &handle, &mut frames, &e.to_string(), push_error_reason(&e)).await;
+                                return;
                             }
                         }
                         Ok(ClientFrame::ReplaceSeen { replace }) => {
@@ -459,8 +503,8 @@ async fn scene_ws(
                             // A frame this route cannot parse means a
                             // desynced or drifted peer: per the contract,
                             // error loudly and close, never a silent drop.
-                            error_close(
-                                &mut socket,
+                            ordered_error(
+                                &state, &mut socket, &handle, &mut frames,
                                 &format!("invalid scene frame: {e}"),
                                 "malformed-frame",
                             )
@@ -471,8 +515,8 @@ async fn scene_ws(
                     // The contract is JSON text frames only; binary is a
                     // drifted peer, same loud path as malformed JSON.
                     Ok(Message::Binary(_)) => {
-                        error_close(
-                            &mut socket,
+                        ordered_error(
+                            &state, &mut socket, &handle, &mut frames,
                             "binary frames are not in the scene contract",
                             "malformed-frame",
                         )
@@ -490,8 +534,8 @@ async fn scene_ws(
                         // as a network blip the client reconnects and resends
                         // into.
                         if exceeds_message_limit(e) {
-                            error_close(
-                                &mut socket,
+                            ordered_error(
+                                &state, &mut socket, &handle, &mut frames,
                                 &format!(
                                     "scene message exceeds the {SCENE_WS_MESSAGE_LIMIT}-byte limit"
                                 ),
@@ -555,6 +599,30 @@ async fn scene_ws(
     // stamps the detach grace and requests a prompt flush.
 }
 
+/// The biased read can beat an earlier answer or a terminal already
+/// queued by the session. Drain that finite prefix before the close.
+async fn ordered_error(
+    state: &AppState,
+    socket: &mut WebSocket,
+    handle: &crate::path_gate::scene_sessions::SceneAttachHandle,
+    frames: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    message: &str,
+    reason: &'static str,
+) {
+    let live = handle.cut_answers(frames);
+    while let Some(frame) = frames.recv().await {
+        if socket.send(Message::text(frame)).await.is_err() {
+            return;
+        }
+    }
+    if live {
+        error_close(socket, message, reason).await;
+    } else {
+        let close = crate::routes::editor_close_frame(state, false, "scene session closed");
+        let _ = socket.send(Message::Close(Some(close))).await;
+    }
+}
+
 /// Whether a read failed because the peer's message or frame passed the
 /// socket's size limit, as opposed to a transport or protocol failure.
 fn exceeds_message_limit(error: axum::Error) -> bool {
@@ -615,7 +683,9 @@ mod tests {
     use crate::path_gate::scene_sessions::SceneRegistry;
     use axum::http::StatusCode;
     use serde_json::json;
+    use std::cell::Cell;
     use tempfile::TempDir;
+    use tokio::sync::oneshot;
 
     fn enc(frame: &ServerFrame) -> String {
         serde_json::to_string(frame).expect("serialize server frame")
@@ -716,6 +786,7 @@ mod tests {
     #[test]
     fn server_snapshot_pins_the_wire_shape() {
         let full = ServerFrame::Snapshot {
+            client: None,
             path: "boards/b.excalidraw".into(),
             version: 3,
             elements: vec![json!({"id":"x","version":1,"versionNonce":2,"isDeleted":false})],
@@ -743,6 +814,7 @@ mod tests {
         // Disk state unknown (e.g. after `removed`): mtime_ns is null,
         // not omitted; the client stamps savedMtimeNs unconditionally.
         let unknown = ServerFrame::Snapshot {
+            client: None,
             path: "b".into(),
             version: 0,
             elements: vec![],
@@ -770,6 +842,7 @@ mod tests {
             (None, "null"),
         ] {
             let conflicted = ServerFrame::Snapshot {
+                client: None,
                 path: "b".into(),
                 version: 1,
                 elements: vec![],
@@ -1176,14 +1249,14 @@ mod tests {
         // A claim over the drawing's folder fences its cold attach too.
         let workspace = state.workspace.test_workspace().unwrap();
         state.workspace.docs.ensure_inventory(&workspace).await;
-        let prefixes = [String::new()];
+        let prefixes = [String::from("b.excalidraw")];
         let planned = state.workspace.docs.indexed_paths(&prefixes).unwrap();
         let claim = state
             .workspace
             .docs
             .try_claim(&prefixes, &planned)
             .unwrap()
-            .expect("the test claims the workspace");
+            .expect("the test claims the drawing");
         let (texts, close) = whole_exchange(address, "b.excalidraw").await;
         assert_hello_then_refusal(&texts, close, "path-busy");
         assert!(state.workspace.scenes.get("b.excalidraw").is_none());
@@ -1399,6 +1472,282 @@ mod tests {
         let snapshot = next_frame(&mut page).await;
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
         (page, snapshot)
+    }
+
+    #[tokio::test]
+    async fn opted_in_board_snapshots_echo_their_client() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state).await;
+        let (_fresh, first) = open_board(address, "&move=1&client=canvas-1").await;
+        let (_again, resume) = open_board(address, "&move=1&client=canvas-1&resume=1").await;
+        let (_probe, probe) = open_board(address, "&move=1&client=canvas-2&resume=1").await;
+        for (frame, client) in [
+            (first, "canvas-1"),
+            (resume, "canvas-1"),
+            (probe, "canvas-2"),
+        ] {
+            assert_eq!(frame["client"], client);
+        }
+        for query in ["", "&client=ignored", "&move=0&client=ignored&resume=1"] {
+            let (_legacy, frame) = open_board(address, query).await;
+            assert!(frame.get("client").is_none());
+        }
+        for query in ["&move=1", "&move=1&client=", "&move=1&client=bad.id"] {
+            let (frames, close) = whole_exchange(address, &format!("b.excalidraw{query}")).await;
+            assert_hello_then_refusal(&frames, close, "attach-failed");
+        }
+        server.abort();
+    }
+
+    async fn end_board(
+        state: &Arc<AppState>,
+    ) -> (
+        crate::path_gate::scene_sessions::SceneCarry,
+        chan_workspace::Landed,
+    ) {
+        use crate::path_gate::{self, Op};
+        let path = "b.excalidraw";
+        let target = "c.excalidraw";
+        let gate = &state.workspace.gate;
+        let scenes = &state.workspace.scenes;
+        let workspace = state.workspace.test_workspace().unwrap();
+        let lease = path_gate::top_level(gate.admit(
+            Op::Move,
+            gate.test_generation(),
+            vec![path.into(), target.into()],
+            None,
+        ))
+        .await
+        .unwrap();
+        let leaving = scenes.prepare_for_move(path, &lease).unwrap().unwrap();
+        assert!(scenes
+            .checkpoint_move(&leaving, target, &workspace, &state.self_writes, &lease)
+            .await
+            .unwrap());
+        let image = chan_workspace::Landed::observe(&workspace, path)
+            .evidence()
+            .unwrap();
+        scenes
+            .capture_move(&leaving, target, &lease)
+            .await
+            .unwrap()
+            .unwrap();
+        let carry = scenes
+            .end_move(leaving, target, "rename", &lease)
+            .await
+            .unwrap();
+        (carry, image)
+    }
+
+    #[tokio::test]
+    async fn opted_in_boards_follow_and_legacy_boards_hear_removed() {
+        let (_cfg, root, state) = board_state();
+        let _volume = chan_workspace::move_hooks::volume(state.workspace.test_root());
+        let (address, server) = serve(state.clone()).await;
+        let (mut opted, _) = open_board(address, "&move=1&client=board").await;
+        let (mut legacy, snapshot) = open_board(address, "").await;
+        assert!(snapshot.get("client").is_none());
+        send_frame(&mut opted, &json!({"type":"push","elements":[]})).await;
+        assert_eq!(next_frame(&mut opted).await["type"], "push-ok");
+        let (carry, image) = end_board(&state).await;
+        let mut hint = json!({
+            "type":"moved", "from":"b.excalidraw", "to":"c.excalidraw",
+            "client":"board", "intent_id":"rename", "done":false,
+        });
+        assert_eq!(next_frame(&mut opted).await, hint);
+        assert_eq!(policy_close(&mut opted).await.0, 1000);
+        let scenes = &state.workspace.scenes;
+        assert!(scenes.get("c.excalidraw").is_none());
+        std::fs::rename(
+            root.path().join("b.excalidraw"),
+            root.path().join("c.excalidraw"),
+        )
+        .unwrap();
+        let staged = carry.stage(&image, chan_workspace::Relation::Same);
+        assert!(scenes.get("c.excalidraw").is_none());
+        scenes.commit_scene(&carry, staged).unwrap();
+        assert_eq!(next_frame(&mut legacy).await, json!({"type":"removed"}));
+        assert_eq!(policy_close(&mut legacy).await.0, 1000);
+        let retry = "b.excalidraw&move=1&client=board&resume=1";
+        let (frames, close) = whole_exchange(address, retry).await;
+        assert_hello_then_refusal(&frames, close, "path-busy");
+        scenes.release_boards("rename");
+        let (frames, close) = whole_exchange(address, retry).await;
+        hint["done"] = json!(true);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], HELLO);
+        assert_eq!(serde_json::from_str::<Value>(&frames[1]).unwrap(), hint);
+        assert_eq!(close.unwrap().0, 1000);
+        let mut target = dial(address, "c.excalidraw&move=1&client=board&resume=1").await;
+        assert_eq!(next_frame(&mut target).await["type"], "hello");
+        let snapshot = next_frame(&mut target).await;
+        assert_eq!(snapshot["type"], "snapshot");
+        assert_eq!(snapshot["client"], "board");
+        server.abort();
+    }
+
+    type PushWait = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    thread_local! {
+        pub(super) static PUSH_WAIT: Cell<Option<PushWait>> = const { Cell::new(None) };
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_legacy_board_hears_queued_frames_before_a_push_error() {
+        for outcome in ["committed", "aborted", "moving"] {
+            let (_cfg, _root, state) = board_state();
+            let (address, server) = serve(state.clone()).await;
+            let (mut page, _) = open_board(address, "").await;
+            let workspace = state.workspace.test_workspace().unwrap();
+            let scenes = &state.workspace.scenes;
+            let peer = scenes
+                .attach(&workspace, "b.excalidraw", "peer")
+                .await
+                .unwrap();
+            let (carry, image) = end_board(&state).await;
+            // A socket write need not make the server's read ready before
+            // the queued terminal closes the transport. Hold the decoded
+            // push until its earlier answers are waiting in the outbox.
+            let (signal, read) = oneshot::channel();
+            let (resume, held) = oneshot::channel();
+            PUSH_WAIT.set(Some((signal, held)));
+            send_frame(&mut page, &json!({"type":"push", "elements":[]})).await;
+            tokio::time::timeout(std::time::Duration::from_secs(30), read)
+                .await
+                .expect("the socket reads the push")
+                .unwrap();
+            peer.cursor(1., 2., None, None);
+            match outcome {
+                "committed" => scenes
+                    .commit_scene(&carry, carry.stage(&image, chan_workspace::Relation::Same))
+                    .unwrap(),
+                "aborted" => scenes.abort_scene(&carry).unwrap(),
+                _ => {}
+            }
+            resume.send(()).unwrap();
+            assert_eq!(next_frame(&mut page).await["type"], "cursor");
+            match outcome {
+                "committed" => assert_eq!(next_frame(&mut page).await, json!({"type":"removed"})),
+                "aborted" => {}
+                _ => assert_eq!(next_frame(&mut page).await["reason"], "moving"),
+            }
+            let (code, _) = policy_close(&mut page).await;
+            assert_eq!(code, if outcome == "moving" { 1008 } else { 1000 });
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_opted_in_drawing_hears_move_unverified_at_a_held_path() {
+        use crate::path_gate::moves::filter::Coverage;
+
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let gate = &state.workspace.gate;
+        for (coverage, legacy, opted_in) in [
+            (
+                Coverage::Held("id".into()),
+                "attach-failed",
+                "move-unverified",
+            ),
+            (Coverage::Pending("group".into()), "path-busy", "path-busy"),
+        ] {
+            assert!(gate.filter.replace(
+                gate.test_generation(),
+                vec![("b.excalidraw".into(), coverage)],
+                None
+            ));
+            for (query, reason) in [("", legacy), ("&move=1&client=canvas", opted_in)] {
+                let (frames, close) =
+                    whole_exchange(address, &format!("b.excalidraw{query}")).await;
+                assert_hello_then_refusal(&frames, close, reason);
+                assert!(state.workspace.scenes.get("b.excalidraw").is_none());
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_reuse_of_a_bound_board_client_is_refused() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let (_first, _) = open_board(address, "&move=1&client=canvas").await;
+        let session = state.workspace.scenes.get("b.excalidraw").unwrap();
+        let (frames, close) = whole_exchange(address, "b.excalidraw&move=1&client=canvas").await;
+        assert_hello_then_refusal(&frames, close, "client-id-in-use");
+        assert_eq!(
+            serde_json::from_str::<Value>(&frames[1]).unwrap()["message"],
+            "client id already bound"
+        );
+        assert_eq!(session.attach_count(), 1);
+        let (_resumed, frame) = open_board(address, "&move=1&client=canvas&resume=1").await;
+        assert_eq!(frame["client"], "canvas");
+        assert_eq!(session.attach_count(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_scene_attach_at_a_removed_drawing_answers_busy_on_a_failed_look() {
+        use crate::path_gate::moves::presence_fault::{assert_consumed, inject, Fault};
+        use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
+        let (cfg, root, state) = board_state();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let (_first, _) = open_board(address, "").await;
+        let path = "b.excalidraw";
+        let session = state.workspace.scenes.get(path).unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
+        let seed = std::fs::read(root.path().join(path)).unwrap();
+        std::fs::remove_file(root.path().join(path)).unwrap();
+        state
+            .workspace
+            .scenes
+            .reconcile_event(
+                &workspace,
+                WatchEvent::file(WatchKind::Removed, path, WorkspaceGeneration::default()),
+            )
+            .await;
+        session.test_backdate_pending_removal();
+        state.workspace.scenes.reconcile_pending(&workspace).await;
+        assert!(session.is_removed());
+
+        let busy = || async {
+            let (frames, close) =
+                whole_exchange(address, "b.excalidraw&move=1&client=canvas").await;
+            assert_hello_then_refusal(&frames, close, "path-busy");
+            assert!(session.is_removed());
+            assert_eq!(session.attach_count(), 1);
+        };
+        for fault in [
+            Fault::Classify,
+            Fault::Root,
+            Fault::Recheck,
+            Fault::Cancelled,
+        ] {
+            inject(&workspace, path, fault);
+            busy().await;
+            assert_consumed(&workspace, path);
+        }
+        let parked = cfg.path().join("parked");
+        std::fs::rename(root.path(), &parked).unwrap();
+        busy().await;
+        std::fs::create_dir(root.path()).unwrap();
+        busy().await;
+        std::fs::remove_dir(root.path()).unwrap();
+        std::fs::rename(parked, root.path()).unwrap();
+        let (mut absent, snapshot) = open_board(address, "&move=1&client=canvas").await;
+        assert_eq!(snapshot["client"], "canvas");
+        assert_eq!(next_frame(&mut absent).await["type"], "removed");
+        assert!(session.is_removed());
+        std::fs::create_dir(root.path().join(path)).unwrap();
+        let (mut directory, _) = open_board(address, "").await;
+        assert_eq!(next_frame(&mut directory).await["type"], "removed");
+        assert!(session.is_removed());
+        std::fs::remove_dir(root.path().join(path)).unwrap();
+        std::fs::write(root.path().join(path), seed).unwrap();
+        let (_back, _) = open_board(address, "").await;
+        assert!(!session.is_removed());
+        assert_eq!(session.attach_count(), 4);
+        server.abort();
     }
 
     async fn send_frame(page: &mut Client, frame: &Value) {
@@ -2026,8 +2375,7 @@ mod tests {
 
     // ---- a push while a move holds the file, over a real route ------------
 
-    /// A move of `from` to `to` through the tenant's router: its status.
-    async fn post_move(state: Arc<AppState>, from: &str, to: &str) -> axum::http::StatusCode {
+    async fn move_response(state: Arc<AppState>, from: &str, to: &str) -> axum::response::Response {
         use tower::ServiceExt;
         let body = json!({ "from": from, "to": to }).to_string();
         crate::router(state)
@@ -2039,7 +2387,186 @@ mod tests {
             )
             .await
             .unwrap()
-            .status()
+    }
+
+    async fn post_move(state: Arc<AppState>, from: &str, to: &str) -> StatusCode {
+        move_response(state, from, to).await.status()
+    }
+
+    #[tokio::test]
+    async fn a_durable_move_renews_both_live_boards_and_keeps_a_failed_relationship() {
+        let (_cfg, root, state) = board_state();
+        let ws = state.workspace.test_workspace().unwrap();
+        let _volume = chan_workspace::move_hooks::volume(ws.root());
+        let (address, server) = serve(state.clone()).await;
+        let (from, to) = ("b.excalidraw", "c.excalidraw");
+        let (mut one, _) = open_board(address, "&move=1&client=one").await;
+        let (mut two, _) = open_board(address, "&move=1&client=two").await;
+        let (mut legacy, _) = open_board(address, "").await;
+        send_frame(&mut one, &add_stroke()).await;
+        expect_ack(&mut one, 1).await;
+        let scenes = &state.workspace.scenes;
+        let accepted = scenes.get(from).unwrap().authority_view().0;
+        let before = ws.read_text(from).unwrap();
+        assert_ne!(before, accepted);
+
+        let answer = move_response(state.clone(), from, to).await;
+        let status = answer.status();
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = body["items"][0]["intent_id"].as_str().unwrap();
+        let moved = |client: &str, done| {
+            json!({
+                "type":"moved", "from":from, "to":to, "client":client, "intent_id":id, "done":done
+            })
+        };
+        for page in [&mut two, &mut legacy] {
+            assert_eq!(next_frame(page).await["type"], "update");
+        }
+        for (page, expected) in [
+            (&mut one, moved("one", false)),
+            (&mut two, moved("two", false)),
+            (&mut legacy, json!({"type":"removed"})),
+        ] {
+            assert_eq!(next_frame(page).await, expected);
+            assert_eq!(policy_close(page).await.0, 1000);
+        }
+        assert!(scenes.get(from).is_none());
+        assert_eq!(scenes.get(to).unwrap().authority_view().0, accepted);
+        assert_eq!(ws.read_text(to).unwrap(), before);
+        scenes.flush_pass(&ws, &state.self_writes).await;
+        assert_eq!(ws.read_text(to).unwrap(), accepted);
+        let resume = |path: &str, client: &str| format!("{path}&move=1&client={client}&resume=1");
+        for client in ["one", "two"] {
+            let (frames, close) = whole_exchange(address, &resume(from, client)).await;
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0], HELLO);
+            assert_eq!(
+                serde_json::from_str::<Value>(&frames[1]).unwrap(),
+                moved(client, true)
+            );
+            assert_eq!(close.unwrap().0, 1000);
+            let mut page = dial(address, &resume(to, client)).await;
+            assert_eq!(next_frame(&mut page).await["type"], "hello");
+            let snapshot = next_frame(&mut page).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            assert_eq!(snapshot["client"], client);
+            assert_eq!(snapshot["elements"][0]["id"], "stroke");
+            assert_eq!(snapshot["version"], 1);
+            assert_eq!(snapshot["dirty"], false);
+        }
+
+        // Retain the original inode so even identical bytes cannot make
+        // the new file a continuation. Returning the original later must
+        // not make the failed relationship trustworthy on another move.
+        let parked = root.path().join("parked");
+        std::fs::rename(root.path().join(to), &parked).unwrap();
+        ws.write_text(to, &accepted).unwrap();
+        for (source, target) in [(to, "d.excalidraw"), ("d.excalidraw", "e.excalidraw")] {
+            if source != to {
+                std::fs::rename(&parked, root.path().join(source)).unwrap();
+            }
+            assert_eq!(
+                post_move(state.clone(), source, target).await,
+                StatusCode::OK
+            );
+            for client in ["one", "two"] {
+                for path in [source, target] {
+                    let (frames, close) = whole_exchange(address, &resume(path, client)).await;
+                    assert_hello_then_refusal(&frames, close, "move-unverified");
+                }
+            }
+            assert_eq!(scenes.get(target).unwrap().attach_count(), 0);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_collision_after_a_board_hint_restores_the_source_and_its_prior_redirect() {
+        let (_cfg, _root, state) = board_state();
+        let ws = state.workspace.test_workspace().unwrap();
+        let _volume = chan_workspace::move_hooks::volume(ws.root());
+        let (address, server) = serve(state.clone()).await;
+        let (first, second) = ("b.excalidraw", "c.excalidraw");
+        let (mut board, _) = open_board(address, "&move=1&client=canvas").await;
+        send_frame(&mut board, &add_stroke()).await;
+        expect_ack(&mut board, 1).await;
+        let accepted = state
+            .workspace
+            .scenes
+            .get(first)
+            .unwrap()
+            .authority_view()
+            .0;
+        for source in [first, second] {
+            let mut legacy = dial(address, source).await;
+            assert_eq!(next_frame(&mut legacy).await["type"], "hello");
+            assert_eq!(next_frame(&mut legacy).await["type"], "snapshot");
+            let (at, release) =
+                crate::path_gate::http::files::move_exclusive_hold::hold(ws.root(), source);
+            let blocked = if source == first {
+                "taken.excalidraw"
+            } else {
+                "other.excalidraw"
+            };
+            let moving = tokio::spawn(post_move(state.clone(), source, blocked));
+            tokio::time::timeout(ATTACH_WINDOW, at)
+                .await
+                .unwrap()
+                .unwrap();
+            let hint = next_frame(&mut board).await;
+            assert_eq!(hint["type"], "moved");
+            assert_eq!(hint["done"], false);
+            assert_eq!(hint["to"], blocked);
+            assert_eq!(policy_close(&mut board).await.0, 1000);
+            let outside = drawing(json!([label("taken", 1, 1)]));
+            ws.write_text(blocked, &outside).unwrap();
+            release.send(()).unwrap();
+            assert_eq!(moving.await.unwrap(), StatusCode::CONFLICT);
+            assert_eq!(ws.read_text(blocked).unwrap(), outside);
+            assert_eq!(policy_close(&mut legacy).await.0, 1000);
+            board = dial(address, &format!("{source}&move=1&client=canvas&resume=1")).await;
+            assert_eq!(next_frame(&mut board).await["type"], "hello");
+            let snapshot = next_frame(&mut board).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            assert_eq!(snapshot["client"], "canvas");
+            assert_eq!(snapshot["elements"][0]["id"], "stroke");
+            if source == first {
+                assert_eq!(snapshot["dirty"], true);
+                state
+                    .workspace
+                    .scenes
+                    .flush_pass(&ws, &state.self_writes)
+                    .await;
+                assert_eq!(next_frame(&mut board).await["type"], "flush");
+                assert_eq!(ws.read_text(first).unwrap(), accepted);
+                assert_eq!(
+                    post_move(state.clone(), first, second).await,
+                    StatusCode::OK
+                );
+                assert_eq!(next_frame(&mut board).await["type"], "moved");
+                assert_eq!(policy_close(&mut board).await.0, 1000);
+                board = dial(address, &format!("{second}&move=1&client=canvas&resume=1")).await;
+                assert_eq!(next_frame(&mut board).await["type"], "hello");
+                assert_eq!(next_frame(&mut board).await["type"], "snapshot");
+            }
+        }
+        let (frames, close) =
+            whole_exchange(address, "b.excalidraw&move=1&client=canvas&resume=1").await;
+        let redirect: Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(redirect["type"], "moved");
+        assert_eq!(redirect["done"], true);
+        assert_eq!(redirect["to"], second);
+        assert_eq!(close.unwrap().0, 1000);
+        server.abort();
     }
 
     /// The types of the frames a socket hears until it is silent for 300 ms.
@@ -2076,6 +2603,11 @@ mod tests {
         for rename_fails in [true, false] {
             let (_cfg, root, state) = board_state();
             let workspace = state.workspace.test_workspace().unwrap();
+            let _fallback = chan_workspace::move_hooks::force_class(
+                workspace.root(),
+                None,
+                chan_workspace::MoveArm::Fallback,
+            );
             let (address, server) = serve(state.clone()).await;
             let mut board = dial(address, "b.excalidraw").await;
             assert_eq!(next_frame(&mut board).await["type"], "hello");
@@ -2220,6 +2752,11 @@ mod tests {
         .to_string();
         let (_cfg, root, state) = board_state();
         let workspace = state.workspace.test_workspace().unwrap();
+        let _fallback = chan_workspace::move_hooks::force_class(
+            workspace.root(),
+            None,
+            chan_workspace::MoveArm::Fallback,
+        );
         workspace
             .write_text("other.excalidraw", board_text)
             .unwrap();
