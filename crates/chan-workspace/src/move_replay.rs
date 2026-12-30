@@ -991,9 +991,9 @@ fn replayed(
     }
     if let Some(Holds::Entry(number)) = beside {
         let path = open.sealed(PrivateRole::Beside);
-        if !path
+        if path
             .as_deref()
-            .is_some_and(|path| visible_durable(fs, path, open.is_folder(), number).is_ok())
+            .is_none_or(|path| visible_durable(fs, path, open.is_folder(), number).is_err())
         {
             found
                 .pending

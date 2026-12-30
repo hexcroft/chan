@@ -665,7 +665,11 @@ impl Job {
             assert!(held[0].paths().is_empty());
             assert_eq!(held[0].debts().len(), 1);
             assert_eq!(held[0].debts()[0].path(), private[0]);
-            assert_eq!(fs::read(tree.disk(&private[0])).unwrap(), b"");
+            // The placeholder is created with mode 0. Check the entry
+            // without opening it or following a replacement symlink.
+            let entry = fs::symlink_metadata(tree.disk(&private[0])).unwrap();
+            assert!(entry.is_file());
+            assert_eq!(entry.len(), 0);
         } else {
             assert!(private.is_empty(), "{self:?} {cut:?} {private:?}");
         }

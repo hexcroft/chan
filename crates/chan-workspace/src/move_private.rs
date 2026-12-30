@@ -427,10 +427,9 @@ pub(crate) fn restore_private(
     from: &NameAt<'_>,
     to: &NameAt<'_>,
     folder: bool,
-    beside: bool,
+    _beside: bool,
     number: FileNumber,
 ) -> Result<bool> {
-    let fs = from.fs;
     let error =
         |err| ChanError::io_with_context(err, format!("restoring {} at {}", from.rel, to.rel));
     let kind = if folder {
@@ -438,12 +437,17 @@ pub(crate) fn restore_private(
     } else {
         EntryKind3::File
     };
-    let reached = if beside {
-        move_point!(fs.root(), to.rel, BesidePublish)
-    } else {
-        move_point!(fs.root(), to.rel, RestoreSource)
+    #[cfg(any(test, feature = "test-hooks"))]
+    let sync_point = {
+        use crate::move_hooks::Point;
+        let (publish, sync) = if _beside {
+            (Point::BesidePublish, Point::BesidePublishSync)
+        } else {
+            (Point::RestoreSource, Point::RestoreSourceSync)
+        };
+        crate::move_hooks::reach_at(from.fs.root(), to.rel, publish).map_err(error)?;
+        sync
     };
-    reached.map_err(error)?;
     if look_named(from).map_err(error)? != Some((number, kind)) {
         return Err(ChanError::Io(format!(
             "{} no longer holds the moved entry",
@@ -473,11 +477,10 @@ pub(crate) fn restore_private(
         .map_err(error)?;
     }
     let parent = folder_of(to.rel);
-    let reached = if beside {
-        move_point!(fs.root(), parent, BesidePublishSync)
-    } else {
-        move_point!(fs.root(), parent, RestoreSourceSync)
-    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let reached = crate::move_hooks::reach_at(from.fs.root(), parent, sync_point);
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let reached = Ok(());
     synced(reached, to.parent, parent)?;
     if look_named(to).map_err(error)? != Some((number, kind)) {
         return Err(ChanError::Io(format!(
