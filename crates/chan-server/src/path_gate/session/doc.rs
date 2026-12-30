@@ -364,6 +364,9 @@ impl TenantWorkspace {
         let clients = state.client_sessions.clone();
         let holder = query.h.clone();
         let window = query.w.clone();
+        // The upgrade resumes on a different task, after the request ends.
+        #[cfg(test)]
+        let dial = crate::path_gate::witness::origin();
         ws.on_upgrade(move |socket| {
             crate::client_connections::serve(
                 socket,
@@ -373,7 +376,10 @@ impl TenantWorkspace {
                 "document",
                 move |socket, client| async move {
                     let _client = client;
-                    upgraded_ws(socket, state, workspace, query, expected).await;
+                    let upgraded = upgraded_ws(socket, state, workspace, query, expected);
+                    #[cfg(test)]
+                    let upgraded = crate::path_gate::detector::fresh(dial, upgraded);
+                    upgraded.await;
                 },
             )
         })
@@ -574,6 +580,17 @@ static TEST_FORCED_FLUSH_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWai
 #[cfg(test)]
 static TEST_SYNC_ATTACH_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
     std::sync::LazyLock::new(Default::default);
+
+/// A dial can lose its client after extraction but before the operation
+/// registers the upgrade callback. Both socket routes wait here.
+#[cfg(all(test, unix))]
+static TEST_UPGRADE_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(all(test, unix))]
+pub(crate) async fn wait_before_upgrade(state: &AppState) {
+    wait_if_held(&TEST_UPGRADE_WAITS, state).await;
+}
 
 /// Signal the read of the next push on this tenant, then wait for release.
 #[cfg(test)]
@@ -5563,7 +5580,7 @@ pub(crate) mod tests {
 
         /// A sync of client `c1` on the note, resumed at `version` of `epoch`
         /// over `text`.
-        fn at(epoch: &str, version: u64, text: &str) -> Value {
+        pub(super) fn at(epoch: &str, version: u64, text: &str) -> Value {
             json!({
                 "path": "a.md", "w": "win-1", "client": "c1",
                 "epoch": epoch, "version": version, "base_sha256": sha(text),
@@ -5572,7 +5589,7 @@ pub(crate) mod tests {
 
         /// A push of client `c1` at `version` of `epoch`: one update numbered
         /// `seq` of `changes`.
-        fn push(epoch: &str, version: u64, seq: u64, changes: Value) -> Value {
+        pub(super) fn push(epoch: &str, version: u64, seq: u64, changes: Value) -> Value {
             json!({
                 "type": "push", "version": version, "epoch": epoch,
                 "updates": [{"clientID": "c1", "seq": seq, "changes": changes}],
@@ -5581,7 +5598,7 @@ pub(crate) mod tests {
 
         /// A first sync of client `c0` on the note: the id of its history and
         /// its file's time.
-        async fn opened(state: &Arc<AppState>) -> (String, Value) {
+        pub(super) async fn opened(state: &Arc<AppState>) -> (String, Value) {
             let (status, answer) =
                 post_sync(state, json!({"path": "a.md", "w": "win-1", "client": "c0"})).await;
             assert_eq!(
@@ -7338,7 +7355,7 @@ pub(crate) mod tests {
     /// admit another tenant minted is answered. No flusher, reconciler or
     /// reaper runs on these tenants, so a tenant's admission log holds what
     /// its requests admitted and nothing else.
-    mod typed_ops {
+    pub(in crate::path_gate::session) mod typed_ops {
         use super::*;
         use serde_json::json;
         use tower::ServiceExt;
@@ -7346,10 +7363,11 @@ pub(crate) mod tests {
         use crate::path_gate::doc_sessions::DocSession;
         use crate::path_gate::endpoint::{GetDocWs, PostDocSync};
         use crate::path_gate::http::test_support::{issued, minted_admit};
-        use crate::path_gate::http::{Assembly, MintWitness};
-        use crate::path_gate::witness::AdmissionRecord;
+        use crate::path_gate::http::{Assembly, MintWitness, RowKey};
+        use crate::path_gate::op::Source;
+        use crate::path_gate::witness::{AdmissionRecord, Entry, Origin, PassId, Spawner};
         use crate::path_gate::{top_level, Op};
-        use crate::route_authority::{TenantTable, Verb};
+        use crate::route_authority::{OpId, TenantTable, Verb};
 
         /// What the upgrade answers a request whose `Connection` header asks
         /// for none, in its own words.
@@ -7447,6 +7465,269 @@ pub(crate) mod tests {
                 .expect("infallible router")
         }
 
+        /// The attachment a dial or a sync creates on a fresh tenant. Both
+        /// kinds of socket keep the dial's identity past the upgrade.
+        pub struct ExpectedAttachment {
+            origin: Origin,
+            generation: u64,
+            path: &'static str,
+            attach_id: u64,
+        }
+
+        impl ExpectedAttachment {
+            /// There is no response extension on the client side of the
+            /// upgrade. Only the nonce comes from the admission.
+            pub fn dial(
+                state: &AppState,
+                path: &'static str,
+                route: &'static str,
+                op: OpId,
+            ) -> Self {
+                let gate = &state.workspace.gate;
+                let entries = gate.test_witness().timeline();
+                let [Entry::Admission {
+                    origin: Some(Origin::Request { source, .. }),
+                    ..
+                }] = entries.as_slice()
+                else {
+                    panic!("expected one admission for the dial, got {entries:?}");
+                };
+                let dial = Self {
+                    origin: Origin::Request {
+                        source: Source::Http {
+                            table: TenantTable::Workspace,
+                            row: RowKey {
+                                verb: Verb::Get,
+                                path: route,
+                            },
+                            branch: None,
+                            nonce: source.nonce(),
+                        },
+                        op,
+                    },
+                    generation: gate.test_generation(),
+                    path,
+                    attach_id: 1,
+                };
+                assert_eq!(entries, [dial.admit(Op::Attach)]);
+                dial
+            }
+
+            pub fn admit(&self, op: Op) -> Entry {
+                Entry::Admission {
+                    origin: Some(self.origin),
+                    record: admission(op, self.path, self.generation),
+                }
+            }
+
+            pub fn push(&self, version: u64) -> Entry {
+                Entry::Push {
+                    origin: Some(self.origin),
+                    generation: self.generation,
+                    attach_id: self.attach_id,
+                    path: self.path.into(),
+                    version,
+                }
+            }
+
+            pub fn detach(&self, dirty: bool) -> Entry {
+                Entry::Detach {
+                    origin: Some(self.origin),
+                    generation: self.generation,
+                    attach_id: self.attach_id,
+                    path: self.path.into(),
+                    dirty,
+                    asked: true,
+                }
+            }
+
+            /// A pass can admit a clean session to consume a prompt flush.
+            /// Only a pass that published a version leaves a settlement.
+            pub fn assert_pass(
+                &self,
+                entries: &[Entry],
+                spawner: Spawner,
+                flush_now: bool,
+                written: Option<u64>,
+            ) -> PassId {
+                let Some(&Entry::Sample { pass, .. }) = entries.first() else {
+                    panic!("expected a flusher sample, got {entries:?}");
+                };
+                let mut expected = vec![
+                    Entry::Sample {
+                        pass,
+                        path: self.path.into(),
+                        flush_now,
+                        due: true,
+                    },
+                    Entry::Admission {
+                        origin: Some(Origin::Background { spawner, pass }),
+                        record: admission(Op::Flush, self.path, self.generation),
+                    },
+                ];
+                if let Some(version) = written {
+                    expected.push(Entry::Settled {
+                        pass,
+                        path: self.path.into(),
+                        version,
+                        generation: self.generation,
+                    });
+                }
+                assert_eq!(entries, expected);
+                pass
+            }
+        }
+
+        fn append(version: u64) -> Value {
+            json!({
+                "type": "push", "version": version,
+                "updates": [{"clientID": "c1", "changes": [9 + version, [0, "x"]]}]
+            })
+        }
+
+        async fn push_note(client: &mut Client, version: u64) {
+            send_text(client, append(version).to_string()).await;
+            let (_, answer, close) = answer_to_push(client).await;
+            assert_eq!(answer["type"], "push-ok", "{answer}");
+            assert_eq!(answer["version"], version + 1);
+            assert_eq!(close, None);
+        }
+
+        #[tokio::test]
+        async fn a_document_socket_records_each_accepted_push_and_its_detach_under_its_dial() {
+            let (_cfg, _root, state) = note_state();
+            let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
+            let (mut client, _) = attach_note(address).await;
+            let dial = ExpectedAttachment::dial(&state, "a.md", "/api/doc/ws", OpId::DocSocket);
+            let session = state.workspace.docs.get("a.md").expect("note");
+            push_note(&mut client, 0).await;
+            push_note(&mut client, 1).await;
+            state.workspace.gate.test_advance_generation();
+            assert_push_refused(&mut client, &append(2), "resetting").await;
+            assert!(detached(&session).await);
+            assert_eq!(session.authority_view().0, "one note\nxx");
+            assert_eq!(session.http_read_view().authority_version, 2);
+            assert_eq!(
+                state.workspace.gate.test_witness().timeline(),
+                [
+                    dial.admit(Op::Attach),
+                    dial.push(1),
+                    dial.push(2),
+                    dial.detach(true)
+                ]
+            );
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn a_sync_exchange_records_its_push_and_its_detach_under_its_requests_nonce() {
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = sync::opened(&state).await;
+            let mut body = sync::at(&epoch, 0, "one note\n");
+            body["push"] = sync::push(&epoch, 0, 1, json!([9, [0, "x"]]));
+            body["flush"] = json!(true);
+            let gate = &state.workspace.gate;
+            let generation = gate.test_generation();
+            let start = gate.test_witness().timeline().len();
+            let response = sync_response(&state, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let sync = ExpectedAttachment {
+                origin: Origin::Request {
+                    source: Source::Http {
+                        table: TenantTable::Workspace,
+                        row: RowKey {
+                            verb: Verb::Post,
+                            path: "/api/doc/sync",
+                        },
+                        branch: None,
+                        nonce: issued(&response).nonce,
+                    },
+                    op: OpId::DocSync,
+                },
+                generation,
+                path: "a.md",
+                attach_id: 2,
+            };
+            let answer = body_json(response).await;
+            assert_eq!(
+                kinds(&answer),
+                ["hello", "updates", "conflict", "flush", "updates", "push-ok", "flush"]
+            );
+            assert_eq!(answer["frames"][6]["dirty"], false);
+            assert_eq!(
+                &gate.test_witness().timeline()[start..],
+                [
+                    sync.admit(Op::Attach),
+                    sync.push(1),
+                    sync.detach(true),
+                    sync.admit(Op::Flush),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_dirty_document_detach_is_settled_by_one_flusher_pass() {
+            let (_cfg, _root, state) = note_state();
+            let workspace = state.workspace.test_workspace().unwrap();
+            let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
+            let (mut client, _) = attach_note(address).await;
+            let dial = ExpectedAttachment::dial(&state, "a.md", "/api/doc/ws", OpId::DocSocket);
+            let session = state.workspace.docs.get("a.md").expect("note");
+            push_note(&mut client, 0).await;
+            assert_eq!(session.test_flush_state(), (true, false));
+            assert_eq!(workspace.read_text("a.md").unwrap(), "one note\n");
+            client.close(None).await.expect("close the socket");
+            assert!(detached(&session).await);
+            state
+                .workspace
+                .docs
+                .flush_pass(&workspace, &state.self_writes)
+                .await;
+            let entries = state.workspace.gate.test_witness().timeline();
+            assert_eq!(
+                entries[..3],
+                [dial.admit(Op::Attach), dial.push(1), dial.detach(true)]
+            );
+            dial.assert_pass(&entries[3..], Spawner::DocFlusher, true, Some(1));
+            assert_eq!(workspace.read_text("a.md").unwrap(), "one note\nx");
+            assert_eq!(session.test_flush_state(), (false, false));
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn a_pass_that_sampled_before_the_detach_settles_with_its_sample_unset() {
+            let (_cfg, _root, state) = note_state();
+            let workspace = state.workspace.test_workspace().unwrap();
+            let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
+            let (mut client, _) = attach_note(address).await;
+            let dial = ExpectedAttachment::dial(&state, "a.md", "/api/doc/ws", OpId::DocSocket);
+            let session = state.workspace.docs.get("a.md").expect("note");
+            push_note(&mut client, 0).await;
+            assert_eq!(session.test_flush_state(), (true, false));
+            session.test_backdate_dirty();
+            state
+                .workspace
+                .docs
+                .flush_pass(&workspace, &state.self_writes)
+                .await;
+            assert_eq!(workspace.read_text("a.md").unwrap(), "one note\nx");
+            assert_eq!(session.test_flush_state(), (false, false));
+            client.close(None).await.expect("close the socket");
+            assert!(detached(&session).await);
+            state
+                .workspace
+                .docs
+                .flush_pass(&workspace, &state.self_writes)
+                .await;
+            let entries = state.workspace.gate.test_witness().timeline();
+            assert_eq!(entries[..2], [dial.admit(Op::Attach), dial.push(1)]);
+            let before = dial.assert_pass(&entries[2..5], Spawner::DocFlusher, false, Some(1));
+            assert_eq!(entries[5], dial.detach(false));
+            let after = dial.assert_pass(&entries[6..], Spawner::DocFlusher, true, None);
+            assert_ne!(before, after);
+            server.abort();
+        }
+
         /// A dial of the note through the tenant's own router, served on a
         /// loopback port, hears its hello and its snapshot and admits once:
         /// an attach over the note's own key, in the generation the gate was
@@ -7508,6 +7789,52 @@ pub(crate) mod tests {
                 0,
                 "the exchange's attachment ended with it"
             );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_dial_whose_client_leaves_before_its_upgrade_admits_nothing() {
+            use tokio::io::AsyncWriteExt;
+
+            let (_cfg, _root, state) = note_state();
+            state.workspace.test_workspace().unwrap().write_text(
+                "b.excalidraw",
+                r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#,
+            ).unwrap();
+            let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
+            let idle = Arc::strong_count(&state);
+            for (route, path) in [("doc", "a.md"), ("scene", "b.excalidraw")] {
+                let (reached, release) = test_hold_next(&TEST_UPGRADE_WAITS, &state.workspace.root);
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                client.set_zero_linger().unwrap();
+                let request = format!(
+                    "GET /api/{route}/ws?path={path}&w=win-1 HTTP/1.1\r\n\
+                     Host: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                     Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                );
+                client.write_all(request.as_bytes()).await.unwrap();
+                tokio::time::timeout(ATTACH_WINDOW, reached)
+                    .await
+                    .expect("the dial reaches the upgrade")
+                    .expect("the hold signals");
+                assert!(Arc::strong_count(&state) > idle);
+                drop(client);
+                release.send(()).expect("the dial is held");
+
+                // The handler hands a state reference to the upgrade callback.
+                // Wait for both to let go before inspecting the registries.
+                tokio::time::timeout(ATTACH_WINDOW, async {
+                    while Arc::strong_count(&state) != idle {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the dial ends");
+                assert_eq!(admissions(&state), [], "{route}");
+                assert!(state.workspace.docs.get("a.md").is_none());
+                assert!(state.workspace.scenes.get("b.excalidraw").is_none());
+            }
+            server.abort();
         }
 
         /// A GET of a socket row that asks for no upgrade passed the row's

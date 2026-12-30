@@ -93,6 +93,8 @@ use crate::path_gate::doc_sessions::{
     STOP_CELL_WARN_AFTER,
 };
 use crate::path_gate::session::scene::{PeerSceneCursor, ServerFrame};
+#[cfg(test)]
+use crate::path_gate::witness::{self, Entry, Origin, Spawner};
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
 use crate::self_writes::{
     check_write_preconditions, LiveAuthority, SelfWrites, WritePreconditionError,
@@ -330,6 +332,8 @@ pub struct SceneAttachHandle {
     registry: Arc<SceneRegistry>,
     session: Arc<SceneSession>,
     attach_id: u64,
+    #[cfg(test)]
+    origin: Option<Origin>,
     replace_retry: bool,
     frames: Option<mpsc::UnboundedReceiver<String>>,
     /// The generation the attach was admitted in. A push takes no admission,
@@ -1300,6 +1304,13 @@ impl SceneSession {
     #[cfg(test)]
     pub fn attach_count(&self) -> usize {
         self.attach_count.load(Ordering::Relaxed)
+    }
+
+    /// Whether the session is dirty and whether a prompt flush is pending.
+    #[cfg(test)]
+    pub(in crate::path_gate) fn test_flush_state(&self) -> (bool, bool) {
+        let st = self.lock_state();
+        (st.session_state.is_dirty(), st.flush_now)
     }
 
     /// Swap the echo ring for one with a short TTL so tests can
@@ -2435,6 +2446,14 @@ impl SceneAttachHandle {
             st.mark_dirty();
             st.recovery_pending = true;
         }
+        #[cfg(test)]
+        self.registry.gate.test_witness().record(Entry::Push {
+            origin: self.origin,
+            generation: self.generation,
+            attach_id: self.attach_id,
+            path: self.session.path.clone(),
+            version: st.version,
+        });
         let ok = serialize(&ServerFrame::PushOk {
             version: st.version,
             changed,
@@ -2480,17 +2499,29 @@ impl SceneAttachHandle {
 impl Drop for SceneAttachHandle {
     fn drop(&mut self) {
         let mut st = self.session.lock_state();
-        st.attaches.remove(&self.attach_id);
+        let _removed = st.attaches.remove(&self.attach_id).is_some();
         if st.cursors.remove(&self.attach_id).is_some() {
             let frame = serialize(&ServerFrame::CursorGone { id: self.attach_id });
             st.fan(&frame);
         }
         let last = st.attaches.is_empty();
-        if last && !self.session.closed.load(Ordering::Relaxed) {
+        let asked = last && !self.session.closed.load(Ordering::Relaxed);
+        if asked {
             self.session
                 .detached_at
                 .store(now_unix_millis(), Ordering::Relaxed);
             st.flush_now = true;
+        }
+        #[cfg(test)]
+        if _removed {
+            self.registry.gate.test_witness().record(Entry::Detach {
+                origin: self.origin,
+                generation: self.generation,
+                attach_id: self.attach_id,
+                path: self.session.path.clone(),
+                dirty: st.session_state.is_dirty(),
+                asked,
+            });
         }
         drop(st);
         self.session.attach_count.fetch_sub(1, Ordering::Relaxed);
@@ -2833,6 +2864,8 @@ impl SceneRegistry {
     /// whose task is aborted meanwhile lets no other work on the path past
     /// the key while the job can still write.
     async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Recoveries);
         let listed = Arc::clone(workspace);
         let paths =
             match tokio::task::spawn_blocking(move || recovery::list(&listed, RecoveryKind::Scene))
@@ -2951,6 +2984,8 @@ impl SceneRegistry {
             registry: Arc::clone(self),
             session,
             attach_id,
+            #[cfg(test)]
+            origin: witness::origin(),
             replace_retry: false,
             frames: Some(rx),
             generation: expected,
@@ -2991,17 +3026,32 @@ impl SceneRegistry {
     }
 
     async fn flush_due(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::SceneFlusher);
         for session in self.sessions_snapshot() {
             let (due, recovery_pending) = {
                 let st = session.lock_state();
-                (
-                    st.flush_now
-                        || st
-                            .session_state
-                            .dirty_since()
-                            .is_some_and(|since| since.elapsed() >= SCENE_FLUSH_DEBOUNCE),
-                    st.recovery_pending,
-                )
+                let due = st.flush_now
+                    || st
+                        .session_state
+                        .dirty_since()
+                        .is_some_and(|since| since.elapsed() >= SCENE_FLUSH_DEBOUNCE);
+                #[cfg(test)]
+                if due || st.session_state.is_dirty() || st.recovery_pending {
+                    if let Some(Origin::Background {
+                        spawner: Spawner::SceneFlusher,
+                        pass,
+                    }) = witness::origin()
+                    {
+                        self.gate.test_witness().record(Entry::Sample {
+                            pass,
+                            path: session.path.clone(),
+                            flush_now: st.flush_now,
+                            due,
+                        });
+                    }
+                }
+                (due, st.recovery_pending)
             };
             if !(due || recovery_pending) {
                 continue;
@@ -3052,6 +3102,8 @@ impl SceneRegistry {
     }
 
     fn reap_detached(&self, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::SceneFlusher);
         let now = now_unix_millis();
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
@@ -3201,6 +3253,8 @@ impl SceneRegistry {
         end: CloseEnd,
         expected: u64,
     ) -> (ClosedSessions, Vec<String>) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
         let keep = end == CloseEnd::Keep;
         let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
@@ -3305,6 +3359,8 @@ impl SceneRegistry {
         workspace: &Arc<Workspace>,
         expected: u64,
     ) -> Vec<String> {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
         let mut busy = Vec::new();
         for session in sessions {
             let Some(cover) = self.close_admission(&session.path, expected).await else {
@@ -3342,6 +3398,8 @@ impl SceneRegistry {
         expected: u64,
     ) -> Vec<String> {
         path_gate::entry(async {
+            #[cfg(test)]
+            let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
             let mut unrecorded = Vec::new();
             for session in self.sessions_snapshot() {
                 let Some(cover) = self.close_admission(&session.path, expected).await else {
@@ -3394,6 +3452,8 @@ impl SceneRegistry {
         expected: u64,
     ) -> (Vec<String>, Vec<String>) {
         path_gate::entry(async {
+            #[cfg(test)]
+            let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
             let (mut unwritten, mut busy) = (Vec::new(), Vec::new());
             for session in self.sessions_snapshot() {
                 let Some(cover) = self.close_admission(&session.path, expected).await else {
@@ -3820,6 +3880,8 @@ impl SceneRegistry {
         expected: u64,
     ) {
         path_gate::entry(async {
+            #[cfg(test)]
+            let _pass = self.gate.test_witness().pass(Spawner::SceneReconciler);
             match event.kind {
                 WatchKind::Created | WatchKind::Modified | WatchKind::Removed => {
                     if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
@@ -3871,6 +3933,8 @@ impl SceneRegistry {
     }
 
     async fn reconcile_every(&self, workspace: &Arc<Workspace>, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::SceneReconciler);
         for session in self.sessions_snapshot() {
             self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                 .await;
@@ -3901,6 +3965,8 @@ impl SceneRegistry {
     }
 
     async fn reconcile_owed(&self, workspace: &Arc<Workspace>, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::SceneReconciler);
         for session in self.sessions_snapshot() {
             let pending = {
                 let st = session.lock_state();
@@ -4447,6 +4513,8 @@ async fn flush_session_locked(
         let writer = Arc::clone(session);
         let cover = io.cover();
         #[cfg(test)]
+        let version = job.epoch;
+        #[cfg(test)]
         let file_write_gate = session
             .file_write_gate
             .lock()
@@ -4500,7 +4568,22 @@ async fn flush_session_locked(
         })
         .await;
         match written {
-            Ok((FlushWrite::Written, io)) => return (true, io),
+            Ok((FlushWrite::Written, io)) => {
+                #[cfg(test)]
+                if let Some(Origin::Background {
+                    spawner: Spawner::SceneFlusher,
+                    pass,
+                }) = witness::origin()
+                {
+                    cover.0.gate.test_witness().record(Entry::Settled {
+                        pass,
+                        path: session.path.clone(),
+                        version,
+                        generation: cover.generation(),
+                    });
+                }
+                return (true, io);
+            }
             Ok((FlushWrite::Failed { committed }, io)) => {
                 if !committed {
                     self_writes.cancel(self_write);

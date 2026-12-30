@@ -20,7 +20,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::http::Nonce;
-use super::op::ControlCommand;
+use super::op::{ControlCommand, Source};
 use super::Op;
 use crate::route_authority::{Branch, OpId, TenantTable, Verb};
 
@@ -161,12 +161,121 @@ pub(crate) struct Log {
     model_look: Mutex<Option<bool>>,
 }
 
+/// The request or registry pass whose work acquired a lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    Request { source: Source, op: OpId },
+    Background { spawner: Spawner, pass: PassId },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Spawner {
+    DocFlusher,
+    SceneFlusher,
+    DocReconciler,
+    SceneReconciler,
+    Recoveries,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PassId(u64);
+
+/// The vector index orders all observations at a gate, even where a socket
+/// and the pass acting on its last detach run on different tasks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Entry {
+    Branch(BranchRecord),
+    Dispatch(DispatchRecord),
+    Admission {
+        origin: Option<Origin>,
+        record: AdmissionRecord,
+    },
+    Effect(EffectRecord),
+    Fence {
+        origin: Option<Origin>,
+        expected: Option<u64>,
+        began: u64,
+    },
+    Push {
+        origin: Option<Origin>,
+        generation: u64,
+        attach_id: u64,
+        path: String,
+        version: u64,
+    },
+    Detach {
+        origin: Option<Origin>,
+        generation: u64,
+        attach_id: u64,
+        path: String,
+        dirty: bool,
+        asked: bool,
+    },
+    Sample {
+        pass: PassId,
+        path: String,
+        flush_now: bool,
+        due: bool,
+    },
+    Settled {
+        pass: PassId,
+        path: String,
+        version: u64,
+        generation: u64,
+    },
+}
+
+pub(super) fn origin() -> Option<Origin> {
+    super::detector::current().and_then(|scope| scope.origin())
+}
+
+pub(super) fn request(source: Source, op: OpId) {
+    if let Some(scope) = super::detector::current() {
+        scope.set_origin(Some(Origin::Request { source, op }));
+    }
+}
+
 #[derive(Default)]
 struct Records {
-    branches: Vec<BranchRecord>,
-    dispatches: Vec<DispatchRecord>,
-    admissions: Vec<AdmissionRecord>,
-    effects: Vec<EffectRecord>,
+    timeline: Vec<Entry>,
+    next_pass: u64,
+    refused: Option<Refusal>,
+}
+
+/// A pass can finish inside a longer operation. Restore its caller's
+/// attribution even on cancellation.
+pub(super) struct Pass {
+    scope: std::sync::Arc<super::detector::Scope>,
+    prior: Option<Origin>,
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.scope.set_origin(self.prior);
+    }
+}
+
+struct Refusal {
+    skip: usize,
+    remaining: Option<usize>,
+}
+
+impl Refusal {
+    fn refuses(&mut self) -> bool {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        match &mut self.remaining {
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+            None => true,
+        }
+    }
 }
 
 impl Log {
@@ -219,68 +328,136 @@ impl Log {
         }
     }
 
-    /// Note a branch a row's resolver took.
-    pub(in crate::path_gate) fn branch(&self, record: BranchRecord) {
-        self.records().branches.push(record);
+    pub(super) fn record(&self, entry: Entry) {
+        self.records().timeline.push(entry);
     }
 
-    /// Note an admit the control socket's dispatch minted.
-    pub(in crate::path_gate) fn dispatch(&self, record: DispatchRecord) {
-        self.records().dispatches.push(record);
+    pub(super) fn timeline(&self) -> Vec<Entry> {
+        self.records().timeline.clone()
     }
 
-    /// Note an admission the gate granted.
-    pub(in crate::path_gate) fn admission(&self, op: Op, keys: &[String], generation: u64) {
-        self.records().admissions.push(AdmissionRecord {
-            op,
-            keys: keys.to_vec(),
-            generation,
+    /// A reset or import runs passes on behalf of its own request.
+    pub(super) fn pass(&self, spawner: Spawner) -> Option<Pass> {
+        let scope = super::detector::current()?;
+        let prior = scope.origin();
+        if matches!(prior, Some(Origin::Request { .. })) {
+            return None;
+        }
+        let mut records = self.records();
+        records.next_pass += 1;
+        scope.set_origin(Some(Origin::Background {
+            spawner,
+            pass: PassId(records.next_pass),
+        }));
+        Some(Pass { scope, prior })
+    }
+
+    /// Count grants from one. A range with no end also refuses retries.
+    pub(super) fn refuse_admissions(&self, from: usize, count: Option<usize>) {
+        assert!(from > 0);
+        self.records().refused = Some(Refusal {
+            skip: from - 1,
+            remaining: count,
         });
     }
 
-    /// Note an effect applied with no admission.
-    pub(in crate::path_gate) fn effect(&self, record: EffectRecord) {
-        self.records().effects.push(record);
+    pub(super) fn stop_refusing(&self) {
+        self.records().refused = None;
     }
 
-    /// Every branch recorded so far, whatever its request.
+    pub(super) fn branch(&self, record: BranchRecord) {
+        self.record(Entry::Branch(record));
+    }
+
+    pub(super) fn dispatch(&self, record: DispatchRecord) {
+        self.record(Entry::Dispatch(record));
+    }
+
+    /// The refusal and the grant share one position in the order of attempts.
+    #[must_use]
+    pub(super) fn admission(&self, op: Op, keys: &[String], generation: u64) -> bool {
+        let mut records = self.records();
+        if records.refused.as_mut().is_some_and(Refusal::refuses) {
+            return false;
+        }
+        records.timeline.push(Entry::Admission {
+            origin: origin(),
+            record: AdmissionRecord {
+                op,
+                keys: keys.to_vec(),
+                generation,
+            },
+        });
+        true
+    }
+
+    pub(super) fn effect(&self, record: EffectRecord) {
+        self.record(Entry::Effect(record));
+    }
+
+    fn select<T>(&self, pick: impl Fn(&Entry) -> Option<T>) -> Vec<T> {
+        self.records().timeline.iter().filter_map(pick).collect()
+    }
+
     pub(crate) fn branches(&self) -> Vec<BranchRecord> {
-        self.records().branches.clone()
+        self.select(|entry| match entry {
+            Entry::Branch(record) => Some(record.clone()),
+            _ => None,
+        })
     }
 
-    /// The branches recorded for the request `nonce` names.
     pub(crate) fn branches_of(&self, nonce: Nonce) -> Vec<BranchRecord> {
-        self.records()
-            .branches
-            .iter()
-            .filter(|record| record.nonce == nonce)
-            .cloned()
+        self.branches()
+            .into_iter()
+            .filter(|r| r.nonce == nonce)
             .collect()
     }
 
-    /// Every admit the control socket's dispatch minted so far, oldest
-    /// first.
-    pub(in crate::path_gate) fn dispatches(&self) -> Vec<DispatchRecord> {
-        self.records().dispatches.clone()
+    pub(super) fn dispatches(&self) -> Vec<DispatchRecord> {
+        self.select(|entry| match entry {
+            Entry::Dispatch(record) => Some(record.clone()),
+            _ => None,
+        })
     }
 
-    /// Every admission the gate granted so far.
     pub(crate) fn admissions(&self) -> Vec<AdmissionRecord> {
-        self.records().admissions.clone()
+        self.select(|entry| match entry {
+            Entry::Admission { record, .. } => Some(record.clone()),
+            _ => None,
+        })
     }
 
-    /// Every effect recorded so far, whatever its request.
+    pub(super) fn admission_origins(&self) -> Vec<(Origin, AdmissionRecord)> {
+        self.select(|entry| match entry {
+            Entry::Admission {
+                origin: Some(origin),
+                record,
+            } => Some((*origin, record.clone())),
+            _ => None,
+        })
+    }
+
+    pub(super) fn admissions_of(&self, nonce: Nonce) -> Vec<AdmissionRecord> {
+        self.select(|entry| match entry {
+            Entry::Admission {
+                origin: Some(Origin::Request { source, .. }),
+                record,
+            } if source.nonce() == nonce => Some(record.clone()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn effects(&self) -> Vec<EffectRecord> {
-        self.records().effects.clone()
+        self.select(|entry| match entry {
+            Entry::Effect(record) => Some(record.clone()),
+            _ => None,
+        })
     }
 
-    /// The effects recorded for the request `nonce` names.
     pub(crate) fn effects_of(&self, nonce: Nonce) -> Vec<EffectRecord> {
-        self.records()
-            .effects
-            .iter()
-            .filter(|record| record.nonce == nonce)
-            .cloned()
+        self.effects()
+            .into_iter()
+            .filter(|r| r.nonce == nonce)
             .collect()
     }
 }
@@ -289,6 +466,59 @@ impl Log {
 mod tests {
     use super::super::{top_level, PathGate};
     use super::*;
+
+    #[test]
+    fn the_timeline_holds_every_record_in_the_order_written() {
+        let log = Log::default();
+        let nonce = Nonce(17);
+        let branch = BranchRecord {
+            table: TenantTable::Workspace,
+            verb: Verb::Get,
+            path: "/api/fs/{*path}",
+            branch: Branch::Workspace,
+            nonce,
+        };
+        let effect = EffectRecord {
+            nonce,
+            generation: 1,
+            effect: Effect::DraftPin {
+                name: "draft".into(),
+                id: "lifetime".into(),
+            },
+        };
+        log.branch(branch.clone());
+        assert!(log.admission(Op::Read, &["first".into()], 1));
+        log.effect(effect.clone());
+        assert!(log.admission(Op::Write, &["last".into()], 1));
+        assert_eq!(log.branches_of(nonce), std::slice::from_ref(&branch));
+        assert_eq!(log.effects_of(nonce), std::slice::from_ref(&effect));
+        let first = AdmissionRecord {
+            op: Op::Read,
+            keys: vec!["first".into()],
+            generation: 1,
+        };
+        let last = AdmissionRecord {
+            op: Op::Write,
+            keys: vec!["last".into()],
+            generation: 1,
+        };
+        assert_eq!(log.admissions(), [first.clone(), last.clone()]);
+        assert_eq!(
+            log.timeline(),
+            [
+                Entry::Branch(branch),
+                Entry::Admission {
+                    origin: None,
+                    record: first
+                },
+                Entry::Effect(effect),
+                Entry::Admission {
+                    origin: None,
+                    record: last
+                },
+            ]
+        );
+    }
 
     /// Each lease the gate grants, waited for or not, leaves its record, so
     /// a test that finds none knows no path was admitted.

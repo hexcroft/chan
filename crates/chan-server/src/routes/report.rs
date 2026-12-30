@@ -306,22 +306,64 @@ pub async fn api_report_dir(
 mod tests {
     use super::*;
 
-    /// A fresh workspace and a view of it from a tenant of its own.
-    fn open_workspace() -> (
+    fn report_workspace() -> (
         tempfile::TempDir,
         tempfile::TempDir,
-        std::sync::Arc<chan_workspace::Workspace>,
-        WorkspaceReadView,
+        chan_workspace::Library,
+        Arc<chan_workspace::Workspace>,
     ) {
         let cfg = tempfile::TempDir::new().unwrap();
         let root = tempfile::TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
+        (cfg, root, lib, workspace)
+    }
+
+    /// A fresh workspace and a view of it from a tenant of its own.
+    fn open_workspace() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<chan_workspace::Workspace>,
+        WorkspaceReadView,
+    ) {
+        let (cfg, root, lib, workspace) = report_workspace();
         let view = crate::path_gate::TenantWorkspace::test_over(lib, Arc::clone(&workspace))
             .read_view()
             .unwrap();
         (cfg, root, workspace, view)
+    }
+
+    #[tokio::test]
+    async fn a_report_read_admits_no_path() {
+        use tower::ServiceExt;
+
+        let (_cfg, root, library, workspace) = report_workspace();
+        workspace.write_text("main.rs", "fn main() {}\n").unwrap();
+        let state = Arc::new(crate::state::test_support::workspace_app_state(
+            library,
+            root.path().to_path_buf(),
+            Arc::clone(&workspace),
+        ));
+        let response = crate::router(Arc::clone(&state))
+            .oneshot(
+                axum::http::Request::get("/api/report/dir")
+                    .body(axum::body::Body::empty())
+                    .expect("report request"),
+            )
+            .await
+            .expect("infallible router");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["totals"]["files"], 1, "{report}");
+        assert_eq!(report["totals"]["code"], 1, "{report}");
+        assert!(workspace.report_ready());
+        let log = state.workspace.test_gate().test_witness();
+        assert_eq!(log.admissions(), []);
+        assert_eq!(log.effects(), []);
     }
 
     fn event_types(lines: &[Bytes]) -> Vec<String> {

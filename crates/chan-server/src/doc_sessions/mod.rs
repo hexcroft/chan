@@ -145,6 +145,8 @@ use crate::path_gate::doc_sessions::recovery::{
     RecoveryRecord, RecoveryState,
 };
 use crate::path_gate::session::doc::{PeerCursor, ServerFrame, WireUpdate};
+#[cfg(test)]
+use crate::path_gate::witness::{self, Entry, Origin, Spawner};
 use crate::path_gate::WorkspaceCellLock;
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
 use crate::self_writes::{
@@ -3927,6 +3929,9 @@ pub struct DocAttachHandle {
     registry: Arc<DocRegistry>,
     session: Arc<DocSession>,
     attach_id: u64,
+    // The push task and the handle's drop need not run in the dial's scope.
+    #[cfg(test)]
+    origin: Option<Origin>,
     frames: Option<Frames>,
     client: Option<String>,
     terminal: Arc<Terminal>,
@@ -7475,6 +7480,22 @@ impl DocSession {
     #[cfg(test)]
     pub fn attach_count(&self) -> usize {
         self.attach_count.load(Ordering::Relaxed)
+    }
+
+    /// Whether the session is dirty and whether a prompt flush is pending.
+    #[cfg(test)]
+    pub(in crate::path_gate) fn test_flush_state(&self) -> (bool, bool) {
+        let st = self.lock_state();
+        (st.session_state.is_dirty(), st.flush_now)
+    }
+
+    #[cfg(test)]
+    pub(in crate::path_gate) fn test_backdate_dirty(&self) {
+        self.lock_state().session_state = SessionState::Dirty {
+            since: Instant::now()
+                .checked_sub(DOC_FLUSH_DEBOUNCE + Duration::from_millis(50))
+                .unwrap(),
+        };
     }
 
     /// Swap the echo ring for one with a short TTL so tests can
@@ -12674,12 +12695,22 @@ impl DocAttachHandle {
             .attach_count
             .store(st.attaches.len(), Ordering::Relaxed);
         let last = st.attaches.is_empty();
-        if last && !self.session.closed.load(Ordering::Relaxed) {
+        let asked = last && !self.session.closed.load(Ordering::Relaxed);
+        if asked {
             self.session
                 .detached_at
                 .store(now_unix_millis(), Ordering::Relaxed);
             st.flush_now = true;
         }
+        #[cfg(test)]
+        self.registry.gate.test_witness().record(Entry::Detach {
+            origin: self.origin,
+            generation: self.generation,
+            attach_id: self.attach_id,
+            path: self.session.path.clone(),
+            dirty: st.session_state.is_dirty(),
+            asked,
+        });
         drop(st);
         if last {
             self.registry.flush_wake.notify_one();
@@ -12959,6 +12990,8 @@ impl DocAttachHandle {
                 return Ok(self.queued.load(Ordering::Relaxed));
             }
             if updates.is_empty() {
+                #[cfg(test)]
+                self.accepted_push(st.image.version);
                 let ok = serialize(&ServerFrame::PushOk {
                     version: st.image.version,
                     epoch: st.image.id.clone(),
@@ -13053,6 +13086,8 @@ impl DocAttachHandle {
         }
         self.session
             .commit_stepped(&mut st, &mut held, text, history, entries, eviction);
+        #[cfg(test)]
+        self.accepted_push(st.image.version);
         let ok = serialize(&ServerFrame::PushOk {
             version: st.image.version,
             epoch: st.image.id.clone(),
@@ -13062,6 +13097,17 @@ impl DocAttachHandle {
         drop(st);
         drop(held);
         Ok(position)
+    }
+
+    #[cfg(test)]
+    fn accepted_push(&self, version: u64) {
+        self.registry.gate.test_witness().record(Entry::Push {
+            origin: self.origin,
+            generation: self.generation,
+            attach_id: self.attach_id,
+            path: self.session.path.clone(),
+            version,
+        });
     }
 
     /// What refuses a push into the session as `st` holds it, in this order:
@@ -16198,6 +16244,8 @@ impl DocRegistry {
     /// of the path past the key while the job can still write, and leaves no
     /// draft untold. A conflict is told of once its session is in the map.
     async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Recoveries);
         let index = self.histories.clone();
         let ws = Arc::clone(workspace);
         match tokio::task::spawn_blocking(move || index.inventory(&ws)).await {
@@ -16405,6 +16453,8 @@ impl DocRegistry {
             registry: Arc::clone(self),
             session,
             attach_id,
+            #[cfg(test)]
+            origin: witness::origin(),
             frames: Some(rx),
             client: client.map(str::to_owned),
             terminal,
@@ -16452,17 +16502,36 @@ impl DocRegistry {
     }
 
     async fn flush_due(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::DocFlusher);
         for session in self.sessions_snapshot() {
             let owed = |session: &DocSession| {
                 let st = session.lock_state();
-                (
-                    st.flush_now
-                        || st
-                            .session_state
-                            .dirty_since()
-                            .is_some_and(|since| since.elapsed() >= DOC_FLUSH_DEBOUNCE),
-                    st.recovery_pending,
-                )
+                let due = st.flush_now
+                    || st
+                        .session_state
+                        .dirty_since()
+                        .is_some_and(|since| since.elapsed() >= DOC_FLUSH_DEBOUNCE);
+                #[cfg(test)]
+                if due
+                    || st.session_state.is_dirty()
+                    || st.recovery_pending
+                    || st.intent_outstanding
+                {
+                    if let Some(Origin::Background {
+                        spawner: Spawner::DocFlusher,
+                        pass,
+                    }) = witness::origin()
+                    {
+                        self.gate.test_witness().record(Entry::Sample {
+                            pass,
+                            path: session.path.clone(),
+                            flush_now: st.flush_now,
+                            due,
+                        });
+                    }
+                }
+                (due, st.recovery_pending)
             };
             let (mut due, mut recovery_pending) = owed(&session);
             let intent = session.lock_state().intent_outstanding;
@@ -16536,6 +16605,8 @@ impl DocRegistry {
     }
 
     fn reap_detached(&self, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::DocFlusher);
         let now = now_unix_millis();
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
@@ -16720,6 +16791,8 @@ impl DocRegistry {
         end: CloseEnd,
         expected: u64,
     ) -> (ClosedSessions, Vec<String>) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
         let keep = end == CloseEnd::Keep;
         let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
@@ -16824,6 +16897,8 @@ impl DocRegistry {
         workspace: &Arc<Workspace>,
         expected: u64,
     ) -> Vec<String> {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
         let mut busy = Vec::new();
         for session in sessions {
             let Some(cover) = self.close_admission(&session.path, expected).await else {
@@ -16886,6 +16961,8 @@ impl DocRegistry {
         expected: u64,
     ) -> Vec<String> {
         path_gate::entry(async {
+            #[cfg(test)]
+            let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
             let mut unrecorded = Vec::new();
             for session in self.sessions_snapshot() {
                 let Some(cover) = self.close_admission(&session.path, expected).await else {
@@ -16940,6 +17017,8 @@ impl DocRegistry {
         expected: u64,
     ) -> (Vec<String>, Vec<String>) {
         path_gate::entry(async {
+            #[cfg(test)]
+            let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
             let (mut unwritten, mut busy) = (Vec::new(), Vec::new());
             for session in self.sessions_snapshot() {
                 let Some(cover) = self.close_admission(&session.path, expected).await else {
@@ -17315,6 +17394,8 @@ impl DocRegistry {
         event: WatchEvent,
         expected: u64,
     ) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::DocReconciler);
         match event.kind {
             WatchKind::Created | WatchKind::Modified | WatchKind::Removed => {
                 if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
@@ -17356,6 +17437,8 @@ impl DocRegistry {
     }
 
     async fn reconcile_every(&self, workspace: &Arc<Workspace>, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::DocReconciler);
         for session in self.sessions_snapshot() {
             self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                 .await;
@@ -17390,6 +17473,8 @@ impl DocRegistry {
     }
 
     async fn reconcile_owed(&self, workspace: &Arc<Workspace>, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::DocReconciler);
         for session in self.sessions_snapshot() {
             let pending = {
                 let st = session.lock_state();
@@ -17989,6 +18074,8 @@ async fn flush_session_locked(
         let self_write = self_writes.reserve_after_preflight(&session.path);
         let expected_mtime_ns = job.expected_mtime_ns;
         let cover = io.cover();
+        #[cfg(test)]
+        let version = job.epoch;
         let task = tokio::spawn(flush_task(
             Arc::clone(session),
             Arc::clone(workspace),
@@ -18014,7 +18101,22 @@ async fn flush_session_locked(
             }
         };
         match flushed {
-            FlushWrite::Written => return (true, io),
+            FlushWrite::Written => {
+                #[cfg(test)]
+                if let Some(Origin::Background {
+                    spawner: Spawner::DocFlusher,
+                    pass,
+                }) = witness::origin()
+                {
+                    cover.0.gate.test_witness().record(Entry::Settled {
+                        pass,
+                        path: session.path.clone(),
+                        version,
+                        generation: cover.generation(),
+                    });
+                }
+                return (true, io);
+            }
             // A write that may have put its text at the name keeps its
             // reservation.
             FlushWrite::Failed { committed } => {
@@ -21322,12 +21424,7 @@ mod tests {
     }
 
     fn backdate_dirty(session: &Arc<DocSession>) {
-        let mut st = session.lock_state();
-        st.session_state = SessionState::Dirty {
-            since: Instant::now()
-                .checked_sub(DOC_FLUSH_DEBOUNCE + Duration::from_millis(50))
-                .unwrap(),
-        };
+        session.test_backdate_dirty();
     }
 
     /// Age the pending disk observation past CORROBORATE_AFTER so the
@@ -25400,6 +25497,38 @@ mod tests {
             1,
             "unflushed content must never be reaped away"
         );
+    }
+
+    #[tokio::test]
+    async fn each_flusher_pass_admits_under_a_pass_of_its_own() {
+        let fx = fixture(&[("a.md", "")]);
+        let (page, _frames) = attach(&fx, "a.md", "win", None).await;
+        let gate = &fx.registry.gate;
+        let log = gate.test_witness();
+        let mut passes = Vec::new();
+        for text in ["first", "second"] {
+            page.session().apply_replace("writer", text).unwrap();
+            page.session().lock_state().flush_now = true;
+            let start = log.admission_origins().len();
+            fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+            assert_eq!(fx.workspace.read_text("a.md").unwrap(), text);
+            let grants = log.admission_origins();
+            let [(
+                Origin::Background {
+                    spawner: Spawner::DocFlusher,
+                    pass,
+                },
+                record,
+            )] = &grants[start..]
+            else {
+                panic!("expected one flusher admission, got {grants:?}");
+            };
+            assert_eq!(record.op, Op::Flush);
+            assert_eq!(record.keys, ["a.md"]);
+            assert_eq!(record.generation, gate.test_generation());
+            passes.push(*pass);
+        }
+        assert_ne!(passes[0], passes[1]);
     }
 
     /// A tick's sweep tries each session in the generation its look into the

@@ -754,14 +754,17 @@ mod tests {
         check_a_raised_fence_refuses_the_first_root_fence(true).await;
     }
 
+    fn import_body(archive: &[u8]) -> axum::body::Body {
+        let mut body = b"--import\r\nContent-Disposition: form-data; name=\"rescan\"\r\n\r\nfalse\r\n--import\r\nContent-Disposition: form-data; name=\"file\"; filename=\"metadata.tar.zst\"\r\n\r\n".to_vec();
+        body.extend_from_slice(archive);
+        body.extend_from_slice(b"\r\n--import--\r\n");
+        axum::body::Body::from(body)
+    }
+
     async fn session_operation(state: Arc<AppState>, archive: Option<&[u8]>) -> Response {
-        use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt;
         if let Some(archive) = archive {
-            let mut body = b"--import\r\nContent-Disposition: form-data; name=\"rescan\"\r\n\r\nfalse\r\n--import\r\nContent-Disposition: form-data; name=\"file\"; filename=\"metadata.tar.zst\"\r\n\r\n".to_vec();
-            body.extend_from_slice(archive);
-            body.extend_from_slice(b"\r\n--import--\r\n");
             crate::path_gate::top_level(
                 axum::Router::new()
                     .route(
@@ -772,7 +775,7 @@ mod tests {
                     .oneshot(
                         Request::post("/import")
                             .header("content-type", "multipart/form-data; boundary=import")
-                            .body(Body::from(body))
+                            .body(import_body(archive))
                             .unwrap(),
                     ),
             )
@@ -5423,6 +5426,156 @@ mod tests {
              holding the other reset's workspace, the cell holding the one the test began with, \
              the generation, the gate open)"
         );
+    }
+
+    async fn swap_through_router(state: &Arc<AppState>, archive: Option<&[u8]>) -> Response {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let request = match archive {
+            Some(bytes) => Request::post("/api/metadata/import")
+                .header("content-type", "multipart/form-data; boundary=import")
+                .body(import_body(bytes)),
+            None => Request::post("/api/storage/reset")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"mode":"workspace"}"#)),
+        };
+        tokio::time::timeout(
+            STEP_GUARD,
+            crate::router(Arc::clone(state)).oneshot(request.expect("swap request")),
+        )
+        .await
+        .expect("the swap ends")
+        .expect("infallible router")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_swap_records_its_root_fence_before_every_pass_it_admits() {
+        use crate::path_gate::http::{test_support::issued, RowKey};
+        use crate::path_gate::op::Source;
+        use crate::path_gate::witness::{Entry, Origin};
+        use crate::path_gate::Op;
+        use crate::route_authority::{OpId, TenantTable, Verb};
+
+        for (op, path) in [
+            (OpId::StorageReset, "/api/storage/reset"),
+            (OpId::MetadataImport, "/api/metadata/import"),
+        ] {
+            let test = reset_test_state();
+            let state = &test.state;
+            let gate = &state.workspace.gate;
+            let generation = gate.test_generation();
+            let workspace = state.workspace.test_workspace().unwrap();
+            workspace.write_text("live.md", "live").unwrap();
+            workspace.write_text("recorded.md", "base").unwrap();
+            let archive = (op == OpId::MetadataImport).then(|| own_metadata_archive(state));
+            crate::path_gate::doc_sessions::leave_dirty_record_in(
+                &workspace,
+                "recorded.md",
+                serde_json::json!([4, [0, " recovered"]]),
+            )
+            .await;
+            let mut live = state
+                .workspace
+                .docs
+                .attach(&workspace, "live.md", "window", None)
+                .await
+                .unwrap();
+            let _frames = live.take_frames();
+            // The drain must finish so both the close and the fill run.
+            drop(workspace);
+
+            let response = swap_through_router(state, archive.as_deref()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let slot = issued(&response);
+            assert!(slot.ticket);
+            let origin = Some(Origin::Request {
+                source: Source::Http {
+                    table: TenantTable::Workspace,
+                    row: RowKey {
+                        verb: Verb::Post,
+                        path,
+                    },
+                    branch: None,
+                    nonce: slot.nonce,
+                },
+                op,
+            });
+            let log = gate.test_witness();
+            let admitted = log.admissions_of(slot.nonce);
+            for (pass, key) in [(Op::Close, "live.md"), (Op::Recover, "recorded.md")] {
+                assert!(
+                    admitted
+                        .iter()
+                        .any(|record| record.op == pass && record.keys == [key]),
+                    "{path} did not admit {pass:?} on {key}: {admitted:?}"
+                );
+            }
+            assert!(admitted
+                .iter()
+                .all(|record| record.generation == generation + 1));
+            let mut expected = vec![Entry::Fence {
+                origin,
+                expected: Some(generation),
+                began: generation + 1,
+            }];
+            expected.extend(
+                admitted
+                    .into_iter()
+                    .map(|record| Entry::Admission { origin, record }),
+            );
+            let observed: Vec<_> = log
+                .timeline()
+                .into_iter()
+                .filter(|entry| match entry {
+                    Entry::Fence {
+                        origin: Some(Origin::Request { source, .. }),
+                        ..
+                    }
+                    | Entry::Admission {
+                        origin: Some(Origin::Request { source, .. }),
+                        ..
+                    } => source.nonce() == slot.nonce,
+                    _ => false,
+                })
+                .collect();
+            assert_eq!(observed, expected, "{path}");
+            assert_eq!(gate.test_generation(), generation + 1);
+            assert!(gate.test_open());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_taken_before_a_busy_restore_is_busy_after_it() {
+        use super::super::metadata::{set_test_wait_bounds, TestWaitBounds};
+        use crate::state::StateAccessError;
+
+        let test = reset_test_state();
+        let state = &test.state;
+        let kept = state.workspace.read_view().expect("view before reset");
+        kept.still_current().expect("current at the start");
+        let (workspace, generation) = kept.pinned_in();
+        set_test_wait_bounds(
+            &workspace.paths().lock,
+            TestWaitBounds {
+                drain: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+        );
+        let response = swap_through_router(state, None).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[RETRY_AFTER], "1");
+        let restored = state
+            .workspace
+            .test_workspace()
+            .expect("workspace restored");
+        assert!(Arc::ptr_eq(workspace, &restored));
+        assert!(state.workspace.gate.test_open());
+        assert_eq!(state.workspace.gate.test_generation(), generation + 1);
+        assert!(matches!(kept.still_current(), Err(StateAccessError::Busy)));
+        let fresh = state.workspace.read_view().expect("view after reset");
+        fresh.still_current().expect("current after restore");
     }
 
     /// The owner's generation: a reset or an import admits every pass of its

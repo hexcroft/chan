@@ -6707,7 +6707,7 @@ mod tests {
         use crate::path_gate::endpoint::{
             PostDiagramsNew, PostDraftsDiscard, PostDraftsNew, PostDraftsPromote,
         };
-        use crate::path_gate::http::test_support::{issued, minted_admit};
+        use crate::path_gate::http::test_support::{issued, minted_admit, request_admissions};
         use crate::path_gate::http::Issued;
         use crate::path_gate::top_level;
         use crate::path_gate::witness::{AdmissionRecord, Step};
@@ -7402,6 +7402,97 @@ mod tests {
                 .collect();
             assert_eq!(log.effects_of(minted.nonce), records);
             assert_eq!(log.effects(), records, "no record of another request");
+        }
+
+        /// A folder keeps its stage between exclusive attempts. Each retry
+        /// must check the same source and the last refusal must release it.
+        #[tokio::test]
+        async fn a_promotions_admissions_carry_its_request_and_refused_at_any_it_publishes_nothing()
+        {
+            for (folder, count) in [(false, 1), (true, 2)] {
+                for k in 0..=count {
+                    let fx = Promo::new();
+                    let source = fx.draft(folder);
+                    let id = source["draft_id"].as_str().unwrap();
+                    let draft_names = names_in(&fx.draft_dir());
+                    let gate = &fx.state.workspace.gate;
+                    let generation = gate.test_generation();
+                    let log = gate.test_witness();
+                    let keys = if folder {
+                        vec!["notes", "notes/saved", SAVED]
+                    } else {
+                        vec!["notes", SAVED]
+                    };
+                    let create = AdmissionRecord {
+                        op: Op::Create,
+                        keys: keys.into_iter().map(str::to_owned).collect(),
+                        generation,
+                    };
+                    if k != 0 {
+                        log.refuse_admissions(k, None);
+                    }
+                    let response = fx.promote(&source, SAVED, Some("w-f")).await.unwrap();
+                    let minted = issued(&response);
+                    let admitted = if k == 0 { count } else { k - 1 };
+                    assert_eq!(
+                        request_admissions::<PostDraftsPromote>(
+                            log,
+                            0,
+                            &response,
+                            OpId::PromoteDraft,
+                            None
+                        ),
+                        vec![create; admitted],
+                        "folder={folder}, k={k}"
+                    );
+                    let (status, retry, body) = parts(response).await;
+                    if k == 0 {
+                        assert_eq!(status, StatusCode::OK, "{body}");
+                        assert_records(&fx.state, minted, generation, looked_and_retired(id));
+                        assert!(!fx.draft_dir().exists());
+                        let target = if folder {
+                            "notes/saved/draft.md"
+                        } else {
+                            SAVED
+                        };
+                        assert_eq!(std::fs::read(fx.path(target)).unwrap(), b"# draft\n");
+                    } else {
+                        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                        assert_eq!(retry.as_deref(), Some("1"));
+                        assert_eq!(body["code"], "path_busy");
+                        let checks = if k == 2 { PUBLISH_ADMISSIONS } else { 0 };
+                        assert_eq!(gate.test_attempts(), 1 + checks);
+                        assert_records(
+                            &fx.state,
+                            minted,
+                            generation,
+                            vec![
+                                Effect::SourceCheck {
+                                    draft: "untitled".into(),
+                                    id: id.into(),
+                                    stands: true,
+                                };
+                                checks
+                            ],
+                        );
+                        assert_eq!(names_in(&fx.path("")), ["notes"]);
+                        assert_eq!(names_in(&fx.path("notes")), Vec::<String>::new());
+                        assert!(fx.pinnable(&source));
+                        assert_eq!(names_in(&fx.draft_dir()), draft_names);
+                        assert_eq!(
+                            std::fs::read(fx.draft_dir().join("draft.md")).unwrap(),
+                            b"# draft\n"
+                        );
+                        if folder {
+                            assert_eq!(
+                                std::fs::read(fx.draft_dir().join("image.png")).unwrap(),
+                                [1, 2, 3]
+                            );
+                        }
+                    }
+                    assert_eq!(fx.clean(), (0, true));
+                }
+            }
         }
 
         /// A draft of one file promoted through the tenant's own router. It

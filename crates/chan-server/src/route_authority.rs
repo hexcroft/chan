@@ -2105,6 +2105,65 @@ mod tests {
         DEVSERVER, FALLBACK, LAUNCHER, PHONE_LAUNCHER, TERMINAL_TENANT, WORKSPACE_TENANT,
     };
 
+    #[test]
+    fn the_table_checks_fail_on_an_empty_fixture_and_on_a_missing_duplicate_stale_or_unnamed_key() {
+        use super::{Authority, RouteRow};
+        use std::collections::BTreeMap;
+        use std::panic::catch_unwind;
+
+        const READ: RouteRow = (Verb::Get, "/read", Authority::NonOwner, RouteEffect::Read);
+        const EXTRA: RouteRow = (Verb::Get, "/extra", Authority::NonOwner, RouteEffect::Read);
+        let router = || Router::<()>::new().route("/read", get(|| async {}));
+        assert_table_matches("one route", &router(), &[READ]);
+        for (name, table) in [
+            ("unlisted", &[] as RouteTable),
+            ("duplicate", &[READ, READ]),
+            ("stale", &[READ, EXTRA]),
+        ] {
+            assert!(
+                catch_unwind(|| assert_table_matches(name, &router(), table)).is_err(),
+                "{name} route passed the table check"
+            );
+        }
+
+        let read = ((Verb::Get, "/read"), RouteEffect::Read);
+        let extra = ((Verb::Get, "/extra"), RouteEffect::Read);
+        let changed = ((Verb::Get, "/read"), RouteEffect::Static);
+        assert_effects_match("one route", &[READ], &BTreeMap::from([read]));
+        // An empty table isolates the empty-fixture check from the check
+        // for routes missing from the fixture.
+        for (name, table, fixture) in [
+            ("empty", &[] as RouteTable, BTreeMap::new()),
+            ("unknown", &[READ], BTreeMap::from([read, extra])),
+            ("unnamed", &[READ, EXTRA], BTreeMap::from([read])),
+            ("relabeled", &[READ], BTreeMap::from([changed])),
+        ] {
+            assert!(
+                catch_unwind(|| assert_effects_match(name, table, &fixture)).is_err(),
+                "{name} fixture passed the effect check"
+            );
+        }
+
+        let state = crate::state::test_support::make_test_state(false);
+        for (name, router, table, effects) in [
+            (
+                "workspace",
+                crate::router(Arc::clone(&state)),
+                WORKSPACE_TENANT,
+                workspace_effects(),
+            ),
+            (
+                "terminal",
+                crate::terminal_router(state),
+                TERMINAL_TENANT,
+                terminal_effects(),
+            ),
+        ] {
+            assert_table_matches(name, &router, table);
+            assert_effects_match(name, table, &effects.0);
+        }
+    }
+
     /// The ratchet is only as good as the walk, so pin the walk against a
     /// router whose routes are known: two verbs on one path, a wildcard, an
     /// `any()` handler, a mounted service, a route layer, a nested router,
@@ -2837,6 +2896,9 @@ mod tests {
     /// the process's readings and the shell: none touches a workspace.
     #[test]
     fn host_tables_state_no_workspace_effect() {
+        assert_eq!(LAUNCHER.len(), 56);
+        assert_eq!(PHONE_LAUNCHER.len(), 54);
+        assert_eq!(DEVSERVER.len(), 9);
         for (name, table, host_admin, read, fallback) in [
             ("launcher", LAUNCHER, 54, 1, RouteEffect::Static),
             ("phone launcher", PHONE_LAUNCHER, 52, 1, RouteEffect::Static),

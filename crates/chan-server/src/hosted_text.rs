@@ -7017,6 +7017,43 @@ mod tests {
             }
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_writes_admissions_carry_its_calls_origin() {
+            use crate::path_gate::op::Source;
+            use crate::path_gate::witness::Origin;
+            use crate::route_authority::OpId;
+
+            let fx = fixture();
+            fx.put(NOTE, "one\n");
+            let tenant = &fx.state.workspace;
+            let own = hosted_write(&fx, "written\n");
+            let written = top_level(tenant.op_hosted_write(&fx.state, own)).await;
+            assert!(written.is_ok(), "{written:?}");
+            let log = tenant.gate.test_witness();
+            let records = log.admission_origins();
+            let Some((
+                Origin::Request {
+                    source:
+                        Source::Mcp {
+                            tool: McpTool::WriteFile,
+                            nonce,
+                        },
+                    op: OpId::WriteFile,
+                },
+                _,
+            )) = records.first()
+            else {
+                panic!("missing hosted write: {records:?}");
+            };
+            assert_eq!(log.admissions_of(*nonce), log.admissions());
+            assert!(records
+                .iter()
+                .all(|(origin, record)| origin == &records[0].0
+                    && record.op == Op::Write
+                    && record.keys.iter().any(|key| key == NOTE)));
+            assert_eq!(fx.text(NOTE), "written\n");
+        }
+
         /// Two tenants in one generation: a hosted read's admit and a
         /// hosted write's that one tenant's adapter minted, handed to the
         /// other's operations, are refused as an invariant broken, with

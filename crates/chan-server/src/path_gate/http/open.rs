@@ -252,13 +252,13 @@ mod tests {
     use tokio::sync::broadcast;
     use tower::ServiceExt;
 
-    use super::super::test_support::{issued, minted_row};
+    use super::super::test_support::{issued, minted_row, request_admissions};
     use super::super::Issued;
     use super::*;
     use crate::path_gate::control::resolutions;
     use crate::path_gate::witness::{AdmissionRecord, BranchRecord};
     use crate::path_gate::{top_level, Op};
-    use crate::route_authority::{TenantTable, Verb};
+    use crate::route_authority::{OpId, TenantTable, Verb};
     use crate::routes::open::tests::{guidance, test_state};
 
     const OPEN: &str = "/api/open";
@@ -351,6 +351,52 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn an_opens_create_carries_its_request_and_refused_it_creates_nothing() {
+        for refuse in [false, true] {
+            let (_cfg, root, mut rx, state, _guard) = test_state();
+            let before = names_in(root.path());
+            let gate = &state.workspace.gate;
+            let log = gate.test_witness();
+            if refuse {
+                log.refuse_admissions(1, None);
+            }
+            let response = open(&state, "fresh.md").await;
+            let records = request_admissions::<PostOpen>(
+                log,
+                0,
+                &response,
+                OpId::OpenPath,
+                Some(Branch::Workspace),
+            );
+            if refuse {
+                assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+                assert_eq!(
+                    answer(response).await,
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error":"path busy","code":"path_busy"}),
+                    )
+                );
+                assert_eq!(records, []);
+                assert_eq!(names_in(root.path()), before);
+                assert_eq!(commands(&mut rx), [] as [Value; 0]);
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    records,
+                    [AdmissionRecord {
+                        op: Op::Create,
+                        keys: vec![String::new(), "fresh.md".into()],
+                        generation: gate.test_generation(),
+                    }]
+                );
+                assert_eq!(std::fs::read(root.path().join("fresh.md")).unwrap(), b"");
+                assert_eq!(commands(&mut rx)[0]["path"], "fresh.md");
+            }
+        }
     }
 
     /// An open of a missing file in the root takes the Workspace arm on its

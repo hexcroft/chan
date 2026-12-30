@@ -67733,14 +67733,15 @@ mod typed_op_tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    use super::super::test_support::{issued, minted_admit};
+    use super::super::test_support::{issued, minted_admit, request_admissions};
     use super::doc_divert_tests::{body_json, divert_app, entries_in};
     use super::{ConflictResolutionBody, DeleteFileQuery};
     use crate::path_gate::endpoint::{
         DeleteFsPath, PostFs, PostFsTransfer, PostMove, PostSessionConflictsResolve,
     };
-    use crate::path_gate::witness::AdmissionRecord;
+    use crate::path_gate::witness::{AdmissionRecord, Log};
     use crate::path_gate::{top_level, Op};
+    use crate::route_authority::OpId;
     use crate::routes::files::{
         CreateBody, MoveBody, MutationWindowQuery, TransferBody, TransferOp,
     };
@@ -67790,6 +67791,27 @@ mod typed_op_tests {
 
     fn read(root: &TempDir, path: &str) -> Option<String> {
         std::fs::read_to_string(root.path().join(path)).ok()
+    }
+
+    /// Zero exercises the complete request. Otherwise keep refusing from
+    /// grant k onward so a publication retry cannot hide a refusal.
+    fn grant_prefix<'a>(
+        log: &Log,
+        k: usize,
+        grants: &'a [AdmissionRecord],
+    ) -> &'a [AdmissionRecord] {
+        if k == 0 {
+            grants
+        } else {
+            log.refuse_admissions(k, None);
+            &grants[..k - 1]
+        }
+    }
+
+    async fn assert_busy(response: Response) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(body_json(response).await["code"], "path_busy");
     }
 
     /// What an operation answers an admit that is not its tenant's own.
@@ -67930,6 +67952,28 @@ mod typed_op_tests {
             }
             assert_eq!(log.branches().len(), admitted.len());
             assert_eq!(log.effects(), [], "a read of the workspace pins no draft");
+        }
+
+        #[tokio::test]
+        async fn a_reads_admission_carries_its_requests_origin() {
+            let (_cfg, root, state) = divert_app();
+            std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
+            let gate = &state.workspace.gate;
+            let log = gate.test_witness();
+            let response = send(&state, "GET", "/api/fs/note.md", None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let records = request_admissions::<GetFsPath>(
+                log,
+                0,
+                &response,
+                OpId::ReadFile,
+                Some(Branch::Workspace),
+            );
+            assert_eq!(
+                records,
+                [admission(Op::Read, &["note.md"], gate.test_generation())]
+            );
+            assert_eq!(records, log.admissions());
         }
 
         /// A read of a file of a draft, in each mode, takes the Draft arm on
@@ -68423,6 +68467,120 @@ mod typed_op_tests {
             assert_eq!(log.effects(), [], "a write of the workspace pins no draft");
         }
 
+        #[tokio::test]
+        async fn two_writes_at_one_gate_each_find_only_their_own_admissions() {
+            let (_cfg, root, state) = divert_app();
+            let gate = &state.workspace.gate;
+            let log = gate.test_witness();
+            let (a, b) = tokio::join!(
+                put(&state, "/api/fs/a.md", "one\n"),
+                put(&state, "/api/fs/b.md", "two\n"),
+            );
+            assert_ne!(issued(&a).nonce, issued(&b).nonce);
+            for (response, path, text) in [(a, "a.md", "one\n"), (b, "b.md", "two\n")] {
+                assert_eq!(response.status(), StatusCode::OK);
+                let minted = issued(&response);
+                assert_eq!(
+                    log.branches_of(minted.nonce),
+                    [took(Branch::Workspace, minted)]
+                );
+                let write = admission(Op::Write, &["", path], gate.test_generation());
+                assert_eq!(log.admissions_of(minted.nonce), [write.clone(), write]);
+                assert_eq!(read(&root, path).as_deref(), Some(text));
+            }
+            assert_eq!(log.admissions().len(), 4);
+            assert_eq!(log.effects(), []);
+        }
+
+        #[tokio::test]
+        async fn a_workspace_writes_admissions_carry_its_request_and_refused_at_either_it_writes_nothing(
+        ) {
+            for live in [false, true] {
+                for k in 0..=2 {
+                    let (_cfg, root, state) = divert_app();
+                    let workspace = state.workspace.test_workspace().unwrap();
+                    workspace.write_text("note.md", "hello\n").unwrap();
+                    let gate = &state.workspace.gate;
+                    let generation = gate.test_generation();
+                    let log = gate.test_witness();
+                    let page = if live {
+                        Some(
+                            state
+                                .workspace
+                                .docs
+                                .attach(&workspace, "note.md", "win-1", None)
+                                .await
+                                .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                    let before = page.as_ref().map(|page| page.session().http_read_view());
+                    let uri = match &before {
+                        Some(view) => format!(
+                            "/api/fs/note.md?expected_mtime_ns={}&authority_version={}&authority_epoch={}",
+                            view.disk_mtime_ns.unwrap(), view.authority_version, view.epoch.as_deref().unwrap(),
+                        ),
+                        None => "/api/fs/note.md".to_owned(),
+                    };
+                    let grants = if live {
+                        [
+                            admission(Op::Write, &["note.md"], generation),
+                            admission(Op::Flush, &["note.md"], generation),
+                        ]
+                    } else {
+                        let write = admission(Op::Write, &["", "note.md"], generation);
+                        [write.clone(), write]
+                    };
+                    let since = log.admissions().len();
+                    let expected = grant_prefix(log, k, &grants);
+                    let response = put(&state, &uri, "changed\n").await;
+                    assert_eq!(
+                        request_admissions::<PutFsPath>(
+                            log,
+                            since,
+                            &response,
+                            OpId::WriteFile,
+                            Some(Branch::Workspace)
+                        ),
+                        expected,
+                        "live={live}, k={k}"
+                    );
+                    assert_eq!(entries_in(root.path()), Some(vec!["note.md".into()]));
+                    let disk = if k == 0 { "changed\n" } else { "hello\n" };
+                    assert_eq!(read(&root, "note.md").as_deref(), Some(disk));
+                    if let (Some(page), Some(before)) = (page, before) {
+                        let after = page.session().http_read_view();
+                        assert_eq!(after.epoch, before.epoch);
+                        if k == 1 {
+                            assert_eq!(after.authority_version, before.authority_version);
+                            assert_eq!(after.content, before.content);
+                        } else {
+                            // The session committed its edit before the forced flush asked for the path.
+                            assert!(after.authority_version > before.authority_version);
+                            assert_eq!(after.content, "changed\n");
+                            if k == 2 {
+                                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                                let body = body_json(response).await;
+                                assert_eq!(body["code"], "write_unflushed");
+                                assert_eq!(body["authority_version"], after.authority_version);
+                                assert_eq!(
+                                    body["authority_epoch"].as_str(),
+                                    after.epoch.as_deref()
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    if k == 0 {
+                        assert_eq!(response.status(), StatusCode::OK);
+                    } else {
+                        assert_busy(response).await;
+                    }
+                }
+            }
+        }
+
         /// A write of a file of a draft takes the Draft arm on its row's
         /// ticket, pins the draft once and writes the file, each recorded
         /// under the request's nonce in the generation the request was
@@ -68828,6 +68986,40 @@ mod typed_op_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_deletes_admission_carries_its_request_and_refused_it_deletes_nothing() {
+        for k in 0..=1 {
+            let (_cfg, root, state) = divert_app();
+            std::fs::write(root.path().join("note.md"), "to the trash\n").unwrap();
+            let gate = &state.workspace.gate;
+            let log = gate.test_witness();
+            if k == 1 {
+                log.refuse_admissions(k, None);
+            }
+            let response = send(&state, "DELETE", "/api/fs/note.md", None).await;
+            let records =
+                request_admissions::<DeleteFsPath>(log, 0, &response, OpId::DeletePath, None);
+            if k == 0 {
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                assert_eq!(records, log.admissions());
+                assert_eq!(
+                    admissions(&state),
+                    [admission(
+                        Op::Delete,
+                        &[RESERVED, "note.md"],
+                        gate.test_generation()
+                    )]
+                );
+                assert_eq!(entries_in(root.path()), Some(vec![]));
+            } else {
+                assert_busy(response).await;
+                assert_eq!(records, []);
+                assert_eq!(entries_in(root.path()), Some(vec!["note.md".into()]));
+                assert_eq!(read(&root, "note.md").as_deref(), Some("to the trash\n"));
+            }
+        }
+    }
+
     /// The delete's input, as its row's handler binds it.
     fn delete_input() -> (DeleteFileQuery, String) {
         (DeleteFileQuery::default(), "note.md".to_owned())
@@ -68906,6 +69098,38 @@ mod typed_op_tests {
                 generation
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn a_creates_admission_carries_its_request_and_refused_it_makes_nothing() {
+        for k in 0..=1 {
+            let (_cfg, root, state) = divert_app();
+            let gate = &state.workspace.gate;
+            let log = gate.test_witness();
+            let grants = [admission(
+                Op::Create,
+                &["", "made", "made/new.md"],
+                gate.test_generation(),
+            )];
+            let expected = grant_prefix(log, k, &grants);
+            let body = json!({"path": "made/new.md", "is_dir": false, "content": "hello\n"});
+            let response = send(&state, "POST", "/api/fs?w=w-1", Some(body)).await;
+            assert_eq!(
+                request_admissions::<PostFs>(log, 0, &response, OpId::CreatePath, None),
+                expected
+            );
+            if k == 0 {
+                assert_eq!(response.status(), StatusCode::CREATED);
+                assert_eq!(read(&root, "made/new.md").as_deref(), Some("hello\n"));
+            } else {
+                assert_busy(response).await;
+                assert_eq!(entries_in(root.path()), Some(vec![]));
+                assert_eq!(
+                    state.self_writes.origin("made/new.md"),
+                    SelfWriteOrigin::Unnoted
+                );
+            }
+        }
     }
 
     /// The create's input, as its row's handler binds it.
@@ -69092,6 +69316,68 @@ mod typed_op_tests {
         );
     }
 
+    /// Each link rewrite asks for its own path after the rename stands.
+    #[tokio::test]
+    async fn a_moves_admissions_carry_its_request_and_refused_before_its_rename_it_moves_nothing() {
+        for k in 0..=4 {
+            let (_cfg, root, state) = linked_notes();
+            let gate = &state.workspace.gate;
+            let generation = gate.test_generation();
+            let log = gate.test_witness();
+            let rename = admission(Op::Move, &["a.md", "shelf/a.md"], generation);
+            let grants = [
+                rename.clone(),
+                rename,
+                admission(Op::Write, &["index.md"], generation),
+                admission(Op::Write, &["shelf/a.md"], generation),
+            ];
+            let expected = grant_prefix(log, k, &grants);
+            let body = json!({"from": "a.md", "to": "shelf/a.md"});
+            let response = send(&state, "POST", "/api/move", Some(body)).await;
+            assert_eq!(
+                request_admissions::<PostMove>(log, 0, &response, OpId::MovePaths, None),
+                expected,
+                "k={k}"
+            );
+            let shelf = root.path().join("shelf");
+            if matches!(k, 1 | 2) {
+                assert_busy(response).await;
+                assert_eq!(
+                    entries_in(root.path()),
+                    Some(vec!["a.md".into(), "index.md".into(), "shelf".into()])
+                );
+                assert_eq!(entries_in(&shelf), Some(vec![]));
+                assert_eq!(read(&root, "a.md").as_deref(), Some("a\n"));
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                let (rewritten, conflicts) = match k {
+                    0 => (vec!["index.md"], vec![]),
+                    3 => (vec![], vec!["index.md", "shelf/a.md"]),
+                    4 => (vec!["index.md"], vec!["shelf/a.md"]),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    body_json(response).await,
+                    json!({
+                        "renamed": [["a.md", "shelf/a.md"]], "rewritten": rewritten, "conflicts": conflicts,
+                    })
+                );
+                assert_eq!(
+                    entries_in(root.path()),
+                    Some(vec!["index.md".into(), "shelf".into()])
+                );
+                assert_eq!(entries_in(&shelf), Some(vec!["a.md".into()]));
+                assert_eq!(read(&root, "shelf/a.md").as_deref(), Some("a\n"));
+            }
+            let index = if matches!(k, 0 | 4) {
+                "see [a](shelf/a.md)\n"
+            } else {
+                "see [a](a.md)\n"
+            };
+            assert_eq!(read(&root, "index.md").as_deref(), Some(index), "k={k}");
+        }
+    }
+
     /// The move's input, as its row's handler binds it.
     fn move_input() -> (MutationWindowQuery, MoveBody) {
         (
@@ -69217,6 +69503,77 @@ mod typed_op_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_transfers_admissions_carry_its_request_and_refused_before_its_copy_it_copies_nothing(
+    ) {
+        use super::workspace_upload_ordering_tests::until_yielding;
+
+        for (op, source, target, count) in [
+            ("copy", "copied.bin", "dest/copied.bin", 2),
+            ("move", "moved.md", "dest/moved.md", 3),
+        ] {
+            for k in 0..=count {
+                let (_cfg, root, state) = transfer_sources();
+                let gate = &state.workspace.gate;
+                let generation = gate.test_generation();
+                let log = gate.test_witness();
+                let mut grants = if op == "copy" {
+                    vec![admission(Op::Transfer, &[source, "dest", target], generation); 2]
+                } else {
+                    vec![admission(Op::Transfer, &[target, source], generation); 2]
+                };
+                if op == "move" {
+                    grants.push(admission(Op::Write, &[target], generation));
+                }
+                let expected = grant_prefix(log, k, &grants);
+                let body = json!({"op": op, "sources": [source], "dest_dir": "dest"});
+                let response = send(&state, "POST", "/api/fs/transfer", Some(body)).await;
+                assert_eq!(
+                    request_admissions::<PostFsTransfer>(
+                        log,
+                        0,
+                        &response,
+                        OpId::TransferPaths,
+                        None
+                    ),
+                    expected,
+                    "{op}, k={k}"
+                );
+                let dest = root.path().join("dest");
+                if matches!(k, 1 | 2) {
+                    assert_busy(response).await;
+                    // The lane worker removes a parked copy's stage with its fences.
+                    until_yielding("the stage and fences released", || {
+                        gate.fences().is_empty() && entries_in(&dest) == Some(vec![])
+                    })
+                    .await;
+                    assert_eq!(
+                        entries_in(root.path()),
+                        Some(vec!["copied.bin".into(), "dest".into(), "moved.md".into()])
+                    );
+                    assert_eq!(read(&root, "moved.md").as_deref(), Some("moved\n"));
+                } else {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let conflicts = if k == 3 { vec![target] } else { vec![] };
+                    assert_eq!(
+                        body_json(response).await,
+                        json!({
+                            "moved": [{"from": source, "to": target}], "skipped": [], "conflicts": conflicts,
+                        })
+                    );
+                    assert_eq!(entries_in(&dest), Some(vec![source.to_owned()]));
+                    if op == "move" {
+                        assert!(!root.path().join(source).exists());
+                        assert_eq!(read(&root, target).as_deref(), Some("moved\n"));
+                    } else {
+                        assert_eq!(read(&root, target).as_deref(), Some("payload"));
+                    }
+                }
+                assert_eq!(read(&root, "copied.bin").as_deref(), Some("payload"));
+            }
+        }
+    }
+
     /// The transfer's input, as its row's handler binds it: a copy.
     fn transfer_input() -> (MutationWindowQuery, HeaderMap, TransferBody) {
         (
@@ -69308,6 +69665,52 @@ mod typed_op_tests {
             log[attached.len()..],
             [admission(Op::Resolve, &["resolve.md"], generation)]
         );
+    }
+
+    #[tokio::test]
+    async fn a_resolutions_admission_carries_its_request_and_refused_it_leaves_the_conflict() {
+        for k in 0..=1 {
+            let ((_cfg, root, state), page) = conflicted_note().await;
+            let gate = &state.workspace.gate;
+            let log = gate.test_witness();
+            let since = log.admissions().len();
+            let grants = [admission(
+                Op::Resolve,
+                &["resolve.md"],
+                gate.test_generation(),
+            )];
+            let expected = grant_prefix(log, k, &grants);
+            let before = page.session().http_read_view();
+            assert!(before.disk_conflicted);
+            let body = json!({"path": "resolve.md", "action": "reload"});
+            let response = send(&state, "POST", RESOLVE, Some(body)).await;
+            assert_eq!(
+                request_admissions::<PostSessionConflictsResolve>(
+                    log,
+                    since,
+                    &response,
+                    OpId::ResolveConflict,
+                    None
+                ),
+                expected
+            );
+            let after = page.session().http_read_view();
+            if k == 0 {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(after.content, "disk\n");
+                assert!(!after.disk_conflicted);
+            } else {
+                assert_busy(response).await;
+                assert!(after.disk_conflicted);
+                assert_eq!(after.conflict_disk_side, before.conflict_disk_side);
+                assert_eq!(after.conflict_mtime_ns, before.conflict_mtime_ns);
+                assert_eq!(after.epoch, before.epoch);
+                assert_eq!(after.authority_version, before.authority_version);
+                assert_eq!(after.content, before.content);
+            }
+            assert_eq!(entries_in(root.path()), Some(vec!["resolve.md".into()]));
+            assert_eq!(read(&root, "resolve.md").as_deref(), Some("disk\n"));
+        }
     }
 
     /// The resolution's input, as its row's handler binds it: a reload.
@@ -69565,6 +69968,68 @@ mod typed_op_tests {
                 SelfWriteOrigin::Window("w-1".into()),
                 "the window the query names"
             );
+        }
+
+        async fn check_upload(branch: Branch, op: OpId, grant: Op) {
+            for k in 0..=2 {
+                let (_cfg, root, state) = divert_app();
+                let gate = &state.workspace.gate;
+                let log = gate.test_witness();
+                let inside = branch == Branch::FsInside;
+                let (dir, path) = if inside {
+                    ("sub", "sub/a.bin")
+                } else {
+                    ("", "a.bin")
+                };
+                let folder = root.path().join(dir);
+                if inside {
+                    std::fs::create_dir(&folder).unwrap();
+                }
+                let grants = vec![admission(grant, &[dir, path], gate.test_generation()); 2];
+                let expected = grant_prefix(log, k, &grants);
+                let response = if inside {
+                    upload(
+                        &state,
+                        &format!("{FILESYSTEM}&w=w-1"),
+                        folder.to_str().unwrap(),
+                        "a.bin",
+                        b"mine",
+                    )
+                    .await
+                } else {
+                    upload(&state, UPLOAD, "", "a.bin", b"mine").await
+                };
+                assert_eq!(
+                    request_admissions::<PostFsUpload>(log, 0, &response, op, Some(branch)),
+                    expected,
+                    "{branch:?}, k={k}"
+                );
+                if k == 0 {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(read(&root, path).as_deref(), Some("mine"));
+                } else {
+                    assert_busy(response).await;
+                    until_yielding("the lane removed the staged upload", || {
+                        entries_in(&folder) == Some(vec![])
+                    })
+                    .await;
+                    assert_eq!(state.self_writes.origin(path), SelfWriteOrigin::Unnoted);
+                    if inside {
+                        assert_eq!(entries_in(root.path()), Some(vec!["sub".into()]));
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_workspace_uploads_admissions_carry_its_request_and_refused_at_either_it_writes_nothing(
+        ) {
+            check_upload(Branch::Workspace, OpId::UploadFile, Op::Upload).await;
+        }
+
+        #[tokio::test]
+        async fn an_inside_uploads_admission_carries_its_request_and_refused_it_writes_nothing() {
+            check_upload(Branch::FsInside, OpId::FsCreateUpload, Op::Create).await;
         }
 
         /// The same upload again finds its name taken where its stage would

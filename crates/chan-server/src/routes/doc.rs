@@ -26,6 +26,8 @@ pub async fn api_doc_ws(
     Query(query): Query<DocQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    #[cfg(all(test, unix))]
+    crate::path_gate::session::doc::wait_before_upgrade(&state).await;
     state
         .workspace
         .op_doc_socket(&state, row.admit((query, ws)))

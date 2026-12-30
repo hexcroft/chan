@@ -1394,7 +1394,7 @@ mod tests {
         use serde_json::{json, Value};
 
         use super::*;
-        use crate::path_gate::http::test_support::{issued, minted_row};
+        use crate::path_gate::http::test_support::{issued, minted_row, request_admissions};
         use crate::path_gate::http::Issued;
         use crate::path_gate::witness::{AdmissionRecord, BranchRecord};
         use crate::path_gate::{top_level, Op, PathGate};
@@ -1691,6 +1691,50 @@ mod tests {
                 state.self_writes.origin("made/image.png"),
                 SelfWriteOrigin::Window("w-1".into())
             );
+        }
+
+        #[tokio::test]
+        async fn a_workspace_attachments_admission_carries_its_request_and_refused_it_writes_nothing(
+        ) {
+            for refuse in [false, true] {
+                let (_cfg, root, state) = attachment_state();
+                let gate = &state.workspace.gate;
+                let log = gate.test_witness();
+                let request = attach_request("/api/attachments?w=w-1", file_form("made", b"mine"));
+                if refuse {
+                    log.refuse_admissions(1, None);
+                }
+                let response = send(&state, request).await;
+                let records = request_admissions::<PostAttachments>(
+                    log,
+                    0,
+                    &response,
+                    OpId::AttachFile,
+                    Some(Branch::Workspace),
+                );
+                if refuse {
+                    assert_path_busy(response, "workspace attachment").await;
+                    assert_eq!(records, []);
+                    assert_eq!(names_in(root.path()), Vec::<String>::new());
+                    assert_eq!(
+                        state.self_writes.origin("made/image.png"),
+                        SelfWriteOrigin::Unnoted
+                    );
+                } else {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(
+                        records,
+                        [created(
+                            &["", "made", "made/image.png"],
+                            gate.test_generation()
+                        )]
+                    );
+                    assert_eq!(
+                        std::fs::read(root.path().join("made/image.png")).unwrap(),
+                        b"mine"
+                    );
+                }
+            }
         }
 
         /// An upload whose form names the draft root takes the Draft arm on

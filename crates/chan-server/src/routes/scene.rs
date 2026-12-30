@@ -25,6 +25,8 @@ pub async fn api_scene_ws(
     Query(query): Query<SceneQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    #[cfg(all(test, unix))]
+    crate::path_gate::session::doc::wait_before_upgrade(&state).await;
     state
         .workspace
         .op_scene_socket(&state, row.admit((query, ws)))

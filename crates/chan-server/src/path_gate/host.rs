@@ -809,6 +809,185 @@ mod tests {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    #[tokio::test]
+    async fn the_rejection_set_admits_nothing_under_a_prefix() {
+        use crate::desktop_window_ops::DesktopBridge;
+        use crate::path_gate::http::test_support::issued;
+        use chan_library::UnserveMode;
+
+        // Tenant construction loads process-wide settings and shell caches.
+        const CHILD: &str = "CHAN_TEST_PREFIX_REJECTIONS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let caller = std::thread::current()
+                .name()
+                .expect("libtest caller")
+                .to_owned();
+            let home = tempfile::tempdir().unwrap();
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        &caller,
+                        "--nocapture",
+                        "--test-threads=2",
+                        "--color=never",
+                    ])
+                    .env(CHILD, "1")
+                    .env("CHAN_HOME", home.path())
+                    .env("HOME", home.path())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("tenant builders finish")
+            .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let passed = format!("test {caller} ... ok");
+            assert!(
+                output.status.success() && stdout.lines().any(|line| line == passed),
+                "tenant builder child failed or missed its test: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = std::path::PathBuf::from(std::env::var_os("CHAN_HOME").unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let library = chan_workspace::Library::open_at(home.join("library.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        workspace.stop_open_recovery();
+        workspace.write_text("note.md", "unchanged\n").unwrap();
+        let config = crate::ServeConfig {
+            addr: ([127, 0, 0, 1], 0).into(),
+            prefix: "/w".into(),
+            no_token: false,
+            idle_timeout: None,
+            open_browser: false,
+            search_aggression: None,
+            settings_disabled: true,
+            verbose: false,
+        };
+        let mut built = build_app(
+            library.clone(),
+            Arc::clone(&workspace),
+            &config,
+            DesktopBridge::default(),
+            UnserveMode::Standalone,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut terminal = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions::default(),
+            &config,
+            DesktopBridge::default(),
+            UnserveMode::Standalone,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
+        )
+        .await
+        .unwrap();
+        for (router, verb, uri) in [
+            (&built.app, Verb::Post, "/w/api/index/rebuild"),
+            (&terminal.app, Verb::Put, "/w/api/session"),
+        ] {
+            let response = send(router, verb, uri, None).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(response.extensions().get::<MintWitness>(), None, "{uri}");
+        }
+        let bearer = built.token.as_deref().expect("workspace bearer");
+        for uri in [
+            "/w/api/storage/reset",
+            "/w/api/metadata/import",
+            "/w/api/index/rebuild",
+        ] {
+            let response = send(&built.app, Verb::Post, uri, Some(bearer)).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(response.extensions().get::<MintWitness>(), None, "{uri}");
+        }
+        let mut over = br#"{"path":"over.md","is_dir":false,"content":"x"}"#.to_vec();
+        over.resize(FS_CREATE_BODY_LIMIT + 1, b' ');
+        let log = built.state.workspace.gate.test_witness();
+        for (verb, uri, row, body, status) in [
+            (
+                Verb::Put,
+                "/w/api/fs/note.md?expected_mtime=abc",
+                "/api/fs/{*path}",
+                Body::from("changed"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Verb::Post,
+                "/w/api/fs",
+                "/api/fs",
+                Body::from(over),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                Verb::Post,
+                "/w/api/fs/upload",
+                "/api/fs/upload",
+                Body::from("{}"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Verb::Get,
+                "/w/api/doc/ws?path=note.md&w=win-1",
+                "/api/doc/ws",
+                Body::empty(),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = built
+                .app
+                .clone()
+                .oneshot(
+                    probe(verb, uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .expect("request"),
+                )
+                .await
+                .expect("infallible router");
+            assert_eq!(response.status(), status, "{uri}");
+            let mint = response
+                .extensions()
+                .get::<MintWitness>()
+                .expect("row minted");
+            assert_eq!((mint.verb, mint.path), (verb, row), "{uri}");
+            let slot = issued(&response);
+            assert!(slot.ticket, "{uri}");
+            assert_eq!(log.branches_of(slot.nonce), [], "{uri}");
+        }
+        for path in ["/api/doc/ws", "/api/scene/ws"] {
+            let uri = format!("/w{path}");
+            let response = send(&built.app, Verb::Head, &uri, Some(bearer)).await;
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+            assert_eq!(
+                response.extensions().get::<MintWitness>(),
+                Some(&MintWitness {
+                    verb: Verb::Get,
+                    path,
+                    issued: None
+                }),
+                "{uri}"
+            );
+        }
+        for app in [&built, &terminal] {
+            let log = app.state.workspace.gate.test_witness();
+            assert_eq!(log.branches(), []);
+            assert_eq!(log.admissions(), []);
+            assert_eq!(log.effects(), []);
+        }
+        assert_eq!(workspace.read_text("note.md").unwrap(), "unchanged\n");
+        assert!(!root.path().join("over.md").exists());
+        built.tasks.shutdown().await;
+        terminal.tasks.shutdown().await;
+    }
+
     /// A request the bearer check or the settings guard refuses never
     /// reaches a mint: both sit outside it.
     #[tokio::test]

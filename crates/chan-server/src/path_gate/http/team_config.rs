@@ -1123,7 +1123,7 @@ pub(crate) fn write_team_fixture(
 mod tests {
     use std::time::Duration;
 
-    use super::super::test_support::{issued, minted_admit};
+    use super::super::test_support::{issued, minted_admit, request_admissions};
     use super::*;
     use crate::path_gate::endpoint::PostTeamConfigWrite;
     use crate::path_gate::witness::AdmissionRecord;
@@ -6017,6 +6017,54 @@ sleep 3"
             "(the answer, the row held a ticket, what the team directory holds, config.toml, \
              bootstrap.md, config.toml's self-write note, the admissions)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_team_writes_admissions_carry_its_request_and_refused_it_writes_no_team() {
+        use crate::route_authority::OpId;
+
+        for refuse in [false, true] {
+            let (_cfg, root, state, _workspace) = team_app();
+            let gate = &state.workspace.gate;
+            let log = gate.test_witness();
+            let body = write_body("teams/alpha", &sample_config()).to_string();
+            if refuse {
+                log.refuse_admissions(1, None);
+            }
+            let response = write_response(&state, "?w=w1", body).await;
+            let records = request_admissions::<PostTeamConfigWrite>(
+                log,
+                0,
+                &response,
+                OpId::WriteTeamConfig,
+                None,
+            );
+            if refuse {
+                assert_eq!(answer_of(response).await, busy());
+                assert_eq!(records, []);
+                assert_eq!(entries_in(root.path()), Some(vec![]));
+            } else {
+                assert_eq!(answer_of(response).await, written());
+                assert_eq!(entries_in(&root.path().join("teams/alpha")), whole_team());
+                assert_eq!(
+                    records,
+                    [admission(
+                        Op::Create,
+                        &[
+                            "",
+                            "teams",
+                            "teams/alpha",
+                            "teams/alpha/bootstrap.md",
+                            "teams/alpha/config.toml",
+                            "teams/alpha/followups",
+                            "teams/alpha/journals",
+                            "teams/alpha/tasks",
+                        ],
+                        gate.test_generation()
+                    )]
+                );
+            }
+        }
     }
 
     /// The team write's input as its row's handler binds it: the checked

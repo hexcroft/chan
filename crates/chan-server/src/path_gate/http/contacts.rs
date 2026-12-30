@@ -1137,7 +1137,7 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use super::super::test_support::{issued, minted_admit};
+    use super::super::test_support::{issued, minted_admit, request_admissions};
     use super::import_step::{self, At};
     use crate::extract::Multipart;
     use crate::path_gate::collab_sessions::FreezeHold;
@@ -3480,6 +3480,115 @@ mod tests {
             "(the answer, the row held a ticket, each note's file holds its note, the contacts \
              listed, note 2's self-write note, the admissions in order)"
         );
+    }
+
+    /// A failed lookup excludes only its note from the chunk. A refused
+    /// chunk leaves every earlier result in place.
+    #[tokio::test]
+    async fn an_imports_admissions_carry_its_request_and_a_refusal_follows_its_chunks() {
+        use crate::route_authority::OpId;
+
+        for k in 0..=4 {
+            let (_cfg, root, state, workspace) = app();
+            let first = cold_history(&workspace, &note("Contacts", 1));
+            let last = cold_history(&workspace, &note("Contacts", 65));
+            let histories = (first(), last());
+            let gate = &state.workspace.gate;
+            let generation = gate.test_generation();
+            let log = gate.test_witness();
+            let body = form(&[
+                ("file", csv(&names(1..=65)).as_slice()),
+                ("dest_dir", &b"Contacts"[..]),
+                ("overwrite", &b"true"[..]),
+            ]);
+            if k != 0 {
+                let lookup = matches!(k, 1 | 3);
+                log.refuse_admissions(k, lookup.then_some(1));
+            }
+            let response = import_response(&state, "?w=w1", &form_type(), body).await;
+            let records = request_admissions::<PostContactsImport>(
+                log,
+                0,
+                &response,
+                OpId::ImportContacts,
+                None,
+            );
+            let lookup = |n| admission(Op::Write, notes("Contacts", [n]), generation);
+            let chunk = |numbers: RangeInclusive<usize>| {
+                let mut keys = vec!["Contacts".to_owned()];
+                keys.extend(notes("Contacts", numbers));
+                admission(Op::Create, keys, generation)
+            };
+            let expected = match k {
+                0 => vec![lookup(1), chunk(1..=64), lookup(65), chunk(65..=65)],
+                1 => vec![chunk(2..=64), lookup(65), chunk(65..=65)],
+                2 => vec![lookup(1)],
+                3 => vec![
+                    lookup(1),
+                    chunk(1..=64),
+                    admission(Op::Create, vec!["Contacts".into()], generation),
+                ],
+                4 => vec![lookup(1), chunk(1..=64), lookup(65)],
+                _ => unreachable!(),
+            };
+            assert_eq!(records, expected, "k={k}");
+            let answer = answer_of(response).await;
+            let dir = root.path().join("Contacts");
+            assert_eq!(entries(root.path()), Some(vec!["Contacts".into()]));
+            if k == 2 {
+                assert_eq!(answer, busy());
+                assert_eq!(
+                    entries(&dir),
+                    Some(vec!["N001.md".into(), "N065.md".into()])
+                );
+                assert_eq!((first(), last()), histories);
+                for n in [1, 65] {
+                    assert_eq!(workspace.read_text(&note("Contacts", n)).unwrap(), "same");
+                }
+                continue;
+            }
+            let (replaced, refused, imported) = match k {
+                0 => (vec![1, 65], vec![], 1..=65),
+                1 => (vec![65], failed([1], BUSY), 2..=65),
+                3 | 4 => (vec![1], failed([65], BUSY), 1..=64),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                answer,
+                listed(
+                    notes("Contacts", 2..=64),
+                    notes("Contacts", replaced),
+                    vec![],
+                    refused,
+                ),
+                "k={k}"
+            );
+            let mut indexed: Vec<_> = workspace
+                .contacts_filtered(None, 100)
+                .unwrap()
+                .into_iter()
+                .map(|contact| contact.rel_path)
+                .collect();
+            indexed.sort();
+            assert_eq!(indexed, notes("Contacts", imported.clone()));
+            assert_eq!(
+                entries(&dir),
+                Some((1..=65).map(|n| format!("{}.md", name(n))).collect())
+            );
+            for n in 1..=65 {
+                let text = workspace.read_text(&note("Contacts", n)).unwrap();
+                if imported.contains(&n) {
+                    assert!(is_body(&text, n), "note {n}, k={k}");
+                } else {
+                    assert_eq!(text, "same");
+                    if n == 1 {
+                        assert_eq!(first(), histories.0);
+                    } else {
+                        assert_eq!(last(), histories.1);
+                    }
+                }
+            }
+        }
     }
 
     /// Two tenants in one generation: an import's admit one minted, handed

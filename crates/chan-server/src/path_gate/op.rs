@@ -691,7 +691,7 @@ impl sealed::Control for OpenPath {}
 impl ControlOp for OpenPath {}
 
 /// Where an admit was minted.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::path_gate) enum Source {
     /// By a route's mint: the table and row of the request, the branch its
     /// resolver took (none for a row of one operation), and the request's
@@ -971,6 +971,8 @@ impl<O: TypedOp> Admit<O> {
             );
             return Err(OpRefused::Identity);
         }
+        #[cfg(test)]
+        super::witness::request(self.source, O::ID);
         Ok(Admitted {
             input: self.input,
             expected: self.expected,

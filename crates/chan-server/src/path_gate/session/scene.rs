@@ -312,6 +312,9 @@ impl TenantWorkspace {
         let clients = state.client_sessions.clone();
         let holder = query.h.clone();
         let window = query.w.clone();
+        // The upgrade resumes on a different task, after the request ends.
+        #[cfg(test)]
+        let dial = crate::path_gate::witness::origin();
         ws.max_message_size(SCENE_WS_MESSAGE_LIMIT)
             .max_frame_size(SCENE_WS_MESSAGE_LIMIT)
             .on_upgrade(move |socket| {
@@ -342,10 +345,10 @@ impl TenantWorkspace {
                             // The socket is a top-level operation of the path
                             // gate's checks.
                             Ok(workspace) => {
-                                crate::path_gate::top_level(scene_ws(
-                                    socket, state, workspace, query, expected,
-                                ))
-                                .await
+                                let upgraded = scene_ws(socket, state, workspace, query, expected);
+                                #[cfg(test)]
+                                let upgraded = crate::path_gate::detector::fresh(dial, upgraded);
+                                crate::path_gate::top_level(upgraded).await
                             }
                             Err(e) => {
                                 error_close(&mut socket, &e.to_string(), "no-workspace").await
@@ -2808,9 +2811,10 @@ mod tests {
         use crate::path_gate::endpoint::GetSceneWs;
         use crate::path_gate::http::Assembly;
         use crate::path_gate::scene_sessions::SceneSession;
-        use crate::path_gate::witness::AdmissionRecord;
+        use crate::path_gate::session::doc::tests::typed_ops::ExpectedAttachment;
+        use crate::path_gate::witness::{AdmissionRecord, Spawner};
         use crate::path_gate::Op;
-        use crate::route_authority::TenantTable;
+        use crate::route_authority::{OpId, TenantTable};
 
         /// The board of [`board_state`].
         const BOARD: &str = "b.excalidraw";
@@ -2863,6 +2867,82 @@ mod tests {
             let snapshot = next_frame(&mut client).await;
             assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
             client
+        }
+
+        fn draw(version: u64) -> Value {
+            json!({
+                "type": "push",
+                "elements": [{
+                    "id": "r1", "type": "rectangle", "index": "a1",
+                    "version": version, "versionNonce": version, "x": version
+                }]
+            })
+        }
+
+        #[tokio::test]
+        async fn a_drawing_socket_records_each_accepted_push_and_its_detach_under_its_dial() {
+            let (_cfg, _root, state) = board_state();
+            let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
+            let mut client = attach_board(address).await;
+            let dial = ExpectedAttachment::dial(&state, BOARD, "/api/scene/ws", OpId::SceneSocket);
+            let session = state.workspace.scenes.get(BOARD).expect("board");
+            for version in [1, 2] {
+                send_frame(&mut client, &draw(version)).await;
+                expect_ack(&mut client, version).await;
+            }
+            let accepted = session.authority_view().0;
+            let board: Value = serde_json::from_str(&accepted).unwrap();
+            assert_eq!(board["elements"][0]["x"], 2);
+            state.workspace.gate.test_advance_generation();
+            send_frame(&mut client, &draw(3)).await;
+            let (answer, close) = answer_to_push(&mut client).await;
+            assert_eq!(answer["type"], "error");
+            assert_eq!(answer["reason"], "resetting");
+            assert_eq!(close, Some((1008, "resetting".into())));
+            assert!(detached(&session).await);
+            assert_eq!(session.authority_view().0, accepted);
+            assert_eq!(session.http_read_view().authority_version, 2);
+            assert_eq!(
+                state.workspace.gate.test_witness().timeline(),
+                [
+                    dial.admit(Op::Attach),
+                    dial.push(1),
+                    dial.push(2),
+                    dial.detach(true)
+                ]
+            );
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn a_dirty_drawing_detach_is_settled_by_one_flusher_pass() {
+            let (_cfg, _root, state) = board_state();
+            let workspace = state.workspace.test_workspace().unwrap();
+            let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
+            let mut client = attach_board(address).await;
+            let dial = ExpectedAttachment::dial(&state, BOARD, "/api/scene/ws", OpId::SceneSocket);
+            let session = state.workspace.scenes.get(BOARD).expect("board");
+            send_frame(&mut client, &draw(1)).await;
+            expect_ack(&mut client, 1).await;
+            let accepted = session.authority_view().0;
+            assert_eq!(session.test_flush_state(), (true, false));
+            assert_ne!(workspace.read_text(BOARD).unwrap(), accepted);
+            client.close(None).await.expect("close the socket");
+            assert!(detached(&session).await);
+            state
+                .workspace
+                .scenes
+                .flush_pass(&workspace, &state.self_writes)
+                .await;
+            let entries = state.workspace.gate.test_witness().timeline();
+            assert_eq!(
+                entries[..3],
+                [dial.admit(Op::Attach), dial.push(1), dial.detach(true)]
+            );
+            dial.assert_pass(&entries[3..], Spawner::SceneFlusher, true, Some(1));
+            assert_eq!(workspace.read_text(BOARD).unwrap(), accepted);
+            assert_eq!(session.test_flush_state(), (false, false));
+            server.abort();
         }
 
         /// A dial of the board through the tenant's own router, served on a

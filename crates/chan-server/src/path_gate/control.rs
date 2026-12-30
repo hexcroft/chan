@@ -1831,6 +1831,19 @@ env = { CHAN_AGENT = "codex" }
             "the admit is the open's, in the generation of the dispatch's view"
         );
         assert_eq!(
+            log.admission_origins(),
+            [(
+                crate::path_gate::witness::Origin::Request {
+                    source: crate::path_gate::op::Source::Control {
+                        command: ControlCommand::Open,
+                        nonce: minted.nonce,
+                    },
+                    op: OpId::OpenPath,
+                },
+                create_of("fresh.md", generation),
+            )],
+        );
+        assert_eq!(
             log.admissions(),
             [create_of("fresh.md", generation)],
             "one create of the path, the root's key beside it"
