@@ -724,13 +724,6 @@ impl PathGate {
         self.life().generation
     }
 
-    /// The generation the gate is in now, read at the call: what a caller
-    /// that holds no generation of its own passes to an admission as the one
-    /// it is made in. It takes the life's own lock, once.
-    fn generation_at_call(&self) -> u64 {
-        self.life().generation
-    }
-
     /// Whether the gate is open to ordinary admissions in the generation
     /// `expected`: one take of the life's own lock, so the two are judged in
     /// one look.

@@ -136,6 +136,11 @@ enum MetadataImportError {
     /// The import closes every document and drawing, and these paths hold
     /// text that did not reach their files.
     Unwritten(Unsettled),
+    /// The fill of the cell met the gate in another generation than the
+    /// import's first root fence began, after the import had closed the
+    /// gate and let its workspace go ([`LateStale`]): the cell is empty and
+    /// the tenant asks for its workspace again.
+    LateStale,
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
 }
@@ -172,6 +177,10 @@ fn err_from_metadata_import(e: &MetadataImportError) -> Response {
             &[],
             "a failed write or an unresolved conflict",
             "an import closes every open document, so nothing was imported",
+        ),
+        MetadataImportError::LateStale => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "import interrupted: the workspace is being reopened".into(),
         ),
         MetadataImportError::Core(c) => err_from(c),
         MetadataImportError::Poisoned(what) => err(
@@ -284,6 +293,7 @@ async fn perform_metadata_import_with(
     let owner = fence.close();
     drop(fence);
     let workspace_strong = let_the_cell_go(cell).await;
+    let lock_dir = workspace_strong.paths().lock.clone();
 
     let drain_bound = IMPORT_DRAIN_DEADLINE;
     #[cfg(all(test, unix))]
@@ -293,7 +303,7 @@ async fn perform_metadata_import_with(
         drain_bound,
     );
     if !drained(&workspace_strong, drain_bound).await {
-        install_workspace_cell(
+        let filled = install_workspace_cell(
             state,
             &mut cell_guard,
             workspace_strong,
@@ -301,7 +311,10 @@ async fn perform_metadata_import_with(
             owner,
         )
         .await;
-        return Err(MetadataImportError::Busy);
+        return Err(match filled {
+            Ok(()) => MetadataImportError::Busy,
+            Err(LateStale) => import_interrupted(state, lock_dir, &ops, search_aggression),
+        });
     }
     // As a reset: no push changes a document or a drawing from here on, and
     // text the closing flush cannot write closes nothing and refuses the
@@ -313,7 +326,7 @@ async fn perform_metadata_import_with(
     let Ok(unwritten) =
         close_workspace_sessions(state, &workspace_strong, "import", Keep::Unwritten, owner).await
     else {
-        install_workspace_cell(
+        let filled = install_workspace_cell(
             state,
             &mut cell_guard,
             workspace_strong,
@@ -321,10 +334,13 @@ async fn perform_metadata_import_with(
             owner,
         )
         .await;
-        return Err(MetadataImportError::Busy);
+        return Err(match filled {
+            Ok(()) => MetadataImportError::Busy,
+            Err(LateStale) => import_interrupted(state, lock_dir, &ops, search_aggression),
+        });
     };
     if !unwritten.paths.is_empty() {
-        install_workspace_cell(
+        let filled = install_workspace_cell(
             state,
             &mut cell_guard,
             workspace_strong,
@@ -332,16 +348,22 @@ async fn perform_metadata_import_with(
             owner,
         )
         .await;
-        return Err(MetadataImportError::Unwritten(unwritten));
+        return Err(match filled {
+            Ok(()) => MetadataImportError::Unwritten(unwritten),
+            Err(LateStale) => import_interrupted(state, lock_dir, &ops, search_aggression),
+        });
     }
     let released = Arc::downgrade(&workspace_strong);
-    let lock_dir = workspace_strong.paths().lock.clone();
     let_go_of(workspace_strong).await;
     let releasing = match held_past_release(&released, &lock_dir, IMPORT_DRAIN_DEADLINE).await {
         Release::Held(workspace) => {
-            install_workspace_cell(state, &mut cell_guard, workspace, search_aggression, owner)
-                .await;
-            return Err(MetadataImportError::Busy);
+            let filled =
+                install_workspace_cell(state, &mut cell_guard, workspace, search_aggression, owner)
+                    .await;
+            return Err(match filled {
+                Ok(()) => MetadataImportError::Busy,
+                Err(LateStale) => import_interrupted(state, lock_dir, &ops, search_aggression),
+            });
         }
         Release::LetGo => false,
         Release::LockNotFreed => true,
@@ -380,7 +402,7 @@ async fn perform_metadata_import_with(
             return Err(MetadataImportError::Core(error));
         }
     };
-    install_workspace_cell(
+    let filled = install_workspace_cell(
         state,
         &mut cell_guard,
         reopened.workspace,
@@ -388,6 +410,9 @@ async fn perform_metadata_import_with(
         owner,
     )
     .await;
+    if filled.is_err() {
+        return Err(import_interrupted(state, lock_dir, &ops, search_aggression));
+    }
 
     match (import_result, reopened.recovered_from) {
         // The lock this route gave up waiting for was still on its way out
@@ -400,6 +425,28 @@ async fn perform_metadata_import_with(
         (Err(error), _) | (Ok(_), Some(error)) => Err(MetadataImportError::Core(error)),
         (Ok(report), None) => Ok(report),
     }
+}
+
+/// A late `Stale` at an import's fill ([`LateStale`]): the cell is left
+/// empty and the gate closed, the tenant owes its cell a workspace, asked
+/// for with the import's own reopen ([`owe_the_workspace`]), and the import
+/// answers that it was interrupted.
+fn import_interrupted(
+    state: &Arc<AppState>,
+    lock_dir: std::path::PathBuf,
+    ops: &Arc<impl ImportWorkspaceOps>,
+    search_aggression: SearchAggression,
+) -> MetadataImportError {
+    let ops = Arc::clone(ops);
+    let open: Reopen = Arc::new(move |tenant: &TenantWorkspace| ops.open_workspace(tenant));
+    owe_the_workspace(
+        state,
+        IMPORT_DRAIN_DEADLINE,
+        lock_dir,
+        open,
+        search_aggression,
+    );
+    MetadataImportError::LateStale
 }
 
 /// How long a tenant waits before it first asks again for the workspace a
@@ -421,16 +468,8 @@ pub(super) type Reopen =
 
 /// A reset's or an import's reopen failed with `error`, its old workspace let
 /// go and the cell empty: unless the workspace is no longer registered, which
-/// no reopen mends, the tenant owes its cell a workspace. Requests that find
-/// the cell empty then answer that it is being reopened (503 with
-/// `Retry-After`) rather than that it is missing, and a task asks for it
-/// again after [`REOPEN_ASK_FIRST`], then at twice the last wait up to
-/// [`REOPEN_ASK_MOST`], each ask the reopen the swap made within `bound`,
-/// with the cell's write guard held, until one fills the cell
-/// ([`install_workspace_cell`]), which opens the path gate the swap's first
-/// root fence closed: until then it stays closed to ordinary work. The asks
-/// end at the tenant's stop and once the tenant is dropped; the task holds
-/// the tenant only for an ask.
+/// no reopen mends, the tenant owes its cell a workspace
+/// ([`owe_the_workspace`]).
 ///
 /// Called with the swap's write guard still held, so no request sees the cell
 /// empty before the tenant owes it.
@@ -445,6 +484,30 @@ pub(super) fn owe_a_reopen(
     if matches!(error, chan_workspace::ChanError::WorkspaceNotRegistered(_)) {
         return;
     }
+    owe_the_workspace(state, bound, lock_dir, open, search_aggression);
+}
+
+/// The tenant owes its cell a workspace: a reset's or an import's reopen
+/// failed, or its fill met a late `Stale` ([`LateStale`]). Requests that
+/// find the cell empty then answer that it is being reopened (503 with
+/// `Retry-After`) rather than that it is missing, and a task asks for it
+/// again after [`REOPEN_ASK_FIRST`], then at twice the last wait up to
+/// [`REOPEN_ASK_MOST`], each ask the reopen the swap made within `bound`,
+/// with the cell's write guard held, until one fills the cell
+/// ([`install_workspace_cell`]), which opens the path gate the swap's first
+/// root fence closed: until then it stays closed to ordinary work. The asks
+/// end at the tenant's stop and once the tenant is dropped; the task holds
+/// the tenant only for an ask.
+///
+/// Called with the swap's write guard still held, so no request sees the cell
+/// empty before the tenant owes it.
+pub(super) fn owe_the_workspace(
+    state: &Arc<AppState>,
+    bound: Duration,
+    lock_dir: std::path::PathBuf,
+    open: Reopen,
+    search_aggression: SearchAggression,
+) {
     state
         .workspace
         .reopen_owed
@@ -481,9 +544,9 @@ async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// One ask of [`owe_a_reopen`]: whether the tenant is done asking, the cell
-/// filled (by this ask, or another fill), the workspace no longer registered,
-/// or the tenant stopping.
+/// One ask of [`owe_the_workspace`]: whether the tenant is done asking, the
+/// cell filled (by this ask, or another fill), the workspace no longer
+/// registered, or the tenant stopping.
 async fn ask_for_the_workspace(
     state: &Arc<AppState>,
     bound: Duration,
@@ -509,14 +572,38 @@ async fn ask_for_the_workspace(
     .await;
     match reopened {
         Ok(reopened) => {
-            install_workspace_cell(
+            // The ask is its own owner: its own first root fence, had once
+            // the reopen has succeeded, begins the generation its fill is
+            // admitted in. It is let go at once: held across the fill, it
+            // would keep out the fill's own recovery admissions. Asked for no
+            // generation, it is never stale.
+            let owner = match reopening_fence(&state.workspace.gate, None).await {
+                Ok(fence) => {
+                    let owner = fence.close();
+                    drop(fence);
+                    owner
+                }
+                Err(LateStale) => {
+                    let_go_of(reopened.workspace).await;
+                    return false;
+                }
+            };
+            let filled = install_workspace_cell(
                 state,
                 &mut cell,
                 reopened.workspace,
                 search_aggression,
-                state.workspace.gate.generation_at_call(),
+                owner,
             )
             .await;
+            if filled.is_err() {
+                tracing::warn!(
+                    root = %state.workspace.root.display(),
+                    "another generation began while the tenant filled its workspace's cell; \
+                     asking again"
+                );
+                return false;
+            }
             state
                 .workspace
                 .reopen_owed
@@ -1371,19 +1458,34 @@ pub(super) fn workspace_search_aggression(
 
 /// The root fence that fills a cell and opens the gate, tried again on a busy
 /// answer until it is had: the cell must be filled, and while the gate is
-/// closed only lifecycle work holds the tree, which ends.
-async fn reopening_fence(gate: &Arc<PathGate>) -> RootFence {
+/// closed only lifecycle work holds the tree, which ends. Asked for the
+/// generation `expected`, its owner's, it answers [`LateStale`] at once
+/// where the gate has left it: a generation begun since the owner's own is
+/// never waited out. The owed ask's own first fence asks for none.
+async fn reopening_fence(
+    gate: &Arc<PathGate>,
+    expected: Option<u64>,
+) -> Result<RootFence, LateStale> {
     loop {
-        match crate::path_gate::entry(gate.fence(None, None)).await {
-            Ok(fence) => return fence,
-            // Asked for no generation, the fence is never stale: its one
-            // refusal is busy.
-            Err(FenceRefused::Busy | FenceRefused::Stale) => tracing::warn!(
+        match crate::path_gate::entry(gate.fence(expected, None)).await {
+            Ok(fence) => return Ok(fence),
+            Err(FenceRefused::Busy) => tracing::warn!(
                 "the root fence that fills the workspace cell was not had in time; trying again"
             ),
+            Err(FenceRefused::Stale) => return Err(LateStale),
         }
     }
 }
+
+/// A fill of the cell that found the gate past its owner's generation, after
+/// the owner's first root fence closed the gate and the owner let its
+/// workspace go: the fill put nothing in the cell, left the gate closed and
+/// let go of what it started. Only a root fence begins a generation, and the
+/// owner holds the cell's write guard from its fence to its fill, so no
+/// production path reaches this; it answers an invariant broken after the
+/// swap began, never a busy one.
+#[derive(Debug)]
+pub(super) struct LateStale;
 
 /// Fill the cell with `workspace`, whose recovery records are loaded into the
 /// registries first, and stand in for the flushers of a tenant told to stop:
@@ -1396,9 +1498,14 @@ async fn reopening_fence(gate: &Arc<PathGate>) -> RootFence {
 /// work in one root fence ([`reopening_fence`]). Every reinstall of a cell a
 /// reset or an import let go, and every fill after one, so opens the gate
 /// that swap's first fence closed. The load, and the close at a stop, are
-/// admitted in the generation `owner`: the one the first root fence of the
-/// swap that let the cell go began, which no other fence moves on while the
-/// cell is out or empty.
+/// admitted in the generation `owner`: the one its owner's first root fence
+/// began, the swap's or the owed ask's own.
+///
+/// A gate that has left `owner` ([`LateStale`]) is judged before and after
+/// the load, before anything is started, and again at the reopening fence:
+/// the fill then puts nothing in the cell and opens nothing, the watcher
+/// and the indexer it started are let go as a swap lets its cell go, the
+/// workspace is let go, and the stop's close does not run.
 ///
 /// A flusher told to stop closes the sessions once it can read the cell, but
 /// the tenant's task owner aborts a flusher that has not ended by the end of
@@ -1419,8 +1526,19 @@ pub(super) async fn install_workspace_cell(
     workspace: Arc<Workspace>,
     search_aggression: SearchAggression,
     owner: u64,
-) {
+) -> Result<(), LateStale> {
+    // The gate in the owner's generation, open or closed: no root fence has
+    // begun another since the owner's own.
+    let current = || state.workspace.current_in(owner).is_ok();
+    if !current() {
+        let_go_of(workspace).await;
+        return Err(LateStale);
+    }
     crate::path_gate::session::load_recoveries_at(&state.workspace, &workspace, owner).await;
+    if !current() {
+        let_go_of(workspace).await;
+        return Err(LateStale);
+    }
     #[cfg(test)]
     {
         let hook = TEST_CELL_FILL_HOOKS
@@ -1479,7 +1597,11 @@ pub(super) async fn install_workspace_cell(
     // The second root fence: the cell is filled and the gate opened to
     // ordinary work in one exclusive hold of the tree, in the generation the
     // first began.
-    let fence = reopening_fence(&state.workspace.gate).await;
+    let Ok(fence) = reopening_fence(&state.workspace.gate, Some(owner)).await else {
+        drop(let_the_cell_go(cell).await);
+        let_go_of(workspace).await;
+        return Err(LateStale);
+    };
     *cell_slot = Some(cell);
     fence.open();
     drop(fence);
@@ -1487,6 +1609,7 @@ pub(super) async fn install_workspace_cell(
     if stopped {
         close_editors_at_shutdown(state, &workspace, owner).await;
     }
+    Ok(())
 }
 
 fn register_workspace_watch(
@@ -1607,7 +1730,7 @@ pub(super) async fn test_swap_hold(state: &AppState) {
 }
 
 #[cfg(test)]
-fn take_test_watch_registration_failure(root: &Path) -> bool {
+pub(super) fn take_test_watch_registration_failure(root: &Path) -> bool {
     TEST_WATCH_REGISTRATION_FAILURES
         .lock()
         .unwrap()

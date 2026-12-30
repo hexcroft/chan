@@ -15,7 +15,7 @@ use axum::extract::State;
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chan_workspace::{ResetMode, ResetReport, Workspace};
+use chan_workspace::{ResetMode, ResetReport, SearchAggression, Workspace};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_from, err_state};
@@ -31,8 +31,9 @@ use crate::state::{AppState, WorkspaceCell};
 
 use super::metadata::{
     close_workspace_sessions, drained, held_past_release, install_workspace_cell, let_go_of,
-    let_the_cell_go, lock_still_held, on_the_pool, owe_a_reopen, reopen_released,
-    workspace_search_aggression, EditorFreeze, Keep, Release, Reopen, WorkspaceCellInstallError,
+    let_the_cell_go, lock_still_held, on_the_pool, owe_a_reopen, owe_the_workspace,
+    reopen_released, workspace_search_aggression, EditorFreeze, Keep, LateStale, Release, Reopen,
+    WorkspaceCellInstallError,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -155,6 +156,11 @@ enum ResetError {
     /// after the scan, or that the scan could not see; beside it, the drafts
     /// the refusal's reopen keeps the text of a gone file in.
     Held(Box<chan_workspace::ChanError>, Vec<KeptDraft>),
+    /// The fill of the cell met the gate in another generation than the
+    /// reset's first root fence began, after the reset had closed the gate
+    /// and let its workspace go ([`LateStale`]): the cell is empty and the
+    /// tenant asks for its workspace again.
+    LateStale,
     Core(chan_workspace::ChanError),
     Poisoned(&'static str),
 }
@@ -190,6 +196,10 @@ fn err_from_reset(e: &ResetError) -> Response {
         ResetError::Held(error, drafts) => {
             crate::routes::metadata::held_records_refusal(error, drafts, None)
         }
+        ResetError::LateStale => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reset interrupted: the workspace is being reopened".into(),
+        ),
         ResetError::Core(c) => err_from(c),
         ResetError::Poisoned(what) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -327,6 +337,7 @@ async fn perform_reset_with(
     // tool bodies, or the detached tokio tasks the dropped Indexer struct
     // left behind.
     let workspace_strong = let_the_cell_go(cell).await;
+    let lock_dir = workspace_strong.paths().lock.clone();
     let drain_bound = RESET_DRAIN_DEADLINE;
     #[cfg(all(test, unix))]
     let drain_bound = super::metadata::test_wait_bound(
@@ -340,7 +351,7 @@ async fn perform_reset_with(
         // caller retries the reset. Reusing `workspace_strong` instead
         // of reopening sidesteps chan-workspace's per-workspace flock (which
         // a lingering Arc still holds).
-        install_workspace_cell(
+        let filled = install_workspace_cell(
             state,
             &mut cell_guard,
             workspace_strong,
@@ -348,7 +359,10 @@ async fn perform_reset_with(
             owner,
         )
         .await;
-        return Err(ResetError::Busy);
+        return Err(match filled {
+            Ok(()) => ResetError::Busy,
+            Err(LateStale) => interrupted(state, lock_dir, &ops, search_aggression),
+        });
     }
     // From here to the end no push changes a document or a drawing: what the
     // closing flush below finds written stays written through the close.
@@ -375,7 +389,7 @@ async fn perform_reset_with(
     let Ok(unwritten) =
         close_workspace_sessions(state, &workspace_strong, "reset", keep, owner).await
     else {
-        install_workspace_cell(
+        let filled = install_workspace_cell(
             state,
             &mut cell_guard,
             workspace_strong,
@@ -383,10 +397,13 @@ async fn perform_reset_with(
             owner,
         )
         .await;
-        return Err(ResetError::Busy);
+        return Err(match filled {
+            Ok(()) => ResetError::Busy,
+            Err(LateStale) => interrupted(state, lock_dir, &ops, search_aggression),
+        });
     };
     if wipes_records && !unwritten.is_empty() {
-        install_workspace_cell(
+        let filled = install_workspace_cell(
             state,
             &mut cell_guard,
             workspace_strong,
@@ -394,6 +411,9 @@ async fn perform_reset_with(
             owner,
         )
         .await;
+        if filled.is_err() {
+            return Err(interrupted(state, lock_dir, &ops, search_aggression));
+        }
         // The reopen kept the text of a refused path whose file is gone as a
         // draft: the refusal says where it is now.
         let drafts = kept_drafts(state, cell_guard.as_ref(), &unwritten.paths).await;
@@ -403,13 +423,16 @@ async fn perform_reset_with(
     // go, so chan-workspace's flock is released before `reset_workspace`
     // verifies exclusive access.
     let released = Arc::downgrade(&workspace_strong);
-    let lock_dir = workspace_strong.paths().lock.clone();
     let_go_of(workspace_strong).await;
     let releasing = match held_past_release(&released, &lock_dir, RESET_DRAIN_DEADLINE).await {
         Release::Held(workspace) => {
-            install_workspace_cell(state, &mut cell_guard, workspace, search_aggression, owner)
-                .await;
-            return Err(ResetError::Busy);
+            let filled =
+                install_workspace_cell(state, &mut cell_guard, workspace, search_aggression, owner)
+                    .await;
+            return Err(match filled {
+                Ok(()) => ResetError::Busy,
+                Err(LateStale) => interrupted(state, lock_dir, &ops, search_aggression),
+            });
         }
         Release::LetGo => false,
         Release::LockNotFreed => true,
@@ -454,7 +477,7 @@ async fn perform_reset_with(
             return Err(ResetError::Core(error));
         }
     };
-    install_workspace_cell(
+    let filled = install_workspace_cell(
         state,
         &mut cell_guard,
         reopened.workspace,
@@ -462,6 +485,9 @@ async fn perform_reset_with(
         owner,
     )
     .await;
+    if filled.is_err() {
+        return Err(interrupted(state, lock_dir, &ops, search_aggression));
+    }
 
     match (reset_result, reopened.recovered_from) {
         // The lock this route gave up waiting for was still on its way out
@@ -476,6 +502,28 @@ async fn perform_reset_with(
         (Ok(_), Some(error)) => Err(ResetError::Core(error)),
         (Ok(report), None) => Ok(report),
     }
+}
+
+/// A late `Stale` at a reset's fill ([`LateStale`]): the cell is left empty
+/// and the gate closed, the tenant owes its cell a workspace, asked for with
+/// the reset's own reopen ([`owe_the_workspace`]), and the reset answers
+/// that it was interrupted.
+fn interrupted(
+    state: &Arc<AppState>,
+    lock_dir: std::path::PathBuf,
+    ops: &Arc<impl ResetWorkspaceOps>,
+    search_aggression: SearchAggression,
+) -> ResetError {
+    let ops = Arc::clone(ops);
+    let open: Reopen = Arc::new(move |tenant: &TenantWorkspace| ops.open_workspace(tenant));
+    owe_the_workspace(
+        state,
+        RESET_DRAIN_DEADLINE,
+        lock_dir,
+        open,
+        search_aggression,
+    );
+    ResetError::LateStale
 }
 
 /// The error of a reset chan-workspace refused. A refusal of the guard at
@@ -4751,7 +4799,8 @@ mod tests {
                         let aggression = workspace_search_aggression(&state).unwrap();
                         let owner = state.gate.test_generation();
                         install_workspace_cell(&state, &mut cell, workspace, aggression, owner)
-                            .await;
+                            .await
+                            .expect("the fill is in the gate's generation");
                     }))
                 },
             )
@@ -4909,7 +4958,9 @@ mod tests {
                 let workspace = cell.take().expect("a filled cell").workspace;
                 let aggression = workspace_search_aggression(&state).unwrap();
                 let owner = state.gate.test_generation();
-                install_workspace_cell(&state, &mut cell, workspace, aggression, owner).await;
+                install_workspace_cell(&state, &mut cell, workspace, aggression, owner)
+                    .await
+                    .expect("the fill is in the gate's generation");
             }
         }));
         // The fence's first try, then past its first deadline.
@@ -5311,6 +5362,489 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+    }
+
+    /// Whether `state`'s cell holds no workspace, read once no ask for the
+    /// workspace holds it: an owed ask takes the cell's write guard for each
+    /// of its tries.
+    async fn cell_is_empty(state: &AppState) -> bool {
+        tokio::time::timeout(STEP_GUARD, async {
+            loop {
+                if let Ok(cell) = state.workspace_cell.try_read() {
+                    return cell.is_none();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the cell is let go between the asks")
+    }
+
+    /// Whether the tenant owes its cell a workspace.
+    fn owed(state: &AppState) -> bool {
+        state.workspace.reopen_owed.load(Ordering::SeqCst)
+    }
+
+    /// Until `done` holds, looked at every few milliseconds, or
+    /// [`STEP_GUARD`] has passed: whether it held.
+    async fn within_the_guard(mut done: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(STEP_GUARD, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Stands in for a reset's two calls to chan-workspace: the reset is
+    /// chan-workspace's own, the reset's own reopen opens the workspace, and
+    /// every later open, an owed ask's, is refused until the test lets the
+    /// opens through. The workspace the reset's reopen opened is kept
+    /// weakly, to tell when it is let go.
+    #[derive(Default)]
+    struct OpensHeldPastTheFirst {
+        opens: AtomicUsize,
+        let_through: std::sync::atomic::AtomicBool,
+        first: std::sync::Mutex<Option<std::sync::Weak<Workspace>>>,
+    }
+
+    impl ResetWorkspaceOps for OpensHeldPastTheFirst {
+        fn reset_workspace(
+            &self,
+            tenant: &TenantWorkspace,
+            mode: ResetMode,
+        ) -> chan_workspace::Result<ResetReport> {
+            tenant.library.reset_workspace(&tenant.root, mode)
+        }
+
+        fn open_workspace(
+            &self,
+            tenant: &TenantWorkspace,
+        ) -> chan_workspace::Result<Arc<Workspace>> {
+            let open = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
+            if open > 1 && !self.let_through.load(Ordering::SeqCst) {
+                return Err(chan_workspace::ChanError::Io(
+                    "the test holds the open".into(),
+                ));
+            }
+            let workspace = tenant.library.open_workspace(&tenant.root)?;
+            if open == 1 {
+                *self.first.lock().unwrap() = Some(Arc::downgrade(&workspace));
+            }
+            Ok(workspace)
+        }
+    }
+
+    /// A fill whose reopening fence finds the gate past the generation its
+    /// owner's first fence began (a hook inside the fill begins another, as
+    /// only a root fence could) puts nothing in the cell: the reset answers
+    /// 500, the cell is empty and the gate closed, the tenant owes its cell a
+    /// workspace, and what the fill started is let go: its indexer, the
+    /// index channel's one receiver beside a cell, and its watcher with its
+    /// cell, which held the workspace the reset reopened. Once the opens are
+    /// let through, an owed ask fills the cell and opens the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fill_handed_a_stale_generation_at_its_reopening_fence_answers_500_and_stays_owed() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let generation = state.gate.test_generation();
+        assert_eq!(
+            state.index_events_tx.receiver_count(),
+            1,
+            "fixture: the cell's indexer is the index channel's one receiver"
+        );
+        let ops = Arc::new(OpensHeldPastTheFirst::default());
+        on_test_cell_fill(&state.workspace_root, {
+            let gate = Arc::clone(&state.gate);
+            move || gate.test_advance_generation()
+        });
+
+        let error = perform_reset_with(&state, ResetMode::State, Arc::clone(&ops), generation)
+            .await
+            .expect_err("the fill met another generation");
+        assert!(matches!(error, ResetError::LateStale), "{error:?}");
+        assert_eq!(
+            err_from_reset(&error).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            (
+                cell_is_empty(&state).await,
+                state.gate.test_open(),
+                state.gate.test_generation(),
+                owed(&state),
+            ),
+            (true, false, generation + 2, true),
+            "(the cell empty, the gate open, the generation, a workspace owed)"
+        );
+        let reopened = ops
+            .first
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the reset's own reopen opened the workspace");
+        let let_go = within_the_guard(|| {
+            reopened.strong_count() == 0 && state.index_events_tx.receiver_count() == 0
+        })
+        .await;
+        assert!(
+            let_go,
+            "what the fill started outlived its late stale: {} references to the workspace it \
+             was handed, {} receivers of the index channel",
+            reopened.strong_count(),
+            state.index_events_tx.receiver_count()
+        );
+        assert!(
+            cell_is_empty(&state).await && owed(&state),
+            "an ask filled the cell while every open was refused"
+        );
+
+        ops.let_through.store(true, Ordering::SeqCst);
+        let filled = within_the_guard(|| state.try_workspace().is_ok() && !owed(&state)).await;
+        assert!(
+            filled,
+            "no owed ask filled the cell once the opens were let through"
+        );
+        assert!(state.gate.test_open(), "the owed fill opened the gate");
+    }
+
+    /// A restore whose recovery load is stale starts nothing: a reset held
+    /// at its close while another generation begins finds its close pass
+    /// refused (the pass is admitted in the generation its first fence
+    /// began, G+1, and the gate is in G+2) and restores the cell, and that
+    /// fill answers before its load. No watcher is registered, so a failure
+    /// injected for the next one is still there, no indexer subscribes to
+    /// the index channel, the reset answers 500 and the tenant owes its cell
+    /// a workspace. Every open fails, so no ask fills the cell meanwhile.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fill_whose_recovery_load_is_stale_starts_no_watcher_and_no_indexer() {
+        use super::super::metadata::take_test_watch_registration_failure;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let generation = state.gate.test_generation();
+        let receivers = state.index_events_tx.receiver_count();
+        // A live session, which the close pass is refused over. No reference
+        // to the workspace is kept: one would hold the reset's drain.
+        let mut live = {
+            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            workspace.write_text("live.md", "live").unwrap();
+            state
+                .doc_sessions
+                .attach(&workspace, "live.md", "window", None)
+                .await
+                .unwrap()
+        };
+        let _frames = live.take_frames();
+        inject_test_watch_registration_failure(&state.workspace_root);
+        let (entered, at_close) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        install_test_session_close_gate(&state.workspace_root, entered, released);
+        let ops = FaultingResetWorkspaceOps::failing_open(usize::MAX);
+
+        let resetting = tokio::spawn(crate::path_gate::top_level({
+            let state = state.clone();
+            async move { perform_reset_with(&state, ResetMode::State, ops, generation).await }
+        }));
+        tokio::time::timeout(STEP_GUARD, at_close)
+            .await
+            .expect("the reset reaches its close")
+            .expect("the close gate's signal");
+        assert_eq!(
+            state.gate.test_generation(),
+            generation + 1,
+            "fixture: the reset's first fence began a generation"
+        );
+        state.gate.test_advance_generation();
+        release.send(()).expect("the reset waits at its close");
+        let error = tokio::time::timeout(STEP_GUARD, resetting)
+            .await
+            .expect("the reset ends")
+            .expect("the reset's task")
+            .expect_err("the restore met another generation");
+
+        assert!(matches!(error, ResetError::LateStale), "{error:?}");
+        assert_eq!(
+            (
+                err_from_reset(&error).status(),
+                take_test_watch_registration_failure(&state.workspace_root),
+                state.index_events_tx.receiver_count() <= receivers,
+                cell_is_empty(&state).await,
+                state.gate.test_open(),
+                owed(&state),
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                true,
+                true,
+                true,
+                false,
+                true
+            ),
+            "(the status, the injected watcher failure unconsumed, no receiver gained, the cell \
+             empty, the gate open, a workspace owed)"
+        );
+    }
+
+    /// An owed ask is its own owner: its own first root fence, had once its
+    /// reopen has succeeded, begins a generation, and its fill is admitted in
+    /// it. The reset's own reopen and its retry are refused, so the reset
+    /// leaves the cell owed in G+1, the generation its first fence began; the
+    /// ask then fills the cell in G+2, admitting the recovery of a record no
+    /// session holds there, and opens the gate in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owed_ask_fills_the_cell_in_a_generation_of_its_own() {
+        use crate::path_gate::Op;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let generation = state.gate.test_generation();
+        {
+            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            workspace.write_text("recorded.md", "base").unwrap();
+            crate::path_gate::doc_sessions::leave_dirty_record_in(
+                &workspace,
+                "recorded.md",
+                serde_json::json!([4, [0, " recovered"]]),
+            )
+            .await;
+        }
+        let ops = FaultingResetWorkspaceOps::failing_open(2);
+        let from = admissions(&state).len();
+
+        let result =
+            perform_reset_with(&state, ResetMode::State, Arc::clone(&ops), generation).await;
+        assert!(
+            matches!(result, Err(ResetError::Core(_))),
+            "the reset's own reopen was refused: {:?}",
+            result.as_ref().err()
+        );
+        let filled = within_the_guard(|| state.try_workspace().is_ok() && !owed(&state)).await;
+        assert!(filled, "no owed ask filled the cell");
+        let recovered: Vec<u64> = admissions(&state)[from..]
+            .iter()
+            .filter(|record| record.op == Op::Recover)
+            .map(|record| record.generation)
+            .collect();
+        assert_eq!(
+            (
+                state.gate.test_generation(),
+                state.gate.test_open(),
+                recovered
+            ),
+            (generation + 2, true, vec![generation + 2]),
+            "(the generation, the gate open, the generations of the owed fill's recoveries)"
+        );
+    }
+
+    /// The session window every request of the tests below names, and the
+    /// layout blob a write carries.
+    #[cfg(unix)]
+    const WINDOW: &str = "w-1";
+    #[cfg(unix)]
+    const LAYOUT: &[u8] = br#"{"saved":true}"#;
+
+    /// The admit of a layout write for [`WINDOW`] that a real request to
+    /// `state`'s session row yields: minted by the row's mint, taken by its
+    /// extractor in a handler registered at the row through a real assembly,
+    /// and resolved to the workspace tenant's arm.
+    #[cfg(unix)]
+    async fn put_session_admit(
+        state: &Arc<AppState>,
+    ) -> crate::path_gate::op::Admit<crate::path_gate::op::SessionPut> {
+        use crate::path_gate::endpoint::PutSession;
+        use crate::path_gate::http::Assembly;
+        use crate::path_gate::sessions::ByTenant;
+        use crate::route_authority::TenantTable;
+        use tower::ServiceExt;
+        let (handed, row) = tokio::sync::oneshot::channel();
+        let handed = Arc::new(std::sync::Mutex::new(Some(handed)));
+        let capture = move |row: Row<PutSession>| {
+            let handed = Arc::clone(&handed);
+            async move {
+                let handed = handed.lock().unwrap().take().expect("one request");
+                let _ = handed.send(row);
+            }
+        };
+        let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+        let response = assembly
+            .put("/api/session", capture)
+            .with_state(Arc::clone(state))
+            .oneshot(
+                axum::http::Request::put("/api/session")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible router");
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = row.await.expect("the handler took the row");
+        let uri: axum::http::Uri = format!("/api/session?w={WINDOW}&client=c-1")
+            .parse()
+            .expect("a request target");
+        let axum::extract::Query(query) =
+            axum::extract::Query::<crate::routes::sessions::SessionQuery>::try_from_uri(&uri)
+                .expect("a session query");
+        match row
+            .resolve((query, axum::body::Bytes::from_static(LAYOUT)))
+            .await
+        {
+            ByTenant::Workspace(admit) => admit,
+            ByTenant::Terminal(_) | ByTenant::Refused(_) => {
+                panic!("the workspace's row gives the operation's admit")
+            }
+        }
+    }
+
+    /// A workspace-mode reset of `state` held in its drain, past its first
+    /// root fence: a reference to the workspace it let go is kept, which its
+    /// drain waits for, and its drain's bound is lengthened past the test.
+    /// Answers the reset's task, whose drain ends once the reference is
+    /// dropped, and the reference.
+    #[cfg(unix)]
+    async fn a_reset_held_in_its_drain(
+        state: &Arc<AppState>,
+    ) -> (tokio::task::JoinHandle<Response>, Arc<Workspace>) {
+        use super::super::metadata::{set_test_wait_bounds, TestWaitBounds};
+        let kept = state.try_workspace().expect("the cell holds a workspace");
+        set_test_wait_bounds(
+            &kept.paths().lock,
+            TestWaitBounds {
+                drain: Some(Duration::from_secs(120)),
+                ..TestWaitBounds::default()
+            },
+        );
+        let generation = state.gate.test_generation();
+        let resetting = tokio::spawn({
+            let state = Arc::clone(state);
+            async move { swap_on_its_own_admit(&state, None).await }
+        });
+        let fenced = within_the_guard(|| state.gate.test_generation() == generation + 1).await;
+        assert!(
+            fenced,
+            "fixture: the reset's first fence began a generation"
+        );
+        (resetting, kept)
+    }
+
+    /// What `state` holds for [`WINDOW`], and what its gate recorded: whether
+    /// the window is marked persisted, the blob the store of `workspace` and
+    /// the tenant's in-memory map keep for it, and how many effect and
+    /// admission records the gate has.
+    #[cfg(unix)]
+    fn window_and_records(
+        state: &AppState,
+        workspace: &Workspace,
+    ) -> (bool, Option<Vec<u8>>, Option<Vec<u8>>, usize, usize) {
+        let log = state.gate.test_witness();
+        (
+            state.terminal_sessions.is_window_persisted(WINDOW),
+            workspace.get_session(WINDOW).expect("the session store"),
+            state
+                .ephemeral_sessions
+                .lock()
+                .unwrap()
+                .get(WINDOW)
+                .cloned(),
+            log.effects().len(),
+            log.admissions().len(),
+        )
+    }
+
+    /// A layout write minted in G, before a reset's first root fence began
+    /// G+1, handed to its operation while the reset is held in its drain: a
+    /// stale sample, answered 503 `path_busy` with `Retry-After`, with no
+    /// window marked, no blob written anywhere and nothing recorded. The
+    /// reset then completes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_request_minted_before_a_resets_first_fence_is_refused_during_its_drain() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let admit = put_session_admit(&state).await;
+        let (resetting, kept) = a_reset_held_in_its_drain(&state).await;
+
+        let refused = match crate::path_gate::top_level(
+            state.workspace.op_session_put(&state, admit),
+        )
+        .await
+        {
+            Ok(_) => panic!("a write minted before the reset's first fence ran"),
+            Err(refused) => refused,
+        };
+        let response = refused.into_response();
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the answer's body");
+        let code = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|body| body.get("code")?.as_str().map(str::to_owned));
+        assert_eq!(
+            (status, retry_after.as_deref(), code.as_deref()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1"),
+                Some("path_busy")
+            ),
+            "(the status, its Retry-After, its code)"
+        );
+        assert_eq!(
+            window_and_records(&state, &kept),
+            (false, None, None, 0, 0),
+            "(the window marked, the store's blob, the in-memory blob, effect records, \
+             admission records)"
+        );
+
+        drop(kept);
+        let done = tokio::time::timeout(STEP_GUARD, resetting)
+            .await
+            .expect("the reset ends once its drain does")
+            .expect("the reset's task");
+        assert_eq!(done.status(), StatusCode::OK, "the reset completes");
+    }
+
+    /// A layout write through the tenant's router while a reset is held in
+    /// its drain is minted in G+1, the generation the reset's first fence
+    /// began, with the gate closed and the cell held: it takes the busy
+    /// fallback, 204 as with no reset, its window marked and its blob in the
+    /// tenant's in-memory map, with no path admitted and no effect recorded.
+    /// The reset then completes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_request_minted_during_a_resets_drain_takes_the_busy_fallback() {
+        use tower::ServiceExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let (resetting, kept) = a_reset_held_in_its_drain(&state).await;
+
+        let response = crate::router(Arc::clone(&state))
+            .oneshot(
+                axum::http::Request::put(format!("/api/session?w={WINDOW}&client=c-1"))
+                    .body(axum::body::Body::from(LAYOUT))
+                    .expect("request"),
+            )
+            .await
+            .expect("infallible router");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            window_and_records(&state, &kept),
+            (true, None, Some(LAYOUT.to_vec()), 0, 0),
+            "(the window marked, the store's blob, the in-memory blob, effect records, \
+             admission records)"
+        );
+
+        drop(kept);
+        let done = tokio::time::timeout(STEP_GUARD, resetting)
+            .await
+            .expect("the reset ends once its drain does")
+            .expect("the reset's task");
+        assert_eq!(done.status(), StatusCode::OK, "the reset completes");
     }
 
     /// The reset's row, a row of one typed operation, through the tenant's
