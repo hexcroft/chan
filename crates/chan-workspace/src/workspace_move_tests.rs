@@ -4,8 +4,10 @@ use crate::fs_ops::{Published, WriteFailure};
 use crate::library::Library;
 use crate::move_hooks::{self, Point};
 use crate::move_intent::Stamp;
+use crate::move_kill_tests::{self, Child, Fail, KillAt, Scope};
 use crate::move_volume::{label, RootVolume};
 use crate::rooted_fs::{Look, LookedFile, ObservedRead};
+use crate::sidecar_store::stages::Stage as StoreStage;
 use crate::workspace::{AtomicWriteKind, FileStat};
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -9078,5 +9080,500 @@ fn an_aliased_part_is_carried_by_its_leg_and_replaced_where_it_stands() {
             vec!["A.md.journal".to_string(), "A.md.json".to_string()],
             "the pair is listed under its new spelling alone"
         );
+    }
+}
+
+const LEGACY: &[u8] = br#"{"path":"notes\/a.md","text":"draft"}"#;
+
+fn legacy_manifest(carried: bool) -> MoveManifest {
+    let mut manifest = aliased(BESIDE);
+    if !carried {
+        manifest.aliases.clear();
+    }
+    manifest.sources[0].state = SourceState::Dirty;
+    manifest.files[0].before = image(LEGACY);
+    manifest.files[0].old_token = Some(r#""notes\/a.md""#.to_string());
+    manifest
+}
+
+fn mixed_folder() -> MoveManifest {
+    let mut manifest = MoveManifest::default();
+    for (path, state) in [
+        (FILE, SourceState::Dirty),
+        ("notes/b.md", SourceState::Clean),
+        ("notes/c.md", SourceState::Conflicted),
+        ("notes/d.excalidraw", SourceState::Dirty),
+    ] {
+        let new = path.replacen("notes", "archive", 1);
+        let mut one = carrying(path, &new, None);
+        one.sources[0].state = state;
+        if path.ends_with(".excalidraw") {
+            one.sources[0].kind = SourceKind::Drawing;
+            let mut scene = pair(path, &new).remove(0);
+            scene.part = PartKind::Scene;
+            manifest.files.push(scene);
+        } else {
+            manifest.lineages.extend(one.lineages);
+            if state != SourceState::Clean {
+                manifest.files.extend(pair(path, &new));
+            }
+        }
+        manifest.sources.extend(one.sources);
+    }
+    manifest
+}
+
+fn verify_move(workspace: &Workspace, published: &mut PublishedMove) -> Result<()> {
+    published.install_root(workspace).into_result()?;
+    let mut parts = published.verified_parts(workspace);
+    while let Some(next) = parts.next_part() {
+        parts.install(next?).into_result()?;
+    }
+    Ok(())
+}
+
+fn editor_move_child(child: Child) -> ! {
+    let library = Library::open_at(child.config().to_path_buf()).unwrap();
+    let workspace = open(&library, child.root());
+    let _volume = move_hooks::volume(workspace.root());
+    let _armed = child.arm(&workspace);
+    let (from, to, manifest) = match child.scenario() {
+        "reverse" => {
+            workspace.replay_moves().unwrap();
+            panic!("reversal missed its cut");
+        }
+        "folder" => ("notes", "archive", mixed_folder()),
+        "pair" | "alias" => (FILE, BESIDE, legacy_manifest(child.scenario() == "alias")),
+        other => panic!("unexpected move {other}"),
+    };
+    let versions = versions_of(&manifest);
+    let class = MoveClass::classify(&workspace, from, to).unwrap();
+    let rename = workspace.plan_rename(from, to, None, &|| false).unwrap();
+    let plan = workspace.plan_move(&class, &rename).unwrap();
+    let evidence = plan.read_sources(&workspace, manifest).unwrap();
+    let sealed = plan.seal(&workspace, evidence).unwrap();
+    let mut published = workspace.publish_move(sealed).unwrap();
+    verify_move(&workspace, &mut published).unwrap();
+    published
+        .mark_installed(&workspace, &versions)
+        .into_result()
+        .unwrap();
+    published
+        .remove_sources(&workspace, 32)
+        .into_result()
+        .unwrap();
+    panic!("move missed its cut");
+}
+
+/// Leave only the directories and the volume selection alive between
+/// processes. Each replay opens a fresh workspace and store.
+struct Interrupted {
+    dir: tempfile::TempDir,
+    home: tempfile::TempDir,
+    store: std::path::PathBuf,
+    key: std::path::PathBuf,
+    _volume: Option<move_hooks::Fed>,
+}
+
+impl Interrupted {
+    fn new(folder: bool) -> Self {
+        let f = fixture();
+        let store = store_root(&f);
+        if folder {
+            let manifest = mixed_folder();
+            for source in manifest.sources {
+                std::fs::write(f.disk().join(source.path), TEXT).unwrap();
+            }
+            for part in manifest.files {
+                let name = store.join(store_name(&part.path, part.part));
+                std::fs::create_dir_all(name.parent().unwrap()).unwrap();
+                if part.part == PartKind::Journal {
+                    std::fs::write(name, JOURNAL).unwrap();
+                } else {
+                    std::fs::write(name, draft_record(&part.path)).unwrap();
+                }
+            }
+        } else {
+            make_root(&f);
+            seed_pair(&f, FILE);
+            std::fs::write(store.join(store_name(FILE, PartKind::Document)), LEGACY).unwrap();
+        }
+        Self {
+            key: f.root().to_path_buf(),
+            dir: f.dir,
+            home: f._config,
+            store,
+            _volume: f._volume,
+        }
+    }
+
+    fn kill(&self, test: &str, scenario: &str, point: Point, nth: usize) {
+        let scope = match point {
+            Point::Store(_) | Point::PartInstalled | Point::PairRemove => Scope::Store,
+            _ => Scope::Tree,
+        };
+        let at = KillAt { scope, point, nth };
+        let config = self.home.path().join("config.toml");
+        move_kill_tests::kill(test, scenario, &at, &config, self.dir.path());
+    }
+
+    fn record(&self) -> serde_json::Value {
+        let dir = self.store.join("moves");
+        let names = names_in(&dir);
+        assert_eq!(names.len(), 1);
+        serde_json::from_slice(&std::fs::read(dir.join(&names[0])).unwrap()).unwrap()
+    }
+
+    fn restarts(&self, renumber: bool, faults: &[Fail], pass: impl FnMut(&Arc<Workspace>, usize)) {
+        let _renumbered = renumber.then(|| move_hooks::renumber(&self.key, 0x1000));
+        let config = self.home.path().join("config.toml");
+        move_kill_tests::restarts(&config, self.dir.path(), faults, pass);
+    }
+}
+
+#[test]
+fn replay_restores_legacy_bytes_and_case_intermediates_and_refuses_damage() {
+    if let Some(child) = move_kill_tests::child() {
+        editor_move_child(child);
+    }
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "replay_restores_legacy_bytes_and_case_intermediates_and_refuses_damage",
+    );
+    let leg = Point::Store(StoreStage::TreeRename);
+    let versions = versions_of(&legacy_manifest(false));
+    for renumber in [false, true] {
+        // A user can put the moved file back before reopening, even after
+        // its old recovery files have been removed.
+        for (scenario, point, nth, back) in [
+            ("pair", Point::SourcesRemoved, 1, true),
+            ("pair", Point::PartInstalled, 1, true),
+            ("alias", Point::SourcesRemoved, 1, true),
+            ("pair", leg, 2, false),
+            ("pair", leg, 2, true),
+            ("alias", leg, 4, false),
+            ("alias", leg, 4, true),
+            ("alias", leg, 6, true),
+            ("pair", Point::SourcesRemoved, 1, false),
+        ] {
+            let tree = Interrupted::new(false);
+            tree.kill(&test, scenario, point, nth);
+            let store = &tree.store;
+            if point == leg {
+                assert_eq!(names_in(&store.join(BETWEEN_DIR)).len(), 1);
+            }
+            if back {
+                std::fs::rename(tree.dir.path().join(BESIDE), tree.dir.path().join(FILE)).unwrap();
+            }
+            tree.restarts(renumber, &[], |workspace, pass| {
+                let log = move_hooks::log(&[store]);
+                let mut replay = workspace.replay_moves().unwrap();
+                assert!(
+                    replay.pending.is_empty(),
+                    "{scenario} {point:?} {nth} {back}: {:?}",
+                    replay.pending
+                );
+                assert!(replay.held.is_empty());
+                if back {
+                    assert_eq!(replay.restored.len(), usize::from(pass == 0));
+                    assert!(names_in(&store.join("moves")).is_empty());
+                    if scenario == "alias" {
+                        for (point, item) in stages_in(
+                            &log.entries(),
+                            &[StoreStage::NewPublish, StoreStage::Unlink],
+                        ) {
+                            assert!(
+                                !item.starts_with("v1/"),
+                                "an alias is never copied or removed: {point:?} {item}"
+                            );
+                        }
+                    }
+                } else if pass == 0 {
+                    let mut value = replay.resumed.pop().unwrap();
+                    if point == Point::SourcesRemoved {
+                        assert!(matches!(
+                            value.remove_sources(workspace, 1),
+                            Outcome::NotDone(_)
+                        ));
+                        assert!(matches!(
+                            value.mark_installed(workspace, &versions),
+                            Outcome::NotDone(_)
+                        ));
+                    }
+                    verify_move(workspace, &mut value).unwrap();
+                    value
+                        .mark_installed(workspace, &versions)
+                        .into_result()
+                        .unwrap();
+                    assert_eq!(value.remove_sources(workspace, 1).into_result().unwrap(), 0);
+                    value.commit(workspace).into_result().unwrap();
+                } else {
+                    assert_eq!(replay.completed.len(), 1);
+                }
+                if point == leg && pass == 0 {
+                    let entries = log.entries();
+                    let first = first_at(&entries, Point::Store(StoreStage::PlacedEnd)).unwrap();
+                    let next = first_at(&entries, leg).unwrap();
+                    assert!(first < next, "the name between is proved before moving it");
+                }
+                let (here, gone, root, old_root) = if back {
+                    (FILE, BESIDE, ROOT, BESIDE_ROOT)
+                } else {
+                    (BESIDE, FILE, BESIDE_ROOT, ROOT)
+                };
+                let read = |part| std::fs::read(store.join(store_name(here, part))).unwrap();
+                let expected = if back {
+                    LEGACY.to_vec()
+                } else {
+                    draft_record(BESIDE)
+                };
+                assert_eq!(read(PartKind::Document), expected);
+                assert_eq!(read(PartKind::Journal), JOURNAL);
+                assert_eq!(
+                    std::fs::read(store.join(root).join("record")).unwrap(),
+                    b"history"
+                );
+                assert!(!store.join(old_root).try_exists().unwrap());
+                for kind in [PartKind::Document, PartKind::Journal] {
+                    assert!(!store.join(store_name(gone, kind)).try_exists().unwrap());
+                }
+                assert!(names_in(&store.join(BETWEEN_DIR)).is_empty());
+            });
+        }
+
+        // Neither an old source nor a damaged destination may authorize
+        // the installed switch or the cleanup of the only good copy.
+        for (cut, at, kind, back) in [
+            (Point::Published, FILE, PartKind::Document, false),
+            (Point::Published, FILE, PartKind::Journal, false),
+            (Point::PairRemove, BESIDE, PartKind::Document, false),
+            (Point::SourcesRemoved, BESIDE, PartKind::Document, true),
+            (Point::PairRemove, FILE, PartKind::Document, true),
+        ] {
+            let tree = Interrupted::new(false);
+            tree.kill(&test, "pair", cut, 1);
+            if back {
+                std::fs::rename(tree.dir.path().join(BESIDE), tree.dir.path().join(FILE)).unwrap();
+            }
+            let damaged = tree.store.join(store_name(at, kind));
+            std::fs::write(&damaged, b"damage").unwrap();
+            let open = tree.record();
+            tree.restarts(renumber, &[], |workspace, _| {
+                let mut replay = workspace.replay_moves().unwrap();
+                if back {
+                    assert_eq!(replay.pending.len(), 1);
+                    assert_eq!(replay.pending[0].cause(), PendingCause::DamagedPart);
+                    assert!(tree
+                        .store
+                        .join(store_name(BESIDE, kind))
+                        .try_exists()
+                        .unwrap());
+                    if cut == Point::SourcesRemoved {
+                        assert!(!tree
+                            .store
+                            .join(store_name(FILE, kind))
+                            .try_exists()
+                            .unwrap());
+                    }
+                } else {
+                    let mut value = replay.resumed.pop().unwrap();
+                    value.install_root(workspace).into_result().unwrap();
+                    let mut parts = value.verified_parts(workspace);
+                    if kind == PartKind::Document {
+                        let journal = parts.next_part().unwrap().unwrap();
+                        parts.install(journal).into_result().unwrap();
+                    }
+                    assert!(matches!(parts.next_part(), Some(Err(_))));
+                    assert!(matches!(
+                        value.mark_installed(workspace, &versions),
+                        Outcome::NotDone(_)
+                    ));
+                    assert!(matches!(
+                        value.remove_sources(workspace, 1),
+                        Outcome::NotDone(_)
+                    ));
+                    if cut == Point::Published {
+                        assert!(!tree
+                            .store
+                            .join(store_name(BESIDE, kind))
+                            .try_exists()
+                            .unwrap());
+                    }
+                }
+                assert_eq!(std::fs::read(&damaged).unwrap(), b"damage");
+                assert_eq!(tree.record(), open);
+            });
+        }
+
+        // A previous process put a file or a root back but never synced
+        // its directory. A failed proof cannot be counted as a restore.
+        for (cut, fail, item) in [
+            (
+                StoreStage::NewDirSync,
+                StoreStage::ProveDirSync,
+                "v1/documents/notes",
+            ),
+            (StoreStage::TreeFromSync, StoreStage::PlacedSync, ROOT_DIR),
+        ] {
+            let tree = Interrupted::new(false);
+            tree.kill(&test, "pair", Point::SourcesRemoved, 1);
+            std::fs::rename(tree.dir.path().join(BESIDE), tree.dir.path().join(FILE)).unwrap();
+            tree.kill(&test, "reverse", Point::Store(cut), 1);
+            let fault = Fail {
+                scope: Scope::Store,
+                point: Point::Store(fail),
+                item: item.to_string(),
+            };
+            tree.restarts(renumber, &[fault], |workspace, pass| {
+                let log = move_hooks::log(&[&tree.store]);
+                let replay = workspace.replay_moves().unwrap();
+                if pass == 0 {
+                    assert_eq!(replay.pending.len(), 1);
+                    assert_eq!(tree.record()["state"], "Open");
+                    if cut == StoreStage::NewDirSync {
+                        assert!(tree
+                            .store
+                            .join(store_name(BESIDE, PartKind::Document))
+                            .try_exists()
+                            .unwrap());
+                    }
+                } else {
+                    assert_eq!(replay.restored.len(), 1);
+                    assert_eq!(
+                        std::fs::read(tree.store.join(store_name(FILE, PartKind::Document)))
+                            .unwrap(),
+                        LEGACY
+                    );
+                    if cut == StoreStage::NewDirSync {
+                        let entries = log.entries();
+                        let index = |stage, path| {
+                            entries
+                                .iter()
+                                .position(|(p, s)| *p == Point::Store(stage) && *s == path)
+                                .unwrap()
+                        };
+                        let proved =
+                            index(StoreStage::ProveEnd, store_name(FILE, PartKind::Document));
+                        let removed =
+                            index(StoreStage::Unlink, store_name(BESIDE, PartKind::Document));
+                        assert!(proved < removed);
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn replay_reverses_only_declared_store_entries() {
+    let f = fixture();
+    let mut published = published_bare(&f, BESIDE);
+    let store = store_root(&f);
+    let target = store.join(BESIDE_ROOT);
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("record"), b"another history").unwrap();
+    verify_move(&f.workspace, &mut published).unwrap();
+    drop(published);
+    std::fs::rename(f.disk().join(BESIDE), f.disk().join(FILE)).unwrap();
+    let replay = f.workspace.replay_moves().unwrap();
+    assert_eq!(replay.restored.len(), 1);
+    assert_eq!(
+        std::fs::read(target.join("record")).unwrap(),
+        b"another history"
+    );
+    assert!(!store.join(ROOT).try_exists().unwrap());
+
+    // The sibling's record even holds the expected bytes. A declaration
+    // alone does not make that sibling the file we moved.
+    let f = fixture();
+    seed_pair(&f, FILE);
+    let store = store_root(&f);
+    let sibling = store_name("notes/sibling.md", PartKind::Document);
+    std::fs::write(store.join(&sibling), draft_record(BESIDE)).unwrap();
+    std::fs::remove_file(store.join(store_name(FILE, PartKind::Document))).unwrap();
+    let mut manifest = aliased(BESIDE);
+    manifest.aliases[1].from = sibling.clone();
+    drop(published_by(&f, FILE, BESIDE, manifest, MoveLeg::Native));
+    std::fs::rename(f.disk().join(BESIDE), f.disk().join(FILE)).unwrap();
+    let replay = f.workspace.replay_moves().unwrap();
+    assert_eq!(replay.pending.len(), 1);
+    assert_eq!(
+        std::fs::read(store.join(sibling)).unwrap(),
+        draft_record(BESIDE)
+    );
+}
+
+#[test]
+fn replay_compares_each_represented_file_with_its_sealed_evidence() {
+    if let Some(child) = move_kill_tests::child() {
+        editor_move_child(child);
+    }
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "replay_compares_each_represented_file_with_its_sealed_evidence",
+    );
+    for renumber in [false, true] {
+        let tree = Interrupted::new(true);
+        tree.kill(&test, "folder", Point::Published, 1);
+        let open = tree.record();
+        let versions = versions_of(&mixed_folder());
+        swap_for_a_copy(&tree.dir.path().join("archive/a.md"));
+        let edited = tree.dir.path().join("archive/b.md");
+        let modified = std::fs::metadata(&edited).unwrap().modified().unwrap();
+        std::fs::write(&edited, b"bravo\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&edited)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let fault = Fail {
+            scope: Scope::Tree,
+            point: Point::ObserveOpen,
+            item: "archive/c.md".to_string(),
+        };
+        tree.restarts(renumber, &[fault], |workspace, pass| {
+            let mut replay = workspace.replay_moves().unwrap();
+            let mut published = replay.resumed.pop().unwrap();
+            let verified = verify_move(workspace, &mut published);
+            let marked = published.mark_installed(workspace, &versions);
+            if pass == 0 {
+                assert!(verified.is_err());
+                assert!(matches!(marked, Outcome::NotDone(_)));
+                assert!(matches!(published.commit(workspace), Outcome::NotDone(_)));
+                assert_eq!(tree.record(), open);
+                return;
+            }
+            verified.unwrap();
+            assert_eq!(
+                marked.into_result().unwrap(),
+                vec![
+                    (FILE.to_string(), Relation::Contradicted),
+                    ("notes/b.md".to_string(), Relation::Rewritten),
+                    ("notes/c.md".to_string(), Relation::Same),
+                    ("notes/d.excalidraw".to_string(), Relation::Same),
+                ]
+            );
+            assert_eq!(
+                published
+                    .remove_sources(workspace, 32)
+                    .into_result()
+                    .unwrap(),
+                0
+            );
+            let mapping = published.commit(workspace).into_result().unwrap();
+            assert_eq!(mapping.lineages().count(), 3);
+            let done = tree.record();
+            assert_eq!(done["state"], "Done");
+            assert_eq!(done["sources"], open["sources"]);
+            for i in 0..3 {
+                for field in ["id", "len", "sha256"] {
+                    assert_eq!(
+                        done["moved_lineages"][i]["landed"][field],
+                        open["sources"][i][field]
+                    );
+                }
+            }
+        });
     }
 }

@@ -1675,12 +1675,8 @@ fn released_work_never_returns_after_a_second_restart() {
 /// owns the move, reads the witnessed record, and proves and decides from
 /// that one: a witnessed open record is no reservation, so its placeholder,
 /// proved by the number the record witnesses, is removed and its source,
-/// which holds the entry, decides, and no envelope is written. A move of a
-/// document with its history stays pending, its record the one the seal
-/// last wrote, though its rename never ran: its record names a history in
-/// the editor store, and a replay ends a move that did more than reserve
-/// its private names only where its record names nothing there; a move of
-/// a file with no editor state is restored, its record gone. A record
+/// which holds the entry, decides, and no envelope is written. Both a
+/// document with history and a plain file are restored. A record
 /// whose name holds bytes that are no record when the pass reads it again
 /// leaves the move pending, unproved, named by the paths the first read
 /// found, with the file as it is and nothing written.
@@ -1814,24 +1810,7 @@ fn decided_from_what_it_owned(history: bool) {
         };
         assert_eq!(sealed, Ok(id.clone()), "the seal ran to its end");
 
-        // A move whose record names a history is not ended by a replay,
-        // though its rename never ran; one whose record names nothing of
-        // the editor store is.
-        let (decided, record) = if history {
-            let pending = vec![(id.clone(), PendingCause::Unobserved, None)];
-            let decided = Summary {
-                pending,
-                ..Summary::default()
-            };
-            (decided, witnessed.clone())
-        } else {
-            let restored = vec![(id.clone(), FILE.to_string(), MOVED.to_string())];
-            let decided = Summary {
-                restored,
-                ..Summary::default()
-            };
-            (decided, None)
-        };
+        let (decided, record) = (restored(&id, FILE, MOVED), None);
         assert_eq!(
             summary(&replay),
             decided,
@@ -1939,10 +1918,7 @@ fn a_reservation_is_restored_only_once_its_open_record_is_gone() {
 /// at its source and its record naming nothing of the editor store, is
 /// restored, its open record gone and nothing in the tree changed. The
 /// change of case has the placeholder at its spare, proved by the number
-/// its record witnesses there, removed, and stays pending, its open record
-/// kept, though its rename never ran: its record names a history in the
-/// editor store, and a replay ends such a move only where its record names
-/// nothing there.
+/// its record witnesses there, removed, and is restored too.
 #[cfg(unix)]
 #[test]
 fn an_open_record_that_witnessed_its_spare_or_moves_a_folder_is_no_reservation() {
@@ -1975,7 +1951,7 @@ fn an_open_record_that_witnessed_its_spare_or_moves_a_folder_is_no_reservation()
             shape, sealed_as,
             "a folder {folder}: the record's kind, no placeholder, and its spare's witness"
         );
-        let (stored, tree) = (records(&f.tree), user_tree(&f.tree));
+        let tree = user_tree(&f.tree);
         let spare = record["case_spare"]["leaf"].as_str();
         let spare = spare.map(|leaf| format!("notes/{leaf}"));
 
@@ -1988,13 +1964,10 @@ fn an_open_record_that_witnessed_its_spare_or_moves_a_folder_is_no_reservation()
             };
             (decided, (None, (vec![], vec![])), tree)
         } else {
-            let decided = Summary {
-                pending: vec![(id.clone(), PendingCause::Unobserved, None)],
-                ..Summary::default()
-            };
+            let decided = restored(&id, FILE, CASED);
             let kept = tree.into_iter();
             let kept = kept.filter(|(rel, _)| Some(rel) != spare.as_ref());
-            (decided, (open, stored), kept.collect())
+            (decided, (None, (vec![], vec![])), kept.collect())
         };
         assert_eq!(
             summary(&replay),

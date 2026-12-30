@@ -63,6 +63,7 @@ pub use removal::{
 
 #[path = "workspace_move.rs"]
 mod moving;
+pub(crate) use moving::reverse_store;
 pub use moving::{
     ComposedPlan, MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveReplay, MoveSource,
     MovedLineage, MovedPart, Observed, PartKind, PendingCause, PendingMove, Proof, PublishedFile,

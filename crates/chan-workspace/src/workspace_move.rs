@@ -422,11 +422,10 @@ impl Workspace {
     /// every directory above it up to the root synced, and is observed
     /// again. Then a move whose entry is at its destination alone is handed
     /// back in [`MoveReplay::resumed`]; one whose entry is at its source
-    /// alone is restored, its open record removed, only where its record
-    /// names no history, no file and no entry of the editor store, whether
-    /// or not its rename ever ran, and is pending otherwise, since a replay
-    /// takes none of them back; and one whose entry is at neither alone, or
-    /// that is under another root and seals no private name, is held, its
+    /// alone is restored once the store proves its original files,
+    /// aliases and history root back at their old names. A failed proof
+    /// leaves the move pending. A move at neither name alone, or one
+    /// under another root that seals no private name, is held, its
     /// envelope holding every path it carries, and its open record removed.
     /// A private entry is restored to the source or to a recorded name
     /// beside it, without replacing a visible entry. A second landing
@@ -1769,6 +1768,221 @@ fn number_of(spelled: Spelled) -> Option<FileNumber> {
     }
 }
 
+/// Undo a move of the editor store after its user entry was proved
+/// durable at the source. An interruption can leave any prefix of these
+/// steps visible. Prove the entire source set before deleting even the
+/// first copy at the destination.
+pub(crate) fn reverse_store(
+    store: &crate::SidecarStore,
+    open: &MoveIntent,
+) -> std::result::Result<(), PendingCause> {
+    let failed = |cause| {
+        move |error: ChanError| {
+            tracing::warn!(intent = open.intent_id(), %error, "restoring a move's editor store");
+            cause
+        }
+    };
+    let damaged = failed(PendingCause::DamagedPart);
+    let unobserved = failed(PendingCause::Unobserved);
+    let parts: Vec<_> = open.parts().collect();
+    let aliases: Vec<_> = open.aliases().collect();
+    let mut copies = Vec::new();
+    for step in items(open).into_iter().rev() {
+        let Item::Part(at) = step else { continue };
+        let part = &parts[at];
+        if matches!(part.part(), PartKind::Lineage | PartKind::Tail) {
+            continue;
+        }
+        let old = part_rel(part.path(), part.part()).map_err(damaged)?;
+        let new = part_rel(part.new_path(), part.part()).map_err(damaged)?;
+        if open.carries(&new) {
+            restore_carried(store, part, &aliases, &old, &new).map_err(damaged)?;
+        } else {
+            restore_copy(store, part, &old, &new).map_err(damaged)?;
+            copies.push((part, old, new));
+        }
+    }
+
+    // An alias may be under the destination name of an earlier one.
+    // Put children back before changing the spelling of their parent.
+    for (from, to, tmp) in aliases.into_iter().rev() {
+        store
+            .relocate(to, Some(tmp), from, Relocated::DirectoryOrFile)
+            .into_result()
+            .map_err(unobserved)?;
+    }
+    if open.declares_history() {
+        let from = lineage_root(open.src(), open.is_folder()).map_err(unobserved)?;
+        let to = lineage_root(open.dst(), open.is_folder()).map_err(unobserved)?;
+        move_point!(store.root(), open.src(), ReverseRoot)
+            .map_err(ChanError::from)
+            .map_err(unobserved)?;
+        store
+            .relocate(&to, open.lineage_tmp(), &from, Relocated::Directory)
+            .into_result()
+            .map_err(unobserved)?;
+    }
+    for part in &parts {
+        let rel = part_rel(part.path(), part.part()).map_err(damaged)?;
+        let new = part_rel(part.new_path(), part.part()).map_err(damaged)?;
+        if matches!(part.part(), PartKind::Lineage | PartKind::Tail) || open.carries(&new) {
+            let bytes = before_image(store, part, &rel).map_err(damaged)?;
+            store.reprove(&rel, &bytes).into_result().map_err(damaged)?;
+        }
+    }
+    for (part, old, new) in copies {
+        drop_copy(store, part, &old, &new).map_err(damaged)?;
+    }
+    Ok(())
+}
+
+/// Restore just the path token, including the exact escapes that were
+/// sealed. A journal is identical on both sides of a move.
+fn inverted(part: &RecordedPart<'_>, after: &[u8]) -> Result<Vec<u8>> {
+    let invalid = || ChanError::WriteConflict {
+        current_mtime_ns: None,
+    };
+    if !part.is_after(after) {
+        return Err(invalid());
+    }
+    let before = match part.old_token() {
+        Some(token) if matches!(part.part(), PartKind::Document | PartKind::Scene) => {
+            let current = serde_json::to_string(part.new_path()).map_err(|_| invalid())?;
+            relocate_token(after, &current, token).ok_or_else(invalid)?
+        }
+        _ => after.to_vec(),
+    };
+    if !part.is_before(&before) {
+        return Err(invalid());
+    }
+    Ok(before)
+}
+
+fn before_image(
+    store: &crate::SidecarStore,
+    part: &RecordedPart<'_>,
+    rel: &str,
+) -> Result<Vec<u8>> {
+    match store.read_strict(rel, RECOVERY_RECORD_LIMIT)? {
+        StrictRead::Bytes(bytes) if part.is_before(&bytes) => Ok(bytes),
+        _ => Err(ChanError::WriteConflict {
+            current_mtime_ns: None,
+        }),
+    }
+}
+
+fn restore_copy(
+    store: &crate::SidecarStore,
+    part: &RecordedPart<'_>,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let conflict = || ChanError::WriteConflict {
+        current_mtime_ns: None,
+    };
+    let origin = number_of(store.spelled(old)?);
+    let target = store.spelled(new)?;
+    if matches!(target, Spelled::Folded { .. }) || (origin.is_some() && origin == number_of(target))
+    {
+        return Err(conflict());
+    }
+    if origin.is_some() {
+        let before = before_image(store, part, old)?;
+        store.reprove(old, &before).into_result()?;
+    } else {
+        let StrictRead::Bytes(bytes) = store.read_strict(new, RECOVERY_RECORD_LIMIT)? else {
+            return Err(conflict());
+        };
+        let before = inverted(part, &bytes)?;
+        store.publish_exclusive(old, &before).into_result()?;
+    }
+    Ok(())
+}
+
+fn drop_copy(
+    store: &crate::SidecarStore,
+    part: &RecordedPart<'_>,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let conflict = || ChanError::WriteConflict {
+        current_mtime_ns: None,
+    };
+    let source = number_of(store.spelled(old)?).ok_or_else(conflict)?;
+    match store.spelled(new)? {
+        Spelled::Absent => store.prove_absent(new).into_result(),
+        Spelled::Listed { number, .. } if number != source => {
+            match store.read_strict(new, RECOVERY_RECORD_LIMIT)? {
+                StrictRead::Bytes(bytes) if part.is_after(&bytes) => {
+                    store.remove_checked(new, &bytes).into_result()
+                }
+                _ => Err(conflict()),
+            }
+        }
+        _ => Err(conflict()),
+    }
+}
+
+/// Walk the possible spellings backwards, including a directory parked
+/// under the move's own intermediate. The same file can have two names
+/// while a link-based rename is interrupted. Only its alias legs can
+/// finish that unlink, and a replacement must not split the links.
+fn restore_carried(
+    store: &crate::SidecarStore,
+    part: &RecordedPart<'_>,
+    aliases: &[(&str, &str, &str)],
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let conflict = || ChanError::WriteConflict {
+        current_mtime_ns: None,
+    };
+    let mut rel = new.to_string();
+    let mut names = vec![rel.clone()];
+    for &(from, to, tmp) in aliases.iter().rev() {
+        if let Some(rest) = rel
+            .strip_prefix(to)
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+        {
+            names.push(format!("{tmp}{rest}"));
+            rel = format!("{from}{rest}");
+            names.push(rel.clone());
+        }
+    }
+    let mut holder = None;
+    let origin = number_of(store.spelled(old)?);
+    let mut number = origin;
+    let mut linked = false;
+    for name in &names {
+        let found = store.spelled(name)?;
+        if let Some(other) = number_of(found) {
+            if number.is_some_and(|held| held != other) {
+                return Err(conflict());
+            }
+            number = Some(other);
+        }
+        if matches!(found, Spelled::Listed { .. }) && holder.replace(name).is_some() {
+            linked = true;
+        }
+    }
+    let name = holder.ok_or_else(conflict)?;
+    if name == &rel && origin != number {
+        return Err(conflict());
+    }
+    let StrictRead::Bytes(bytes) = store.read_strict(name, RECOVERY_RECORD_LIMIT)? else {
+        return Err(conflict());
+    };
+    if part.is_before(&bytes) {
+        store.reprove(name, &bytes).into_result()?;
+    } else if linked {
+        return Err(conflict());
+    } else {
+        let before = inverted(part, &bytes)?;
+        store.replace_checked(name, &bytes, &before).into_result()?;
+    }
+    Ok(())
+}
+
 impl PublishedMove {
     /// The value of the move whose open record is `open`, owned through
     /// `owner`, its entry taken to its destination by `leg`: nothing of the
@@ -1815,7 +2029,11 @@ impl PublishedMove {
     /// left as it is. A history its caller did not declare stays at the
     /// source's name.
     ///
-    /// For a move that declares one, what the store holds at the two or
+    /// On replay with the installed switch already written, the call
+    /// only proves the root at its destination or the absence of every
+    /// name. A source or intermediate that still holds it refuses replay.
+    ///
+    /// For a move still to install, what the store holds at the two or
     /// three names decides, looked at first by its directory's listing and
     /// its number, so a name another spelling of the root answers for is
     /// never taken for an entry of its own. The root is a directory: any
@@ -1886,7 +2104,27 @@ impl PublishedMove {
                 (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
             };
             let lineage_tmp = self.open.lineage_tmp();
-            match store.relocate(&from, lineage_tmp, &to, Relocated::Directory) {
+            // An installed move can only reprove where the root was
+            // left. No later process may substitute a new source for it.
+            let installed = if self.open.is_installed() {
+                let mut gone = vec![from.as_str()];
+                gone.extend(lineage_tmp);
+                match store.spelled(&to) {
+                    Ok(Spelled::Listed {
+                        kind: crate::file_identity::EntryKind3::Directory,
+                        ..
+                    }) => store.reprove_placed(Some(&to), &gone),
+                    Ok(Spelled::Absent) => {
+                        gone.push(&to);
+                        store.reprove_placed(None, &gone)
+                    }
+                    Ok(_) => Outcome::NotDone(ChanError::PathAlreadyExists(to)),
+                    Err(error) => Outcome::NotDone(error),
+                }
+            } else {
+                store.relocate(&from, lineage_tmp, &to, Relocated::Directory)
+            };
+            match installed {
                 Outcome::Done(()) => {}
                 other => return other,
             }
@@ -1963,14 +2201,14 @@ impl PublishedMove {
         if let Err(error) = self.owned(workspace, "installing the move of") {
             return Outcome::NotDone(error);
         }
-        if self.open.is_installed() {
-            return Outcome::Done(self.related());
-        }
         if !self.ended {
             return Outcome::NotDone(ChanError::Io(format!(
                 "installing the move of {}: its parts are not all verified and installed",
                 self.open.src()
             )));
+        }
+        if self.open.is_installed() {
+            return Outcome::Done(self.related());
         }
         let next = match self.open.installed(versions) {
             Ok(next) => next,
@@ -2031,7 +2269,8 @@ impl PublishedMove {
     /// before the move, its directory then synced (on Unix). A file of
     /// other bytes is not this move's to remove. Nothing is removed before
     /// the installed switch ([`mark_installed`](Self::mark_installed)) is
-    /// written in this value.
+    /// written and every part verified in this value, even where the
+    /// switch was found already written on replay.
     ///
     /// `Done(n)`: `n` keys are left; `Done(0)` once none is, and every
     /// later call answers it. `NotDone`: no file was removed by this call:
@@ -2045,7 +2284,7 @@ impl PublishedMove {
         if let Err(error) = self.owned(workspace, "removing the source files of") {
             return Outcome::NotDone(error);
         }
-        if !self.open.is_installed() {
+        if !self.open.is_installed() || !self.ended {
             return Outcome::NotDone(ChanError::Io(format!(
                 "removing the source files of {}: the move is not installed",
                 self.open.src()
@@ -2256,7 +2495,10 @@ impl VerifiedParts<'_> {
     /// name, its old spelling holding nothing or another spelling of the
     /// same file; any other is read at its old name, holding its image
     /// before the move, or at its new name, holding its image after it, and
-    /// its two names must not be one file. A represented file is observed
+    /// its two names must not be one file. On replay after the installed
+    /// switch, each file must be at its new name holding its image after
+    /// the move, and each entry that carries one must be there too.
+    /// A represented file is observed
     /// at its destination ([`Landed::observe`]) and related to the image
     /// the record seals it as.
     ///
@@ -2340,7 +2582,11 @@ impl VerifiedParts<'_> {
         let (installed, named) = match (item, &part.found) {
             (Item::Alias(at), Found::Alias) => match published.open.aliases().nth(at) {
                 Some((from, to, tmp)) => {
-                    let relocated = store.relocate(from, Some(tmp), to, Relocated::DirectoryOrFile);
+                    let relocated = if published.open.is_installed() {
+                        store.reprove_placed(Some(to), &[from, tmp])
+                    } else {
+                        store.relocate(from, Some(tmp), to, Relocated::DirectoryOrFile)
+                    };
                     (relocated, Some(to.to_string()))
                 }
                 None => (refused_part(&part), None),
@@ -2476,7 +2722,7 @@ fn verified(published: &PublishedMove, workspace: &Workspace, item: Item) -> Res
                     Some(bytes) if part.is_after(&bytes) => {
                         found(bytes, Found::Carried { after: true })
                     }
-                    Some(bytes) if part.is_before(&bytes) => {
+                    Some(bytes) if !open.is_installed() && part.is_before(&bytes) => {
                         found(bytes, Found::Carried { after: false })
                     }
                     _ => Err(neither()),
@@ -2488,12 +2734,13 @@ fn verified(published: &PublishedMove, workspace: &Workspace, item: Item) -> Res
                     "its two names are one file, which no alias declares",
                 ));
             }
-            if number_of(at_old).is_some() {
+            if !open.is_installed() && number_of(at_old).is_some() {
                 if let Some(bytes) = read(&old)?.filter(|bytes| part.is_before(bytes)) {
                     return found(bytes, Found::Fresh { after: false });
                 }
+                return Err(refused(&old, "its source is not the recorded file"));
             }
-            if number_of(at_new).is_some() {
+            if matches!(at_new, Spelled::Listed { .. }) {
                 if let Some(bytes) = read(&new)?.filter(|bytes| part.is_after(bytes)) {
                     return found(bytes, Found::Fresh { after: true });
                 }
@@ -2571,6 +2818,11 @@ fn write_part(
         Outcome::NotDone(error) => Outcome::NotDone(error),
         Outcome::Unknown(error) => Outcome::Unknown(error),
     };
+    if after {
+        // A target found already installed must still be there. In
+        // particular a replay cannot replace a missing installed target.
+        return proved(store.reprove(&rel, &next));
+    }
     if carried {
         // Never created: its new name already holds it.
         return if next == bytes {

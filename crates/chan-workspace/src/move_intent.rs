@@ -2601,6 +2601,10 @@ pub struct MoveStore {
 }
 
 impl MoveStore {
+    pub(crate) fn records(&self) -> &SidecarStore {
+        &self.records
+    }
+
     /// The move records kept in `records`. Nothing is read or written, and
     /// no directory is made.
     pub(crate) fn open(records: Arc<SidecarStore>) -> Self {

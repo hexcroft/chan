@@ -282,6 +282,8 @@ pub enum Point {
     /// ([`PublishedMove::install_root`](crate::PublishedMove::install_root)).
     /// Its item is the move's source path.
     RootInstalled,
+    /// Reversal of the history root, under the store's scope at the source path.
+    ReverseRoot,
     /// The end of one store part's install from a published move's cursor
     /// ([`VerifiedParts::install`](crate::VerifiedParts::install)),
     /// reached once an entry renamed where it stands, a journal, a

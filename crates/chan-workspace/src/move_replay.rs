@@ -10,9 +10,8 @@
 //! record alone is settled from what the move's private names and its two
 //! visible names hold. A move whose entry is at its destination is handed
 //! on to be finished. One whose entry is at its source is ended where it
-//! only reserved its private names, and otherwise only where its record
-//! names no history, no file and no entry of the editor store, whether or
-//! not its rename ever ran, since a replay takes none of them back. One
+//! only reserved its private names, and otherwise once its original
+//! records, aliases and history root are back and proved durable. One
 //! whose names show neither is held. Every other move is reported pending,
 //! with what it waits for, and nothing more of it is changed.
 //!
@@ -132,10 +131,7 @@ pub enum PendingCause {
     /// was found could not be made durable (the syncs, and the looks and
     /// the observations made again after them); a private entry could
     /// not be restored or proved durable at its visible name; the
-    /// entry of a move that did more than reserve its private names is at
-    /// its source, and its record names a history, a file or an entry of
-    /// the editor store, which a replay does not take back, whether or not
-    /// the move's rename ever ran; or a move whose replay failed at the
+    /// store could not reverse a relocation; or a move whose replay failed at the
     /// test hook that ends it, reported so in the place of what was found
     /// and done for it, which stands. The private name is given where one
     /// is the cause.
@@ -148,6 +144,8 @@ pub enum PendingCause {
     /// a visible name, or no candidate beside the source was free. The
     /// private entry stays in place and the report names it.
     PrivateUnresolved,
+    /// A source record could not be restored and proved against its original hash.
+    DamagedPart,
     /// The move's done record could not be proved durable at its name.
     DoneUncertain,
     /// The move's held envelope could not be proved durable at its name, or
@@ -872,6 +870,20 @@ fn replayed(
         }
     };
 
+    // An unreadable intermediate is never evidence for a held decision.
+    for path in open
+        .lineage_tmp()
+        .into_iter()
+        .chain(open.aliases().map(|(_, _, tmp)| tmp))
+    {
+        if let Err(error) = store.records().spelled(path) {
+            tracing::warn!(intent, path, %error, "cannot inspect the move's intermediate name");
+            found
+                .pending
+                .push(owned.pending(PendingCause::Unobserved, None));
+            return false;
+        }
+    }
     let findings = private_findings(fs, open);
     let source = source_observed(fs, open, open.is_folder());
     let destination = fs.observe_entry(open.dst(), open.is_folder());
@@ -1361,13 +1373,8 @@ fn at_destination(
 /// The move `open`, whose entry was found at its source, numbered
 /// `number`, and not at its destination. The source's folder and every
 /// directory above it are synced and the source is observed again holding
-/// that entry ([`visible_durable`]). A move whose record names nothing of
-/// the editor store, no history, no file and no entry the store renames
-/// where it stands, is then ended: its open record is removed
-/// ([`ended`]), and it is restored once that removal is durable. A move
-/// whose record names any of them is kept pending, whether or not its
-/// rename ever ran, since a replay does not take them back; so is one
-/// whose barrier fails.
+/// that entry ([`visible_durable`]). Reverse any partial installation
+/// before removing the open record so a failed step remains retryable.
 fn at_source(
     fs: &RootedFs,
     store: &MoveStore,
@@ -1383,10 +1390,8 @@ fn at_source(
         found.pending.push(pending);
         return;
     }
-    let took = open.declares_history() || open.parts().next().is_some();
-    if took || open.aliases().next().is_some() {
-        let pending = owned.pending(PendingCause::Unobserved, None);
-        found.pending.push(pending);
+    if let Err(cause) = crate::workspace::reverse_store(store.records(), open) {
+        found.pending.push(owned.pending(cause, None));
         return;
     }
     ended(store, owned, open, None, true, found);
