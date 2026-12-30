@@ -583,6 +583,16 @@ rust-floor-check: ## Check Linux package dependencies against the PPA builders' 
 	$(PYTHON) scripts/test-check-rust-floor.py
 	$(PYTHON) scripts/check-rust-floor.py
 
+.PHONY: path-gate-walk-check
+path-gate-walk-check: ## Check the path gate's source walk and its tables.
+	$(PYTHON) scripts/test-check-path-gate-walk.py
+	$(PYTHON) scripts/check-path-gate-walk.py
+
+.PHONY: path-gate-probe-check
+path-gate-probe-check: ## Compile the path gate's visibility probes.
+	$(PYTHON) scripts/test-check-path-gate-probes.py
+	RUSTFLAGS="-D warnings" $(PYTHON) scripts/check-path-gate-probes.py
+
 .PHONY: nix-check
 nix-check: ## Evaluate, build, and smoke both Nix packages.
 	$(LINUX_ONLY)
@@ -732,6 +742,7 @@ pre-push: ## Run the local pre-push gate.
 	$(MAKE) workflow-check
 	$(MAKE) build-matrix-check
 	$(MAKE) rust-floor-check
+	$(MAKE) path-gate-walk-check
 ifeq ($(UNAME_S),Linux)
 	# Linux-only (see LINUX_ONLY), but kept HERE with the other static checks
 	# rather than beside the gateway block below: it is seconds long and needs
@@ -764,11 +775,13 @@ endif
 	# matches the lines around it because cargo keys dependency artifacts on
 	# RUSTFLAGS: without it the step builds a second set of its own.
 	RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" $(CARGO) doc --locked --no-deps --workspace
+	$(MAKE) path-gate-probe-check
 	# The tests run with XDG_RUNTIME_DIR naming an empty sentinel directory,
 	# never the developer's own: a test, or a child it spawns, that misses its
 	# private socket directory binds in the sentinel, and the step fails. The
 	# script's header says how it sees a socket its server already removed.
 	RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets
+	RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --locked -p chan-server --no-default-features --all-targets
 	$(MAKE) casefold-test-verdict
 	# Build the standalone CLI without default features (embeddings/Candle off;
 	# also builds chan-server and chan-workspace without embeddings and

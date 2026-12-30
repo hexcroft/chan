@@ -135,3 +135,6 @@ chan-llm = { workspace = true, features = ["mcp", "test-hooks"] }
 # (`#[tokio::test(start_paused = true)]`) so the 30s reply window elapses
 # instantly; `start_paused` lives behind tokio's own `test-util` feature.
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chan_gate_probe, values("read", "mutator", "getter", "cell", "pin", "capability", "scope"))'] }

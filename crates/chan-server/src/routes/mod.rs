@@ -24,6 +24,16 @@ pub(crate) mod excluded_dirs;
 mod extensions;
 pub(crate) mod files;
 pub(crate) mod fs_graph;
+#[cfg(any(
+    chan_gate_probe = "read",
+    chan_gate_probe = "mutator",
+    chan_gate_probe = "getter",
+    chan_gate_probe = "cell",
+    chan_gate_probe = "pin",
+    chan_gate_probe = "capability",
+    chan_gate_probe = "scope"
+))]
+mod gate_probe;
 mod graph;
 mod health;
 // pub(crate) so the path gate's semantic operation answers a model that is
