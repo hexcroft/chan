@@ -61294,6 +61294,7 @@ mod workspace_upload_ordering_tests {
                 .status()
         };
         let mut answers = vec![not_text, over];
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
 
         // Another file with the judged file's bytes and time takes the name
         // while the upload, its file judged and its body staged, waits for
@@ -62609,6 +62610,7 @@ mod workspace_upload_ordering_tests {
         create.finish(b"%PDF-first");
         assert_eq!(create.answer().await.0, StatusCode::CONFLICT);
         drop(hook);
+        assert_clean(&fx, &[""], "out.pdf", Some(false)).await;
 
         let mut replace = Upload::start(
             &fx.state,
