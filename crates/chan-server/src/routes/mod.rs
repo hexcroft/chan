@@ -16,7 +16,7 @@ mod attachments;
 mod backslash_name_tests;
 mod build_info;
 mod contacts;
-pub(crate) mod doc;
+mod doc;
 pub(crate) mod drafts;
 // pub(crate) so the path gate's operation on the excluded names calls the
 // judge of a name that holds a backslash, which stays with the route.
@@ -45,7 +45,7 @@ pub(crate) mod preflight;
 pub(crate) mod refusal_tests;
 mod report;
 mod reports_toggle;
-pub(crate) mod scene;
+mod scene;
 // pub(crate) so the path gate's screensaver operation names the body its
 // admit binds.
 pub(crate) mod screensaver;

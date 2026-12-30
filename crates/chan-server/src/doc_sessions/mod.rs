@@ -391,7 +391,7 @@ pub(crate) struct PathHold {
 impl PathHold {
     /// The admission's lease on the path, whose shares the work it admits
     /// runs under.
-    pub(crate) fn lease(&self) -> &Lease {
+    pub(in crate::path_gate) fn lease(&self) -> &Lease {
         &self.lease
     }
 }
@@ -435,7 +435,7 @@ impl DiskWriter {
     /// The admission's lease on the path, with the key of the folder it
     /// names, which a replace through a drawing's session runs its work
     /// under.
-    pub(crate) fn lease(&self) -> &Lease {
+    pub(in crate::path_gate) fn lease(&self) -> &Lease {
         &self._hold.lease
     }
 }
@@ -538,7 +538,7 @@ pub(crate) struct SessionUpload {
 impl SessionUpload {
     /// The admission's lease on the session's path, which the upload's work
     /// on the session runs under.
-    pub(crate) fn lease(&self) -> &Lease {
+    pub(in crate::path_gate) fn lease(&self) -> &Lease {
         &self.lease
     }
 }
@@ -4277,7 +4277,7 @@ pub(crate) struct ResolveAdmission {
 impl ResolveAdmission {
     /// `whole`, an admission to a document's path, held until this drops,
     /// with `lease`, a share of the lease it holds.
-    pub(crate) fn new(lease: Lease, whole: impl Send + 'static) -> Self {
+    pub(in crate::path_gate) fn new(lease: Lease, whole: impl Send + 'static) -> Self {
         Self {
             lease,
             whole: Box::new(whole),
@@ -7819,7 +7819,7 @@ impl DocSession {
     /// that takes no io lock lets it go at once, so the path is held no longer
     /// than its caller holds it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn replace_document(
+    pub(in crate::path_gate) async fn replace_document(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &Arc<SelfWrites>,
@@ -8649,7 +8649,7 @@ impl DocSession {
     ///
     /// The upload runs under `cover`, a lease that covers the session's path,
     /// which goes with the io lock into the publication's job.
-    pub(crate) async fn replace_upload(
+    pub(in crate::path_gate) async fn replace_upload(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         body: UploadBody,
@@ -14968,7 +14968,11 @@ impl DocRegistry {
     /// A share of `held`, a lease its caller holds, for work on `path`: this
     /// gate's lease, holding the path's key ([`Lease::covering`]). Any other
     /// refuses the work with an error the caller reports.
-    pub(crate) fn covering(&self, held: &Lease, path: &str) -> Result<Lease, ChanError> {
+    pub(in crate::path_gate) fn covering(
+        &self,
+        held: &Lease,
+        path: &str,
+    ) -> Result<Lease, ChanError> {
         held.covering(&self.gate, path)
             .map_err(|error: Uncovered| ChanError::Io(error.to_string()))
     }
@@ -15026,7 +15030,7 @@ impl DocRegistry {
     /// The caller holds `held`, a lease on the sorted path keys, which must
     /// cover each of `paths` ([`Self::covering`]). Take all I/O guards
     /// before the first slot so each flush can finish while we wait.
-    pub(crate) async fn hold_delete(
+    pub(in crate::path_gate) async fn hold_delete(
         &self,
         paths: &[String],
         held: &Lease,
@@ -15060,7 +15064,7 @@ impl DocRegistry {
 
     /// Retire the history of `path`, whose file is gone, under `held`, a
     /// lease its caller holds that covers the path.
-    pub(crate) async fn retire_removed(
+    pub(in crate::path_gate) async fn retire_removed(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
@@ -15162,7 +15166,7 @@ impl DocRegistry {
     /// there with [`Destination::Frozen`], whose doc says what each leaves;
     /// the retirement of a delete or a move, which comes after its file has
     /// gone, reads no freeze ([`Self::retire_removed`]).
-    pub(crate) async fn prepare_destination(
+    pub(in crate::path_gate) async fn prepare_destination(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
@@ -15632,7 +15636,7 @@ impl DocRegistry {
     /// (`Index::try_pin`), its owner's own included, so a caller that needs
     /// a stored history loaded looks the path up before its admission
     /// ([`Self::http_writer`]).
-    pub(crate) async fn held_writer(
+    pub(in crate::path_gate) async fn held_writer(
         &self,
         workspace: &Arc<Workspace>,
         path: &str,
@@ -15806,7 +15810,7 @@ impl DocRegistry {
     /// so a load the admission began ends with its session in the registry.
     /// `folder` is the key of the folder the path names. See
     /// [`Self::admit_upload`].
-    pub(crate) async fn upload_writer(
+    pub(in crate::path_gate) async fn upload_writer(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
@@ -17008,7 +17012,7 @@ impl DocRegistry {
     ///
     /// Under `held`, a lease its caller holds, which must cover `path`
     /// ([`Self::covering`]): one that does not is the error.
-    pub(crate) async fn flush_path(
+    pub(in crate::path_gate) async fn flush_path(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
@@ -17054,7 +17058,7 @@ impl DocRegistry {
     /// Under `held`, the move's lease, which must cover `path`
     /// ([`Self::covering`]): one that does not is [`Refused::Failed`], before
     /// anything is taken.
-    pub(crate) async fn prepare_for_move(
+    pub(in crate::path_gate) async fn prepare_for_move(
         &self,
         path: &str,
         by: tokio::time::Instant,
@@ -17113,7 +17117,7 @@ impl DocRegistry {
     /// Under `held`, the move's lease, which must cover the session's path
     /// ([`Self::covering`]): a share of it goes with the [`MoveIo`]'s io lock.
     /// One that does not cover the path is the error.
-    pub(crate) async fn write_for_move(
+    pub(in crate::path_gate) async fn write_for_move(
         &self,
         leaving: &Leaving,
         workspace: &Arc<Workspace>,
@@ -17653,7 +17657,7 @@ fn load_recovery(
 /// goes with the io guard into the flush's task, and another with the record
 /// slot's guard into the record step's jobs, so the path stays covered until
 /// the flush's and the record's I/O ends, whoever drops the caller meanwhile.
-pub(crate) async fn flush_session_under(
+pub(in crate::path_gate) async fn flush_session_under(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
@@ -17698,7 +17702,7 @@ pub(crate) async fn flush_session_under(
 /// hold it), and any other end marks the session as owing a fold
 /// (`fold_owed`), so the tick looks at the file with or without a watcher's
 /// event.
-pub(crate) async fn flush_written_under(
+pub(in crate::path_gate) async fn flush_written_under(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
@@ -19525,7 +19529,7 @@ mod owed_proof {
 ///
 /// Under `cover`, a lease that covers the session's path, which its io lock
 /// is taken under.
-pub(crate) async fn reconcile_session_under(
+pub(in crate::path_gate) async fn reconcile_session_under(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     cover: Lease,
@@ -20483,7 +20487,7 @@ pub(crate) enum CellRead {
 /// the workspace and the generation are of one moment: a pass that admits
 /// its paths in that generation is refused once a swap has begun the next,
 /// and never works on a workspace the gate has moved past.
-pub(crate) fn read_cell(cell: &WorkspaceCellLock, gate: &PathGate) -> CellRead {
+pub(in crate::path_gate) fn read_cell(cell: &WorkspaceCellLock, gate: &PathGate) -> CellRead {
     match cell.try_read() {
         Ok(cell) => {
             let generation = gate.generation();
@@ -20512,7 +20516,7 @@ pub(crate) const STOP_CELL_WARN_AFTER: Duration = Duration::from_secs(1);
 /// looks and never waits on the cell itself, so it keeps no worker and ends
 /// when its task is aborted. `still_held` runs once, at the first look that
 /// finds the cell held `warn_after` into the wait.
-pub(crate) async fn read_cell_once_let_go(
+pub(in crate::path_gate) async fn read_cell_once_let_go(
     cell: &WorkspaceCellLock,
     gate: &PathGate,
     warn_after: Duration,
@@ -20558,7 +20562,7 @@ pub(crate) async fn read_cell_once_let_go(
 /// task owner aborts a flusher that has not ended by the end of its
 /// shutdown grace, which is why a route that sees the stop does not leave
 /// its sessions to the flusher.
-pub fn spawn_flusher(
+pub(in crate::path_gate) fn spawn_flusher(
     registry: Arc<DocRegistry>,
     workspace_cell: Arc<WorkspaceCellLock>,
     self_writes: Arc<SelfWrites>,
@@ -20649,7 +20653,7 @@ pub fn spawn_flusher(
 /// again every `CELL_RETRY` and reconciles every session once the cell
 /// can be read, so no event's effect is lost to the hold. Each reconcile is
 /// admitted in the generation its look into the cell read ([`read_cell`]).
-pub fn spawn_reconciler(
+pub(in crate::path_gate) fn spawn_reconciler(
     registry: Arc<DocRegistry>,
     workspace_cell: Arc<WorkspaceCellLock>,
     mut events: broadcast::Receiver<WatchEvent>,
@@ -20869,7 +20873,7 @@ pub(crate) const GATE_BOUND: Duration = Duration::from_secs(20);
 /// else admits through, so the work holds what it held before sessions took
 /// leases. Shared with the drawing sessions' tests.
 #[cfg(test)]
-pub(crate) async fn test_cover(path: &str) -> Lease {
+pub(in crate::path_gate) async fn test_cover(path: &str) -> Lease {
     let gate = PathGate::enabled();
     path_gate::top_level(gate.admit(
         Op::Flush,

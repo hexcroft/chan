@@ -5839,8 +5839,8 @@ mod tests {
         state: &Arc<AppState>,
     ) -> crate::path_gate::op::Admit<crate::path_gate::op::SessionPut> {
         use crate::path_gate::endpoint::PutSession;
+        use crate::path_gate::http::sessions::ByTenant;
         use crate::path_gate::http::Assembly;
-        use crate::path_gate::sessions::ByTenant;
         use crate::route_authority::TenantTable;
         use tower::ServiceExt;
         let (handed, row) = tokio::sync::oneshot::channel();

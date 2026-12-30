@@ -15,7 +15,7 @@
 //! plus `window` for a routed open, or a refusal. A missing file is created
 //! under the same path admission as a file created through the file routes.
 //!
-//! The row's resolver ([`crate::path_gate::open`]) judges the request and
+//! The row's resolver ([`crate::path_gate::http::open`]) judges the request and
 //! picks one of those three ways, probing the target against the workspace
 //! once; the handler below answers the way the resolver took.
 //!
@@ -45,9 +45,7 @@ use serde::Deserialize;
 
 use crate::error::err;
 use crate::extract::Json;
-use crate::path_gate::control::OpenRoutingError;
-use crate::path_gate::open::OpenArms;
-use crate::path_gate::{endpoint, Row};
+use crate::path_gate::{endpoint, OpenArms, OpenRoutingError, Row};
 use crate::state::AppState;
 
 /// Body of `POST /api/open` (Contract C). `window_id` is the submitting

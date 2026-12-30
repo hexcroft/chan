@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, err_from, err_state, refused_read};
 use crate::extract::{Json, Query, Rejection};
-use crate::path_gate::indexer::spine::{parent_dir, IndexingDirectoryState, IndexingStateNode};
-use crate::path_gate::indexer::IndexStatus;
 use crate::path_gate::read::WorkspaceReadView;
-use crate::path_gate::{endpoint, Row};
+use crate::path_gate::{
+    endpoint, parent_dir, IndexStatus, IndexingDirectoryState, IndexingStateNode, Row,
+};
 use crate::routes::blocking_response;
 use crate::state::AppState;
 use crate::stream_bridge::StreamBridge;

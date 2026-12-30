@@ -228,7 +228,7 @@ async fn reindex_cancel(
 /// The task [`cancel_reindex_at_shutdown`] spawns, over a bare `cell`: what
 /// a test that builds a cell and no tenant runs.
 #[cfg(test)]
-pub(crate) fn test_cancel_reindex_over(
+pub(in crate::path_gate) fn test_cancel_reindex_over(
     cell: &Arc<WorkspaceCellLock>,
     shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {

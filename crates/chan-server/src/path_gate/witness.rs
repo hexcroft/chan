@@ -57,7 +57,7 @@ pub(in crate::path_gate) struct DispatchRecord {
 /// the generation it was made in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionRecord {
-    pub(crate) op: Op,
+    pub(in crate::path_gate) op: Op,
     pub(crate) keys: Vec<String>,
     pub(crate) generation: u64,
 }

@@ -55,12 +55,12 @@ use chan_shell::{ControlResponse, Identity, ServeKind, TabDestination};
 use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
+use super::http::sessions::StaleLayout;
 use super::http::Nonce;
 use super::op::{
     Admit, Admitted, ControlCommand, ControlOp, OpRefused, OpenPath, SessionDelete, WriteTeamConfig,
 };
 use super::read::WorkspaceReadView;
-use super::sessions::StaleLayout;
 #[cfg(test)]
 use super::witness::DispatchRecord;
 use super::{PathGate, TenantWorkspace};
@@ -1188,9 +1188,9 @@ mod tests {
     use crate::control_socket::open_tests::{open_state, ready_open_context};
     use crate::control_socket::{test_request, ControlSocketCtx};
     use crate::path_gate::endpoint::{DeleteSession, PostOpen};
+    use crate::path_gate::http::open::OpenArms;
+    use crate::path_gate::http::sessions::{ByTenant, SessionEnd, SessionRefused};
     use crate::path_gate::http::Assembly;
-    use crate::path_gate::open::OpenArms;
-    use crate::path_gate::sessions::{ByTenant, SessionEnd, SessionRefused};
     use crate::path_gate::witness::{AdmissionRecord, Effect, EffectRecord, Step};
     use crate::path_gate::{top_level, Op, Row};
     use crate::route_authority::{OpId, TenantTable};

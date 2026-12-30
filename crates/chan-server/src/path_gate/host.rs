@@ -72,6 +72,13 @@ use crate::state::AppState;
 use crate::static_assets::serve_static;
 use crate::{redacted_request_span, tunnel_guard, DOC_SYNC_BODY_LIMIT, FS_CREATE_BODY_LIMIT};
 
+/// What [`HostedAdapter::new`](super::hosted_text::HostedAdapter::new)
+/// takes. Its field is private to this module, so only the host and its
+/// children make one: a hosted adapter mints admits of the hosted source, and
+/// the tenant's MCP server factory ([`McpServerFactory`]) is the one place
+/// that builds it.
+pub(in crate::path_gate) struct HostedAdapterToken(());
+
 /// The router of the tenant `state` belongs to, of the kind `kind` names:
 /// the one constructor of a tenant's routes.
 fn tenant_router(state: &Arc<AppState>, kind: &TenantKind) -> Router {

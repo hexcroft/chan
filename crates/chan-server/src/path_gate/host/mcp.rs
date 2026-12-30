@@ -57,7 +57,10 @@ impl McpServerFactory {
                     Some(cell.workspace.clone())
                 }
             },
-            Arc::new(HostedAdapter::new(Arc::downgrade(state))),
+            Arc::new(HostedAdapter::new(
+                Arc::downgrade(state),
+                super::HostedAdapterToken(()),
+            )),
         )
     }
 
@@ -103,7 +106,10 @@ impl McpServerFactory {
         F: Fn() -> Resolved + Send + Sync + 'static,
         Resolved: Future<Output = Option<Arc<Workspace>>> + Send + 'static,
     {
-        Self::over(workspace_for, Arc::new(HostedAdapter::new(state)))
+        Self::over(
+            workspace_for,
+            Arc::new(HostedAdapter::new(state, super::HostedAdapterToken(()))),
+        )
     }
 
     /// A resolver over the cell of the tenant `state` belongs to, as

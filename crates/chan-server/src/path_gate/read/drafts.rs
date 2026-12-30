@@ -18,7 +18,7 @@ use serde::Serialize;
 use super::binary::{BinaryBody, BinaryPlan};
 use super::warnings::{workspace_warnings, WorkspaceWarning};
 use super::{ReadRefused, WorkspaceReadView};
-use crate::path_gate::files::ReadFileResult;
+use crate::path_gate::http::files::ReadFileResult;
 use crate::routes::files::{
     ndjson_bytes, resolve_range, FileIdentity, FileRoot, FileStreamEvent, RangeOutcome,
 };

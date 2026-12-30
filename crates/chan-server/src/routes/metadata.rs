@@ -21,9 +21,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::error::{err, err_code, err_from};
 use crate::extract::Multipart;
-use crate::path_gate::doc_sessions::recovery::Unsettled;
 use crate::path_gate::read::MetadataExport;
-use crate::path_gate::{endpoint, ImportArchive, Row};
+use crate::path_gate::{endpoint, ImportArchive, Row, Unsettled};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -511,7 +510,7 @@ pub(crate) fn held_records_refusal(
         held_records_sentence(error, kept, forgetting),
         "unsaved_documents",
         HeldRecords {
-            paths: crate::path_gate::doc_sessions::recovery::held_paths(records, unreadable),
+            paths: crate::path_gate::held_paths(records, unreadable),
             store: store.to_string_lossy().into_owned(),
             records,
             unreadable,

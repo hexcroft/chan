@@ -41,9 +41,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::err_state;
 use crate::extract::Json;
-use crate::path_gate::indexer::IndexStatus;
 use crate::path_gate::read::WorkspaceReadView;
-use crate::path_gate::{endpoint, Row};
+use crate::path_gate::{endpoint, IndexStatus, Row};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 

@@ -2,7 +2,7 @@
 //! standalone and transfer routes share, and the directory listing.
 //!
 //! What reads and changes workspace files lives in
-//! [`crate::path_gate::files`]. A route whose row runs one typed operation
+//! [`crate::path_gate::http::files`]. A route whose row runs one typed operation
 //! has its handler here: it takes the row's context and what the request
 //! carries, binds the latter to the row's admit and hands the admit to the
 //! tenant's operation. So have the read and the write of `/api/fs/{*path}`
@@ -22,13 +22,12 @@ use tokio::sync::mpsc;
 
 use crate::error::{err, err_code, err_from, err_state, refused_read};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
-use crate::path_gate::files::{
-    ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput, PostFsUploadArms,
-    PostFsUploadInput, PutFsPathArms, PutFsPathInput, ReadFileQuery, UploadRootQuery,
-    WriteFileQuery,
-};
 use crate::path_gate::read::{ReadRefused, WorkspaceReadView};
-use crate::path_gate::{endpoint, Row, TenantWorkspace};
+use crate::path_gate::{
+    endpoint, ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput,
+    PostFsUploadArms, PostFsUploadInput, PutFsPathArms, PutFsPathInput, ReadFileQuery, Row,
+    TenantWorkspace, UploadRootQuery, WriteFileQuery,
+};
 use crate::routes::run_blocking;
 use crate::self_writes::LiveAuthority;
 use crate::state::AppState;

@@ -1225,15 +1225,9 @@ mod tenant_builder_tests {
         // Every built tenant serves at once: its path gate opened once its
         // records were loaded.
         for state in [&workspace_app.state, &terminal_app.state, &files_app.state] {
-            let probe = async {
-                state.workspace.test_gate().try_admit(
-                    crate::path_gate::Op::Read,
-                    state.workspace.test_gate().test_generation(),
-                    "a.md",
-                )
-            };
+            let probe = async { state.workspace.test_gate().test_admits_read("a.md") };
             assert!(
-                crate::path_gate::top_level(probe).await.is_some(),
+                crate::path_gate::top_level(probe).await,
                 "a built tenant's path gate is open"
             );
         }

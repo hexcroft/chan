@@ -39,10 +39,9 @@ use crate::bulk_transfer::{
 };
 use crate::error::{err, err_from};
 use crate::extract::{Multipart, Path as AxumPath, Query};
-use crate::path_gate::terminal_files::{
-    TerminalFsRead, TerminalFsUpload, TerminalReadArms, TerminalUploadArms,
+use crate::path_gate::{
+    endpoint, Row, TerminalFsRead, TerminalFsUpload, TerminalReadArms, TerminalUploadArms,
 };
-use crate::path_gate::{endpoint, Row};
 use crate::routes::files::{
     consume_transfer_body, content_disposition_archive, content_disposition_attachment,
     download_filename, is_active_content_path, query_flag, stream_upload_tracked,

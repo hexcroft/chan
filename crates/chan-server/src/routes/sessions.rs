@@ -14,8 +14,7 @@ use serde::Deserialize;
 
 use crate::error::{err, err_from};
 use crate::extract::Query;
-use crate::path_gate::sessions::{ByTenant, SessionEnd};
-use crate::path_gate::{endpoint, Row};
+use crate::path_gate::{endpoint, ByTenant, Row, SessionEnd};
 use crate::routes::blocking_response;
 use crate::state::AppState;
 use crate::util::raw_json_response;

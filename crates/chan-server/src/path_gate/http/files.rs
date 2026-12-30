@@ -6174,7 +6174,7 @@ fn ended_write_view(version: u64, mtime_ns: Option<i64>) -> HttpWriteView {
 
 /// Whose lease a whole-text write through a document session runs under
 /// ([`write_session_under`]).
-pub(crate) enum WriteLease {
+pub(in crate::path_gate) enum WriteLease {
     /// The write's own admission to the session's path: kept through the
     /// forced flush where the session holds no file time, else let go after
     /// the identity check, the forced flush then admitted to the path again.
@@ -6303,7 +6303,7 @@ async fn write_via_session(
 /// too, past it [`SessionWrite::Unrecorded`] with nothing issued; a set flag
 /// at the session's issue point is [`SessionWrite::Cancelled`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn write_session_under(
+pub(in crate::path_gate) async fn write_session_under(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<DocSession>,
@@ -6563,7 +6563,7 @@ impl HeldReplace {
 /// nothing held ([`document_writer`]), and keeps that answer until this has
 /// returned. A caller that validated its own text, and must not have a
 /// page's edits merged into it unseen, calls [`replace_held_validated`].
-pub(crate) async fn replace_held(
+pub(in crate::path_gate) async fn replace_held(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     held: &crate::path_gate::Lease,
@@ -6590,7 +6590,7 @@ pub(crate) async fn replace_held(
 /// check that panics ends the replacement as failed
 /// ([`HeldReplace::Failed`], its task not having returned), the io lock and
 /// the lease's share let go by the unwind.
-pub(crate) async fn replace_held_validated(
+pub(in crate::path_gate) async fn replace_held_validated(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     held: &crate::path_gate::Lease,
@@ -7016,7 +7016,7 @@ pub(crate) async fn api_create_file(
 /// before its work starts. A look that fails is the answer, with nothing
 /// held. Each admission is made in the generation `expected`, and a gate
 /// that left it refuses the create, 503 `path_busy`.
-pub(crate) async fn admit_create(
+pub(in crate::path_gate) async fn admit_create(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,

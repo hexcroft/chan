@@ -1,6 +1,6 @@
 //! POST /api/attachments: multipart upload from the editor.
 //!
-//! What reads the upload's form and writes the attachment lives in [`crate::path_gate::attachments`], which describes the upload. The route's row has two arms, so its handler here hands what the request carries to the row's resolver and runs the operation of the arm the resolver picked.
+//! What reads the upload's form and writes the attachment lives in [`crate::path_gate::http::attachments`], which describes the upload. The route's row has two arms, so its handler here hands what the request carries to the row's resolver and runs the operation of the arm the resolver picked.
 
 use std::sync::Arc;
 
@@ -8,8 +8,7 @@ use axum::extract::State;
 use axum::response::Response;
 
 use crate::extract::{Multipart, Query};
-use crate::path_gate::attachments::PostAttachmentsArms;
-use crate::path_gate::{endpoint, Row};
+use crate::path_gate::{endpoint, PostAttachmentsArms, Row};
 use crate::routes::files::MutationWindowQuery;
 use crate::state::AppState;
 

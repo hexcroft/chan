@@ -1887,7 +1887,7 @@ impl SceneSession {
     ///
     /// The reload runs under `cover`, a lease that covers the session's path,
     /// which its io lock is taken under.
-    pub(crate) async fn reload_conflict_under(
+    pub(in crate::path_gate) async fn reload_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
@@ -2028,7 +2028,7 @@ impl SceneSession {
     ///
     /// The overwrite runs under `cover`, a lease that covers the session's
     /// path, which goes with the io lock into its flush.
-    pub(crate) async fn overwrite_conflict_under(
+    pub(in crate::path_gate) async fn overwrite_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
@@ -3435,7 +3435,7 @@ impl SceneRegistry {
     ///
     /// Under `held`, a lease its caller holds, which must cover `path`
     /// ([`Self::covering`]): one that does not is the error.
-    pub(crate) async fn flush_path(
+    pub(in crate::path_gate) async fn flush_path(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
@@ -3457,7 +3457,11 @@ impl SceneRegistry {
     /// A share of `held`, a lease its caller holds, for work on `path`, as
     /// the document registry's
     /// [`covering`](crate::path_gate::doc_sessions::DocRegistry::covering).
-    pub(crate) fn covering(&self, held: &Lease, path: &str) -> Result<Lease, ChanError> {
+    pub(in crate::path_gate) fn covering(
+        &self,
+        held: &Lease,
+        path: &str,
+    ) -> Result<Lease, ChanError> {
         held.covering(&self.gate, path)
             .map_err(|error: Uncovered| ChanError::Io(error.to_string()))
     }
@@ -3486,7 +3490,7 @@ impl SceneRegistry {
     /// Under `held`, the move's lease, which must cover `path`
     /// ([`Self::covering`]): one that does not is [`Refused::Failed`], before
     /// anything is taken.
-    pub(crate) fn prepare_for_move(
+    pub(in crate::path_gate) fn prepare_for_move(
         &self,
         path: &str,
         held: &Lease,
@@ -3522,7 +3526,7 @@ impl SceneRegistry {
     /// A session another token holds is [`Refused::Busy`], and a path `held`
     /// does not cover is [`Refused::Failed`]: either ends the hold, every flag
     /// it set taken back and every io lock it took let go.
-    pub(crate) async fn hold_delete(
+    pub(in crate::path_gate) async fn hold_delete(
         &self,
         paths: &[String],
         held: &Lease,
@@ -3567,7 +3571,7 @@ impl SceneRegistry {
     /// nothing changed. A session another token holds is [`Refused::Busy`],
     /// its hold left as it is; a conflict whose record did not land is
     /// [`Refused::Failed`], the session kept in it.
-    pub(crate) async fn prepare_destination(
+    pub(in crate::path_gate) async fn prepare_destination(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
@@ -3623,7 +3627,7 @@ impl SceneRegistry {
     ///
     /// A token whose path `held` does not cover is the error, before any io
     /// lock is taken, with every token dropped and so every flag taken back.
-    pub(crate) async fn hold_flagged(
+    pub(in crate::path_gate) async fn hold_flagged(
         &self,
         flagged: Vec<Leaving>,
         held: &Lease,
@@ -3674,7 +3678,7 @@ impl SceneRegistry {
     /// Under `held`, the move's lease, which must cover the session's path
     /// ([`Self::covering`]): a share of it goes with the [`MoveIo`]'s io lock.
     /// One that does not cover the path is the error.
-    pub(crate) async fn write_for_move(
+    pub(in crate::path_gate) async fn write_for_move(
         &self,
         leaving: &Leaving,
         workspace: &Arc<Workspace>,
@@ -4318,7 +4322,7 @@ async fn settle_removed(
 /// which goes with the io guard into the write's job, and a share of it with
 /// the record lock's guard into the record write's job, as a document
 /// session's flush runs ([`crate::path_gate::doc_sessions::flush_session_under`]).
-pub(crate) async fn flush_session_under(
+pub(in crate::path_gate) async fn flush_session_under(
     session: &Arc<SceneSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
@@ -4544,7 +4548,7 @@ async fn flush_session_locked(
 ///
 /// Under `cover`, a lease that covers the session's path, which its io lock
 /// is taken under.
-pub(crate) async fn reconcile_session_under(
+pub(in crate::path_gate) async fn reconcile_session_under(
     session: &Arc<SceneSession>,
     workspace: &Arc<Workspace>,
     cover: Lease,
@@ -4866,7 +4870,7 @@ fn reconcile_conflicted_locked(st: &mut SceneState, disk_stat: &FileStat, hash: 
 /// task owner aborts a flusher that has not ended by the end of its
 /// shutdown grace, which is why a route that sees the stop does not leave
 /// its sessions to the flusher.
-pub fn spawn_flusher(
+pub(in crate::path_gate) fn spawn_flusher(
     registry: Arc<SceneRegistry>,
     workspace_cell: Arc<crate::path_gate::WorkspaceCellLock>,
     self_writes: Arc<SelfWrites>,
@@ -4960,7 +4964,7 @@ pub fn spawn_flusher(
 /// again every `CELL_RETRY` and reconciles every session once the cell
 /// can be read, so no event's effect is lost to the hold. Each reconcile is
 /// admitted in the generation its look into the cell read ([`read_cell`]).
-pub fn spawn_reconciler(
+pub(in crate::path_gate) fn spawn_reconciler(
     registry: Arc<SceneRegistry>,
     workspace_cell: Arc<crate::path_gate::WorkspaceCellLock>,
     mut events: broadcast::Receiver<WatchEvent>,

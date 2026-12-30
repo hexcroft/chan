@@ -77,11 +77,11 @@ use crate::path_gate::doc_sessions::{
     classify_cold, AttachError, ColdAuthority, DocRead, DocSession, HttpReplaceOutcome, Issue,
     PathHold, MCP_CLIENT,
 };
-use crate::path_gate::files::{ReadFileInput, WriteFileInput};
+use crate::path_gate::host::HostedAdapterToken;
 use crate::path_gate::http::files::{
     editors_closing, held_preconditions, write_hosted_text, write_session_under, DiskWrite,
-    DiskWriteError, FolderLookFailed, HostedIssue, SessionWrite, WriteLease,
-    SESSION_WRITE_DISPATCHES,
+    DiskWriteError, FolderLookFailed, HostedIssue, ReadFileInput, SessionWrite, WriteFileInput,
+    WriteLease, SESSION_WRITE_DISPATCHES,
 };
 use crate::path_gate::http::Nonce;
 use crate::path_gate::op::{Admit, Admitted, McpOp, McpTool, OpRefused, ReadFile, WriteFile};
@@ -178,8 +178,17 @@ pub(crate) struct HostedWrite {
 }
 
 impl HostedAdapter {
-    /// The adapter of the tenant whose state `state` is.
-    pub(in crate::path_gate) fn new(state: Weak<AppState>) -> Self {
+    /// The adapter of the tenant whose state `state` is. The token is the
+    /// host's to make ([`HostedAdapterToken`]), so the tenant's MCP server
+    /// factory is the one production caller.
+    pub(in crate::path_gate) fn new(state: Weak<AppState>, _token: HostedAdapterToken) -> Self {
+        Self { state }
+    }
+
+    /// The adapter of `state`'s tenant for this module's tests, which build
+    /// one over a test tenant with no MCP server factory.
+    #[cfg(test)]
+    fn test_new(state: Weak<AppState>) -> Self {
         Self { state }
     }
 
@@ -1512,7 +1521,7 @@ mod tests {
             root.path().to_path_buf(),
             Arc::clone(&workspace),
         ));
-        let adapter = HostedAdapter::new(Arc::downgrade(&state));
+        let adapter = HostedAdapter::test_new(Arc::downgrade(&state));
         Fixture {
             _cfg: cfg,
             root,
@@ -5010,7 +5019,7 @@ mod tests {
             root.path().to_path_buf(),
             workspace,
         ));
-        let adapter = Arc::new(HostedAdapter::new(Arc::downgrade(&state)));
+        let adapter = Arc::new(HostedAdapter::test_new(Arc::downgrade(&state)));
         let archive_dir = TempDir::new().unwrap();
         let archive = import.then(|| {
             let path = archive_dir.path().join("metadata.tar.zst");

@@ -178,39 +178,94 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::path_locks::{PathGuard, PathLocks};
 use crate::state::StateAccessError;
 
+// The modules the gate mounts (`collab_sessions`, `doc_sessions`,
+// `hosted_text`, `indexer`, `scene_sessions`) and its adapters (`control`,
+// `lifecycle`, `session`) are private to it, so code outside names only what
+// the re-exports below carry of them. A test build declares each
+// crate-visible under the same path, so tests outside keep their paths.
+#[cfg(not(test))]
+#[path = "collab_sessions/mod.rs"]
+mod collab_sessions;
+#[cfg(test)]
 #[path = "collab_sessions/mod.rs"]
 pub(crate) mod collab_sessions;
+#[cfg(not(test))]
+mod control;
+#[cfg(test)]
 pub(crate) mod control;
+#[cfg(not(test))]
+#[path = "doc_sessions/mod.rs"]
+mod doc_sessions;
+#[cfg(test)]
 #[path = "doc_sessions/mod.rs"]
 pub(crate) mod doc_sessions;
 pub(crate) mod host;
+#[cfg(not(test))]
+#[path = "hosted_text.rs"]
+mod hosted_text;
+#[cfg(test)]
 #[path = "hosted_text.rs"]
 pub(crate) mod hosted_text;
 mod http;
+#[cfg(not(test))]
+#[path = "indexer.rs"]
+mod indexer;
+#[cfg(test)]
 #[path = "indexer.rs"]
 pub(crate) mod indexer;
+#[cfg(not(test))]
+mod lifecycle;
+#[cfg(test)]
 pub(crate) mod lifecycle;
 pub(crate) mod op;
 pub(crate) mod read;
+#[cfg(not(test))]
+#[path = "scene_sessions/mod.rs"]
+mod scene_sessions;
+#[cfg(test)]
 #[path = "scene_sessions/mod.rs"]
 pub(crate) mod scene_sessions;
+#[cfg(not(test))]
+mod session;
+#[cfg(test)]
 pub(crate) mod session;
 #[cfg(test)]
 pub(crate) mod witness;
 
-pub(crate) use http::GateTicket;
-// Outside this module tree only a fixture of the team write is named, by the
-// control socket's tests, which run on unix only.
-#[cfg(all(test, unix))]
-pub(crate) use http::team_config;
-pub(crate) use http::{attachments, endpoint, files, open, sessions, terminal_files, Row};
+pub(crate) use control::{
+    cell_refusal, dispatch_workspace, ControlAdapter, OpenRoutingError, WindowHost,
+    WorkspaceCommand, WorkspaceRelError,
+};
+pub(crate) use doc_sessions::recovery::{held_paths, Unsettled};
+pub(crate) use http::attachments::PostAttachmentsArms;
+pub(crate) use http::files::{
+    ConflictResolutionBody, DeleteFileQuery, GetFsPathArms, GetFsPathInput, PostFsUploadArms,
+    PostFsUploadInput, PutFsPathArms, PutFsPathInput, ReadFileQuery, UploadRootQuery,
+    WriteFileQuery,
+};
+pub(crate) use http::open::OpenArms;
+pub(crate) use http::sessions::{ByTenant, SessionEnd};
+pub(crate) use http::terminal_files::{
+    TerminalFsRead, TerminalFsUpload, TerminalReadArms, TerminalUploadArms,
+};
+pub(crate) use http::{endpoint, GateTicket, Row};
+pub(crate) use indexer::spine::{parent_dir, IndexingDirectoryState, IndexingStateNode};
+pub(crate) use indexer::{IndexStatus, IndexerHealth};
 pub(crate) use lifecycle::metadata::ImportArchive;
 pub(crate) use lifecycle::storage::ResetBody;
 pub(crate) use session::doc::{DocQuery, SyncBody};
 pub(crate) use session::scene::SceneQuery;
+// Tests outside this module tree name fixtures of two of the thin handlers'
+// modules by the modules' paths: a creation's plan hold, by the open route's
+// tests, and the team write's, by the control socket's tests, which run on
+// unix only.
+#[cfg(test)]
+pub(crate) use http::files;
+#[cfg(all(test, unix))]
+pub(crate) use http::team_config;
 
 /// How long one admission may wait, its contention retries included.
-pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(1);
+pub(in crate::path_gate) const ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
 /// How often a contended admission tries again.
 const RETRY_PACE: Duration = Duration::from_millis(10);
@@ -220,7 +275,7 @@ const RETRY_PACE: Duration = Duration::from_millis(10);
 /// ([`Fenced::reenter_exclusive`]); the root fence ([`PathGate::fence`]) is
 /// an admission of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Op {
+pub(in crate::path_gate) enum Op {
     /// A document's or a drawing's attach: the session's build from the disk.
     Attach,
     /// A read of a path: its live view, or a cold read of the disk.
@@ -282,7 +337,7 @@ impl std::error::Error for Busy {}
 /// one without the path's key ([`Lease::covering`]). The work is refused
 /// before it takes anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Uncovered;
+pub(in crate::path_gate) struct Uncovered;
 
 impl fmt::Display for Uncovered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -303,7 +358,7 @@ pub(crate) enum Refused<E> {
 
 /// Why a root fence ([`PathGate::fence`]) was not had. It holds nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FenceRefused {
+pub(in crate::path_gate) enum FenceRefused {
     /// [`Busy`]: the tree was not had, with no fence raised, by the deadline.
     Busy,
     /// The gate has left the generation the fence was asked for: a swap that
@@ -322,11 +377,11 @@ impl From<Busy> for FenceRefused {
 /// first when it drops, then the keys and the tree; or it turns into its
 /// fenced state ([`Self::into_fenced`]).
 #[must_use]
-pub(crate) struct Mutation<C> {
-    pub(crate) claim: C,
+pub(in crate::path_gate) struct Mutation<C> {
+    pub(in crate::path_gate) claim: C,
     /// The inventory, sorted: the keys the lease holds.
-    pub(crate) keys: Vec<String>,
-    pub(crate) lease: Lease,
+    pub(in crate::path_gate) keys: Vec<String>,
+    pub(in crate::path_gate) lease: Lease,
 }
 
 impl<C: OwnedFences> Mutation<C> {
@@ -339,7 +394,7 @@ impl<C: OwnedFences> Mutation<C> {
     /// fenced value on only after the turn. From then on only the claimed
     /// prefixes are refused: a sealed key no fence covers is free to any
     /// admission until a re-entry takes it again ([`Fenced`]).
-    pub(crate) fn into_fenced(self) -> Fenced<C> {
+    pub(in crate::path_gate) fn into_fenced(self) -> Fenced<C> {
         let Self { claim, keys, lease } = self;
         let fenced = Fenced {
             claim,
@@ -384,7 +439,7 @@ impl<C: OwnedFences> Mutation<C> {
 /// raised a fence, the root fence busy, so whatever owns one must be a value
 /// whose drop is certain.
 #[must_use]
-pub(crate) struct Fenced<C> {
+pub(in crate::path_gate) struct Fenced<C> {
     claim: C,
     /// The admission's inventory, sorted: the keys a re-entry takes.
     keys: Vec<String>,
@@ -406,7 +461,11 @@ impl<C: OwnedFences> Fenced<C> {
     /// the tree go and leaves the fences raised, the fenced state again.
     /// [`Busy`] holds nothing and leaves the value as it was; each call is a
     /// fresh admission with a deadline of its own.
-    pub(crate) async fn reenter(&self, op: Op, cutoff: Option<Instant>) -> Result<Lease, Busy> {
+    pub(in crate::path_gate) async fn reenter(
+        &self,
+        op: Op,
+        cutoff: Option<Instant>,
+    ) -> Result<Lease, Busy> {
         let owner = Some(self.claim.owner());
         let plan = || Ok::<_, Infallible>(self.keys.clone());
         match self
@@ -447,7 +506,7 @@ impl<C: OwnedFences> Fenced<C> {
     /// [`Busy`] holds nothing and leaves the value as it was; each call is a
     /// fresh admission with a deadline of its own, and a future dropped
     /// while it waits for its next try holds nothing.
-    pub(crate) async fn reenter_exclusive(
+    pub(in crate::path_gate) async fn reenter_exclusive(
         &self,
         op: Op,
         cutoff: Option<Instant>,
@@ -519,7 +578,7 @@ impl<C: OwnedFences> Fenced<C> {
 
     /// The sealed keys, sorted: the keys a re-entry takes, shared
     /// ([`Self::reenter`]) or exclusive ([`Self::reenter_exclusive`]).
-    pub(crate) fn sealed_keys(&self) -> &[String] {
+    pub(in crate::path_gate) fn sealed_keys(&self) -> &[String] {
         &self.keys
     }
 }
@@ -533,7 +592,7 @@ fn sorted(mut keys: Vec<String>) -> Vec<String> {
 
 /// Whether `path` is `prefix` or lies under it at a component boundary. The
 /// empty prefix covers every path.
-pub(crate) fn under(path: &str, prefix: &str) -> bool {
+pub(in crate::path_gate) fn under(path: &str, prefix: &str) -> bool {
     prefix.is_empty()
         || path == prefix
         || path
@@ -553,11 +612,11 @@ pub(crate) const ROOT_KEY: &str = "";
 /// The owner of the fences one raise raised: minted by [`Fences`] at each
 /// raise that succeeds, and never given twice in one gate's life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FenceOwner(u64);
+pub(in crate::path_gate) struct FenceOwner(u64);
 
 /// A claim whose fences the gate is given, as the gate sees it: the owner
 /// of those fences, and nothing else.
-pub(crate) trait OwnedFences {
+pub(in crate::path_gate) trait OwnedFences {
     /// The owner of the claim's fences.
     fn owner(&self) -> FenceOwner;
 }
@@ -596,7 +655,7 @@ impl Fences {
     }
 
     /// Whether a raised fence of any owner but `owner` covers `path`.
-    pub(crate) fn covered_by_another(&self, path: &str, owner: FenceOwner) -> bool {
+    pub(in crate::path_gate) fn covered_by_another(&self, path: &str, owner: FenceOwner) -> bool {
         self.raised()
             .prefixes
             .iter()
@@ -612,7 +671,7 @@ impl Fences {
     /// raised fence covers one of them or lies under one: then raise none
     /// and answer None. An empty `prefixes` raises nothing and answers an
     /// owner.
-    pub(crate) fn try_raise(&self, prefixes: &[String]) -> Option<FenceOwner> {
+    pub(in crate::path_gate) fn try_raise(&self, prefixes: &[String]) -> Option<FenceOwner> {
         let mut raised = self.raised();
         if prefixes.iter().any(|prefix| {
             raised
@@ -632,7 +691,7 @@ impl Fences {
 
     /// Lower the fences at `prefixes`: the overlap rule gives each raised
     /// prefix one owner, so this lowers that owner's fence.
-    pub(crate) fn lower(&self, prefixes: &[String]) {
+    pub(in crate::path_gate) fn lower(&self, prefixes: &[String]) {
         let mut raised = self.raised();
         for prefix in prefixes {
             raised.prefixes.remove(prefix);
@@ -665,7 +724,7 @@ pub(crate) struct PathGate {
 
 impl PathGate {
     /// A closed gate: ordinary admissions answer busy until [`Self::enable`].
-    pub(crate) fn new() -> Arc<Self> {
+    pub(in crate::path_gate) fn new() -> Arc<Self> {
         Arc::new(Self {
             tree: Arc::default(),
             keys: Arc::default(),
@@ -679,7 +738,7 @@ impl PathGate {
     }
 
     /// Open the gate to ordinary admissions.
-    pub(crate) fn enable(&self) {
+    pub(in crate::path_gate) fn enable(&self) {
         self.life().open = true;
     }
 
@@ -703,7 +762,7 @@ impl PathGate {
     /// it is closed to `op`. It takes nothing and waits for nothing, so a
     /// caller can refuse before any other work; an admission after it judges
     /// the life again, and is refused where the gate closed meanwhile.
-    pub(crate) fn admits(&self, op: Op) -> bool {
+    pub(in crate::path_gate) fn admits(&self, op: Op) -> bool {
         self.admitted(op).is_some()
     }
 
@@ -720,7 +779,7 @@ impl PathGate {
     /// snapshot of the workspace cell ([`TenantWorkspace::snapshot_at`]) and
     /// carries it to each admission it makes, which the gate refuses once
     /// it has left that generation.
-    pub(crate) fn generation(&self) -> u64 {
+    pub(in crate::path_gate) fn generation(&self) -> u64 {
         self.life().generation
     }
 
@@ -745,7 +804,7 @@ impl PathGate {
     }
 
     /// Admit `op` to `keys` in the generation `expected` ([`Self::enter`]).
-    pub(crate) async fn admit(
+    pub(in crate::path_gate) async fn admit(
         self: &Arc<Self>,
         op: Op,
         expected: u64,
@@ -768,7 +827,7 @@ impl PathGate {
     /// claim, never waiting. `fence` is given the sorted keys and answers
     /// None on contention, or where what it finds under them differs from
     /// the plan; the next attempt runs `plan` again.
-    pub(crate) async fn admit_fenced<T, E>(
+    pub(in crate::path_gate) async fn admit_fenced<T, E>(
         self: &Arc<Self>,
         op: Op,
         expected: u64,
@@ -796,7 +855,7 @@ impl PathGate {
     /// closed, before any attempt and with neither the inventory nor the
     /// claim asked: a fence raised in a closed gate would keep the root
     /// fence that opens it from ever being had.
-    pub(crate) async fn admit_mutation<C, E>(
+    pub(in crate::path_gate) async fn admit_mutation<C, E>(
         self: &Arc<Self>,
         op: Op,
         expected: u64,
@@ -839,7 +898,12 @@ impl PathGate {
     /// with the tree let go and no key taken. Its lease counts in its
     /// operation as any lease does, beside the operation's other leases,
     /// since an admission that never waits cannot wait for its own operation.
-    pub(crate) fn try_admit(self: &Arc<Self>, op: Op, expected: u64, path: &str) -> Option<Lease> {
+    pub(in crate::path_gate) fn try_admit(
+        self: &Arc<Self>,
+        op: Op,
+        expected: u64,
+        path: &str,
+    ) -> Option<Lease> {
         #[cfg(test)]
         let depth = detector::scoped(op);
         let tree = Arc::clone(&self.tree).try_read_owned().ok()?;
@@ -883,7 +947,7 @@ impl PathGate {
     /// before any look at the fences, so a swap that waited behind another
     /// one's never takes that one's replacement. Asked for none, it is never
     /// stale.
-    pub(crate) async fn fence(
+    pub(in crate::path_gate) async fn fence(
         self: &Arc<Self>,
         expected: Option<u64>,
         cutoff: Option<Instant>,
@@ -1147,6 +1211,15 @@ impl PathGate {
         self.life().open
     }
 
+    /// Whether a read of `path` is admitted now without waiting, in the
+    /// generation the gate is in ([`Self::try_admit`]): a test outside this
+    /// module tree sees a tenant's gate open through it. The lease is let go
+    /// before it answers.
+    pub(crate) fn test_admits_read(self: &Arc<Self>, path: &str) -> bool {
+        self.try_admit(Op::Read, self.test_generation(), path)
+            .is_some()
+    }
+
     /// The gate's records of its admissions and of the effects applied
     /// without one.
     pub(crate) fn test_witness(&self) -> &witness::Log {
@@ -1169,7 +1242,7 @@ impl PathGate {
 /// ([`ExclusiveLease::downgrade`]): the tree lock shared and its keys, until
 /// its last share drops ([`Lease::share`]). The keys go first, then the tree.
 #[must_use]
-pub(crate) struct Lease(Arc<Holding>);
+pub(in crate::path_gate) struct Lease(Arc<Holding>);
 
 /// The holdings of a lease, shared by its shares.
 struct Holding {
@@ -1191,7 +1264,7 @@ impl Lease {
     /// dropped. A task or a blocking job that owns part of the work a lease
     /// covers takes a share with it, so the work stays covered once its
     /// caller has dropped its own.
-    pub(crate) fn share(&self) -> Lease {
+    pub(in crate::path_gate) fn share(&self) -> Lease {
         Lease(Arc::clone(&self.0))
     }
 
@@ -1199,7 +1272,11 @@ impl Lease {
     /// it is `gate`'s, and it holds the path's key. A lease is verified this
     /// way and never admitted again, also for a read. Any other lease is
     /// [`Uncovered`].
-    pub(crate) fn covering(&self, gate: &Arc<PathGate>, path: &str) -> Result<Lease, Uncovered> {
+    pub(in crate::path_gate) fn covering(
+        &self,
+        gate: &Arc<PathGate>,
+        path: &str,
+    ) -> Result<Lease, Uncovered> {
         if !Arc::ptr_eq(&self.0.gate, gate) || !self.holds(path) {
             return Err(Uncovered);
         }
@@ -1207,7 +1284,7 @@ impl Lease {
     }
 
     /// Whether the lease holds `path`'s key.
-    pub(crate) fn holds(&self, path: &str) -> bool {
+    pub(in crate::path_gate) fn holds(&self, path: &str) -> bool {
         self.0
             .keys
             .binary_search_by(|key| key.as_str().cmp(path))
@@ -1215,7 +1292,7 @@ impl Lease {
     }
 
     /// The generation the lease was admitted in.
-    pub(crate) fn generation(&self) -> u64 {
+    pub(in crate::path_gate) fn generation(&self) -> u64 {
         self.0.generation
     }
 }
@@ -1223,12 +1300,12 @@ impl Lease {
 #[cfg(test)]
 impl Lease {
     /// What the lease was admitted for.
-    pub(crate) fn op(&self) -> Op {
+    pub(in crate::path_gate) fn op(&self) -> Op {
         self.0.op
     }
 
     /// The keys the lease holds, in the order it took them.
-    pub(crate) fn keys(&self) -> Vec<&str> {
+    pub(in crate::path_gate) fn keys(&self) -> Vec<&str> {
         self.0._guards.iter().map(PathGuard::path).collect()
     }
 }
@@ -1252,7 +1329,7 @@ impl Lease {
 /// workspace cell, no transfer lane, no client): every other operation on
 /// the tenant's paths waits for it.
 #[must_use]
-pub(crate) struct ExclusiveLease {
+pub(in crate::path_gate) struct ExclusiveLease {
     _guards: Vec<PathGuard>,
     _tree: OwnedRwLockWriteGuard<()>,
     /// The paths of the keys held, sorted.
@@ -1278,7 +1355,7 @@ impl ExclusiveLease {
     /// the sealed keys, which does not own the claim. Nothing turns a lease
     /// exclusive again: an operation that wants the tree exclusive lets its
     /// lease go and re-enters.
-    pub(crate) fn downgrade(self) -> Lease {
+    pub(in crate::path_gate) fn downgrade(self) -> Lease {
         Lease(Arc::new(Holding {
             _guards: self._guards,
             _tree: self._tree.downgrade(),
@@ -1293,7 +1370,7 @@ impl ExclusiveLease {
     }
 
     /// Whether the lease holds `path`'s key.
-    pub(crate) fn holds(&self, path: &str) -> bool {
+    pub(in crate::path_gate) fn holds(&self, path: &str) -> bool {
         self.keys
             .binary_search_by(|key| key.as_str().cmp(path))
             .is_ok()
@@ -1303,17 +1380,17 @@ impl ExclusiveLease {
 #[cfg(test)]
 impl ExclusiveLease {
     /// What the lease was admitted for.
-    pub(crate) fn op(&self) -> Op {
+    pub(in crate::path_gate) fn op(&self) -> Op {
         self.op
     }
 
     /// The keys the lease holds, in the order it took them.
-    pub(crate) fn keys(&self) -> Vec<&str> {
+    pub(in crate::path_gate) fn keys(&self) -> Vec<&str> {
         self._guards.iter().map(PathGuard::path).collect()
     }
 
     /// The generation the lease was admitted in.
-    pub(crate) fn generation(&self) -> u64 {
+    pub(in crate::path_gate) fn generation(&self) -> u64 {
         self.generation
     }
 }
@@ -1322,25 +1399,25 @@ impl ExclusiveLease {
 /// guards: the share goes wherever the guard goes, into a task or a blocking
 /// job that owns the guard, and the two drop together, the guard first. A
 /// session's io lock is held so ([`Lease::covering`]).
-pub(crate) struct Covered<G> {
+pub(in crate::path_gate) struct Covered<G> {
     guard: G,
     cover: Lease,
 }
 
 impl<G> Covered<G> {
     /// `guard`, taken under `cover`, which covers what it guards.
-    pub(crate) fn new(guard: G, cover: Lease) -> Self {
+    pub(in crate::path_gate) fn new(guard: G, cover: Lease) -> Self {
         Self { guard, cover }
     }
 
     /// The guard.
-    pub(crate) fn guard(&self) -> &G {
+    pub(in crate::path_gate) fn guard(&self) -> &G {
         &self.guard
     }
 
     /// A share of the lease the guard is held under: what a holder takes the
     /// lock again under where a job it handed the guard to lost it.
-    pub(crate) fn cover(&self) -> Lease {
+    pub(in crate::path_gate) fn cover(&self) -> Lease {
         self.cover.share()
     }
 }
@@ -1349,7 +1426,7 @@ impl<G> Covered<G> {
 /// key, for as long as a reset or an import changes the gate's life around
 /// its swap of the workspace. Held briefly: it waits for nothing.
 #[must_use]
-pub(crate) struct RootFence {
+pub(in crate::path_gate) struct RootFence {
     _tree: OwnedRwLockWriteGuard<()>,
     gate: Arc<PathGate>,
     #[cfg(test)]
@@ -1361,7 +1438,7 @@ impl RootFence {
     /// answer it: the generation the fence's owner hands its own work. No
     /// admission made in the old one holds anything now, and one made for it
     /// is refused.
-    pub(crate) fn close(&self) -> u64 {
+    pub(in crate::path_gate) fn close(&self) -> u64 {
         let mut life = self.gate.life();
         life.open = false;
         life.generation += 1;
@@ -1369,7 +1446,7 @@ impl RootFence {
     }
 
     /// Open the gate to ordinary admissions, in the generation it is in.
-    pub(crate) fn open(&self) {
+    pub(in crate::path_gate) fn open(&self) {
         self.gate.life().open = true;
     }
 }
@@ -1380,13 +1457,13 @@ impl RootFence {
 /// must take it out before dropping the inner Workspace (the watcher
 /// holds a callback that references the same broadcast channel; we
 /// keep it tidy by dropping the handle first).
-pub struct WorkspaceCell {
-    pub workspace: Arc<Workspace>,
-    pub watch_handle: Option<WatchHandle>,
+pub(in crate::path_gate) struct WorkspaceCell {
+    workspace: Arc<Workspace>,
+    watch_handle: Option<WatchHandle>,
     /// Background indexer for the live workspace. Replaced wholesale
     /// on /api/storage/reset (the new workspace needs a fresh indexer
     /// pinned to its `Arc<Workspace>`). Drop = abort = workers stop.
-    pub indexer: Arc<indexer::Indexer>,
+    indexer: Arc<indexer::Indexer>,
 }
 
 /// The lock over a tenant's [`WorkspaceCell`]. Handlers, sockets and the
@@ -1396,7 +1473,7 @@ pub struct WorkspaceCell {
 /// with it held, and whatever waits for it waits in async code: no thread of
 /// the blocking pool waits for the cell, so a holder whose work needs that
 /// pool always finds a thread.
-pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
+pub(in crate::path_gate) type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
 
 /// What a mutation of a set of prefixes holds from its admission
 /// ([`TenantWorkspace::admit_mutation`]): the keys of every path it may
@@ -1406,18 +1483,18 @@ pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
 /// fenced state ([`Self::into_fenced`]), which lets the keys and the lease
 /// go and keeps the claim. The claim goes first when it drops, then the
 /// keys and the tree.
-pub(crate) struct MutationPaths {
+pub(in crate::path_gate) struct MutationPaths {
     /// The paths whose keys the lease holds, sorted: the prefixes, the paths
     /// held by their exact keys beside them, and every indexed history and
     /// live document and drawing at or under the prefixes.
-    pub(crate) keys: Vec<String>,
+    pub(in crate::path_gate) keys: Vec<String>,
     _claim: doc_sessions::Claim,
-    pub(crate) lease: Lease,
+    pub(in crate::path_gate) lease: Lease,
 }
 
 /// A mutation's paths in their fenced state ([`MutationPaths::into_fenced`]):
 /// the claim and the sealed keys, with no lease.
-pub(crate) type FencedPaths = Fenced<doc_sessions::Claim>;
+pub(in crate::path_gate) type FencedPaths = Fenced<doc_sessions::Claim>;
 
 /// The folders a streamed disk-path write must make, registered as
 /// provisional from before its stage job starts until the write has ended,
@@ -1445,7 +1522,7 @@ pub(crate) type FencedPaths = Fenced<doc_sessions::Claim>;
 /// The lock is a `std` one, held across no await and no file operation; a
 /// poisoned one is recovered, as the sessions' state locks are.
 #[derive(Default)]
-pub(crate) struct ProvisionalFolders(Mutex<(HashMap<String, usize>, u64)>);
+pub(in crate::path_gate) struct ProvisionalFolders(Mutex<(HashMap<String, usize>, u64)>);
 
 impl ProvisionalFolders {
     fn lock(&self) -> std::sync::MutexGuard<'_, (HashMap<String, usize>, u64)> {
@@ -1457,7 +1534,7 @@ impl ProvisionalFolders {
     /// Register `folders` as provisional until the returned hold drops: each
     /// is counted up once. A hold of no folder registers nothing, and its
     /// drop counts no release.
-    pub(crate) fn hold(self: &Arc<Self>, folders: &[String]) -> ProvisionalHold {
+    pub(in crate::path_gate) fn hold(self: &Arc<Self>, folders: &[String]) -> ProvisionalHold {
         if !folders.is_empty() {
             let mut held = self.lock();
             for folder in folders {
@@ -1472,14 +1549,14 @@ impl ProvisionalFolders {
 
     /// How many holds of a folder or more were let go so far: the mark a
     /// caller takes before its look, for [`Self::settled_since`].
-    pub(crate) fn mark(&self) -> u64 {
+    pub(in crate::path_gate) fn mark(&self) -> u64 {
         self.lock().1
     }
 
     /// Whether no hold was let go since `mark` and none names any of
     /// `folders`, spelled as entries are. An empty list answers by the mark
     /// alone: true while no hold was let go since it.
-    pub(crate) fn settled_since(&self, mark: u64, folders: &[String]) -> bool {
+    pub(in crate::path_gate) fn settled_since(&self, mark: u64, folders: &[String]) -> bool {
         let held = self.lock();
         held.1 == mark && folders.iter().all(|folder| !held.0.contains_key(folder))
     }
@@ -1489,7 +1566,7 @@ impl ProvisionalFolders {
 /// the folders its destination lacked, as provisional
 /// ([`ProvisionalFolders::hold`]): its drop counts each folder down, removes
 /// an entry that reaches zero, and counts one release.
-pub(crate) struct ProvisionalHold {
+pub(in crate::path_gate) struct ProvisionalHold {
     registry: Arc<ProvisionalFolders>,
     folders: Vec<String>,
 }
@@ -1530,7 +1607,7 @@ impl MutationPaths {
     /// destination folder, the root's key for a copy into the root) is free to
     /// any admission, so what it guards is looked at again under the
     /// re-entered lease, and a mutation of no prefix keeps nothing refused.
-    pub(crate) fn into_fenced(self) -> FencedPaths {
+    pub(in crate::path_gate) fn into_fenced(self) -> FencedPaths {
         Mutation {
             claim: self._claim,
             keys: self.keys,
@@ -1585,30 +1662,30 @@ pub(crate) struct MembershipUnavailable;
 
 /// The parts a tenant's workspace is assembled from
 /// ([`TenantWorkspace::assemble`]).
-pub(crate) struct TenantParts {
+pub(in crate::path_gate) struct TenantParts {
     /// The cell that carries the live workspace and its indexer.
-    pub(crate) cell: Arc<WorkspaceCellLock>,
+    pub(in crate::path_gate) cell: Arc<WorkspaceCellLock>,
     /// The root the state serves.
-    pub(crate) root: PathBuf,
+    pub(in crate::path_gate) root: PathBuf,
     /// The registry handle the tenant's workspace is a row of.
-    pub(crate) library: Library,
+    pub(in crate::path_gate) library: Library,
     /// The tenant's gate.
-    pub(crate) gate: Arc<PathGate>,
+    pub(in crate::path_gate) gate: Arc<PathGate>,
     /// The document registry built over `gate`.
-    pub(crate) docs: Arc<doc_sessions::DocRegistry>,
+    pub(in crate::path_gate) docs: Arc<doc_sessions::DocRegistry>,
     /// The drawing registry built over `gate`.
-    pub(crate) scenes: Arc<scene_sessions::SceneRegistry>,
+    pub(in crate::path_gate) scenes: Arc<scene_sessions::SceneRegistry>,
     /// The registry of provisional folders the state's routes hold and mark.
-    pub(crate) provisional: Arc<ProvisionalFolders>,
+    pub(in crate::path_gate) provisional: Arc<ProvisionalFolders>,
     /// The flag the tenant's reopen asks set and clear.
-    pub(crate) reopen_owed: Arc<AtomicBool>,
+    pub(in crate::path_gate) reopen_owed: Arc<AtomicBool>,
     /// The scope the tenant is served in.
-    pub(crate) scope: chan_library::UnserveScope,
+    pub(in crate::path_gate) scope: chan_library::UnserveScope,
 }
 
 impl TenantWorkspace {
     /// The tenant's workspace over its parts ([`TenantParts`]).
-    pub(crate) fn assemble(parts: TenantParts) -> Self {
+    pub(in crate::path_gate) fn assemble(parts: TenantParts) -> Self {
         let TenantParts {
             cell,
             root,
@@ -1638,7 +1715,7 @@ impl TenantWorkspace {
     /// each, and the guard let go, so the two are of one cell state and a
     /// caller holds no lock through its work. A held cell is
     /// [`StateAccessError::Busy`].
-    pub(crate) fn snapshot(
+    pub(in crate::path_gate) fn snapshot(
         &self,
     ) -> Result<(Arc<Workspace>, Arc<indexer::Indexer>), StateAccessError> {
         let cell = self.cell.try_read().map_err(|_| StateAccessError::Busy)?;
@@ -1722,7 +1799,7 @@ impl TenantWorkspace {
     /// and each registry's map lock, each a `std` lock held across no await
     /// and no file operation, and its work grows with the index's rows
     /// times the prefixes. An inventory that fails is the error.
-    pub(crate) fn inventory_stands(
+    pub(in crate::path_gate) fn inventory_stands(
         &self,
         prefixes: &[String],
         sealed: &[String],
@@ -1755,7 +1832,7 @@ impl TenantWorkspace {
     /// ([`ROOT_KEY`]) never covers the tree.
     /// `cutoff` ends the admission earlier than its own deadline, as the
     /// gate's cutoff does.
-    pub(crate) async fn admit_mutation(
+    pub(in crate::path_gate) async fn admit_mutation(
         &self,
         workspace: &Arc<Workspace>,
         op: Op,
@@ -2028,7 +2105,7 @@ pub(crate) fn top_level<F: Future>(operation: F) -> impl Future<Output = F::Outp
 /// Run `owner`, a task the current operation spawns to own part of its work,
 /// as part of that operation: in tests it takes the operation's count of
 /// leases with it, and a task with no operation to carry fails here.
-pub(crate) fn carry<F: Future>(owner: F) -> impl Future<Output = F::Output> {
+pub(in crate::path_gate) fn carry<F: Future>(owner: F) -> impl Future<Output = F::Output> {
     #[cfg(test)]
     let owner = detector::SCOPE.scope(
         detector::current().expect("path_gate::carry with no operation to carry"),
@@ -2054,7 +2131,7 @@ pub(crate) fn carry_if_scoped<F: Future>(owner: F) -> impl Future<Output = F::Ou
 /// owns, is a top-level operation of its own, and a task with no operation
 /// fails as an admission with none does; outside tests it is `operation`
 /// itself.
-pub(crate) fn entry<F: Future>(operation: F) -> impl Future<Output = F::Output> {
+pub(in crate::path_gate) fn entry<F: Future>(operation: F) -> impl Future<Output = F::Output> {
     #[cfg(test)]
     let operation = detector::SCOPE.scope(detector::entered(), operation);
     operation
@@ -2062,7 +2139,7 @@ pub(crate) fn entry<F: Future>(operation: F) -> impl Future<Output = F::Output> 
 
 /// [`entry`], for a registry entry that runs to its end without an await:
 /// the reaper's pass.
-pub(crate) fn entry_now<T>(operation: impl FnOnce() -> T) -> T {
+pub(in crate::path_gate) fn entry_now<T>(operation: impl FnOnce() -> T) -> T {
     #[cfg(test)]
     let operation = || detector::SCOPE.sync_scope(detector::entered(), operation);
     operation()

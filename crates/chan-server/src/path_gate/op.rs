@@ -566,7 +566,7 @@ impl sealed::Sealed for AttachFile {}
 
 impl TypedOp for AttachFile {
     const ID: OpId = OpId::AttachFile;
-    type Input = crate::path_gate::attachments::Attachment;
+    type Input = crate::path_gate::http::attachments::Attachment;
 }
 
 impl sealed::Http for AttachFile {}
@@ -581,7 +581,7 @@ impl sealed::Sealed for DraftAttach {}
 
 impl TypedOp for DraftAttach {
     const ID: OpId = OpId::DraftAttach;
-    type Input = crate::path_gate::attachments::Attachment;
+    type Input = crate::path_gate::http::attachments::Attachment;
 }
 
 impl sealed::Http for DraftAttach {}

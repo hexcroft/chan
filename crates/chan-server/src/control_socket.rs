@@ -19,12 +19,12 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::desktop_window_ops::{CloseOpPolicy, CloseOutcome, DesktopWindowOp};
 use crate::handover_bus::{HandoverBus, HandoverReply};
-use crate::path_gate::control::WorkspaceRelError;
-use crate::path_gate::control::{
-    cell_refusal, dispatch_workspace, ControlAdapter, WindowHost, WorkspaceCommand,
-};
 use crate::path_gate::op::{Admit, WriteTeamConfig};
 use crate::path_gate::read::WorkspaceReadView;
+use crate::path_gate::{
+    cell_refusal, dispatch_workspace, ControlAdapter, WindowHost, WorkspaceCommand,
+    WorkspaceRelError,
+};
 use crate::session_presence::{HandoverError, ParticipantState, SessionRegistry};
 use crate::state::{AppState, StateAccessError};
 use crate::terminal_sessions::Registry as TerminalRegistry;
