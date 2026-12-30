@@ -4785,7 +4785,14 @@ mod tests {
                 index.inventory(&workspace).unwrap();
                 index.retirement_owed("a.md");
                 let notices = Mutex::new(Vec::new());
-                let answer = load_pair(&workspace, "a.md", Loader::Attach, &notices, &index);
+                let answer = load_pair(
+                    &workspace,
+                    "a.md",
+                    Loader::Attach,
+                    &notices,
+                    &index,
+                    &mut None,
+                );
                 if record.as_ref().is_some_and(|r| !settled(r)) {
                     assert!(matches!(answer, Loaded::Refused(_)));
                     assert_eq!(live(&workspace, "json"), before);

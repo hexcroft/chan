@@ -217,6 +217,7 @@ pub(crate) mod indexer;
 mod lifecycle;
 #[cfg(test)]
 pub(crate) mod lifecycle;
+pub(crate) mod moves;
 pub(crate) mod op;
 pub(crate) mod read;
 #[cfg(not(test))]
@@ -352,6 +353,8 @@ impl std::error::Error for Uncovered {}
 pub(crate) enum Refused<E> {
     /// [`Busy`].
     Busy,
+    /// A durable move decision holds this path until recovery releases it.
+    Held(String),
     /// The plan or the fence step failed; nothing is held.
     Failed(E),
 }
@@ -474,7 +477,7 @@ impl<C: OwnedFences> Fenced<C> {
             .await
         {
             Ok((lease, ())) => Ok(lease),
-            Err(Refused::Busy) => Err(Busy),
+            Err(Refused::Busy | Refused::Held(_)) => Err(Busy),
             Err(Refused::Failed(never)) => match never {},
         }
     }
@@ -634,6 +637,8 @@ pub(in crate::path_gate) trait OwnedFences {
 #[derive(Debug, Default)]
 pub(crate) struct Fences {
     raised: Mutex<Raised>,
+    filter: Arc<moves::filter::MoveFilter>,
+    moves: Arc<moves::MoveTable>,
 }
 
 /// The raised fences, and how many owners were minted.
@@ -643,9 +648,14 @@ struct Raised {
     prefixes: BTreeMap<String, FenceOwner>,
     /// The owners minted so far: the next one's id.
     minted: u64,
+    version: u64,
 }
 
 impl Fences {
+    pub(in crate::path_gate) fn version(&self) -> u64 {
+        self.raised().version
+    }
+
     fn raised(&self) -> MutexGuard<'_, Raised> {
         self.raised.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -676,6 +686,16 @@ impl Fences {
     /// and answer None. An empty `prefixes` raises nothing and answers an
     /// owner.
     pub(in crate::path_gate) fn try_raise(&self, prefixes: &[String]) -> Option<FenceOwner> {
+        let version = self.filter.check_prefixes(prefixes).ok()?;
+        let owner = self.raise(prefixes)?;
+        if self.filter.version() != version {
+            self.lower(prefixes);
+            return None;
+        }
+        Some(owner)
+    }
+
+    fn raise(&self, prefixes: &[String]) -> Option<FenceOwner> {
         let mut raised = self.raised();
         if prefixes.iter().any(|prefix| {
             raised
@@ -687,6 +707,7 @@ impl Fences {
         }
         let owner = FenceOwner(raised.minted);
         raised.minted += 1;
+        raised.version += 1;
         raised
             .prefixes
             .extend(prefixes.iter().map(|prefix| (prefix.clone(), owner)));
@@ -697,6 +718,7 @@ impl Fences {
     /// prefix one owner, so this lowers that owner's fence.
     pub(in crate::path_gate) fn lower(&self, prefixes: &[String]) {
         let mut raised = self.raised();
+        raised.version += 1;
         for prefix in prefixes {
             raised.prefixes.remove(prefix);
         }
@@ -716,6 +738,8 @@ pub(crate) struct PathGate {
     tree: Arc<RwLock<()>>,
     keys: Arc<PathLocks>,
     fences: Arc<Fences>,
+    pub(in crate::path_gate) moves: Arc<moves::MoveTable>,
+    pub(in crate::path_gate) filter: Arc<moves::filter::MoveFilter>,
     life: Mutex<Life>,
     /// How many attempts the gate's admissions have made.
     #[cfg(test)]
@@ -729,10 +753,13 @@ pub(crate) struct PathGate {
 impl PathGate {
     /// A closed gate: ordinary admissions answer busy until [`Self::enable`].
     pub(in crate::path_gate) fn new() -> Arc<Self> {
+        let fences = Arc::new(Fences::default());
         Arc::new(Self {
             tree: Arc::default(),
             keys: Arc::default(),
-            fences: Arc::default(),
+            moves: Arc::clone(&fences.moves),
+            filter: Arc::clone(&fences.filter),
+            fences,
             life: Mutex::default(),
             #[cfg(test)]
             attempts: Default::default(),
@@ -807,15 +834,24 @@ impl PathGate {
         keys: Vec<String>,
         cutoff: Option<Instant>,
     ) -> Result<Lease, Busy> {
-        let plan = || Ok::<_, Infallible>(keys.clone());
-        match self
-            .enter(op, expected, cutoff, None, plan, |_| Ok(Some(())))
+        self.admit_checked(op, expected, keys, cutoff)
             .await
-        {
-            Ok((lease, ())) => Ok(lease),
-            Err(Refused::Busy) => Err(Busy),
-            Err(Refused::Failed(never)) => match never {},
-        }
+            .map_err(|_| Busy)
+    }
+
+    /// A foreground path operation distinguishes a held move from
+    /// contention so the caller knows when a retry cannot help.
+    pub(in crate::path_gate) async fn admit_checked(
+        self: &Arc<Self>,
+        op: Op,
+        expected: u64,
+        keys: Vec<String>,
+        cutoff: Option<Instant>,
+    ) -> Result<Lease, Refused<Infallible>> {
+        let plan = || Ok::<_, Infallible>(keys.clone());
+        self.enter(op, expected, cutoff, None, plan, |_| Ok(Some(())))
+            .await
+            .map(|(lease, ())| lease)
     }
 
     /// Admit `op` in the generation `expected` to the keys `plan` names, and
@@ -907,9 +943,11 @@ impl PathGate {
             return None;
         }
         let key = self.keys.try_lock(path)?;
-        if self.fences.covers(path) {
+        let version = self.filter.version();
+        if self.filter.coverage(path).is_some() || self.fences.covers(path) {
             return None;
         }
+        let key = self.filter.confirm(version, key).ok()?;
         #[cfg(test)]
         if !self.witness.admission(op, &[path.to_owned()], expected) {
             drop(key);
@@ -1072,6 +1110,7 @@ impl PathGate {
         // once already.
         let mut last: Option<Vec<String>> = None;
         let mut replanned = false;
+        let mut filter_changes = 0;
         loop {
             #[cfg(test)]
             self.attempts
@@ -1111,6 +1150,10 @@ impl PathGate {
                 drop(tree);
                 return Err(Refused::Busy);
             }
+            let (version, entries) = self.filter.snapshot();
+            if let Some(coverage) = keys.iter().find_map(|key| entries.get(key, false)) {
+                return Err(coverage.refused());
+            }
             // A fence over a key is contention, any owner's for an ordinary
             // admission and another owner's for a re-entry.
             let fenced = match owner {
@@ -1119,8 +1162,17 @@ impl PathGate {
                     .iter()
                     .any(|key| self.fences.covered_by_another(key, owner)),
             };
-            if !fenced {
-                if let Some(taken) = fence(&keys).map_err(Refused::Failed)? {
+            let tentative = if fenced { Ok(None) } else { fence(&keys) };
+            match self.filter.confirm(version, tentative) {
+                Err(Busy) => {
+                    filter_changes += 1;
+                    if filter_changes == 3 {
+                        return Err(Refused::Busy);
+                    }
+                }
+                Ok(Err(error)) => return Err(Refused::Failed(error)),
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(taken))) => {
                     // Judged again with everything held: the life, for a
                     // change made without the tree, and the deadline, for a
                     // fence step that ended at or after it.
@@ -1856,6 +1908,13 @@ impl TenantWorkspace {
         exact: &[String],
         cutoff: Option<Instant>,
     ) -> Result<MutationPaths, Refused<chan_workspace::ChanError>> {
+        if self.gate.admitted(op) != Some(expected) {
+            return Err(Refused::Busy);
+        }
+        let filter = &self.gate.filter;
+        filter
+            .check_prefixes(prefixes)
+            .map_err(moves::filter::Coverage::refused)?;
         let docs = &self.docs;
         docs.ensure_inventory(workspace).await;
         let inventory = || self.mutation_inventory(prefixes, exact);
@@ -1866,7 +1925,11 @@ impl TenantWorkspace {
         let admitted = self
             .gate
             .admit_mutation(op, expected, cutoff, inventory, claim)
-            .await?;
+            .await
+            .map_err(|error| match filter.check_prefixes(prefixes) {
+                Err(coverage) if self.gate.admitted(op) == Some(expected) => coverage.refused(),
+                _ => error,
+            })?;
         Ok(MutationPaths {
             keys: admitted.keys,
             _claim: admitted.claim,
@@ -3320,6 +3383,55 @@ mod tests {
     /// Whether `gate` holds nothing: no key, no fence, not the tree.
     fn holds_nothing(gate: &PathGate) -> bool {
         gate.test_keys_in_use() == 0 && gate.fences().is_empty() && gate.test_tree_free()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_filter_change_undoes_the_tentative_claim_before_retrying() {
+        use moves::filter::Coverage;
+
+        let gate = PathGate::enabled();
+        let generation = gate.generation();
+        let attempts = AtomicUsize::new(0);
+        let answer = top_level(gate.admit_fenced(
+            Op::Move,
+            generation,
+            None,
+            || Ok(keys(&["notes"])),
+            |keys| {
+                let taken = claim(&gate, &attempts)(keys)?;
+                assert!(taken.is_some());
+                gate.filter.replace(generation, Vec::new(), None);
+                Ok::<_, &'static str>(taken)
+            },
+        ))
+        .await;
+        assert!(matches!(answer, Err(Refused::Busy)));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(holds_nothing(&gate));
+
+        let held = vec![("notes".into(), Coverage::Held("move".into()))];
+        assert!(gate.filter.replace(generation, held, None));
+        let answer = top_level(gate.admit_fenced(
+            Op::Attach,
+            generation,
+            None,
+            || Ok(keys(&["notes/a"])),
+            claim(&gate, &attempts),
+        ))
+        .await;
+        assert!(matches!(answer, Err(Refused::Held(id)) if id == "move"));
+        assert!(
+            top_level(async { gate.try_admit(Op::Flush, generation, "notes/a") })
+                .await
+                .is_none()
+        );
+        assert!(
+            top_level(async { gate.try_admit(Op::Flush, generation, "notess") })
+                .await
+                .is_some()
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(holds_nothing(&gate));
     }
 
     #[tokio::test(start_paused = true)]

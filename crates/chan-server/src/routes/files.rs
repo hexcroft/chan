@@ -1496,6 +1496,7 @@ pub struct MoveBody {
 
 #[derive(Serialize, Default)]
 pub(crate) struct MoveResponse {
+    pub(crate) items: Vec<MoveItem>,
     pub(crate) renamed: Vec<(String, String)>,
     pub(crate) rewritten: Vec<String>,
     pub(crate) conflicts: Vec<String>,
@@ -1523,12 +1524,32 @@ pub enum TransferOp {
 
 #[derive(Serialize, Default)]
 pub(crate) struct TransferResponse {
+    pub(crate) items: Vec<MoveItem>,
     /// Completed source/destination pairs in request order, with collision-suffixed destinations.
     pub(crate) moved: Vec<TransferItem>,
     /// Sources skipped because the destination is their current parent (a no-op move). An error fails the batch with no partial response: a move's items renamed before one refused at its rename stay applied, a move one of whose items its seal could not plan renamed nothing, and a copy's earlier items stay published only where its publication failed, a copy refused before it publishes having published nothing.
     pub(crate) skipped: Vec<String>,
     /// Link-rewrite conflicts of the move's one link rewrite over all its moved entries, in the order it visits its notes: first those a live session held when the move planned or holds once it lets go, then the others, each group sorted by path, the notes a stop of the pass left unvisited following in that order. A conflict is a note another writer changed, one gone, one planning left with nothing to compare its file with (no regular file at planning, or no identity pin), listed unvisited even where a live session holds it once the move lets go, one not admitted by its deadline, refused at once in a gate a reset or an import has closed or admitted in another generation than the move's, one whose stored history's load did not answer by the cutoff, was refused or failed, one whose lookup of the session at it did not answer by the cutoff or failed, a pinned one a removed session or a history with no live session held at its visit, one whose rewrite failed or may have landed unconfirmed, a live one whose session at its visit was not the object planning, or the link rewrite as it began, met (none, or one closed and attached again since), one whose write through its session was refused (its head moved since the rewrite read it and, by pushes on the same object, at each try again until the cutoff, among others), did not reach its file or was not recorded, one a close of the editors or the move's cutoff left unvisited, and one whose visit had not answered by the cutoff, which may hold the new text a moment after the answer.
     pub(crate) conflicts: Vec<String>,
+}
+
+/// The entry itself, including a directory with no descendant files.
+/// A flush-before-rename move carries no editor history.
+#[derive(Serialize)]
+pub(crate) struct MoveItem {
+    from: FileIdentity,
+    to: FileIdentity,
+    intent_id: Option<String>,
+}
+
+impl TransferItem {
+    pub(crate) fn moved(&self, intent_id: Option<String>) -> MoveItem {
+        MoveItem {
+            from: FileIdentity::workspace(self.from.clone()),
+            to: FileIdentity::workspace(self.to.clone()),
+            intent_id,
+        }
+    }
 }
 
 #[derive(Serialize, PartialEq, Eq)]

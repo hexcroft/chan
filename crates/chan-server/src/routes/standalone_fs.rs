@@ -1186,6 +1186,7 @@ pub async fn api_standalone_move(
     .await;
     match result {
         Ok(Ok(())) => Json(MoveResponse {
+            items: Vec::new(),
             renamed: vec![(body.from, body.to)],
             rewritten: vec![],
             conflicts: vec![],

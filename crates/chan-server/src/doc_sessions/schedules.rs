@@ -593,6 +593,7 @@ fn frame_keys(kind: &str) -> Result<(&'static [&'static str], &'static [&'static
         "updates" => (&["type", "epoch", "version", "updates"], &[]),
         "push-ok" | "push-stale" => (&["type", "epoch", "version"], &[]),
         "hello" => (&["type", "caps"], &[]),
+        "moved" => (&["type", "from", "to", "epoch", "intent_id", "done"], &[]),
         "error" => (&["type", "reason"], &["message"]),
         other => bail!("unexpected server frame {other}"),
     };
@@ -603,6 +604,12 @@ fn check_frame(frame: &Value) -> Result<()> {
     let kind = string(frame, "type")?;
     let (required, optional) = frame_keys(kind)?;
     fields(frame, required, optional)?;
+    if kind == "moved" {
+        for key in ["from", "to", "epoch", "intent_id"] {
+            string(frame, key)?;
+        }
+        ensure!(frame["done"].is_boolean(), "invalid moved flag");
+    }
     if kind == "snapshot" {
         ensure!(
             matches!(
@@ -1485,4 +1492,18 @@ fn an_eviction_not_recorded_by_a_push_is_refused() -> Result<()> {
         "unexpected failure {err:#}"
     );
     Ok(())
+}
+
+#[test]
+fn the_schedule_reader_accepts_moved_with_its_six_keys() {
+    let frame = serde_json::json!({"type":"moved","from":"a","to":"b","epoch":"L","intent_id":"m","done":true});
+    check_frame(&frame).unwrap();
+    for key in frame.as_object().unwrap().keys() {
+        let mut missing = frame.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(check_frame(&missing).is_err(), "{key}");
+    }
+    let mut extra = frame;
+    extra["path"] = "a".into();
+    assert!(check_frame(&extra).is_err());
 }

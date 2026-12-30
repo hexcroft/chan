@@ -1487,6 +1487,33 @@ mod tests {
     }
 
     #[test]
+    fn text_write_limit_is_the_shared_fixture_value() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Limits {
+            text_write_limit_bytes: u64,
+        }
+        let read = |json: &str| serde_json::from_str::<Limits>(json);
+        let limit = read(include_str!("../../../../fixtures/text-limits/limits.json"))
+            .unwrap()
+            .text_write_limit_bytes;
+        assert_eq!(limit, TEXT_WRITE_LIMIT);
+        for bad in [
+            r#"{}"#,
+            r#"{"text_write_limit":1}"#,
+            r#"{"text_write_limit_bytes":1,"extra":0}"#,
+            r#"{"text_write_limit_bytes":1.5}"#,
+        ] {
+            assert!(read(bad).is_err());
+        }
+        let mut full = "x".repeat(limit as usize);
+        assert!(apply_all("", 0, &[update_of(append(0, &full))]).is_ok());
+        full.push('y');
+        assert!(matches!(apply_all("", 0, &[update_of(append(0, &full))]),
+            Err(ApplyError::DocTooLarge { limit: bound, .. }) if bound == limit));
+    }
+
+    #[test]
     fn a_fold_asks_whether_to_go_on_between_two_updates_only() {
         let updates = [append(0, "a"), append(1, "b")].map(update_of);
         let changed_to = |text: &str| -> Result<Folded, ApplyError> {

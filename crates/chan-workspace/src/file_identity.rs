@@ -310,6 +310,12 @@ enum Number {
 }
 
 impl FileNumber {
+    /// The inode or whole Windows id as written in a move record. This
+    /// identifies an entry only in the domain of its workspace root.
+    pub fn entry_id(self) -> String {
+        self.stamp().id
+    }
+
     /// The number of the entry with the inode `ino` on the device `dev`.
     pub(crate) fn unix(dev: u64, ino: u64) -> Self {
         Self(Number::Unix { dev, ino })
@@ -635,6 +641,10 @@ impl FileJudgment {
     /// the same number holds the judged file.
     pub(crate) fn held_number(&self) -> Option<io::Result<FileNumber>> {
         self.full.then(|| FileNumber::of_handle(&self._handle))
+    }
+
+    pub(crate) fn matches_number(&self, number: FileNumber) -> bool {
+        FileNumber::of_handle(&self._handle).is_ok_and(|held| held == number)
     }
 
     /// The judged file's metadata now, read from the judgment's own handle

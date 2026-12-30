@@ -1301,6 +1301,24 @@ impl MoveIntent {
         self.wire.kind == EntryKind::Dir
     }
 
+    /// The document parts retained by an open record, including files that
+    /// may be between their two names. Each item gives the logical path at
+    /// the source and destination, the part and its original byte length.
+    pub fn history_charges(&self) -> impl Iterator<Item = (&str, &str, PartKind, u64)> + '_ {
+        self.wire
+            .files
+            .iter()
+            .filter(|part| part.part != PartKind::Scene)
+            .map(|part| {
+                (
+                    part.path.as_str(),
+                    part.new_path.as_str(),
+                    part.part,
+                    part.before.len,
+                )
+            })
+    }
+
     /// Whether the move changes only how its entry's name is stored: the
     /// same letters in another case.
     pub(crate) fn is_case_only(&self) -> bool {
@@ -1899,6 +1917,35 @@ pub struct Landed {
 }
 
 impl Landed {
+    /// The device and file id in the move's recorded domain. The device is
+    /// absent for Windows, whose volume serial belongs to the root.
+    pub fn stamp(&self) -> (Option<u64>, &str) {
+        (self.stamp.dev, &self.stamp.id)
+    }
+
+    /// A verified successor of this image on the same root. Keep the
+    /// device of the original record, which can differ after a restart.
+    pub fn renewed(&self, id: &str, len: &str, sha256: &str) -> Option<Self> {
+        match self.stamp.dev {
+            Some(_) => {
+                decimal::parse(id)?;
+            }
+            None => {
+                unhex::<16>(id)?;
+            }
+        }
+        Some(Self::read(
+            decimal::parse(len)?,
+            unhex(sha256)?,
+            Stamp {
+                dev: self.stamp.dev,
+                id: id.to_owned(),
+            },
+            self.rooted,
+            self.root.clone(),
+        ))
+    }
+
     /// The file's length in bytes.
     pub fn size(&self) -> u64 {
         self.len
@@ -1940,6 +1987,7 @@ impl Landed {
 /// completed, and where each document history under the entry went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DoneMapping {
+    order: u64,
     intent_id: String,
     src: String,
     dst: String,
@@ -1956,6 +2004,11 @@ struct MovedHistory {
 }
 
 impl DoneMapping {
+    /// The durable order of this move, independent of clock changes.
+    pub fn order(&self) -> u64 {
+        self.order
+    }
+
     /// The mapping of the done record `done`; `None` for a record that is
     /// not done.
     pub(crate) fn of(done: &MoveIntent) -> Option<Self> {
@@ -1974,6 +2027,7 @@ impl DoneMapping {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
+            order: done.order(),
             intent_id: done.wire.intent_id.clone(),
             src: done.wire.src.clone(),
             dst: done.wire.dst.clone(),

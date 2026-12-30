@@ -568,6 +568,9 @@ async fn write_team_batch(
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(TeamRefusal::whole(path_busy_response()).await)
             }
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(TeamRefusal::whole(crate::error::move_unverified(&intent)).await)
+            }
             Err(crate::path_gate::Refused::Failed(error)) => {
                 return Err(TeamRefusal::whole(err_from(&error)).await)
             }

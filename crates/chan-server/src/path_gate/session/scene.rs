@@ -34,6 +34,7 @@ use serde_json::Value;
 
 #[cfg(test)]
 use crate::extract::Query;
+use crate::path_gate::moves::boards::Board;
 use crate::path_gate::op::{Admit, Admitted, SceneSocket};
 use crate::path_gate::scene_sessions::scene::SceneError;
 use crate::path_gate::scene_sessions::{AttachError, PushError};
@@ -57,6 +58,10 @@ pub struct SceneQuery {
     w: String,
     /// Only "1" opts into retrying a push across a whole-scene write.
     replace_retry: Option<String>,
+    #[serde(rename = "move")]
+    follow_move: Option<String>,
+    client: Option<String>,
+    resume: Option<String>,
     /// The file root the dial names. A session serves the workspace root
     /// alone, as `names_another_root` says.
     #[serde(default)]
@@ -149,6 +154,8 @@ pub(crate) enum ServerFrame {
     /// surface the resolve UI immediately.
     #[serde(rename = "snapshot")]
     Snapshot {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
         path: String,
         version: u64,
         elements: Vec<Value>,
@@ -384,10 +391,26 @@ async fn scene_ws(
     state
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
+    let board = if query.follow_move.as_deref() == Some("1") {
+        let Some(client) = query
+            .client
+            .as_deref()
+            .filter(|id| crate::path_gate::doc_sessions::valid_client(id))
+        else {
+            error_close(&mut socket, "invalid client id", "attach-failed").await;
+            return;
+        };
+        Some(Board {
+            client,
+            resume: query.resume.as_deref() == Some("1"),
+        })
+    } else {
+        None
+    };
     let mut handle = match state
         .workspace
         .scenes
-        .attach_in(&workspace, &query.path, &query.w, expected)
+        .attach_in(&workspace, &query.path, &query.w, expected, board)
         .await
     {
         Ok(handle) => handle,
@@ -400,6 +423,8 @@ async fn scene_ws(
             let reason = match e {
                 AttachError::RecordTooLarge => "doc-too-large",
                 AttachError::Busy => "path-busy",
+                AttachError::ClientInUse => "client-id-in-use",
+                AttachError::MoveUnverified => "move-unverified",
                 _ => "attach-failed",
             };
             error_close(&mut socket, &e.to_string(), reason).await;
@@ -443,9 +468,27 @@ async fn scene_ws(
                         Ok(ClientFrame::Push { elements, app_state, files }) => {
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
                             if let Err(e) = handle.push(elements, app_state, files) {
-                                error_close(&mut socket, &e.to_string(), push_error_reason(&e))
-                                    .await;
-                                break;
+                                // The biased read can beat an earlier answer or a
+                                // terminal already queued under the state lock.
+                                use tokio::sync::mpsc::error::TryRecvError;
+                                loop {
+                                    match frames.try_recv() {
+                                        Ok(frame) => {
+                                            if socket.send(Message::text(frame)).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Err(TryRecvError::Disconnected) => {
+                                            let close = crate::routes::editor_close_frame(&state, false, "scene session closed");
+                                            let _ = socket.send(Message::Close(Some(close))).await;
+                                            return;
+                                        }
+                                        Err(TryRecvError::Empty) => {
+                                            error_close(&mut socket, &e.to_string(), push_error_reason(&e)).await;
+                                            return;
+                                        }
+                                    }
+                                }
                             }
                         }
                         Ok(ClientFrame::ReplaceSeen { replace }) => {
@@ -716,6 +759,7 @@ mod tests {
     #[test]
     fn server_snapshot_pins_the_wire_shape() {
         let full = ServerFrame::Snapshot {
+            client: None,
             path: "boards/b.excalidraw".into(),
             version: 3,
             elements: vec![json!({"id":"x","version":1,"versionNonce":2,"isDeleted":false})],
@@ -743,6 +787,7 @@ mod tests {
         // Disk state unknown (e.g. after `removed`): mtime_ns is null,
         // not omitted; the client stamps savedMtimeNs unconditionally.
         let unknown = ServerFrame::Snapshot {
+            client: None,
             path: "b".into(),
             version: 0,
             elements: vec![],
@@ -770,6 +815,7 @@ mod tests {
             (None, "null"),
         ] {
             let conflicted = ServerFrame::Snapshot {
+                client: None,
                 path: "b".into(),
                 version: 1,
                 elements: vec![],
@@ -1399,6 +1445,87 @@ mod tests {
         let snapshot = next_frame(&mut page).await;
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
         (page, snapshot)
+    }
+
+    #[tokio::test]
+    async fn opted_in_board_snapshots_echo_their_client() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state).await;
+        let (_fresh, first) = open_board(address, "&move=1&client=canvas-1").await;
+        let (_again, resume) = open_board(address, "&move=1&client=canvas-1&resume=1").await;
+        for frame in [first, resume] {
+            assert_eq!(frame["client"], "canvas-1");
+        }
+        for query in ["", "&client=ignored", "&move=0&client=ignored&resume=1"] {
+            let (_legacy, frame) = open_board(address, query).await;
+            assert!(frame.get("client").is_none());
+        }
+        for query in ["&move=1", "&move=1&client=", "&move=1&client=bad.id"] {
+            let (frames, close) = whole_exchange(address, &format!("b.excalidraw{query}")).await;
+            assert_hello_then_refusal(&frames, close, "attach-failed");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_reuse_of_a_bound_board_client_is_refused() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let (_first, _) = open_board(address, "&move=1&client=canvas").await;
+        let session = state.workspace.scenes.get("b.excalidraw").unwrap();
+        let (frames, close) = whole_exchange(address, "b.excalidraw&move=1&client=canvas").await;
+        assert_hello_then_refusal(&frames, close, "client-id-in-use");
+        assert_eq!(
+            serde_json::from_str::<Value>(&frames[1]).unwrap()["message"],
+            "client id already bound"
+        );
+        assert_eq!(session.attach_count(), 1);
+        let (_resumed, frame) = open_board(address, "&move=1&client=canvas&resume=1").await;
+        assert_eq!(frame["client"], "canvas");
+        assert_eq!(session.attach_count(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_scene_attach_at_a_removed_drawing_answers_busy_on_a_failed_look() {
+        use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
+        let (cfg, root, state) = board_state();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let (_first, _) = open_board(address, "").await;
+        let path = "b.excalidraw";
+        let session = state.workspace.scenes.get(path).unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
+        let seed = std::fs::read(root.path().join(path)).unwrap();
+        std::fs::remove_file(root.path().join(path)).unwrap();
+        state
+            .workspace
+            .scenes
+            .reconcile_event(
+                &workspace,
+                WatchEvent::file(WatchKind::Removed, path, WorkspaceGeneration::default()),
+            )
+            .await;
+        session.test_backdate_pending_removal();
+        state.workspace.scenes.reconcile_pending(&workspace).await;
+        assert!(session.is_removed());
+
+        let parked = cfg.path().join("parked");
+        std::fs::rename(root.path(), &parked).unwrap();
+        let (frames, close) = whole_exchange(address, "b.excalidraw&move=1&client=canvas").await;
+        assert_hello_then_refusal(&frames, close, "path-busy");
+        assert!(session.is_removed());
+        assert_eq!(session.attach_count(), 1);
+
+        std::fs::rename(parked, root.path()).unwrap();
+        let (mut absent, snapshot) = open_board(address, "&move=1&client=canvas").await;
+        assert_eq!(snapshot["client"], "canvas");
+        assert_eq!(next_frame(&mut absent).await["type"], "removed");
+        assert!(session.is_removed());
+        std::fs::write(root.path().join(path), seed).unwrap();
+        let (_back, _) = open_board(address, "").await;
+        assert!(!session.is_removed());
+        assert_eq!(session.attach_count(), 3);
+        server.abort();
     }
 
     async fn send_frame(page: &mut Client, frame: &Value) {

@@ -778,3 +778,22 @@ mod tests {
         assert!(msg.contains("non-UTF-8"));
     }
 }
+
+/// Once issued, the rename may have landed even when settlement failed.
+/// A caller must inspect its files before deciding what to do next.
+pub(crate) fn move_issued(mut response: Response) -> Response {
+    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    response
+        .headers_mut()
+        .remove(axum::http::header::RETRY_AFTER);
+    response
+}
+
+pub(crate) fn move_unverified(intent: &str) -> Response {
+    err_code(
+        StatusCode::CONFLICT,
+        "The move could not be verified. Keep your edits and reopen after recovery.".to_owned(),
+        "move_unverified",
+        serde_json::json!({"intent_id":intent}),
+    )
+}

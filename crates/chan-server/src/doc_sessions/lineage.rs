@@ -13,13 +13,14 @@ use serde::{Deserialize, Serialize};
 use super::changes::{changeset_cost, utf16_len, ChangeSetJson, Section, UpdateJson};
 use super::journal::{self, sha256_hex};
 use super::{mint_epoch, DOC_LOG_MAX_BYTES, DOC_LOG_MAX_UPDATES};
+use crate::path_gate::moves::Carried;
 
 pub(super) const MAX_VERSION: u64 = (1 << 53) - 1;
 const MAX_RECORD: usize = 512 * 1024;
 const MAX_RECEIPTS: usize = 1024;
 const GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-pub(super) fn valid_client(client: &str) -> bool {
+pub(in crate::path_gate) fn valid_client(client: &str) -> bool {
     (1..=64).contains(&client.len())
         && client
             .bytes()
@@ -95,6 +96,45 @@ pub(super) struct Eviction {
     pub post_version: u64,
 }
 
+/// The last checked successor of a move's file. A checkpoint can change
+/// independently, for instance when a conflict's disk side is refreshed.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Renewal {
+    intent_id: String,
+    dev: Option<String>,
+    id: String,
+    len: String,
+    sha256: String,
+}
+
+impl Renewal {
+    pub(super) fn new(
+        carried: &Carried,
+        number: chan_workspace::FileNumber,
+        proof: &Checkpoint,
+    ) -> Self {
+        Self {
+            intent_id: carried.intent_id.clone(),
+            dev: carried.landed.stamp().0.map(|n| n.to_string()),
+            id: number.entry_id(),
+            len: proof.size.to_string(),
+            sha256: proof.sha256.clone(),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let decimal = |s: &str| s.parse::<u64>().is_ok_and(|n| n.to_string() == s);
+        hex(&self.intent_id, 32)
+            && decimal(&self.len)
+            && hex(&self.sha256, 64)
+            && match &self.dev {
+                Some(dev) => decimal(dev) && decimal(&self.id),
+                None => hex(&self.id, 32),
+            }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Image {
@@ -106,6 +146,8 @@ pub(super) struct Image {
     pub eviction_floor: u64,
     pub last_attach: u64,
     pub tail_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<Renewal>,
 }
 
 impl Image {
@@ -119,12 +161,29 @@ impl Image {
             eviction_floor: 0,
             last_attach: 0,
             tail_sha256: None,
+            renewal: None,
         }
+    }
+
+    pub(super) fn renewed(&self, carried: &Carried) -> Option<chan_workspace::Landed> {
+        let tag = self.renewal.as_ref()?;
+        if tag.intent_id != carried.intent_id
+            || tag.dev != carried.landed.stamp().0.map(|n| n.to_string())
+        {
+            return None;
+        }
+        carried.landed.renewed(&tag.id, &tag.len, &tag.sha256)
+    }
+
+    pub(super) fn vouched(&self, carried: &Carried) -> chan_workspace::Landed {
+        self.renewed(carried)
+            .unwrap_or_else(|| carried.landed.clone())
     }
 
     fn valid(&self) -> bool {
         let mut versions = BTreeSet::new();
         self.version <= MAX_VERSION
+            && self.renewal.as_ref().is_none_or(Renewal::valid)
             && self.last_attach <= MAX_VERSION
             && hex(&self.id, 32)
             && self
@@ -1170,6 +1229,9 @@ impl History {
             return staged;
         }
         let switched = invalidate();
+        if !matches!(switched, Outcome::NotDone(_)) || selected.is_none() {
+            index.select_epoch(path, None);
+        }
         if !matches!(switched, Outcome::Done(())) {
             return switched;
         }
@@ -1239,6 +1301,11 @@ impl History {
             return staged;
         }
         let outcome = select();
+        match &outcome {
+            Outcome::Done(()) => index.select_epoch(path, Some(&image.id)),
+            Outcome::Unknown(_) => index.select_epoch(path, None),
+            Outcome::NotDone(_) => {}
+        }
         if matches!(outcome, Outcome::Done(())) {
             // If an uncertain invalidation took, its null owner had to
             // survive until the repair record selected this generation.
@@ -1274,8 +1341,9 @@ pub(super) mod index {
     use chan_workspace::{ChanError, Look, SidecarStore, Workspace, WorkspacePath};
 
     use super::super::recovery::{self, GoneFiles};
-    use super::{invalid, Key, Metadata};
-    use crate::path_gate::{under, FenceOwner, Fences, OwnedFences};
+    use super::{invalid, Key, Metadata, RecoveryKind, RecoveryState, Selector, Stored};
+    use crate::path_gate::moves::filter::{Coverage, Entries};
+    use crate::path_gate::{moves, under, Busy, FenceOwner, Fences, OwnedFences};
 
     const KEY_LIMIT: usize = 10_000;
     const BYTE_LIMIT: u128 = 128 * 1024 * 1024;
@@ -1292,6 +1360,7 @@ pub(super) mod index {
     #[derive(Debug, Default)]
     struct State {
         rows: BTreeMap<String, Row>,
+        version: u64,
         complete: bool,
         scanning: bool,
         keys: usize,
@@ -1302,6 +1371,9 @@ pub(super) mod index {
     #[derive(Debug, Default)]
     struct Row {
         stored: bool,
+        selected_epoch: Option<String>,
+        // Recovery protects a logical history even between its two names.
+        recovery: Option<Coverage>,
         tail_bytes: u64,
         last_attach: u64,
         pins: usize,
@@ -1317,7 +1389,7 @@ pub(super) mod index {
     impl Row {
         fn charge(&self) -> (usize, u128) {
             (
-                usize::from(self.stored || self.pending.is_some()),
+                usize::from(self.stored || self.pending.is_some() || self.recovery.is_some()),
                 u128::from(self.tail_bytes.max(self.pending.unwrap_or(0))),
             )
         }
@@ -1329,12 +1401,14 @@ pub(super) mod index {
                 && !self.retiring
                 && !self.damaged
                 && !self.claimed
+                && self.recovery.is_none()
                 && self.pending.is_none()
         }
     }
 
     impl State {
         fn edit(&mut self, path: &str, change: impl FnOnce(&mut Row)) {
+            self.version += 1;
             let row = self.rows.entry(path.to_owned()).or_default();
             let (old_keys, old_bytes) = row.charge();
             change(row);
@@ -1479,7 +1553,11 @@ pub(super) mod index {
 
     /// Reserve recovery paths even if they have no lineage yet. Only the
     /// pair-free clean image can determine an eviction candidate's order.
-    fn scan(workspace: &Workspace, rows: &mut BTreeMap<String, Row>) -> Result<(), ChanError> {
+    fn scan(
+        workspace: &Workspace,
+        rows: &mut BTreeMap<String, Row>,
+        entries: &Entries,
+    ) -> Result<(), ChanError> {
         let Some(store) = recovery::existing_store(workspace)? else {
             return Ok(());
         };
@@ -1511,19 +1589,45 @@ pub(super) mod index {
         for path in histories {
             let key = Key::new(&path)?;
             let row = rows.entry(path.clone()).or_default();
+            let paired = row.stored;
             row.stored = true;
-            match key.read(&store) {
-                Ok(Metadata::Images(images)) => {
-                    if let Some(image) = images.iter().find(|image| image.owner.is_none()) {
-                        row.last_attach = image.last_attach;
+            if entries.get(&path, false).is_none() {
+                match key.read(&store) {
+                    Ok(Metadata::Images(images)) => {
+                        if let Some(image) = images.iter().find(|image| image.owner.is_none()) {
+                            row.last_attach = image.last_attach;
+                        }
+                        let selected = if paired {
+                            match recovery::read(workspace, RecoveryKind::Document, &path)? {
+                                Stored::Record(record)
+                                    if matches!(
+                                        record.lifecycle,
+                                        RecoveryState::Dirty | RecoveryState::Conflicted { .. }
+                                    ) =>
+                                {
+                                    Metadata::Images(images).select(Selector::Pair {
+                                        journal: record.journal.as_deref(),
+                                        version: record.authority.version,
+                                    })
+                                }
+                                Stored::Unreadable(_) | Stored::Unusable(_) => None,
+                                _ => Metadata::Images(images).select(Selector::Clean),
+                            }
+                        } else {
+                            Metadata::Images(images).select(Selector::Clean)
+                        };
+                        if let Some(image) = selected {
+                            row.last_attach = image.last_attach;
+                            row.selected_epoch = Some(image.id);
+                        }
                     }
-                }
-                Ok(Metadata::Missing) => {}
-                Ok(Metadata::Damaged) => row.damaged = true,
-                Err(error) => {
-                    row.damaged = true;
-                    complete = false;
-                    tracing::warn!(path, %error, "could not inventory document history");
+                    Ok(Metadata::Missing) => {}
+                    Ok(Metadata::Damaged) => row.damaged = true,
+                    Err(error) => {
+                        row.damaged = true;
+                        complete = false;
+                        tracing::warn!(path, %error, "could not inventory document history");
+                    }
                 }
             }
             match cache_size(&store, &key) {
@@ -1554,8 +1658,49 @@ pub(super) mod index {
             self.state.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
+        pub(in crate::path_gate) fn carried(
+            &self,
+            path: &str,
+            epoch: Option<&str>,
+        ) -> Option<moves::Carried> {
+            self.fences.moves.carried(path, epoch)
+        }
+
+        pub(crate) fn version(&self) -> u64 {
+            self.lock().version
+        }
+
+        pub(crate) fn selected_epoch(&self, path: &str) -> Result<Option<String>, Busy> {
+            let state = self.lock();
+            if state.scanning || !state.complete {
+                return Err(Busy);
+            }
+            Ok(state
+                .rows
+                .get(path)
+                .filter(|r| !r.retiring && !r.damaged && !r.claimed && r.recovery.is_none())
+                .and_then(|r| r.selected_epoch.clone()))
+        }
+
+        pub(super) fn select_epoch(&self, path: &str, epoch: Option<&str>) {
+            self.lock()
+                .edit(path, |r| r.selected_epoch = epoch.map(str::to_owned));
+        }
+
         /// Blocking, before recovery. A failed scan leaves growth disabled.
         pub(crate) fn inventory(&self, workspace: &Workspace) -> Result<(), ChanError> {
+            if self.fences.filter.unreadable() {
+                return Err(invalid("move inventory is unreadable"));
+            }
+            let (_, entries) = self.fences.filter.snapshot();
+            self.inventory_filtered(workspace, &entries)
+        }
+
+        fn inventory_filtered(
+            &self,
+            workspace: &Workspace,
+            entries: &Entries,
+        ) -> Result<(), ChanError> {
             {
                 let mut state = self.lock();
                 if state.scanning
@@ -1569,9 +1714,21 @@ pub(super) mod index {
                 }
                 state.complete = false;
                 state.scanning = true;
+                state.version += 1;
             }
             let mut rows = BTreeMap::new();
-            let result = scan(workspace, &mut rows);
+            let result = scan(workspace, &mut rows, entries);
+            for ((source, target), bytes) in &entries.charges {
+                // Only a move in progress can leave its history outside
+                // both trees. Keep its charge under the logical source.
+                let key = if rows.contains_key(target) && !rows.contains_key(source) {
+                    target
+                } else {
+                    source
+                };
+                let row = rows.entry(key.clone()).or_default();
+                row.tail_bytes = row.tail_bytes.max(*bytes);
+            }
             let mut state = self.lock();
             for (path, old) in std::mem::take(&mut state.rows) {
                 if old.pins > 0
@@ -1594,11 +1751,15 @@ pub(super) mod index {
                     }
                 }
             }
-            state.keys = rows.values().filter(|row| row.stored).count();
+            for (path, row) in &mut rows {
+                row.recovery = entries.get(path, false);
+            }
+            state.keys = rows.values().map(|row| row.charge().0).sum();
             state.bytes = rows.values().map(|row| u128::from(row.tail_bytes)).sum();
             state.rows = rows;
             state.scanning = false;
             state.complete = result.is_ok();
+            state.version += 1;
             result
         }
 
@@ -1606,7 +1767,12 @@ pub(super) mod index {
         /// guard and retry outside all later locks.
         pub(crate) fn try_pin(&self, path: &str) -> Option<Pin> {
             let mut state = self.lock();
-            if self.fences.covers(path) || state.rows.get(path).is_some_and(|row| row.claimed) {
+            if self.fences.covers(path)
+                || state
+                    .rows
+                    .get(path)
+                    .is_some_and(|row| row.claimed || row.recovery.is_some())
+            {
                 return None;
             }
             state.edit(path, |row| row.pins += 1);
@@ -1656,7 +1822,12 @@ pub(super) mod index {
             let state = self.lock();
             !state.complete
                 || state.rows.get(path).is_some_and(|row| {
-                    row.stored || row.pending.is_some() || row.debt || row.retiring || row.damaged
+                    row.stored
+                        || row.pending.is_some()
+                        || row.recovery.is_some()
+                        || row.debt
+                        || row.retiring
+                        || row.damaged
                 })
         }
 
@@ -1670,7 +1841,10 @@ pub(super) mod index {
         }
 
         pub(crate) fn preserved(&self, path: &str) {
-            self.lock().edit(path, |row| row.damaged = false);
+            self.lock().edit(path, |row| {
+                row.damaged = false;
+                row.selected_epoch = None;
+            });
         }
 
         pub(super) fn cache_removed(&self, path: &str) {
@@ -1727,6 +1901,7 @@ pub(super) mod index {
         pub(crate) fn forgotten(&self, path: &str) {
             self.lock().edit(path, |row| {
                 row.stored = false;
+                row.selected_epoch = None;
                 row.tail_bytes = 0;
                 row.last_attach = 0;
                 row.debt = false;
@@ -1736,7 +1911,14 @@ pub(super) mod index {
         }
 
         pub(crate) fn paths(&self, prefixes: &[String]) -> Result<Vec<String>, ChanError> {
-            self.lock().paths(prefixes)
+            let filter = &self.fences.filter;
+            let version = filter
+                .check_prefixes(prefixes)
+                .map_err(|_| invalid("history is covered by a move"))?;
+            let paths = self.lock().paths(prefixes)?;
+            filter
+                .confirm(version, paths)
+                .map_err(|_| invalid("move coverage changed"))
         }
 
         /// The caller holds the planned exact guards. Existing session pins
@@ -1748,13 +1930,16 @@ pub(super) mod index {
             prefixes: &[String],
             planned: &[String],
         ) -> Result<Option<Claim>, ChanError> {
+            let filter = &self.fences.filter;
+            let Ok(version) = filter.check_prefixes(prefixes) else {
+                return Ok(None);
+            };
             let state = self.lock();
             if state.paths(prefixes)? != planned
                 || planned.iter().any(|p| {
-                    state
-                        .rows
-                        .get(p)
-                        .is_some_and(|row| row.claimed || row.pending.is_some())
+                    state.rows.get(p).is_some_and(|row| {
+                        row.claimed || row.recovery.is_some() || row.pending.is_some()
+                    })
                 })
             {
                 return Ok(None);
@@ -1762,11 +1947,13 @@ pub(super) mod index {
             let Some(owner) = self.fences.try_raise(prefixes) else {
                 return Ok(None);
             };
-            Ok(Some(Claim {
+            let claim = Claim {
                 fences: Arc::clone(&self.fences),
                 prefixes: prefixes.to_vec(),
                 owner,
-            }))
+            };
+            drop(state);
+            Ok(filter.confirm(version, claim).ok())
         }
 
         /// The slot owns this path. Claim victims one at a time without
@@ -1786,8 +1973,12 @@ pub(super) mod index {
                     let mut state = self.lock();
                     let old = state.rows.get(path);
                     if state.scanning
-                        || old
-                            .is_some_and(|row| row.claimed || row.retiring || row.pending.is_some())
+                        || old.is_some_and(|row| {
+                            row.claimed
+                                || row.recovery.is_some()
+                                || row.retiring
+                                || row.pending.is_some()
+                        })
                         || (self.fences.covers(path) && old.is_none_or(|row| row.pins == 0))
                     {
                         return Err(invalid("history is busy"));
@@ -1895,10 +2086,13 @@ pub(super) mod index {
             {
                 let mut state = self.lock();
                 if state.scanning
-                    || state
-                        .rows
-                        .get(path)
-                        .is_some_and(|r| r.claimed || r.pending.is_some() || r.debt || r.damaged)
+                    || state.rows.get(path).is_some_and(|r| {
+                        r.claimed
+                            || r.recovery.is_some()
+                            || r.pending.is_some()
+                            || r.debt
+                            || r.damaged
+                    })
                 {
                     return Err(invalid("history is busy or unresolved"));
                 }
@@ -1978,6 +2172,7 @@ pub(super) mod index {
                 }
                 Outcome::Unknown(_) => {
                     row.stored = true;
+                    row.selected_epoch = None;
                     row.debt = true;
                 }
                 Outcome::NotDone(_) => {}
@@ -2336,6 +2531,63 @@ pub(super) mod index {
                 left -= size;
             }
             assert_eq!((state.keys, state.bytes), (keys, bytes));
+        }
+
+        #[test]
+        fn a_filtered_inventory_keeps_charges_and_selects_only_cold_uncovered_epochs() {
+            let (_config, _root, workspace, index) = fixture();
+            let store = workspace.editor_sessions().unwrap();
+            let path = "covered/item";
+            let key = history(store, path, 12, b"abc");
+            let expected = key.read(store).unwrap().select(Selector::Clean).unwrap().id;
+            let version = index.version();
+            index.inventory(&workspace).unwrap();
+            assert_ne!(index.version(), version);
+            assert_eq!(index.selected_epoch(path), Ok(Some(expected.clone())));
+            assert_eq!(index.selected_epoch("covered/ITEM"), Ok(None));
+
+            let held = Coverage::Held("recovery".into());
+            let entries = vec![
+                ("covered".into(), held.clone()),
+                ("private/x".into(), held.clone()),
+            ];
+            assert!(index.fences.filter.replace(0, entries, None));
+            index.inventory(&workspace).unwrap();
+            assert_eq!(index.selected_epoch(path), Ok(None));
+            assert_eq!(index.lock().rows[path].recovery, Some(held));
+            assert_eq!(totals(&index), (1, 3));
+            assert!(index.try_pin(path).is_none());
+            assert!(index.reserve(store, path, 0).is_err());
+            let prefixes = vec![String::from("private")];
+            assert!(index.paths(&prefixes).is_err());
+            assert!(index.try_claim(&prefixes, &prefixes).unwrap().is_none());
+            fill(&index, KEY_LIMIT, 3);
+            assert!(index.reserve(store, "other", 0).is_err());
+            assert_eq!(index.lock().rows[path].tail_bytes, 3);
+            assert!(index.fences.filter.replace(0, Vec::new(), None));
+            index.inventory(&workspace).unwrap();
+            assert_eq!(index.selected_epoch(path), Ok(Some(expected)));
+            assert!(index.try_pin(path).is_some());
+        }
+
+        #[test]
+        fn only_a_committed_selector_switch_affirms_a_new_epoch() {
+            let (_config, _root, workspace, index) = fixture();
+            let image = numbered();
+            let path = "a";
+            image
+                .clean(&workspace, &index, path, || Outcome::Done(()))
+                .into_result()
+                .unwrap();
+            assert_eq!(index.selected_epoch(path), Ok(Some(image.image.id)));
+            let changed = numbered();
+            let result = changed.clean(&workspace, &index, path, || {
+                Outcome::Unknown(invalid("unproved"))
+            });
+            assert!(matches!(result, Outcome::Unknown(_)));
+            assert_eq!(index.selected_epoch(path), Ok(None));
+            index.lock().scanning = true;
+            assert_eq!(index.selected_epoch(path), Err(Busy));
         }
 
         #[test]

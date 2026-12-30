@@ -1420,11 +1420,13 @@ impl TenantWorkspace {
                     {
                         return Ok(Resolution::Closed.into());
                     }
-                    if session.is_removed()
-                        && crate::path_gate::doc_sessions::file_is_back(&workspace, &session.path)
-                            .await
-                    {
-                        return Ok(Resolution::Stale.into());
+                    if session.is_removed() {
+                        use crate::path_gate::moves::{path_presence, Presence};
+                        match path_presence(&workspace, &session.path).await {
+                            Presence::Regular => return Ok(Resolution::Stale.into()),
+                            Presence::Uncertain => return Err(crate::error::path_busy_response()),
+                            Presence::Absent | Presence::NonRegular => {}
+                        }
                     }
                     let editors = state.workspace.docs.freezes();
                     // A resolution that let its admission go to try its draft's
@@ -1601,21 +1603,18 @@ impl TenantWorkspace {
                 let (action, chosen) = (body.action, chosen);
                 async move {
                     // Admitted to the path for its io lock and its flush.
-                    let Ok(lease) = state
+                    let lease = state
                         .workspace
                         .gate
-                        .admit(
+                        .admit_checked(
                             crate::path_gate::Op::Resolve,
                             expected,
                             vec![session.path.clone()],
                             None,
                         )
-                        .await
-                    else {
-                        return None;
-                    };
+                        .await?;
                     let editors = state.workspace.scenes.freezes();
-                    Some(match action {
+                    Ok(match action {
                         ConflictResolutionAction::Reload => {
                             session
                                 .reload_conflict_under(&workspace, editors, &chosen, lease)
@@ -1635,11 +1634,9 @@ impl TenantWorkspace {
                     })
                 }
             });
-            // None: the path gate did not admit the resolve in time, and nothing
-            // was resolved.
             let resolved = match resolving.await {
-                Ok(Some(resolved)) => resolved,
-                Ok(None) => return crate::error::path_busy_response(),
+                Ok(Ok(resolved)) => resolved,
+                Ok(Err(refused)) => return admission_refused(refused),
                 Err(failed) => return failed.into_response(),
             };
             match resolved {
@@ -2223,6 +2220,8 @@ pub(crate) enum DiskWrite {
 /// typed, so the route answers it as it answers the step that failed
 /// ([`write_streamed_text`]) and a hosted call maps it to its own answer.
 pub(crate) enum DiskWriteError {
+    /// A move still owns the path. The client must keep its copy.
+    Held(String),
     /// The transfer lane refused the write's slot ([`reserve_text_feed`]):
     /// nothing was looked at or made.
     Lane(LaneRefusal),
@@ -3994,6 +3993,7 @@ async fn write_streamed_text(
         Ok(DiskWrite::Unconfirmed(error)) => Ok(Err(error)),
         Ok(ended) => Ok(Ok(ended)),
         Err(DiskWriteError::Lane(refused)) => Err(refused.into_response()),
+        Err(DiskWriteError::Held(intent)) => Err(crate::error::move_unverified(&intent)),
         Err(DiskWriteError::Look(failed)) => Err(failed.into_response()),
         Err(DiskWriteError::Task(words)) => Ok(Err(chan_workspace::ChanError::Io(words))),
         Err(DiskWriteError::Stage(error)) => Ok(Err(error)),
@@ -4204,15 +4204,19 @@ async fn open_text(
         let admitted = state
             .workspace
             .gate
-            .admit(
+            .admit_checked(
                 crate::path_gate::Op::Write,
                 stage.expected,
                 keys,
                 stage.cutoff(cutoff),
             )
             .await;
-        let Ok(lease) = admitted else {
-            return Ok(Err(DiskWrite::Busy));
+        let lease = match admitted {
+            Ok(lease) => lease,
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(DiskWriteError::Held(intent))
+            }
+            Err(_) => return Ok(Err(DiskWrite::Busy)),
         };
         let hold = state.workspace.provisional.hold(&folders.missing);
         let (opened_tx, opened) = tokio::sync::oneshot::channel();
@@ -4635,6 +4639,10 @@ async fn publish_text(
                 return Err(DiskWriteError::Stage(taken));
             }
             Err(crate::path_gate::Refused::Busy) if attempts < DISK_WRITE_ADMISSIONS => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                remove_staged(staged).await;
+                return Err(DiskWriteError::Held(intent));
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 remove_staged(staged).await;
                 return Ok(DiskWrite::Busy);
@@ -5532,19 +5540,17 @@ async fn unconflicted_view(
     if view.conflict_mtime_ns.is_none() {
         return Ok(view);
     }
-    let Ok(lease) = state
+    let lease = state
         .workspace
         .gate
-        .admit(
+        .admit_checked(
             crate::path_gate::Op::Write,
             expected,
             vec![path.to_owned()],
             None,
         )
         .await
-    else {
-        return Err(crate::error::path_busy_response());
-    };
+        .map_err(admission_refused)?;
     let view = look();
     if let Some(side) = view.conflict_mtime_ns {
         return Err(session_disk_conflict_response(
@@ -6201,18 +6207,19 @@ async fn write_via_session(
     content: &str,
     expected: u64,
 ) -> Option<Response> {
-    let Ok(held) = state
+    let held = match state
         .workspace
         .gate
-        .admit(
+        .admit_checked(
             crate::path_gate::Op::Write,
             expected,
             vec![session.path.clone()],
             None,
         )
         .await
-    else {
-        return Some(crate::error::path_busy_response());
+    {
+        Ok(held) => held,
+        Err(refused) => return Some(admission_refused(refused)),
     };
     write_session_under(
         state,
@@ -6799,18 +6806,19 @@ async fn write_via_scene_session(
     content: String,
     expected: u64,
 ) -> (Option<Response>, String) {
-    let Ok(lease) = state
+    let lease = match state
         .workspace
         .gate
-        .admit(
+        .admit_checked(
             crate::path_gate::Op::Write,
             expected,
             vec![session.path.clone()],
             None,
         )
         .await
-    else {
-        return (Some(crate::error::path_busy_response()), content);
+    {
+        Ok(lease) => lease,
+        Err(refused) => return (Some(admission_refused(refused)), content),
     };
     if !state
         .workspace
@@ -8312,7 +8320,7 @@ async fn stream_workspace_upload(
         () = parked.cancelled() => {
             return render_upload::<UploadFileResponse>(parked.abandon(), err_from, stalled);
         }
-        admitted = gate.admit(
+        admitted = gate.admit_checked(
             op,
             expected,
             vec![names.folder.clone(), names.lock_key.clone()],
@@ -8320,8 +8328,9 @@ async fn stream_workspace_upload(
         ) => admitted,
     };
     // Refused, nothing was made: the slot goes with the parked job.
-    let Ok(lease) = admitted else {
-        return crate::error::path_busy_response();
+    let lease = match admitted {
+        Ok(lease) => lease,
+        Err(refused) => return admission_refused(refused),
     };
     let opened = match open_upload(&workspace, &names, held.as_ref(), lease).await {
         Ok(opened) => crate::routes::DropOnPool::new(opened),
@@ -14626,6 +14635,9 @@ async fn hold_for_delete(
     let drawings = match state.workspace.scenes.hold_delete(keys, held).await {
         Ok(drawings) => drawings,
         Err(crate::path_gate::Refused::Busy) => return Err(crate::error::path_busy_response()),
+        Err(crate::path_gate::Refused::Held(intent)) => {
+            return Err(crate::error::move_unverified(&intent))
+        }
         Err(crate::path_gate::Refused::Failed(error)) => return Err(err_from(&error)),
     };
     if if_empty && (!documents.can_discard() || session_holds_text(state, path)) {
@@ -15099,6 +15111,9 @@ async fn flag_for_delete(
         match state.workspace.docs.prepare_for_move(key, by, held).await {
             Ok(Some(leaving)) => flags.documents.push(leaving),
             Ok(None) => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(crate::error::move_unverified(&intent))
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
             }
@@ -15107,6 +15122,9 @@ async fn flag_for_delete(
         match state.workspace.scenes.prepare_for_move(key, held) {
             Ok(Some(leaving)) => flags.drawings.push(leaving),
             Ok(None) => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(crate::error::move_unverified(&intent))
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
             }
@@ -16587,6 +16605,14 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
     )
 }
 
+fn admission_refused(refused: crate::path_gate::Refused<std::convert::Infallible>) -> Response {
+    match refused {
+        crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
+        crate::path_gate::Refused::Held(intent) => crate::error::move_unverified(&intent),
+        crate::path_gate::Refused::Failed(never) => match never {},
+    }
+}
+
 /// Admit `op` to a mutation of `prefixes`, with `exact` held beside them by
 /// their keys alone, by `cutoff` if it comes first, in the generation
 /// `expected`, through the tenant's one entry
@@ -16608,6 +16634,7 @@ async fn admit_mutation(
         .await
         .map_err(|refused| match refused {
             crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
+            crate::path_gate::Refused::Held(intent) => crate::error::move_unverified(&intent),
             crate::path_gate::Refused::Failed(error) => err_from(&error),
         })
 }
@@ -16691,6 +16718,7 @@ async fn prepare_destination(
         Ok(Destination::Occupied) => Ok(true),
         Ok(Destination::Frozen) => Err(editors_frozen_response(what)),
         Err(crate::path_gate::Refused::Busy) => Err(crate::error::path_busy_response()),
+        Err(crate::path_gate::Refused::Held(intent)) => Err(crate::error::move_unverified(&intent)),
         Err(crate::path_gate::Refused::Failed(error)) => Err(err_from(&error)),
     }
 }
@@ -17514,6 +17542,9 @@ async fn write_sessions_a_move_takes(
         {
             Ok(Some(leaving)) => hold.documents.push(Taken::new(leaving)),
             Ok(None) => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(crate::error::move_unverified(&intent))
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
             }
@@ -17526,6 +17557,9 @@ async fn write_sessions_a_move_takes(
         {
             Ok(Some(leaving)) => hold.drawings.push(Taken::new(leaving)),
             Ok(None) => {}
+            Err(crate::path_gate::Refused::Held(intent)) => {
+                return Err(crate::error::move_unverified(&intent))
+            }
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
             }
@@ -19089,7 +19123,7 @@ impl TenantWorkspace {
             let (plans, renames, links) =
                 match finish_move(&state, &workspace, renamed, cutoff).await {
                     Ok(finished) => finished,
-                    Err(answer) => return answer,
+                    Err(answer) => return crate::error::move_issued(answer),
                 };
             // A move onto another name of its source that needed no rename moved
             // nothing, and answers the empty outcome.
@@ -19098,6 +19132,11 @@ impl TenantWorkspace {
                 _ => Vec::new(),
             };
             Json(MoveResponse {
+                items: if matches!(renames.answers.first(), Some(Ok(true))) {
+                    vec![items[0].moved(None)]
+                } else {
+                    Vec::new()
+                },
                 renamed,
                 rewritten: links.rewritten,
                 conflicts: links.conflicts,
@@ -19279,6 +19318,7 @@ impl TenantWorkspace {
                         Err(answer) => return answer,
                     };
                     Json(TransferResponse {
+                        items: plan.items.iter().map(|item| item.moved(None)).collect(),
                         moved: plan.items,
                         skipped: plan.skipped,
                         conflicts: links.conflicts,
@@ -19815,6 +19855,7 @@ fn publish_copies(
         }
     }
     Json(TransferResponse {
+        items: Vec::new(),
         moved: std::mem::take(&mut plan.items),
         skipped: std::mem::take(&mut plan.skipped),
         conflicts: Vec::new(),
@@ -43666,7 +43707,7 @@ mod text_safety_tests {
                 drop(admitted);
                 Some(false)
             }
-            Err(crate::path_gate::Refused::Busy) => Some(true),
+            Err(crate::path_gate::Refused::Busy | crate::path_gate::Refused::Held(_)) => Some(true),
             Err(crate::path_gate::Refused::Failed(_)) => None,
         }
     }
@@ -51541,6 +51582,91 @@ mod text_safety_tests {
     /// Whether a page heard `removed` among its frames since the last look.
     fn heard_removed(frames: &mut UnboundedReceiver<String>) -> bool {
         drain(frames).iter().any(|frame| frame["type"] == "removed")
+    }
+
+    #[tokio::test]
+    async fn move_and_transfer_answers_carry_items() {
+        let (_cfg, _root, state) = noting_app();
+        let ws = state.workspace.test_workspace().unwrap();
+        ws.write_text("a.md", "text").unwrap();
+        ws.create_dir("empty").unwrap();
+        ws.create_dir("dest").unwrap();
+        ws.write_text("dest/b.md", "original").unwrap();
+        let item = |from: &str, to: &str| {
+            json!({
+                "from": {"root":"workspace", "path":from},
+                "to": {"root":"workspace", "path":to},
+                "intent_id": null,
+            })
+        };
+        for (from, to) in [("a.md", "a.md"), ("a.md", "b.md"), ("empty", "sub")] {
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/move",
+                &json!({"from":from,"to":to}).to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let want = if from == to {
+                json!([])
+            } else {
+                json!([item(from, to)])
+            };
+            assert_eq!(answer["items"], want);
+        }
+        for op in ["move", "copy"] {
+            let sources = if op == "move" {
+                json!(["b.md", "sub", "dest/b.md"])
+            } else {
+                json!(["dest/b.md"])
+            };
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/fs/transfer",
+                &json!({"op":op,"sources":sources,"dest_dir":"dest"}).to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            if op == "move" {
+                assert_eq!(answer["skipped"], json!(["dest/b.md"]));
+                let to = answer["moved"][0]["to"].as_str().unwrap();
+                assert_ne!(to, "dest/b.md");
+                assert_eq!(
+                    answer["items"],
+                    json!([item("b.md", to), item("sub", "dest/sub")])
+                );
+            } else {
+                assert_eq!(answer["items"], json!([]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stable_move_answers_with_its_durable_intent() {
+        let (_cfg, _root, state) = noting_app();
+        let ws = state.workspace.test_workspace().unwrap();
+        ws.write_text("a.md", "text").unwrap();
+        if chan_workspace::MoveClass::classify(&ws, "a.md", "b.md")
+            .unwrap()
+            .arm()
+            == chan_workspace::MoveArm::Fallback
+        {
+            eprintln!("SKIP durable rename requires a stable volume");
+            return;
+        }
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"b.md"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let done = ws.move_store().unwrap().done_mappings().unwrap();
+        assert_eq!(done.len(), 1, "{answer}");
+        assert_eq!(answer["items"][0]["intent_id"], done[0].intent_id());
     }
 
     /// A move from its seal to its answer. Under the move's exclusive lease,

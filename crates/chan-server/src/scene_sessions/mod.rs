@@ -92,6 +92,8 @@ use crate::path_gate::doc_sessions::{
     read_cell, read_cell_once_let_go, sweep_record, CellRead, Destination, CELL_RETRY,
     STOP_CELL_WARN_AFTER,
 };
+use crate::path_gate::moves::boards::{Bindings, Board};
+use crate::path_gate::moves::{path_presence, Presence};
 use crate::path_gate::session::scene::{PeerSceneCursor, ServerFrame};
 #[cfg(test)]
 use crate::path_gate::witness::{self, Entry, Origin, Spawner};
@@ -132,9 +134,15 @@ fn fresh_nonce() -> u64 {
     (rand::thread_rng().next_u32() & 0x7fff_ffff) as u64
 }
 
+#[derive(Default)]
+struct SceneMap {
+    sessions: HashMap<String, Arc<SceneSession>>,
+    boards: Bindings,
+}
+
 /// All live scene sessions, keyed by workspace-relative POSIX path.
 pub struct SceneRegistry {
-    sessions: Mutex<HashMap<String, Arc<SceneSession>>>,
+    sessions: Mutex<SceneMap>,
     /// Wakes the flusher out of its tick sleep (detach and forced
     /// flushes want sub-tick latency).
     flush_wake: Notify,
@@ -335,6 +343,7 @@ pub struct SceneAttachHandle {
     #[cfg(test)]
     origin: Option<Origin>,
     replace_retry: bool,
+    client: Option<String>,
     frames: Option<mpsc::UnboundedReceiver<String>>,
     /// The generation the attach was admitted in. A push takes no admission,
     /// so its acceptance checks that the gate is open in this one: a reset or
@@ -362,6 +371,10 @@ pub enum AttachError {
     /// delete holds by its flag: the socket hears `path-busy` and dials again.
     #[error("path busy")]
     Busy,
+    #[error("client id already bound")]
+    ClientInUse,
+    #[error("cannot verify the moved drawing")]
+    MoveUnverified,
     /// The drawing's recovery record would not fit its budget.
     #[error(
         "this drawing is too large to keep a recovery copy of its unsaved changes; \
@@ -521,7 +534,7 @@ fn update_frame(version: u64, applied: Applied) -> String {
     })
 }
 
-fn snapshot_frame(path: &str, st: &SceneState) -> String {
+fn snapshot_frame(path: &str, st: &SceneState, client: Option<String>) -> String {
     let cursors = st
         .cursors
         .iter()
@@ -535,6 +548,7 @@ fn snapshot_frame(path: &str, st: &SceneState) -> String {
         })
         .collect();
     serialize(&ServerFrame::Snapshot {
+        client,
         path: path.to_string(),
         version: st.version,
         elements: st.scene.elements_snapshot(),
@@ -2017,7 +2031,7 @@ impl SceneSession {
         let frame = if changed {
             flush_frame(&st)
         } else {
-            snapshot_frame(&self.path, &st)
+            snapshot_frame(&self.path, &st, None)
         };
         st.fan(&frame);
         Resolution::Resolved
@@ -2115,7 +2129,7 @@ impl SceneSession {
             return Resolution::Failed;
         }
         let st = self.lock_state();
-        let frame = snapshot_frame(&self.path, &st);
+        let frame = snapshot_frame(&self.path, &st, None);
         st.fan(&frame);
         Resolution::Resolved
     }
@@ -2498,6 +2512,12 @@ impl SceneAttachHandle {
 
 impl Drop for SceneAttachHandle {
     fn drop(&mut self) {
+        if let Some(client) = &self.client {
+            self.registry
+                .lock_sessions()
+                .boards
+                .detach(self.generation, client, self.attach_id);
+        }
         let mut st = self.session.lock_state();
         let _removed = st.attaches.remove(&self.attach_id).is_some();
         if st.cursors.remove(&self.attach_id).is_some() {
@@ -2548,7 +2568,7 @@ impl SceneRegistry {
     /// A registry that builds its sessions under the tenant's `gate`.
     pub(crate) fn with_gate(gate: Arc<PathGate>) -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::default(),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
             freezes: Arc::default(),
@@ -2638,7 +2658,7 @@ impl SceneRegistry {
             .clear();
     }
 
-    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<SceneSession>>> {
+    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, SceneMap> {
         // A poisoned registry still contains memory-safe session entries;
         // recover so cleanup and later requests continue from that state.
         self.sessions
@@ -2650,13 +2670,14 @@ impl SceneRegistry {
     /// the reconciler key on this).
     pub fn get(&self, path: &str) -> Option<Arc<SceneSession>> {
         self.lock_sessions()
+            .sessions
             .get(path)
             .filter(|s| !s.closed.load(Ordering::Relaxed))
             .cloned()
     }
 
     fn sessions_snapshot(&self) -> Vec<Arc<SceneSession>> {
-        self.lock_sessions().values().cloned().collect()
+        self.lock_sessions().sessions.values().cloned().collect()
     }
 
     /// [`Self::attach_in`] in the gate's generation read at the call: a
@@ -2668,8 +2689,14 @@ impl SceneRegistry {
         path: &str,
         window_id: &str,
     ) -> Result<SceneAttachHandle, AttachError> {
-        self.attach_in(workspace, path, window_id, self.gate.test_generation())
-            .await
+        self.attach_in(
+            workspace,
+            path,
+            window_id,
+            self.gate.test_generation(),
+            None,
+        )
+        .await
     }
 
     /// Attach to the session for `path`, creating it from disk on the
@@ -2690,8 +2717,9 @@ impl SceneRegistry {
         path: &str,
         window_id: &str,
         expected: u64,
+        board: Option<Board<'_>>,
     ) -> Result<SceneAttachHandle, AttachError> {
-        path_gate::entry(self.attach_admitted(workspace, path, window_id, expected)).await
+        path_gate::entry(self.attach_admitted(workspace, path, window_id, expected, board)).await
     }
 
     async fn attach_admitted(
@@ -2700,6 +2728,7 @@ impl SceneRegistry {
         path: &str,
         window_id: &str,
         expected: u64,
+        board: Option<Board<'_>>,
     ) -> Result<SceneAttachHandle, AttachError> {
         // One spelling of a path, as the document registry keys on.
         let path =
@@ -2715,11 +2744,24 @@ impl SceneRegistry {
             // enforces the text gate and valid UTF-8; the scene cap is
             // checked here since a session must never hold a scene its flush
             // could not represent).
-            let lease = self
+            let (lease, ()) = self
                 .gate
-                .admit(Op::Attach, expected, vec![path.to_owned()], None)
+                .admit_fenced(
+                    Op::Attach,
+                    expected,
+                    None,
+                    || Ok::<_, std::convert::Infallible>(vec![path.to_owned()]),
+                    |_| Ok(Some(())),
+                )
                 .await
-                .map_err(|Busy| AttachError::Busy)?;
+                .map_err(|refused| match refused {
+                    Refused::Busy => AttachError::Busy,
+                    Refused::Held(_) => AttachError::MoveUnverified,
+                    Refused::Failed(never) => match never {},
+                })?;
+            if let Some(board) = board {
+                self.lock_sessions().boards.check(expected, board)?;
+            }
             // A move or a delete holds the session: the canvas dials again and
             // meets the session the hold leaves, with nothing folded in, loaded
             // or registered. From here to its registration the attach holds the
@@ -2736,6 +2778,7 @@ impl SceneRegistry {
             }
             let removed = self
                 .lock_sessions()
+                .sessions
                 .get(path)
                 .filter(|session| session.is_removed())
                 .cloned();
@@ -2743,14 +2786,19 @@ impl SceneRegistry {
                 // A file back at a removed session's path folds in before
                 // the page attaches, under the attach's lease; parity with
                 // doc_sessions.
-                if crate::path_gate::doc_sessions::file_is_back(workspace, path).await {
-                    reconcile_session_under(&session, workspace, lease.share()).await;
+                match path_presence(workspace, path).await {
+                    Presence::Regular => {
+                        reconcile_session_under(&session, workspace, lease.share()).await
+                    }
+                    Presence::Uncertain => return Err(AttachError::Busy),
+                    Presence::Absent | Presence::NonRegular => {}
                 }
             }
             {
-                let sessions = self.lock_sessions();
-                if let Some(session) = sessions.get(path) {
-                    if let Some(handle) = self.register_attach(session.clone(), window_id, expected)
+                let mut map = self.lock_sessions();
+                if let Some(session) = map.sessions.get(path).cloned() {
+                    if let Some(handle) =
+                        self.register_attach(&mut map, session, window_id, expected, board)?
                     {
                         return Ok(handle);
                     }
@@ -2804,21 +2852,29 @@ impl SceneRegistry {
             }
             let session = built?;
 
-            let mut sessions = self.lock_sessions();
-            match sessions.get(path) {
+            let mut map = self.lock_sessions();
+            match map.sessions.get(path) {
                 Some(existing) if !existing.closed.load(Ordering::Relaxed) => {
                     let session = existing.clone();
-                    if let Some(handle) = self.register_attach(session, window_id, expected) {
+                    if let Some(handle) =
+                        self.register_attach(&mut map, session, window_id, expected, board)?
+                    {
                         return Ok(handle);
                     }
                     // Raced a close between the lookups; start over.
                 }
                 _ => {
                     let session = Arc::new(session);
-                    sessions.insert(path.to_string(), session.clone());
                     let handle = self
-                        .register_attach(session, window_id, expected)
+                        .register_attach(
+                            &mut map,
+                            Arc::clone(&session),
+                            window_id,
+                            expected,
+                            board,
+                        )?
                         .expect("fresh session cannot be closed under the map lock");
+                    map.sessions.insert(path.to_string(), session);
                     return Ok(handle);
                 }
             }
@@ -2917,7 +2973,9 @@ impl SceneRegistry {
                 }
             };
             if let Some(session) = loaded.session {
-                self.lock_sessions().insert(path, Arc::new(session));
+                self.lock_sessions()
+                    .sessions
+                    .insert(path, Arc::new(session));
             }
             notices.extend(loaded.notices);
         }
@@ -2950,17 +3008,23 @@ impl SceneRegistry {
     /// in, which every push of the attachment is accepted in.
     fn register_attach(
         self: &Arc<Self>,
+        map: &mut SceneMap,
         session: Arc<SceneSession>,
         window_id: &str,
         expected: u64,
-    ) -> Option<SceneAttachHandle> {
+        board: Option<Board<'_>>,
+    ) -> Result<Option<SceneAttachHandle>, AttachError> {
         let attach_id = self.next_attach_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut st = session.lock_state();
         if session.closed.load(Ordering::Relaxed) {
-            return None;
+            return Ok(None);
         }
-        let _ = tx.send(snapshot_frame(&session.path, &st));
+        if let Some(board) = board {
+            map.boards.bind(expected, board, &session, attach_id)?;
+        }
+        let client = board.map(|b| b.client.to_owned());
+        let _ = tx.send(snapshot_frame(&session.path, &st, client.clone()));
         // A failed write and a removal are states, not events: a canvas
         // that attaches after the frame that announced one hears it here.
         if let Some(error) = &st.last_flush_error {
@@ -2980,7 +3044,8 @@ impl SceneRegistry {
         drop(st);
         session.attach_count.fetch_add(1, Ordering::Relaxed);
         session.detached_at.store(0, Ordering::Relaxed);
-        Some(SceneAttachHandle {
+        Ok(Some(SceneAttachHandle {
+            client,
             registry: Arc::clone(self),
             session,
             attach_id,
@@ -2989,7 +3054,7 @@ impl SceneRegistry {
             replace_retry: false,
             frames: Some(rx),
             generation: expected,
-        })
+        }))
     }
 
     /// One flusher sweep: flush every session that is due (debounce
@@ -3105,6 +3170,7 @@ impl SceneRegistry {
         #[cfg(test)]
         let _pass = self.gate.test_witness().pass(Spawner::SceneFlusher);
         let now = now_unix_millis();
+        self.lock_sessions().boards.expire();
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
             // next pass looks again.
@@ -3118,10 +3184,12 @@ impl SceneRegistry {
             else {
                 continue;
             };
-            let mut sessions = self.lock_sessions();
-            if !sessions
-                .get(&session.path)
-                .is_some_and(|live| Arc::ptr_eq(live, &session))
+            let mut map = self.lock_sessions();
+            if map.boards.pins(&session)
+                || !map
+                    .sessions
+                    .get(&session.path)
+                    .is_some_and(|live| Arc::ptr_eq(live, &session))
             {
                 continue;
             }
@@ -3137,7 +3205,7 @@ impl SceneRegistry {
                 && now.saturating_sub(detached_at) >= SCENE_DETACH_GRACE.as_millis() as i64
             {
                 session.closed.store(true, Ordering::SeqCst);
-                sessions.remove(&session.path);
+                map.sessions.remove(&session.path);
             }
         }
     }
@@ -3314,10 +3382,12 @@ impl SceneRegistry {
             drop(st);
             let mut map = self.lock_sessions();
             if map
+                .sessions
                 .get(&session.path)
                 .is_some_and(|live| Arc::ptr_eq(live, &session))
             {
-                map.remove(&session.path);
+                map.boards.forget(&session);
+                map.sessions.remove(&session.path);
             }
         }
         closed.unwritten.sort();
@@ -3477,6 +3547,7 @@ impl SceneRegistry {
     /// a move of `at` takes.
     pub(crate) fn paths_at_or_under(&self, at: &str) -> Vec<String> {
         self.lock_sessions()
+            .sessions
             .iter()
             .filter(|(path, session)| {
                 !session.closed.load(Ordering::Relaxed)
@@ -3841,7 +3912,9 @@ impl SceneRegistry {
         let leaving = match self.prepare_for_move(path, &lease) {
             Ok(Some(leaving)) => leaving,
             Ok(None) => return (MoveWrite::Nothing, None),
-            Err(Refused::Busy) => panic!("the test's preparation of {path} was busy"),
+            Err(Refused::Busy | Refused::Held(_)) => {
+                panic!("the test's preparation of {path} was busy")
+            }
             Err(Refused::Failed(error)) => {
                 panic!("the test's preparation of {path} failed: {error}")
             }
@@ -6170,7 +6243,7 @@ mod tests {
         );
         let (a, b) = (a.unwrap(), b.unwrap());
         assert!(Arc::ptr_eq(a.session(), b.session()));
-        assert_eq!(fx.registry.lock_sessions().len(), 1);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 1);
         assert_eq!(a.session().attach_count(), 2);
     }
 
@@ -6534,7 +6607,7 @@ mod tests {
 
         // Not yet aged: the reaper leaves it.
         fx.registry.reap_pass();
-        assert_eq!(fx.registry.lock_sessions().len(), 1);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 1);
 
         // Aged past grace and clean: reaped, and the next attach
         // starts a fresh session from disk.
@@ -6543,7 +6616,7 @@ mod tests {
             Ordering::Relaxed,
         );
         fx.registry.reap_pass();
-        assert_eq!(fx.registry.lock_sessions().len(), 0);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 0);
         assert!(session.closed.load(Ordering::Relaxed));
         let (hc, mut rxc) = attach(&fx, "b.excalidraw", "w3").await;
         let frames = drain(&mut rxc);
@@ -6567,7 +6640,7 @@ mod tests {
         session.lock_state().flush_now = false;
         fx.registry.reap_pass();
         assert_eq!(
-            fx.registry.lock_sessions().len(),
+            fx.registry.lock_sessions().sessions.len(),
             1,
             "unflushed content must never be reaped away"
         );
@@ -6772,6 +6845,88 @@ mod tests {
             (false, true),
             "(reaped while its record write was in flight, reaped once it ended)"
         );
+    }
+
+    async fn bind_board(
+        registry: &Arc<SceneRegistry>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        resume: bool,
+    ) -> SceneAttachHandle {
+        let mut handle = registry
+            .attach_in(
+                workspace,
+                path,
+                "window",
+                registry.gate.test_generation(),
+                Some(Board {
+                    client: "board",
+                    resume,
+                }),
+            )
+            .await
+            .unwrap();
+        let first = drain(&mut handle.take_frames()).remove(0);
+        assert_eq!(first["type"], "snapshot");
+        assert_eq!(first["client"], "board");
+        assert_eq!(first["path"], path);
+        handle
+    }
+
+    #[tokio::test]
+    async fn a_bound_detached_board_outlives_the_scene_reaper_through_its_grace() {
+        let path = "b.excalidraw";
+        let fx = fixture(&[(path, &body(json!([])))]);
+        let old = bind_board(&fx.registry, &fx.workspace, path, false).await;
+        let current = bind_board(&fx.registry, &fx.workspace, path, true).await;
+        let session = Arc::clone(current.session());
+        tokio::time::pause();
+        drop(old);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        fx.registry.reap_pass();
+        assert!(fx.registry.lock_sessions().boards.pins(&session));
+        drop(current);
+        backdate_detach(&session);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        fx.registry.reap_pass();
+        assert!(Arc::ptr_eq(&fx.registry.get(path).unwrap(), &session));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        fx.registry.reap_pass();
+        assert!(!fx.registry.lock_sessions().boards.pins(&session));
+        assert!(fx.registry.get(path).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_board_resuming_with_no_binding_binds_afresh() {
+        let path = "b.excalidraw";
+        let to = "target.excalidraw";
+        let fx = fixture(&[(path, &body(json!([])))]);
+        let initial = bind_board(&fx.registry, &fx.workspace, path, false).await;
+        let first = Arc::clone(initial.session());
+        drop(initial);
+        backdate_detach(&first);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        fx.registry.reap_pass();
+        tokio::time::resume();
+        assert!(!fx.registry.lock_sessions().boards.pins(&first));
+
+        let rebound = bind_board(&fx.registry, &fx.workspace, path, true).await;
+        assert!(!Arc::ptr_eq(rebound.session(), &first));
+        assert!(fx.registry.lock_sessions().boards.pins(rebound.session()));
+        // An ordinary rename has no durable handoff. The initiating window
+        // knows the new spelling from its HTTP response.
+        std::fs::rename(fx.root.path().join(path), fx.root.path().join(to)).unwrap();
+        let moved = bind_board(&fx.registry, &fx.workspace, to, true).await;
+        assert!(!fx.registry.lock_sessions().boards.pins(rebound.session()));
+        assert!(fx.registry.lock_sessions().boards.pins(moved.session()));
+
+        let restarted = Arc::new(SceneRegistry::new());
+        let replacement = body(json!([elem("new", 1, 1, "a1")]));
+        fx.external_write(path, &replacement);
+        let fresh = bind_board(&restarted, &fx.workspace, path, true).await;
+        assert!(fresh.session().authority_view().0.contains("\"new\""));
+        assert!(restarted.lock_sessions().boards.pins(fresh.session()));
     }
 
     /// Age `session`'s detach past the grace so the next reap pass drops it.
@@ -7258,7 +7413,7 @@ mod tests {
         let replaced = Arc::clone(first.session());
         drop(first);
         backdate_detach(&replaced);
-        fx.registry.lock_sessions().remove("b.excalidraw");
+        fx.registry.lock_sessions().sessions.remove("b.excalidraw");
         let (current, _current_frames) = attach(&fx, "b.excalidraw", "w2").await;
         assert!(
             !Arc::ptr_eq(current.session(), &replaced),
@@ -7266,6 +7421,7 @@ mod tests {
         );
         fx.registry
             .lock_sessions()
+            .sessions
             .insert("a pass's snapshot".to_owned(), Arc::clone(&replaced));
         fx.registry.reap_pass();
         assert_eq!(
@@ -8512,7 +8668,7 @@ mod tests {
         assert_eq!(a_frames.last().unwrap()["type"], "closed");
         assert_eq!(a_frames.last().unwrap()["reason"], "reset");
         assert_eq!(drain(&mut rxb).last().unwrap()["type"], "closed");
-        assert_eq!(fx.registry.lock_sessions().len(), 0);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 0);
         assert!(matches!(
             ha.push(vec![], None, None),
             Err(PushError::Closed)
@@ -8602,7 +8758,7 @@ mod tests {
             matches!(err, Some(AttachError::Scene(SceneError::Invalid(_)))),
             "corrupt scene must not seed a session: {err:?}"
         );
-        assert_eq!(fx.registry.lock_sessions().len(), 0);
+        assert_eq!(fx.registry.lock_sessions().sessions.len(), 0);
     }
 
     // ---- untrusted-filesystem reconcile guards, mirroring the
@@ -8886,10 +9042,13 @@ mod tests {
         let mut handle = fx
             .registry
             .register_attach(
+                &mut fx.registry.lock_sessions(),
                 Arc::clone(&session),
                 "w1",
                 fx.registry.gate.test_generation(),
+                None,
             )
+            .unwrap()
             .expect("a fresh session accepts an attachment");
         let mut rx = handle.take_frames();
         drain(&mut rx);
@@ -11392,6 +11551,7 @@ mod tests {
                 Err(Refused::Failed(ChanError::Io(text))) => format!("failed: {text}"),
                 Err(Refused::Failed(error)) => format!("failed: {error:?}"),
                 Err(Refused::Busy) => "busy".to_string(),
+                Err(Refused::Held(_)) => "held".to_string(),
                 Ok(Some(_)) => "flagged".to_string(),
                 Ok(None) => "nothing".to_string(),
             };

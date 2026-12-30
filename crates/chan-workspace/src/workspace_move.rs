@@ -709,6 +709,28 @@ pub enum Proof {
 }
 
 impl Observed {
+    /// The file read, with its original handle and bytes, for a caller that
+    /// needs a durability barrier. Opens its folder again but reads no file.
+    /// As for an ordinary look, the barrier rechecks the name and the path.
+    pub fn into_looked(self, workspace: &Workspace) -> Result<crate::LookedFile> {
+        match self.observation {
+            Observation::Read(read) => read.into_looked(&workspace.fs, self.rel),
+            Observation::Unobserved(_, error) => Err(error),
+            Observation::Unproved(why) => Err(ChanError::Io(format!(
+                "no file read at {}: its observation found {}",
+                self.rel,
+                found(why)
+            ))),
+        }
+    }
+
+    /// Whether this read is of the file previously judged, unwritten by
+    /// that judgment's comparison, and with the same whole file number.
+    pub fn matches_judgment(&self, judgment: &FileJudgment) -> bool {
+        matches!(&self.observation, Observation::Read(read)
+            if judgment.still_holds(&read.id) && judgment.matches_number(read.number))
+    }
+
     /// Check that the path `workspace`'s root is registered at still holds
     /// the directory the workspace opened: the root still answers, and the
     /// path's file number, read now with no link followed at its last

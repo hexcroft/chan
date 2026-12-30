@@ -875,7 +875,7 @@ impl Call {
             Ok(DiskWrite::Unconfirmed(_)) => HostedTextError::Unflushed { applied_base: None },
             Ok(DiskWrite::Frozen | DiskWrite::Busy | DiskWrite::LaneEnded) => HostedTextError::Busy,
             Ok(DiskWrite::Abandoned) => HostedTextError::Cancelled,
-            Err(DiskWriteError::Lane(_)) => HostedTextError::Busy,
+            Err(DiskWriteError::Lane(_) | DiskWriteError::Held(_)) => HostedTextError::Busy,
             Err(
                 DiskWriteError::Look(FolderLookFailed::Look(error)) | DiskWriteError::Stage(error),
             ) => other(error),
@@ -1027,7 +1027,9 @@ impl Call {
         match error {
             AttachError::Busy | AttachError::Frozen => HostedTextError::Busy,
             AttachError::Workspace(error) => other(error),
-            error @ (AttachError::Task(_)
+            error @ (AttachError::MoveUnverified
+            | AttachError::Moved { .. }
+            | AttachError::Task(_)
             | AttachError::Unsettled(_)
             | AttachError::RecordTooLarge) => {
                 HostedTextError::Other(LlmError::Core(error.to_string()))
@@ -5275,7 +5277,7 @@ mod tests {
                     .await;
                 match admitted {
                     Ok(admitted) => Ok(matches!(admitted, DiskAdmission::Writer(_))),
-                    Err(Refused::Busy) => Err(HostedTextError::Busy),
+                    Err(Refused::Busy | Refused::Held(_)) => Err(HostedTextError::Busy),
                     Err(Refused::Failed(error)) => Err(super::other(error)),
                 }
             })

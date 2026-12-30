@@ -7711,6 +7711,38 @@ pub(crate) struct ObservedRead {
     pub(crate) root: ObservedRoot,
 }
 
+impl ObservedRead {
+    /// Recover the folder for a durability barrier. The observation releases
+    /// its directory handles before returning, so that even Windows callers
+    /// can rename a directory while holding the observation.
+    pub(crate) fn into_looked(self, fs: &RootedFs, rel: String) -> Result<LookedFile> {
+        let (root, path) = fs.resolve_io(&rel)?;
+        let leaf = path.file_name().ok_or(ChanError::PathEmpty)?.to_os_string();
+        let folder = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => root.open_dir(parent),
+            None => root.try_clone(),
+        }
+        .map_err(|error| map_cap_err(error, &path))?;
+        Ok(LookedFile {
+            rel,
+            bytes: self.bytes,
+            sha256: self.sha256,
+            stat: self.stat,
+            file: self.file,
+            id: self.id,
+            #[cfg(unix)]
+            way: way_to(&root, &path, &folder),
+            #[cfg(unix)]
+            root,
+            #[cfg(unix)]
+            root_path: fs.root_path.clone(),
+            folder,
+            leaf,
+            top: fs.climb_top(),
+        })
+    }
+}
+
 /// The root an observation walked from, as it took it before its first
 /// walk: the root directory's whole number, kept from the open of the very
 /// handle the observation walked from, and the read of that handle's

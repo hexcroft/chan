@@ -178,6 +178,14 @@ pub(crate) const CAPS: &[&str] = &[DURABLE_ACK, LINEAGE];
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum ServerFrame {
+    #[serde(rename = "moved")]
+    Moved {
+        from: String,
+        to: String,
+        epoch: String,
+        intent_id: String,
+        done: bool,
+    },
     /// The first message of every accepted upgrade, sent before the
     /// session is attached. The page counts any frame it can parse as its
     /// socket's first and stops its attach timer there, so a snapshot that
@@ -828,11 +836,26 @@ async fn doc_socket<S>(
         .await
     {
         Ok(handle) => handle,
+        Err(AttachError::Moved {
+            from,
+            to,
+            epoch,
+            intent_id,
+        }) => {
+            let frame = moved_frame(from, to, epoch, intent_id, true);
+            for message in goodbye(frame, 1000, "moved") {
+                if socket.send(message).await.is_err() {
+                    break;
+                }
+            }
+            return;
+        }
         Err(e) => {
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
             // attach, and a busy path's tells it to dial again.
             let reason = match e {
+                AttachError::MoveUnverified => "move-unverified",
                 AttachError::RecordTooLarge => "doc-too-large",
                 AttachError::Busy => "path-busy",
                 _ => "attach-failed",
@@ -1297,22 +1320,19 @@ async fn sync_exchange(
         .await
     {
         Ok(handle) => handle,
-        // A rotation a later attach of the same request can take, blocked by
-        // a cause met once the attach settled the session's publication: the
-        // publication still unresolved or owed, the registry's freeze taken
-        // meanwhile, an intent standing in the repaired slot, or an owed
-        // look. No identity changed and nothing was registered. A freeze met
-        // at the attach's start, and a failed repair at arrival, are task
-        // failures, `attach-failed` below as on the socket.
-        Err(AttachError::Unsettled(sentence)) => {
-            return err(StatusCode::SERVICE_UNAVAILABLE, sentence.to_string());
+        Err(AttachError::Moved {
+            from,
+            to,
+            epoch,
+            intent_id,
+        }) => {
+            frames.push(moved_frame(from, to, epoch, intent_id, true));
+            return frames_answer(&frames);
         }
-        // The path gate did not admit the attach before its budget ran out,
-        // or a move holds the session: nothing was attached, pushed or
-        // flushed.
         Err(AttachError::Busy) => return crate::error::path_busy_response(),
         Err(e) => {
             let reason = match e {
+                AttachError::MoveUnverified => "move-unverified",
                 AttachError::RecordTooLarge => "doc-too-large",
                 _ => "attach-failed",
             };
@@ -1386,6 +1406,12 @@ async fn sync_exchange(
         match item {
             OutItem::Frame(frame) => {
                 failed |= answered_at == Some(position) && frame_is(&frame, "push-failed");
+                if frame_is(&frame, "moved") {
+                    frames.push(frame);
+                    over = true;
+                    told = true;
+                    break;
+                }
                 told |= !live && frame_is(&frame, "closed");
                 frames.push(frame);
             }
@@ -1510,6 +1536,23 @@ where
     for frame in goodbye(error_frame(message, reason), 1008, reason) {
         let _ = socket.send(frame).await;
     }
+}
+
+pub(in crate::path_gate) fn moved_frame(
+    from: String,
+    to: String,
+    epoch: String,
+    intent_id: String,
+    done: bool,
+) -> String {
+    serde_json::to_string(&ServerFrame::Moved {
+        from,
+        to,
+        epoch,
+        intent_id,
+        done,
+    })
+    .expect("a moved frame has only strings and a flag")
 }
 
 fn error_frame(message: &str, reason: &'static str) -> String {

@@ -170,6 +170,9 @@ pub(in crate::path_gate) async fn load_recoveries_with(
     expected: u64,
 ) {
     crate::path_gate::entry(async {
+        if !super::moves::load(&tenant.gate, workspace, expected).await {
+            return;
+        }
         tenant
             .docs
             .load_recoveries_with(workspace, gone, expected)
