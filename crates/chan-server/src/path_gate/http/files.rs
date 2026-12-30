@@ -11036,6 +11036,7 @@ mod write_tests {
     async fn lineage_extra_open_count() {
         use chan_workspace::look_hooks::before_chunked_read_first_change_time;
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
+        let ws = state.workspace.test_workspace().unwrap();
         for (path, text) in [
             ("lf.md", "one\n".to_owned()),
             ("crlf.md", "one\r\n".to_owned()),
@@ -11054,7 +11055,7 @@ mod write_tests {
                 // observer on that path to catch a reopen even in parallel runs.
                 let opened = Arc::new(std::sync::Mutex::new(None));
                 let seen = Arc::clone(&opened);
-                let at = root.path().join(path);
+                let at = ws.root().join(path);
                 let _first = before_chunked_read_first_change_time(&at.clone(), move || {
                     let again = before_chunked_read_first_change_time(&at, || {
                         panic!("the cold read reopened the file")
