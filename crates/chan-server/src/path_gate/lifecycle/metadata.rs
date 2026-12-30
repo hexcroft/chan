@@ -1844,9 +1844,10 @@ mod tests {
         let exported = tempfile::TempDir::new().unwrap();
         let path = exported.path().join("metadata.tar.zst");
         state
+            .workspace
             .library
             .export_metadata_archive(
-                &state.workspace_root,
+                &state.workspace.root,
                 &path,
                 chan_workspace::MetadataExportOptions {
                     chan_version: "test".into(),
@@ -1910,7 +1911,7 @@ mod tests {
                     force_scm: false,
                 },
                 Arc::clone(self),
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
             )
             .await
         }
@@ -1974,7 +1975,7 @@ mod tests {
         state: Arc<AppState>,
         archive: Vec<u8>,
     ) -> (axum::http::StatusCode, serde_json::Value) {
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let imported = crate::path_gate::top_level(perform_metadata_import(
             &state, archive, false, false, generation,
         ));
@@ -2020,17 +2021,19 @@ mod tests {
     async fn a_push_during_an_import_is_refused() {
         let test = import_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("live.excalidraw", board).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "note.md", "window", None)
             .await
             .unwrap();
         let _doc_frames = doc.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "live.excalidraw", "window")
             .await
             .unwrap();
@@ -2038,12 +2041,12 @@ mod tests {
         drop(workspace);
         let (entered, at_close) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        install_test_session_close_gate(&state.workspace_root, entered, released);
+        install_test_session_close_gate(&state.workspace.root, entered, released);
         let importing = tokio::spawn(import(state.clone(), test.archive.clone()));
         at_close.await.unwrap();
         let pushed = doc
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -2089,10 +2092,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let test = import_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let doc = {
             let mut doc = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "note.md", "window", None)
                 .await
                 .unwrap();
@@ -2108,7 +2112,7 @@ mod tests {
         drop(workspace);
         let (entered, at_close) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        install_test_session_close_gate(&state.workspace_root, entered, released);
+        install_test_session_close_gate(&state.workspace.root, entered, released);
         let importing = tokio::spawn(import(state.clone(), test.archive.clone()));
         at_close.await.unwrap();
         doc.session().apply_replace("c1", "helloY").unwrap();
@@ -2126,7 +2130,8 @@ mod tests {
             "{body}"
         );
         let kept = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("note.md")
             .expect("the session is still in its registry");
         assert_eq!(
@@ -2165,7 +2170,8 @@ mod tests {
             result.as_ref().err()
         );
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("the reopen after the other process let go fills the cell");
     }
 
@@ -2188,9 +2194,9 @@ mod tests {
             result.as_ref().err()
         );
         assert!(
-            test.state.try_workspace().is_ok(),
+            test.state.workspace.test_workspace().is_ok(),
             "an import left its cell empty beside a lock that was let go inside its reopen's bound: {:?}",
-            test.state.try_workspace().err()
+            test.state.workspace.test_workspace().err()
         );
     }
 
@@ -2208,7 +2214,8 @@ mod tests {
             result.as_ref().err()
         );
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("the reopen after the other process let go fills the cell");
     }
 
@@ -2226,7 +2233,8 @@ mod tests {
             result.as_ref().err()
         );
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("the reopen after the other process let go fills the cell");
     }
 
@@ -2270,11 +2278,12 @@ mod tests {
         let meanwhile = crate::error::err_state(
             &test
                 .state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect_err("no workspace while the other process holds the lock"),
         );
         let filled = tokio::time::timeout(IMPORT_DRAIN_DEADLINE * 10, async {
-            while test.state.try_workspace().is_err() {
+            while test.state.workspace.test_workspace().is_err() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -2392,7 +2401,7 @@ mod tests {
 
         /// The tenant's admission log.
         fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
-            state.gate.test_witness().admissions()
+            state.workspace.gate.test_witness().admissions()
         }
 
         /// An import on a serve whose settings are locked is refused 403 by
@@ -2402,8 +2411,11 @@ mod tests {
         #[tokio::test]
         async fn an_import_the_settings_guard_refuses_is_never_minted() {
             let (_config, _root, state) = served(true);
-            let generation = state.gate.test_generation();
-            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            let generation = state.workspace.gate.test_generation();
+            let workspace = state
+                .workspace
+                .test_workspace()
+                .expect("the cell holds a workspace");
             let request = import_request(&[("file", Some("metadata.tar.zst"), "an archive")]);
             let response = send(&state, request).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -2415,12 +2427,15 @@ mod tests {
             assert!(
                 Arc::ptr_eq(
                     &workspace,
-                    &state.try_workspace().expect("the cell holds a workspace")
+                    &state
+                        .workspace
+                        .test_workspace()
+                        .expect("the cell holds a workspace")
                 ),
                 "the cell holds the workspace it held"
             );
-            assert_eq!(state.gate.test_generation(), generation);
-            assert!(state.gate.test_open());
+            assert_eq!(state.workspace.gate.test_generation(), generation);
+            assert!(state.workspace.gate.test_open());
             assert_eq!(admissions(&state), []);
         }
 
@@ -2431,8 +2446,11 @@ mod tests {
         /// generation it was in, and the cell holds the workspace it held.
         async fn assert_refused_with_no_swap(parts: &[(&str, Option<&str>, &str)], sentence: &str) {
             let (_config, _root, state) = served(false);
-            let generation = state.gate.test_generation();
-            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            let generation = state.workspace.gate.test_generation();
+            let workspace = state
+                .workspace
+                .test_workspace()
+                .expect("the cell holds a workspace");
             let response = send(&state, import_request(parts)).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(
@@ -2443,12 +2461,15 @@ mod tests {
             assert!(
                 Arc::ptr_eq(
                     &workspace,
-                    &state.try_workspace().expect("the cell holds a workspace")
+                    &state
+                        .workspace
+                        .test_workspace()
+                        .expect("the cell holds a workspace")
                 ),
                 "the cell holds the workspace it held"
             );
-            assert_eq!(state.gate.test_generation(), generation);
-            assert!(state.gate.test_open());
+            assert_eq!(state.workspace.gate.test_generation(), generation);
+            assert!(state.workspace.gate.test_open());
             assert_eq!(admissions(&state), []);
         }
 
@@ -2480,9 +2501,10 @@ mod tests {
             let exported = tempfile::TempDir::new().unwrap();
             let path = exported.path().join("metadata.tar.zst");
             state
+                .workspace
                 .library
                 .export_metadata_archive(
-                    &state.workspace_root,
+                    &state.workspace.root,
                     &path,
                     chan_workspace::MetadataExportOptions {
                         chan_version: "test".into(),
@@ -2502,9 +2524,14 @@ mod tests {
         async fn an_import_admit_minted_by_another_tenant_is_refused() {
             let (_config, _root, ours) = served(false);
             let (_their_config, _their_root, theirs) = served(false);
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
-            let held = Arc::downgrade(&ours.try_workspace().expect("the cell holds a workspace"));
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
+            let held = Arc::downgrade(
+                &ours
+                    .workspace
+                    .test_workspace()
+                    .expect("the cell holds a workspace"),
+            );
             let foreign = minted_admit::<PostMetadataImport>(
                 &theirs,
                 "/api/metadata/import",
@@ -2518,14 +2545,17 @@ mod tests {
                 json!({"error": "operation identity mismatch"})
             );
             for (name, state) in [("ours", &ours), ("theirs", &theirs)] {
-                assert_eq!(state.gate.test_generation(), generation, "{name}");
-                assert!(state.gate.test_open(), "{name}");
+                assert_eq!(state.workspace.gate.test_generation(), generation, "{name}");
+                assert!(state.workspace.gate.test_open(), "{name}");
                 assert_eq!(admissions(state), [], "{name}");
             }
             assert!(
                 held.upgrade().is_some_and(|workspace| Arc::ptr_eq(
                     &workspace,
-                    &ours.try_workspace().expect("the cell holds a workspace")
+                    &ours
+                        .workspace
+                        .test_workspace()
+                        .expect("the cell holds a workspace")
                 )),
                 "the cell holds the workspace it held"
             );
@@ -2538,9 +2568,9 @@ mod tests {
             .await;
             let response = top_level(ours.workspace.op_metadata_import(&ours, own)).await;
             assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(ours.gate.test_generation(), generation + 1);
-            assert!(ours.gate.test_open());
-            assert_eq!(theirs.gate.test_generation(), generation);
+            assert_eq!(ours.workspace.gate.test_generation(), generation + 1);
+            assert!(ours.workspace.gate.test_open());
+            assert_eq!(theirs.workspace.gate.test_generation(), generation);
         }
     }
 }

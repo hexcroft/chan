@@ -897,7 +897,7 @@ mod tests {
     async fn indexing_stream_delivers_deep_directories_then_only_changed_coverage() {
         use chan_workspace::workspace::listing_limit_test_hooks::{lower_tree_walk, walks_built};
         let app = route_test_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         workspace
             .write_text("notes/deep/files/item.txt", "hello")
             .unwrap();
@@ -959,7 +959,7 @@ mod tests {
     async fn indexing_stream_invalidates_the_tree_for_scope_changes_and_directory_events() {
         use chan_workspace::{WatchEvent, WatchKind};
         let app = route_test_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         let first = spine_frames(&app, "").await;
         assert!(spine_rows(&first).contains_key("archive"));
         workspace
@@ -974,7 +974,12 @@ mod tests {
         assert!(!rows.contains_key("archive"));
         assert!(!rows.contains_key("contacts"));
         workspace.write_bytes("media/day/img.png", b"raw").unwrap();
-        let indexer = app.state.try_indexer().unwrap();
+        let indexer = app
+            .state
+            .workspace
+            .test_snapshot()
+            .map(|(_, indexer)| indexer)
+            .unwrap();
         app.state
             .index_events_tx
             .send(WatchEvent::dir(
@@ -1045,7 +1050,7 @@ mod tests {
     #[tokio::test]
     async fn indexing_cancel_during_discovery_leaves_no_partial_cache() {
         let app = route_test_app();
-        let (workspace, indexer) = app.state.try_workspace_and_indexer().unwrap();
+        let (workspace, indexer) = app.state.workspace.test_snapshot().unwrap();
         let scan = indexer.spine.acquire(true).await;
         let seen = std::cell::Cell::new(0);
         let result = scan.load(
@@ -1122,7 +1127,8 @@ mod tests {
     async fn indexing_state_endpoint_lists_the_levels_the_query_opens() {
         let app = route_test_app();
         app.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("indexing state test workspace")
             .write_text("notes/deep/inner/far.md", "# far\n")
             .unwrap();
@@ -1172,7 +1178,8 @@ mod tests {
     async fn index_status_preserves_its_tag_and_adds_recovery_readiness() {
         let app = route_test_app();
         app.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("index status test workspace")
             .request_recovery(chan_workspace::RecoveryAction::FullRebuild);
         let router = crate::router(app.state);
@@ -1199,7 +1206,8 @@ mod tests {
     async fn content_query_during_recovery_is_not_a_fresh_empty_result() {
         let app = route_test_app();
         app.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("content recovery test workspace")
             .request_recovery(chan_workspace::RecoveryAction::Reconcile);
         let router = crate::router(app.state);

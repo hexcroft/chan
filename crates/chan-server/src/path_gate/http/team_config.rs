@@ -2728,9 +2728,10 @@ sleep 3"
         state: &Arc<AppState>,
         path: &str,
     ) -> (crate::path_gate::doc_sessions::DocAttachHandle, Frames) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, path, "w-page", None)
             .await
             .expect("attach");
@@ -2862,7 +2863,7 @@ sleep 3"
         );
         let text = toml_of(&edited_config());
         let answer = write_answer(&state, "", write_body("t", &edited_config())).await;
-        let session = state.doc_sessions.get("t/config.toml").map(|session| {
+        let session = state.workspace.docs.get("t/config.toml").map(|session| {
             let view = session.http_read_view();
             (view.content, view.authority_version, view.epoch)
         });
@@ -2908,7 +2909,7 @@ sleep 3"
                 answer,
                 workspace.read_text("t/config.toml").ok(),
                 stored(),
-                state.doc_sessions.get("t/config.toml").is_none(),
+                state.workspace.docs.get("t/config.toml").is_none(),
             ),
             (written(), Some(toml_of(&edited_config())), None, true),
             "(the answer, the file, the history stored for the path, no session)"
@@ -2929,7 +2930,7 @@ sleep 3"
     #[tokio::test]
     async fn a_close_of_the_editors_refuses_the_write_with_nothing_made() {
         let (_cfg, root, state, _workspace) = team_app();
-        let _frozen = state.doc_sessions.freeze();
+        let _frozen = state.workspace.docs.freeze();
         let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
         assert_eq!(
             (answer, entries_in(&root.path().join("t"))),
@@ -2948,7 +2949,7 @@ sleep 3"
         let (tx, began) = std::sync::mpsc::channel();
         write_step::set(workspace.root(), "t", write_step::At::Admitted, {
             let state = Arc::clone(&state);
-            move || tx.send(state.doc_sessions.freeze()).unwrap()
+            move || tx.send(state.workspace.docs.freeze()).unwrap()
         });
         let started = Arc::new(AtomicBool::new(false));
         write_step::set(workspace.root(), "t", write_step::At::Folders, {
@@ -2979,7 +2980,7 @@ sleep 3"
         let (tx, began) = std::sync::mpsc::channel();
         write_step::set(workspace.root(), "t", write_step::At::Folders, {
             let state = Arc::clone(&state);
-            move || tx.send(state.doc_sessions.freeze()).unwrap()
+            move || tx.send(state.workspace.docs.freeze()).unwrap()
         });
         let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
         let hold = began.try_recv();
@@ -3005,7 +3006,7 @@ sleep 3"
             write_step::At::Publish,
             {
                 let state = Arc::clone(&state);
-                move || tx.send(state.doc_sessions.freeze()).unwrap()
+                move || tx.send(state.workspace.docs.freeze()).unwrap()
             },
         );
         let answer = write_answer(&state, "", write_body("teams/a/b", &sample_config())).await;
@@ -3102,7 +3103,8 @@ sleep 3"
                 (after.content, after.authority_version),
                 drain(&mut frames).len(),
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("t/config.toml")
                     .is_some_and(|live| Arc::ptr_eq(&live, &session)),
                 session.is_removed(),
@@ -3441,7 +3443,7 @@ sleep 3"
     async fn a_team_write_whose_generation_moved_before_its_admission_writes_nothing() {
         let (_cfg, root, state, workspace) = team_app();
         write_step::set(workspace.root(), "t", write_step::At::Plan, {
-            let gate = Arc::clone(&state.gate);
+            let gate = Arc::clone(&state.workspace.gate);
             move || gate.test_advance_generation()
         });
         let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
@@ -3449,8 +3451,8 @@ sleep 3"
             (
                 answer,
                 entries_in(&root.path().join("t")),
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
             ),
             (
                 (
@@ -3466,7 +3468,7 @@ sleep 3"
              raised)"
         );
         assert_eq!(
-            state.gate.test_witness().admissions(),
+            state.workspace.gate.test_witness().admissions(),
             [],
             "nothing is admitted"
         );
@@ -3495,8 +3497,8 @@ sleep 3"
                 answer,
                 entries_in(&root.path().join("t")),
                 workspace.read_text("t/config.toml").unwrap(),
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
             ),
             (
                 (
@@ -3580,7 +3582,7 @@ sleep 3"
         drop(request);
         assert_eq!(
             (
-                state.gate.fences().covers("t/config.toml"),
+                state.workspace.gate.fences().covers("t/config.toml"),
                 entries_in(&root.path().join("t"))
             ),
             (true, None),
@@ -3588,7 +3590,7 @@ sleep 3"
         );
         held.release.send(()).unwrap();
         until("the write ends with nothing held", || {
-            workspace.exists("t/bootstrap.md") && state.gate.test_keys_in_use() == 0
+            workspace.exists("t/bootstrap.md") && state.workspace.gate.test_keys_in_use() == 0
         })
         .await;
         assert_eq!(
@@ -3596,7 +3598,7 @@ sleep 3"
                 workspace.read_text("t/config.toml").ok(),
                 workspace.read_text("t/bootstrap.md").ok(),
                 entries_in(&root.path().join("t")),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.fences().is_empty(),
             ),
             (
                 Some(toml_of(&sample_config())),
@@ -3637,7 +3639,8 @@ sleep 3"
                 (view.content, view.authority_version),
                 http_updates(&mut frames),
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("t/config.toml")
                     .is_some_and(|live| Arc::ptr_eq(&live, &session)),
                 session.is_removed(),
@@ -3690,7 +3693,8 @@ sleep 3"
                 view.disk_conflicted,
                 session.is_removed(),
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("t/config.toml")
                     .is_some_and(|live| Arc::ptr_eq(&live, &session)),
             )
@@ -3702,7 +3706,8 @@ sleep 3"
         };
         let first = (write().await, held());
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(
                 &workspace,
                 WatchEvent::file(
@@ -3714,7 +3719,7 @@ sleep 3"
             .await;
         // Past the time an observed removal must stand before it settles.
         tokio::time::sleep(Duration::from_millis(450)).await;
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         let watched = held();
         let retry = (write().await, held());
         let bootstrap = workspace.read_text("t/bootstrap.md").unwrap();
@@ -3783,19 +3788,20 @@ sleep 3"
     ) {
         use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
 
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = attach_page(state, path).await;
         let session = Arc::clone(page.session());
         std::fs::remove_file(root.join(path)).unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(
                 &workspace,
                 WatchEvent::file(WatchKind::Removed, path, WorkspaceGeneration::default()),
             )
             .await;
         session.test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert!(session.is_removed(), "fixture: the session is removed");
         (page, session)
     }
@@ -3812,7 +3818,7 @@ sleep 3"
             (
                 answer,
                 workspace.read_text("t/config.toml").ok(),
-                state.doc_sessions.get("t/config.toml").is_none(),
+                state.workspace.docs.get("t/config.toml").is_none(),
                 session.is_removed(),
             ),
             (written(), Some(toml_of(&edited_config())), true, true),
@@ -3838,7 +3844,8 @@ sleep 3"
                 workspace.read_text("t/bootstrap.md").unwrap(),
                 session.is_removed(),
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("t/config.toml")
                     .is_some_and(|live| Arc::ptr_eq(&live, &session)),
             ),
@@ -3874,7 +3881,10 @@ sleep 3"
     ) {
         let (tx, began) = std::sync::mpsc::channel();
         let state = Arc::clone(state);
-        (move || tx.send(state.doc_sessions.freeze()).unwrap(), began)
+        (
+            move || tx.send(state.workspace.docs.freeze()).unwrap(),
+            began,
+        )
     }
 
     /// [`close_begins`], for a close of the drawings' editors alone: the
@@ -3888,7 +3898,7 @@ sleep 3"
         let (tx, began) = std::sync::mpsc::channel();
         let state = Arc::clone(state);
         (
-            move || tx.send(state.scene_sessions.freeze()).unwrap(),
+            move || tx.send(state.workspace.scenes.freeze()).unwrap(),
             began,
         )
     }
@@ -3947,7 +3957,8 @@ sleep 3"
         session: &Arc<crate::path_gate::doc_sessions::DocSession>,
     ) -> bool {
         state
-            .doc_sessions
+            .workspace
+            .docs
             .get(path)
             .is_some_and(|live| Arc::ptr_eq(&live, session))
     }
@@ -4398,7 +4409,7 @@ sleep 3"
                 workspace.read_text("t/bootstrap.md").ok(),
                 workspace.read_text("t/config.toml").ok(),
                 stored(),
-                state.doc_sessions.get("t/bootstrap.md").is_none(),
+                state.workspace.docs.get("t/bootstrap.md").is_none(),
             ),
             (
                 busy_file("t/bootstrap.md", " (t/config.toml was written)"),
@@ -4472,7 +4483,7 @@ sleep 3"
         assert_eq!(
             (
                 hold.is_ok(),
-                state.doc_sessions.freezes().held(),
+                state.workspace.docs.freezes().held(),
                 answer,
                 entries_in(&root.path().join("t")),
                 registered(&state, "t/config.toml", &session),
@@ -4569,7 +4580,7 @@ sleep 3"
         assert_eq!(
             (
                 hold.is_ok(),
-                state.doc_sessions.freezes().held(),
+                state.workspace.docs.freezes().held(),
                 answer,
                 entries_in(&root.path().join("t")),
                 registered(&state, "t/config.toml", &session),
@@ -4624,7 +4635,7 @@ sleep 3"
     ) -> chan_workspace::sidecar_store::stages::Observing {
         use chan_workspace::sidecar_store::stages::{self, Stage};
         let store = workspace.editor_sessions().unwrap().root().to_path_buf();
-        let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(closes));
+        let (docs, closes) = (Arc::clone(&state.workspace.docs), Arc::clone(closes));
         stages::observe(move |at, named, reached| {
             if at == store.as_path() && named == record && reached == Stage::Unlink {
                 closes.lock().unwrap().push(docs.freeze());
@@ -4722,8 +4733,8 @@ sleep 3"
                 session.is_removed(),
                 told_of_removal(&mut frames),
                 stored(),
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
             ),
             (
                 1,
@@ -4771,8 +4782,8 @@ sleep 3"
                 session.is_removed(),
                 told_of_removal(&mut frames),
                 stored(),
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
             ),
             (
                 1,
@@ -4823,7 +4834,7 @@ sleep 3"
         );
         let closes = Closes::default();
         write_step::set(workspace.root(), "t/config.toml", write_step::At::Proof, {
-            let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(&closes));
+            let (docs, closes) = (Arc::clone(&state.workspace.docs), Arc::clone(&closes));
             move || closes.lock().unwrap().push(docs.freeze())
         });
         end_closes_as_it_is_put(&workspace, "t/config.toml", &closes);
@@ -4834,9 +4845,9 @@ sleep 3"
                 answer,
                 entries_in(&root.path().join("t")),
                 stored(),
-                state.doc_sessions.get("t/config.toml").is_none(),
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
+                state.workspace.docs.get("t/config.toml").is_none(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
             ),
             (
                 1,
@@ -5064,9 +5075,9 @@ sleep 3"
             registered(&state, "t/config.toml", &session),
             session.is_removed(),
         );
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         session.test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         let removed = session.is_removed();
         let retried = write_answer(&state, "", body).await;
         assert_eq!(
@@ -5121,7 +5132,7 @@ sleep 3"
             workspace.read_text("t/bootstrap.md").unwrap() == old_bootstrap,
             (view.content, view.authority_version),
         );
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         let folded = session.http_read_view().content == theirs;
         let retried = write_answer(&state, "", body).await;
         assert_eq!(
@@ -5966,7 +5977,7 @@ sleep 3"
         use crate::self_writes::SelfWriteOrigin;
 
         let (_cfg, root, state, workspace) = team_app();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let body = write_body("teams/alpha", &sample_config()).to_string();
         let response = write_response(&state, "?w=w1", body).await;
         let ticket = issued(&response).ticket;
@@ -5978,7 +5989,7 @@ sleep 3"
                 workspace.read_text("teams/alpha/config.toml").ok(),
                 workspace.read_text("teams/alpha/bootstrap.md").ok(),
                 state.self_writes.origin("teams/alpha/config.toml"),
-                state.gate.test_witness().admissions(),
+                state.workspace.gate.test_witness().admissions(),
             ),
             (
                 written(),
@@ -6034,7 +6045,10 @@ sleep 3"
         const MISMATCH: &str = "operation identity mismatch";
         let (_cfg, root, ours, _workspace) = team_app();
         let (_their_cfg, their_root, theirs, _their_workspace) = team_app();
-        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        assert_eq!(
+            ours.workspace.gate.test_generation(),
+            theirs.workspace.gate.test_generation()
+        );
         let foreign =
             minted_admit::<PostTeamConfigWrite>(&theirs, WRITE_PATH, team_write_input()).await;
         let Err(TeamRefusal { message, response }) =
@@ -6047,8 +6061,8 @@ sleep 3"
             answer_of(*response).await,
             entries_in(root.path()),
             entries_in(their_root.path()),
-            ours.gate.test_witness().admissions(),
-            theirs.gate.test_witness().admissions(),
+            ours.workspace.gate.test_witness().admissions(),
+            theirs.workspace.gate.test_witness().admissions(),
         );
         let own = minted_admit::<PostTeamConfigWrite>(&ours, WRITE_PATH, team_write_input()).await;
         let own_write = top_level(ours.workspace.op_write_team_config(&ours, own)).await;
@@ -6114,7 +6128,7 @@ sleep 3"
             (
                 readings,
                 entries_in(root.path()),
-                state.gate.test_witness().admissions()
+                state.workspace.gate.test_witness().admissions()
             ),
             (
                 vec![

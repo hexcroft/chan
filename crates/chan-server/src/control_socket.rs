@@ -6188,7 +6188,7 @@ pub(crate) mod open_tests {
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
         let path = "note.md";
-        let held = state.gate.test_hold_key(path).await;
+        let held = state.workspace.test_gate().test_hold_key(path).await;
         let response = request_open(&ctx, root.path().join(path)).await;
         drop(held);
         let ControlResponse::Error { message } = response else {
@@ -6201,8 +6201,8 @@ pub(crate) mod open_tests {
             frames.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     #[tokio::test]
@@ -6211,7 +6211,7 @@ pub(crate) mod open_tests {
         let ctx = ready_open_context(&state);
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("notes").unwrap();
         let path = "notes/new.md";
         at_open_path_create(workspace.root(), path, {
@@ -6233,8 +6233,8 @@ pub(crate) mod open_tests {
             frames.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     #[tokio::test]
@@ -6243,14 +6243,14 @@ pub(crate) mod open_tests {
         let ctx = ready_open_context(&state);
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "new.md";
         let (tx, frozen) = std::sync::mpsc::channel();
         at_open_path_create(workspace.root(), path, {
             let state = Arc::clone(&state);
             move || {
                 assert!(state.self_writes.should_suppress(path));
-                tx.send(state.scene_sessions.freeze()).unwrap();
+                tx.send(state.workspace.test_scenes().freeze()).unwrap();
             }
         });
         let response = request_open(&ctx, root.path().join(path)).await;
@@ -6267,8 +6267,8 @@ pub(crate) mod open_tests {
             frames.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     /// A create whose destination's preparation meets a close of the
@@ -6286,7 +6286,7 @@ pub(crate) mod open_tests {
         let ctx = ready_open_context(&state);
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "n.md";
         workspace.write_text(path, "same").unwrap();
         let stat = workspace.stat(path).unwrap();
@@ -6300,7 +6300,8 @@ pub(crate) mod open_tests {
         let stored =
             || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
         let mut page = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, path, "w-page", None)
             .await
             .unwrap();
@@ -6311,7 +6312,7 @@ pub(crate) mod open_tests {
         let store = workspace.editor_sessions().unwrap().root().to_path_buf();
         let closes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observing = stages::observe({
-            let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(&closes));
+            let (docs, closes) = (Arc::clone(state.workspace.test_docs()), Arc::clone(&closes));
             move |at, named, reached| {
                 if at == store.as_path()
                     && named == "lineage/f/n.md/record"
@@ -6339,7 +6340,8 @@ pub(crate) mod open_tests {
             opened += usize::from(frame["command"] == "open_file");
         }
         let registered = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get(path)
             .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
         let mut told = false;
@@ -6374,8 +6376,8 @@ pub(crate) mod open_tests {
              socket reports, a file at the name, the name noted, the open commands sent, the \
              session removed, its page told, the session still registered, the history stored)"
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     #[test]
@@ -6390,7 +6392,7 @@ pub(crate) mod open_tests {
             let ctx = ready_open_context(&state);
             let _guard = ctx.session_registry.join("w-open", true, None).guard;
             let mut frames = ctx.events_tx.subscribe();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let path = "note.md";
             // The escape probe also uses the pool. Observe the create itself.
             let (tx, published) = std::sync::mpsc::channel();
@@ -6399,8 +6401,11 @@ pub(crate) mod open_tests {
                 move || {
                     tx.send((
                         std::thread::current().id(),
-                        state.gate.test_users(crate::path_gate::ROOT_KEY),
-                        state.gate.fences().covers(path),
+                        state
+                            .workspace
+                            .test_gate()
+                            .test_users(crate::path_gate::ROOT_KEY),
+                        state.workspace.test_gate().fences().covers(path),
                         state.self_writes.origin(path),
                     ))
                     .unwrap();
@@ -6428,8 +6433,8 @@ pub(crate) mod open_tests {
             assert_eq!(frame["command"], "open_file");
             assert_eq!(frame["path"], path);
             assert_eq!(frame["window_id"], "w-open");
-            assert_eq!(state.gate.test_keys_in_use(), 0);
-            assert!(state.gate.fences().is_empty());
+            assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+            assert!(state.workspace.test_gate().fences().is_empty());
         });
     }
 
@@ -6441,7 +6446,7 @@ pub(crate) mod open_tests {
         let ctx = ready_open_context(&state);
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "note.md";
         let (entered, ready) = tokio::sync::oneshot::channel();
         let (resume, wait) = std::sync::mpsc::channel();
@@ -6454,7 +6459,7 @@ pub(crate) mod open_tests {
             response = request_open(&ctx, root.path().join(path)) => panic!("{response:?}"),
             result = tokio::time::timeout(Duration::from_secs(5), ready) => result.unwrap().unwrap(),
         }
-        assert!(state.gate.fences().covers(path));
+        assert!(state.workspace.test_gate().fences().covers(path));
         assert!(!workspace.exists(path));
         resume.send(()).unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
@@ -6465,8 +6470,8 @@ pub(crate) mod open_tests {
         assert_eq!(frame["command"], "open_file");
         assert_eq!(frame["path"], path);
         assert_eq!(workspace.read_text(path).unwrap(), "");
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 }
 
@@ -7336,7 +7341,12 @@ mod tests {
                     guarded_upload(&state, &id, ("dir", dir), "other.pdf", "%PDF-other").await;
                 let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let _hook = late.then(|| {
-                    let target = state.try_workspace().unwrap().root().join("notes/out.pdf");
+                    let target = state
+                        .workspace
+                        .test_workspace()
+                        .unwrap()
+                        .root()
+                        .join("notes/out.pdf");
                     let (fired, path) = (Arc::clone(&fired), root.path().join("notes/out.pdf"));
                     chan_workspace::judged_publish_hooks::set(&target, move || {
                         fired.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8128,11 +8138,12 @@ mod tests {
         .await
         .expect("workspace tenant starts");
         let state = app.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .unwrap();
@@ -8155,7 +8166,7 @@ mod tests {
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             handle_unserve(
-                &state.unserve,
+                state.workspace.test_scope(),
                 &root,
                 false,
                 chan_workspace::UnsavedText::Refuse,
@@ -8165,12 +8176,13 @@ mod tests {
         .expect("the close answered");
         let shut = *state.shutdown_rx.borrow();
         let held = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         let pushed = doc
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -8242,11 +8254,12 @@ mod tests {
         .await
         .expect("workspace tenant starts");
         let state = app.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .unwrap();
@@ -8263,7 +8276,7 @@ mod tests {
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             handle_unserve(
-                &state.unserve,
+                state.workspace.test_scope(),
                 &root,
                 true,
                 chan_workspace::UnsavedText::Discard,
@@ -8273,7 +8286,7 @@ mod tests {
         .expect("the forget answered");
         let shut = *state.shutdown_rx.borrow();
         app.tasks.shutdown().await;
-        let frozen = state.doc_sessions.freezes().held();
+        let frozen = state.workspace.test_docs().freezes().held();
         mode(&root, 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -9936,7 +9949,7 @@ mod tests {
 
         assert!(err.starts_with("cannot open fresh.md:"), "{err}");
         assert!(
-            !state.try_workspace().unwrap().exists("fresh.md"),
+            !state.workspace.test_workspace().unwrap().exists("fresh.md"),
             "nothing created"
         );
         assert!(rx.try_recv().is_err(), "no window command may queue");
@@ -9962,7 +9975,11 @@ mod tests {
         .expect("open path");
 
         assert!(message.contains("notes/new.md"));
-        assert!(state.try_workspace().unwrap().exists("notes/new.md"));
+        assert!(state
+            .workspace
+            .test_workspace()
+            .unwrap()
+            .exists("notes/new.md"));
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
             .expect("window command json");
         assert_eq!(frame["type"], "window_command");
@@ -10174,10 +10191,15 @@ mod tests {
         .expect("open path");
 
         assert!(message.contains("notes/foo.log"));
-        assert!(state.try_workspace().unwrap().exists("notes/foo.log"));
+        assert!(state
+            .workspace
+            .test_workspace()
+            .unwrap()
+            .exists("notes/foo.log"));
         assert_eq!(
             state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .unwrap()
                 .read_text("notes/foo.log")
                 .expect("read"),
@@ -10203,17 +10225,21 @@ mod tests {
             let mut rx = state.events_tx.subscribe();
             let path = root.path().join(rel);
             let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            open_tests::at_open_path_create(state.try_workspace().unwrap().root(), rel, {
-                let fired = Arc::clone(&fired);
-                let path = path.clone();
-                move || {
-                    fired.store(true, std::sync::atomic::Ordering::SeqCst);
-                    match entry {
-                        "text" => std::fs::write(&path, "# theirs\n").expect("text"),
-                        _ => std::fs::create_dir(&path).expect("directory"),
+            open_tests::at_open_path_create(
+                state.workspace.test_workspace().unwrap().root(),
+                rel,
+                {
+                    let fired = Arc::clone(&fired);
+                    let path = path.clone();
+                    move || {
+                        fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                        match entry {
+                            "text" => std::fs::write(&path, "# theirs\n").expect("text"),
+                            _ => std::fs::create_dir(&path).expect("directory"),
+                        }
                     }
-                }
-            });
+                },
+            );
 
             let opened = open_for_test(
                 &state,
@@ -10284,18 +10310,22 @@ mod tests {
             let mut rx = state.events_tx.subscribe();
             let path = root.path().join(rel);
             let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            open_tests::at_open_path_create(state.try_workspace().unwrap().root(), rel, {
-                let fired = Arc::clone(&fired);
-                let path = path.clone();
-                move || {
-                    fired.store(true, std::sync::atomic::Ordering::SeqCst);
-                    match entry {
-                        "directory" => std::fs::create_dir(&path).expect("directory"),
-                        "binary" => std::fs::write(&path, [0u8, 1, 2, 3]).expect("binary"),
-                        _ => {}
+            open_tests::at_open_path_create(
+                state.workspace.test_workspace().unwrap().root(),
+                rel,
+                {
+                    let fired = Arc::clone(&fired);
+                    let path = path.clone();
+                    move || {
+                        fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                        match entry {
+                            "directory" => std::fs::create_dir(&path).expect("directory"),
+                            "binary" => std::fs::write(&path, [0u8, 1, 2, 3]).expect("binary"),
+                            _ => {}
+                        }
                     }
-                }
-            });
+                },
+            );
 
             let opened = open_for_test(
                 &state,
@@ -10395,10 +10425,14 @@ mod tests {
         );
 
         let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        open_tests::at_open_path_create(state.try_workspace().unwrap().root(), "fresh.md", {
-            let fired = Arc::clone(&fired);
-            move || fired.store(true, std::sync::atomic::Ordering::SeqCst)
-        });
+        open_tests::at_open_path_create(
+            state.workspace.test_workspace().unwrap().root(),
+            "fresh.md",
+            {
+                let fired = Arc::clone(&fired);
+                move || fired.store(true, std::sync::atomic::Ordering::SeqCst)
+            },
+        );
         open_for_test(
             &state,
             &root.path().join("fresh.md"),
@@ -10412,7 +10446,10 @@ mod tests {
             !fired.load(std::sync::atomic::Ordering::SeqCst),
             "a refused open reached the create"
         );
-        open_tests::open_path_before_create(state.try_workspace().unwrap().root(), "fresh.md");
+        open_tests::open_path_before_create(
+            state.workspace.test_workspace().unwrap().root(),
+            "fresh.md",
+        );
         assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!root.path().join("fresh.md").exists());
         assert_eq!(

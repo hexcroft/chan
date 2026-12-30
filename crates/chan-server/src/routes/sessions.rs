@@ -370,7 +370,7 @@ mod tests {
     /// tenant's where the state's cell holds a workspace, and the terminal
     /// tenant's where it holds none.
     fn table_of(state: &AppState) -> TenantTable {
-        if state.try_workspace().is_ok() {
+        if state.workspace.test_workspace().is_ok() {
             TenantTable::Workspace
         } else {
             TenantTable::Terminal
@@ -856,7 +856,7 @@ mod tests {
         use tower::ServiceExt;
 
         const BODY: &[u8] = b"{\"saved\":true}";
-        let workspace = state.try_workspace().ok();
+        let workspace = state.workspace.test_workspace().ok();
         let read = || match &workspace {
             Some(workspace) => workspace.get_session(&key).unwrap(),
             None => crate::terminal_blob::get(state.terminal_session_dir.as_ref().unwrap(), &key)
@@ -999,7 +999,7 @@ mod tests {
     fn api_get_session_runs_off_runtime_thread() {
         one_blocking_thread_runtime().block_on(async {
             let (_cfg, _root, state) = workspace_state();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.put_session("win-1", b"{\"saved\":true}").unwrap();
             let resp =
                 assert_uses_blocking_pool(api_get_session(State(state), query("win-1", None)))
@@ -1014,7 +1014,7 @@ mod tests {
     fn api_put_session_runs_off_runtime_thread() {
         one_blocking_thread_runtime().block_on(async {
             let (_cfg, _root, state) = workspace_state();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let resp = assert_uses_blocking_pool(api_put_session(
                 State(state),
                 query("win-1", None),
@@ -1033,7 +1033,7 @@ mod tests {
     fn api_delete_session_runs_off_runtime_thread() {
         one_blocking_thread_runtime().block_on(async {
             let (_cfg, _root, state) = workspace_state();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.put_session("win-1", b"{}").unwrap();
             let resp =
                 assert_uses_blocking_pool(api_delete_session(State(state), query("win-1", None)))
@@ -1048,7 +1048,8 @@ mod tests {
         one_blocking_thread_runtime().block_on(async {
             let (_cfg, _root, state) = workspace_state();
             state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .unwrap()
                 .put_session("win-1", b"{}")
                 .unwrap();

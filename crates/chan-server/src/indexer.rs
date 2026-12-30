@@ -3948,8 +3948,8 @@ mod tests {
 
     // `install_workspace_cell` spawns a second indexer over the same workspace
     // when a reset or import drain fails, and a handler's clone of the first
-    // `Arc<Indexer>` (`AppState::try_indexer`) can drop after that. The first
-    // indexer's drop must leave the second one's driver installed.
+    // `Arc<Indexer>` (`TenantWorkspace::snapshot`) can drop after that. The
+    // first indexer's drop must leave the second one's driver installed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_an_earlier_indexer_keeps_a_later_ones_driver() {
         let (_cfg, dir, workspace) = setup_workspace();

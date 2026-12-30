@@ -6,18 +6,14 @@
 //! the process.
 
 use std::collections::HashMap;
-#[cfg(test)]
-use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use chan_workspace::WatchEvent;
 #[cfg(test)]
-use chan_workspace::{Library, Workspace};
+use chan_workspace::Workspace;
 use tokio::sync::{broadcast, watch};
 
-#[cfg(test)]
-use crate::path_gate::indexer;
 #[cfg(test)]
 pub(crate) use crate::path_gate::ProvisionalFolders;
 pub(crate) use crate::path_gate::{
@@ -29,16 +25,9 @@ use crate::{EditorPrefs, ServerConfig};
 
 /// Server state shared across all handlers.
 pub struct AppState {
-    #[cfg(test)]
-    pub library: Library,
     /// Tenant lifecycle scope, including the weak host used to route outside opens.
     #[cfg(test)]
     pub unserve: chan_library::UnserveScope,
-    /// Workspace root resolved at boot. Stays stable for the server's
-    /// lifetime even when `workspace_cell` is swapped during a reset
-    /// (the swap reopens against the same root).
-    #[cfg(test)]
-    pub workspace_root: PathBuf,
     /// Live workspace + its watcher, behind an async RwLock so
     /// /api/storage/reset can drop and reopen them without restarting the
     /// process. Always `Some` outside the brief swap window inside reset
@@ -309,44 +298,6 @@ impl AppState {
     pub fn try_workspace(&self) -> Result<Arc<Workspace>, StateAccessError> {
         Ok(self.workspace.snapshot()?.0)
     }
-
-    /// Snapshot the live indexer Arc without waiting for a reset writer.
-    #[cfg(test)]
-    pub fn try_indexer(&self) -> Result<Arc<indexer::Indexer>, StateAccessError> {
-        Ok(self.try_workspace_and_indexer()?.1)
-    }
-
-    /// Keep a directory coverage cache paired with its workspace across
-    /// resets. Full-text reader generations are local to an open workspace.
-    #[cfg(test)]
-    pub(crate) fn try_workspace_and_indexer(
-        &self,
-    ) -> Result<(Arc<Workspace>, Arc<indexer::Indexer>), StateAccessError> {
-        self.workspace.snapshot()
-    }
-
-    /// Admit `op` to a mutation of `prefixes`
-    /// ([`TenantWorkspace::admit_mutation`](crate::path_gate::TenantWorkspace::admit_mutation)).
-    #[cfg(test)]
-    pub(crate) async fn admit_mutation(
-        &self,
-        workspace: &Arc<Workspace>,
-        op: crate::path_gate::Op,
-        prefixes: &[String],
-        exact: &[String],
-        cutoff: Option<tokio::time::Instant>,
-    ) -> Result<MutationPaths, crate::path_gate::Refused<chan_workspace::ChanError>> {
-        self.workspace
-            .admit_mutation(
-                workspace,
-                op,
-                self.gate.test_generation(),
-                prefixes,
-                exact,
-                cutoff,
-            )
-            .await
-    }
 }
 
 #[cfg(test)]
@@ -523,7 +474,6 @@ pub(crate) mod test_support {
         let provisional_folders = Arc::new(super::ProvisionalFolders::default());
         AppState {
             unserve: chan_library::UnserveScope::Unsupported,
-            workspace_root: workspace_root.clone(),
             workspace: crate::path_gate::TenantWorkspace::assemble(crate::path_gate::TenantParts {
                 cell: Arc::clone(&workspace_cell),
                 root: workspace_root.clone(),
@@ -535,7 +485,6 @@ pub(crate) mod test_support {
                 reopen_owed: Arc::clone(&reopen_owed),
                 scope: chan_library::UnserveScope::Unsupported,
             }),
-            library,
             workspace_cell,
             token: None,
             prefix: Arc::from(""),
@@ -692,7 +641,7 @@ pub(crate) mod test_support {
     #[test]
     fn a_test_state_owns_its_registry_directory_and_shutdown_sender() {
         let state = make_test_state(false);
-        let config_path = state.library.config_path();
+        let config_path = state.workspace.test_library().config_path();
         let registry_dir = config_path
             .parent()
             .expect("registry directory")
@@ -713,7 +662,8 @@ pub(crate) mod test_support {
         // above, not this write, is what shows the state still owns it.
         let workspace = tempfile::tempdir().expect("workspace root");
         let registered = retained
-            .library
+            .workspace
+            .test_library()
             .register_workspace(workspace.path())
             .expect("a retained owner writes the registry");
         let reopened = Library::open_at(config_path).expect("reopen the registry");
@@ -835,7 +785,7 @@ pub(crate) mod test_support {
         let state = make_test_state(false);
 
         assert!(matches!(
-            state.try_workspace(),
+            state.workspace.test_workspace(),
             Err(super::StateAccessError::Missing)
         ));
     }
@@ -882,7 +832,8 @@ pub(crate) mod test_support {
         // The access is spawned first, so an access that blocks parks the
         // only runtime thread before the unrelated task can run.
         let access_state = state.clone();
-        let access = tokio::spawn(async move { access_state.try_workspace().map(|_| ()) });
+        let access =
+            tokio::spawn(async move { access_state.workspace.test_workspace().map(|_| ()) });
         let progress = tokio::spawn(tokio::task::yield_now());
         let access = access.await.expect("access task");
         progress.await.expect("unrelated task");
@@ -911,7 +862,7 @@ pub(crate) mod test_support {
             .expect("workspace cell writer");
 
         assert!(matches!(
-            state.try_indexer(),
+            state.workspace.test_snapshot().map(|(_, indexer)| indexer),
             Err(super::StateAccessError::Busy)
         ));
     }

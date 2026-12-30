@@ -1292,9 +1292,9 @@ mod tenant_builder_tests {
         // records were loaded.
         for state in [&workspace_app.state, &terminal_app.state, &files_app.state] {
             let probe = async {
-                state.gate.try_admit(
+                state.workspace.test_gate().try_admit(
                     crate::path_gate::Op::Read,
-                    state.gate.test_generation(),
+                    state.workspace.test_gate().test_generation(),
                     "a.md",
                 )
             };
@@ -1504,10 +1504,10 @@ mod tenant_builder_tests {
         assert!(workspace_app.mcp_bridge.is_some());
         assert!(terminal_app.mcp_bridge.is_none());
         assert!(files_app.mcp_bridge.is_none());
-        assert_eq!(workspace_app.state.workspace_root, workspace_root);
+        assert_eq!(*workspace_app.state.workspace.test_root(), workspace_root);
         assert_eq!(workspace_app.state.token.as_ref(), Some(&persisted_token));
         assert_eq!(
-            terminal_app.state.workspace_root,
+            *terminal_app.state.workspace.test_root(),
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
         );
         assert_ne!(terminal_app.state.token, workspace_app.state.token);
@@ -1674,7 +1674,7 @@ mod terminal_router_tests {
         )
         .await
         .expect("build terminal app");
-        assert_eq!(artifacts.state.workspace_root, cwd.path());
+        assert_eq!(*artifacts.state.workspace.test_root(), cwd.path());
         assert_eq!(
             chan_library::terminal_tenant_root(None),
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),

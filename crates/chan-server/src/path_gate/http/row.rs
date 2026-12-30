@@ -1933,7 +1933,7 @@ mod tests {
     #[tokio::test]
     async fn a_row_is_left_only_through_an_arm_of_its_own_that_runs_no_operation() {
         let state = make_test_state(false);
-        let log = state.gate.test_witness();
+        let log = state.workspace.gate.test_witness();
         let mut recorded = Vec::new();
         for (table, branch, leaves) in [
             // The arms of the terminal's row: its Files surface and the
@@ -2134,8 +2134,8 @@ mod tests {
     #[tokio::test]
     async fn a_row_admits_only_down_an_arm_that_runs_the_operation_asked() {
         let state = make_test_state(false);
-        let log = state.gate.test_witness();
-        let generation = state.gate.test_generation();
+        let log = state.workspace.gate.test_witness();
+        let generation = state.workspace.gate.test_generation();
         let mut recorded = Vec::new();
         for (exit, branch, out) in [
             // Each read down its own arm.
@@ -2351,7 +2351,7 @@ mod tests {
     #[tokio::test]
     async fn a_row_is_taken_by_tenant_only_as_its_operations_row_or_one_with_no_workspace_effect() {
         let state = make_test_state(false);
-        let log = state.gate.test_witness();
+        let log = state.workspace.gate.test_witness();
         for (table, verb, arm) in [
             // The delete's own row on each tenant.
             (TenantTable::Workspace, Verb::Delete, Some("workspace")),

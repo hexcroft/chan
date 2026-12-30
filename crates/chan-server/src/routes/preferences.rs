@@ -677,18 +677,21 @@ mod tests {
     fn effective_transfer_cap_is_read_only() {
         let state = make_test_state(false);
         let view = preferences_view(&state).expect("preferences view");
-        assert_eq!(view.transfer_max_bytes, state.library.transfer_max_bytes());
+        assert_eq!(
+            view.transfer_max_bytes,
+            state.workspace.test_library().transfer_max_bytes()
+        );
         let json = serde_json::to_value(view).expect("serialize");
         assert_eq!(
             json["transfer_max_bytes"],
-            state.library.transfer_max_bytes()
+            state.workspace.test_library().transfer_max_bytes()
         );
 
         assert!(
             serde_json::from_value::<PatchConfigBody>(json!({
                 "expected_revision": 1,
                 "preferences": {
-                    "transfer_max_bytes": state.library.transfer_max_bytes()
+                    "transfer_max_bytes": state.workspace.test_library().transfer_max_bytes()
                 }
             }))
             .is_err(),

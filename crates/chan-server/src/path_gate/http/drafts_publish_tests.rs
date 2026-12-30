@@ -121,7 +121,7 @@ fn entries(dir: &Path) -> Vec<String> {
 async fn creation_held_at_a_step_is_not_listed(uri: &str, step: Step) {
     let app = route_test_app();
     let router = crate::router(app.state.clone());
-    let workspace = app.state.try_workspace().unwrap();
+    let workspace = app.state.workspace.test_workspace().unwrap();
     let Hold { reached, release } = hold(workspace.drafts_dir(), step);
 
     let mut create = spawn_post(&router, uri, None);
@@ -168,7 +168,7 @@ async fn a_note_held_with_its_primary_written_is_not_listed() {
 async fn a_created_draft_is_listed_whole(uri: &str, leaf: &str, seed: &str) {
     let app = route_test_app();
     let router = crate::router(app.state.clone());
-    let workspace = app.state.try_workspace().unwrap();
+    let workspace = app.state.workspace.test_workspace().unwrap();
 
     let (status, created) = post_window_mutation(&router, uri, None).await;
     assert_eq!(status, StatusCode::OK, "{created}");
@@ -216,7 +216,7 @@ async fn a_created_diagram_is_listed_whole() {
 async fn a_creation_that_fails_midway_leaves_no_draft() {
     let app = route_test_app();
     let router = crate::router(app.state.clone());
-    let workspace = app.state.try_workspace().unwrap();
+    let workspace = app.state.workspace.test_workspace().unwrap();
     draft_hold::on_step(workspace.drafts_dir(), draft_hold::MARKER_WRITTEN, |_| {
         Err(std::io::Error::other("injected creation failure"))
     });
@@ -249,7 +249,7 @@ async fn a_creation_that_fails_midway_leaves_no_draft() {
 async fn a_draft_whose_primary_is_removed_lists_as_broken_with_its_discard_source() {
     let app = route_test_app();
     let router = crate::router(app.state.clone());
-    let workspace = app.state.try_workspace().unwrap();
+    let workspace = app.state.workspace.test_workspace().unwrap();
     let (status, created) = post_create_draft(&router, None).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     std::fs::remove_file(workspace.drafts_dir().join("untitled/draft.md")).unwrap();
@@ -287,7 +287,7 @@ async fn a_draft_whose_primary_is_removed_lists_as_broken_with_its_discard_sourc
 async fn promotion_removing_its_source_is_not_listed_broken(attachment: bool, target: &str) {
     let app = route_test_app();
     let router = crate::router(app.state.clone());
-    let workspace = app.state.try_workspace().unwrap();
+    let workspace = app.state.workspace.test_workspace().unwrap();
     let (status, created) = post_create_draft(&router, None).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     if attachment {
@@ -335,7 +335,7 @@ async fn a_directory_promotion_removing_its_source_is_not_listed_broken() {
 async fn a_promotion_whose_retired_copy_cannot_be_removed_answers_its_target() {
     let app = route_test_app();
     let router = crate::router(app.state.clone());
-    let workspace = app.state.try_workspace().unwrap();
+    let workspace = app.state.workspace.test_workspace().unwrap();
     let (status, created) = post_create_draft(&router, None).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     draft_hold::on_step(workspace.drafts_dir(), draft_hold::SOURCE_REMOVING, |_| {

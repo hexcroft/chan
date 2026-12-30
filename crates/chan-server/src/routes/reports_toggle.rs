@@ -171,7 +171,7 @@ mod tests {
     async fn preparing_aggregate_reports_is_opt_in_and_broadcasts_completion() {
         let app = route_test_app();
         std::fs::write(app._root.path().join("sample.rs"), "fn f() {}\n").unwrap();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         let mut events = app.state.events_tx.subscribe();
         let router = crate::router(app.state);
         assert_eq!(

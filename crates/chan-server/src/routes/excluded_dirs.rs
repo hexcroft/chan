@@ -264,7 +264,12 @@ mod tests {
 
     /// The names the workspace stores as its additions.
     fn stored(app: &RouteTestApp) -> Vec<String> {
-        app.state.try_workspace().unwrap().excluded_dirs().unwrap()
+        app.state
+            .workspace
+            .test_workspace()
+            .unwrap()
+            .excluded_dirs()
+            .unwrap()
     }
 
     /// The additions as the workspace's index config file holds them.
@@ -297,7 +302,8 @@ mod tests {
     #[cfg(unix)]
     fn effective(app: &RouteTestApp) -> Vec<String> {
         app.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .effective_excluded_dirs()
             .unwrap()
@@ -464,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn where_a_backslash_separates_a_new_name_that_holds_one_is_a_path() {
         let app = route_test_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         let view = app.state.workspace.read_view().unwrap();
         #[cfg(unix)]
         std::fs::create_dir(app.root.path().join("src\\gen")).unwrap();
@@ -550,7 +556,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let app = route_test_app();
-            let workspace = app.state.try_workspace().unwrap();
+            let workspace = app.state.workspace.test_workspace().unwrap();
             workspace.report().unwrap();
             let router = crate::router(app.state.clone());
             let request = Request::put("/api/index/excluded-dirs")

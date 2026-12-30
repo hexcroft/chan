@@ -145,7 +145,8 @@ async fn event_watch_client_close_is_echoed() {
 async fn doc_client_close_is_echoed() {
     let (_cfg, _root, state) = tests::served_state();
     state
-        .try_workspace()
+        .workspace
+        .test_workspace()
         .unwrap()
         .write_text("a.md", "note\n")
         .unwrap();
@@ -165,7 +166,7 @@ async fn doc_client_close_is_echoed() {
 #[tokio::test]
 async fn scene_client_close_is_echoed() {
     let (_cfg, _root, state) = tests::served_state();
-    state.try_workspace().unwrap().write_text(
+    state.workspace.test_workspace().unwrap().write_text(
         "b.excalidraw",
         r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#,
     ).unwrap();

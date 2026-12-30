@@ -1418,7 +1418,7 @@ mod tests {
     /// hold in `hold`.
     fn freeze_into(state: &Arc<AppState>, hold: &Kept<FreezeHold>) -> impl FnOnce() + Send {
         let (state, hold) = (Arc::clone(state), Arc::clone(hold));
-        move || *hold.lock().unwrap() = Some(state.doc_sessions.freeze())
+        move || *hold.lock().unwrap() = Some(state.workspace.docs.freeze())
     }
 
     /// A step that lets go of what `kept` holds.
@@ -1431,7 +1431,7 @@ mod tests {
     /// takes as that write would.
     fn provisional(state: &Arc<AppState>, folders: &[&str]) -> ProvisionalHold {
         let folders: Vec<String> = folders.iter().map(|folder| folder.to_string()).collect();
-        state.provisional_folders.hold(&folders)
+        state.workspace.provisional.hold(&folders)
     }
 
     type Frames = tokio::sync::mpsc::UnboundedReceiver<String>;
@@ -1457,9 +1457,10 @@ mod tests {
 
     /// A page's first attach to `path`, its snapshot already read.
     async fn attach_page(state: &Arc<AppState>, path: &str) -> (DocAttachHandle, Frames) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, path, "w-page", None)
             .await
             .expect("attach");
@@ -1529,19 +1530,20 @@ mod tests {
     ) -> (DocAttachHandle, Arc<DocSession>) {
         use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
 
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = attach_page(state, path).await;
         let session = Arc::clone(page.session());
         std::fs::remove_file(root.join(path)).unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(
                 &workspace,
                 WatchEvent::file(WatchKind::Removed, path, WorkspaceGeneration::default()),
             )
             .await;
         session.test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert!(session.is_removed(), "fixture: the session is removed");
         (page, session)
     }
@@ -1549,7 +1551,8 @@ mod tests {
     /// Whether `session` is still the registry's session at `path`.
     fn registered(state: &Arc<AppState>, path: &str, session: &Arc<DocSession>) -> bool {
         state
-            .doc_sessions
+            .workspace
+            .docs
             .get(path)
             .is_some_and(|live| Arc::ptr_eq(&live, session))
     }
@@ -1740,7 +1743,7 @@ mod tests {
         let (history, _) = stored().unwrap();
         let answer = import(&state, "", "Contacts", &names(1..=1), true).await;
         let text = workspace.read_text(&path).unwrap();
-        let session = state.doc_sessions.get(&path).map(|session| {
+        let session = state.workspace.docs.get(&path).map(|session| {
             let view = session.http_read_view();
             (view.content == text, view.authority_version, view.epoch)
         });
@@ -1842,7 +1845,7 @@ mod tests {
                     .read_text(&path)
                     .is_ok_and(|text| is_body(&text, 1)),
                 stored(),
-                state.doc_sessions.get(&path).is_none(),
+                state.workspace.docs.get(&path).is_none(),
             ));
             expected.push((overwrite, wrote(vec![path]), true, None, true));
         }
@@ -1867,7 +1870,7 @@ mod tests {
                 workspace
                     .read_text(&path)
                     .is_ok_and(|text| is_body(&text, 1)),
-                state.doc_sessions.get(&path).is_none(),
+                state.workspace.docs.get(&path).is_none(),
                 session.is_removed(),
             ),
             (wrote(vec![path]), true, true, true),
@@ -2126,7 +2129,7 @@ mod tests {
     #[tokio::test]
     async fn a_close_of_the_editors_refuses_the_import_with_nothing_made() {
         let (_cfg, root, state, _workspace) = app();
-        let _frozen = state.doc_sessions.freeze();
+        let _frozen = state.workspace.docs.freeze();
         let answer = import(&state, "", "Contacts", &names(1..=1), false).await;
         assert_eq!(
             (answer, root.path().join("Contacts").exists()),
@@ -2233,7 +2236,7 @@ mod tests {
         let hold = kept(None);
         import_step::set(workspace.root(), "Contacts", At::Admitted(1), {
             let (state, hold) = (Arc::clone(&state), Arc::clone(&hold));
-            move || *hold.lock().unwrap() = Some(state.scene_sessions.freeze())
+            move || *hold.lock().unwrap() = Some(state.workspace.scenes.freeze())
         });
         let answer = import(&state, "", "Contacts", &names(1..=1), false).await;
         let held = hold.lock().unwrap().take().is_some();
@@ -2437,8 +2440,8 @@ mod tests {
             (
                 answer,
                 root.path().join("A").exists(),
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
             ),
             (busy(), false, 0, true),
             "(the answer, A there, the gate's keys in use, no fence raised)"
@@ -2610,7 +2613,7 @@ mod tests {
         workspace.create_dir("A/Contacts").unwrap();
         let looked_up = note("A/Contacts", 65);
         let stored = cold_history(&workspace, &looked_up);
-        let key = state.gate.test_hold_key(&looked_up).await;
+        let key = state.workspace.gate.test_hold_key(&looked_up).await;
         import_step::set(workspace.root(), "A/Contacts", At::Gap(2), {
             let root = root.path().to_path_buf();
             move || std::fs::rename(root.join("A/Contacts"), root.join("A/Gone")).unwrap()
@@ -2681,7 +2684,7 @@ mod tests {
                 let folders: Vec<String> = folders.iter().map(|f| f.to_string()).collect();
                 import_step::set(workspace.root(), dir, At::Admitted(chunk), move || {
                     let dir = folder;
-                    let gate = &state.gate;
+                    let gate = &state.workspace.gate;
                     let covered = |n: usize| gate.fences().covers(&note(&dir, n));
                     seen.lock().unwrap().push((
                         chunk,
@@ -2734,7 +2737,7 @@ mod tests {
         let held = hold_at(&workspace, "Contacts", At::Admitted(1));
         let mut request = spawn_import(&state, "Contacts", names(1..=2), false);
         reach(&mut request, held.entered).await;
-        let fences = state.gate.fences();
+        let fences = state.workspace.gate.fences();
         let covered = (
             fences.covers(&note("Contacts", 1)),
             fences.covers(&note("Contacts", 2)),
@@ -2774,8 +2777,8 @@ mod tests {
                 (made, made_retry, made_body["code"].clone()),
                 still_held,
                 answer,
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
             ),
             (
                 (true, true, false, false),
@@ -2799,7 +2802,13 @@ mod tests {
     async fn a_busy_later_chunk_fails_its_notes_and_the_import_goes_on() {
         let (_cfg, _root, state, workspace) = app();
         workspace.create_dir("Contacts").unwrap();
-        let key = kept(Some(state.gate.test_hold_key(&note("Contacts", 70)).await));
+        let key = kept(Some(
+            state
+                .workspace
+                .gate
+                .test_hold_key(&note("Contacts", 70))
+                .await,
+        ));
         import_step::set(workspace.root(), "Contacts", At::Gap(3), let_go(&key));
         let answer = import(&state, "", "Contacts", &names(1..=129), false).await;
         assert_eq!(
@@ -2828,13 +2837,14 @@ mod tests {
     async fn a_contacts_chunk_after_a_new_generation_fails_its_notes_and_the_import_goes_on() {
         let (_cfg, _root, state, workspace) = app();
         workspace.create_dir("Contacts").unwrap();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         import_step::set(workspace.root(), "Contacts", At::Plan(2), {
-            let gate = Arc::clone(&state.gate);
+            let gate = Arc::clone(&state.workspace.gate);
             move || gate.test_advance_generation()
         });
         let answer = import(&state, "", "Contacts", &names(1..=129), false).await;
         let admitted: Vec<u64> = state
+            .workspace
             .gate
             .test_witness()
             .admissions()
@@ -2866,7 +2876,11 @@ mod tests {
     #[tokio::test]
     async fn a_busy_first_chunk_refuses_the_import_with_nothing_made() {
         let (_cfg, root, state, _workspace) = app();
-        let _key = state.gate.test_hold_key(&note("Contacts", 1)).await;
+        let _key = state
+            .workspace
+            .gate
+            .test_hold_key(&note("Contacts", 1))
+            .await;
         let answer = import(&state, "", "Contacts", &names(1..=2), false).await;
         assert_eq!(
             (answer, root.path().join("Contacts").exists()),
@@ -2893,13 +2907,13 @@ mod tests {
         held.release.send(()).unwrap();
         until("every note lands with nothing held", || {
             (1..=3).all(|n| workspace.exists(&note("Contacts", n)))
-                && state.gate.test_keys_in_use() == 0
+                && state.workspace.gate.test_keys_in_use() == 0
         })
         .await;
         assert_eq!(
             (
                 entries(&root.path().join("Contacts")),
-                state.gate.fences().is_empty()
+                state.workspace.gate.fences().is_empty()
             ),
             (
                 Some(vec![
@@ -3092,12 +3106,12 @@ mod tests {
         let (_cfg, _root, state, workspace) = app();
         let looked_up = note("Contacts", 65);
         let stored = cold_history(&workspace, &looked_up);
-        let key = state.gate.test_hold_key(&looked_up).await;
+        let key = state.workspace.gate.test_hold_key(&looked_up).await;
         let seen = kept(None);
         import_step::set(workspace.root(), "Contacts", At::Admitted(2), {
             let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
             move || {
-                let fences = state.gate.fences();
+                let fences = state.workspace.gate.fences();
                 *seen.lock().unwrap() = Some((
                     fences.covers(&note("Contacts", 66)),
                     fences.covers(&note("Contacts", 65)),
@@ -3144,7 +3158,13 @@ mod tests {
         let before = page.session().http_read_view();
         let mut keys = Vec::new();
         for n in [2, 65, 66] {
-            keys.push(state.gate.test_hold_key(&note("Contacts", n)).await);
+            keys.push(
+                state
+                    .workspace
+                    .gate
+                    .test_hold_key(&note("Contacts", n))
+                    .await,
+            );
         }
         let answer = import(&state, "", "Contacts", &names(1..=66), true).await;
         drop(keys);
@@ -3318,7 +3338,8 @@ mod tests {
         let answer = import(&state, "", "Contacts", &names(1..=65), true).await;
         let text = workspace.read_text(&path).unwrap_or_default();
         let session = state
-            .doc_sessions
+            .workspace
+            .docs
             .get(&path)
             .map(|session| session.http_read_view().content == text);
         assert_eq!(
@@ -3399,7 +3420,7 @@ mod tests {
         let (_cfg, _root, state, workspace) = app();
         let _first = cold_history(&workspace, &note("Contacts", 1));
         let _last = cold_history(&workspace, &note("Contacts", 65));
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let body = form(&[
             ("file", csv(&names(1..=65)).as_slice()),
             ("dest_dir", &b"Contacts"[..]),
@@ -3434,7 +3455,7 @@ mod tests {
                 landed,
                 contacts,
                 state.self_writes.origin(&note("Contacts", 2)),
-                state.gate.test_witness().admissions(),
+                state.workspace.gate.test_witness().admissions(),
             ),
             (
                 listed(
@@ -3472,8 +3493,8 @@ mod tests {
         const IMPORT_PATH: &str = "/api/contacts/import";
         let (_cfg, root, ours, _workspace) = app();
         let (_their_cfg, their_root, theirs, _their_workspace) = app();
-        let generation = ours.gate.test_generation();
-        assert_eq!(generation, theirs.gate.test_generation());
+        let generation = ours.workspace.gate.test_generation();
+        assert_eq!(generation, theirs.workspace.gate.test_generation());
         let body = || {
             form(&[
                 ("file", csv(&names(1..=1)).as_slice()),
@@ -3488,8 +3509,8 @@ mod tests {
             answer_of(refused).await,
             entries(root.path()),
             entries(their_root.path()),
-            ours.gate.test_witness().admissions(),
-            theirs.gate.test_witness().admissions(),
+            ours.workspace.gate.test_witness().admissions(),
+            theirs.workspace.gate.test_witness().admissions(),
         );
         let own =
             minted_admit::<PostContactsImport>(&ours, IMPORT_PATH, import_input(body()).await)
@@ -3499,7 +3520,7 @@ mod tests {
             (
                 refused,
                 answer_of(imported).await,
-                ours.gate.test_witness().admissions()
+                ours.workspace.gate.test_witness().admissions()
             ),
             (
                 (
@@ -3548,7 +3569,7 @@ mod tests {
             (
                 readings,
                 entries(root.path()),
-                state.gate.test_witness().admissions()
+                state.workspace.gate.test_witness().admissions()
             ),
             (
                 vec![

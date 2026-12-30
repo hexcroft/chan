@@ -300,7 +300,7 @@ impl TenantWorkspace {
         }
         #[cfg(test)]
         holds::SNAPSHOT
-            .run_on_pool(&state.workspace_root, &frame.key)
+            .run_on_pool(&state.workspace.root, &frame.key)
             .await;
         Call::new(state, frame, admitted.expected)
             .read(offset)
@@ -338,7 +338,7 @@ impl TenantWorkspace {
         }
         #[cfg(test)]
         holds::SNAPSHOT
-            .run_on_pool(&state.workspace_root, &frame.key)
+            .run_on_pool(&state.workspace.root, &frame.key)
             .await;
         Call::new(state, frame, admitted.expected)
             .write(content, base, mtime_ns, cancel)
@@ -463,7 +463,7 @@ impl Call {
             hold,
             deadline: self.deadline,
             #[cfg(test)]
-            root: self.state.workspace_root.clone(),
+            root: self.state.workspace.root.clone(),
         };
         let cut = tokio::task::spawn_blocking(move || job.run());
         match tokio::time::timeout_at(self.deadline, cut).await {
@@ -496,9 +496,9 @@ impl Call {
         let written = crate::routes::run_to_end("mcp write", async move {
             let written = self.dispatch(&content, claims, &cancel).await;
             #[cfg(test)]
-            holds::note_answer(&self.state.workspace_root, &self.key, &written);
+            holds::note_answer(&self.state.workspace.root, &self.key, &written);
             #[cfg(test)]
-            holds::ENDED.run(&self.state.workspace_root, &self.key);
+            holds::ENDED.run(&self.state.workspace.root, &self.key);
             written
         })
         .await;
@@ -531,7 +531,7 @@ impl Call {
         for dispatch in 0..SESSION_WRITE_DISPATCHES {
             if dispatch > 0 {
                 #[cfg(test)]
-                crate::routes::judged_again_hold::run(&self.state.workspace_root, &self.key);
+                crate::routes::judged_again_hold::run(&self.state.workspace.root, &self.key);
                 if editors_closing(&self.state) {
                     return Err(HostedTextError::Busy);
                 }
@@ -555,7 +555,7 @@ impl Call {
             if let Some(writer) = writer.filter(|writer| writer.session.diverts_http_write()) {
                 #[cfg(test)]
                 holds::SELECTED
-                    .run_on_pool(&self.state.workspace_root, &self.key)
+                    .run_on_pool(&self.state.workspace.root, &self.key)
                     .await;
                 let hold = self
                     .state
@@ -678,7 +678,7 @@ impl Call {
         }
         #[cfg(test)]
         holds::SCENE_JOB
-            .run_on_pool(&self.state.workspace_root, &self.key)
+            .run_on_pool(&self.state.workspace.root, &self.key)
             .await;
         let turn = Arc::new(IssueTurn::new());
         let job = DrawingJob {
@@ -1167,7 +1167,7 @@ impl DrawingJob {
         let _cover = self.cover;
         let incoming = Scene::parse(&self.body);
         #[cfg(test)]
-        holds::SCENE_LOOK.run(&self.state.workspace_root, &self.session.path);
+        holds::SCENE_LOOK.run(&self.state.workspace.root, &self.session.path);
         let looked = match self.workspace.classify_workspace_path(&self.session.path) {
             Ok(WorkspacePath::Regular(stat)) => Some(stat),
             Ok(_) => None,
@@ -1180,12 +1180,12 @@ impl DrawingJob {
             return DrawingTake::Late;
         }
         #[cfg(test)]
-        holds::SCENE_TURN.run(&self.state.workspace_root, &self.session.path);
+        holds::SCENE_TURN.run(&self.state.workspace.root, &self.session.path);
         if !self.turn.issue() {
             return DrawingTake::Late;
         }
         #[cfg(test)]
-        holds::SCENE_ISSUED.run(&self.state.workspace_root, &self.session.path);
+        holds::SCENE_ISSUED.run(&self.state.workspace.root, &self.session.path);
         let editors = self.state.workspace.scenes.freezes();
         let taken = self.session.apply_hosted(
             &self.body,
@@ -1634,7 +1634,7 @@ mod tests {
                 &self.workspace.paths().editor_sessions,
                 &copy.workspace.paths().editor_sessions,
             );
-            let docs = &copy.state.doc_sessions;
+            let docs = &copy.state.workspace.docs;
             let mut first = docs
                 .attach(&copy.workspace, rel, "w-copy", None)
                 .await
@@ -1717,7 +1717,7 @@ mod tests {
     impl Page {
         /// A page of `rel`, its first frames taken.
         async fn attach(fx: &Fixture, rel: &str, named: Option<&'static str>) -> Self {
-            let docs = &fx.state.doc_sessions;
+            let docs = &fx.state.workspace.docs;
             let mut page = match named {
                 Some(client) => {
                     let mut handle = docs
@@ -2021,7 +2021,7 @@ mod tests {
     #[tokio::test]
     async fn hosted_reads_serve_each_surface() {
         let fx = fixture();
-        let docs = &fx.state.doc_sessions;
+        let docs = &fx.state.workspace.docs;
         let store = fx.workspace.paths().editor_sessions.clone();
         let mut served = Vec::new();
         let mut expected = Vec::new();
@@ -2147,7 +2147,8 @@ mod tests {
         fx.put("g.excalidraw", &on_disk);
         let scene = fx
             .state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&fx.workspace, "g.excalidraw", "w")
             .await
             .unwrap();
@@ -2224,7 +2225,7 @@ mod tests {
         let damaged = fx.read("damaged.md", 0).await;
 
         fx.put("retiring.md", "text\n");
-        fx.state.doc_sessions.test_retiring("retiring.md");
+        fx.state.workspace.docs.test_retiring("retiring.md");
         let retiring = fx.read("retiring.md", 0).await;
 
         fx.put("changed.md", "same\n");
@@ -2447,7 +2448,8 @@ mod tests {
         let unnamed_heard = unnamed.frames();
         let mut resumed = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(
                 &fx.workspace,
                 "a.md",
@@ -3075,7 +3077,7 @@ mod tests {
                 answer(&written),
                 fx.text("cold.md"),
                 fx.mtime_ns("cold.md"),
-                fx.state.doc_sessions.get("cold.md").is_none()
+                fx.state.workspace.docs.get("cold.md").is_none()
             ),
             (answer(&conflict), "cold\n".to_owned(), mtime, true),
             "an equal body with another time on the disk path: (the answer, the file, its \
@@ -3728,7 +3730,7 @@ mod tests {
     /// reconciled so the session is removed and still registered.
     async fn a_removed_session_is_evicted_for_the_disk_path(fx: &Fixture) {
         use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
-        let docs = &fx.state.doc_sessions;
+        let docs = &fx.state.workspace.docs;
         fx.put("r.md", "one\n");
         let mut page = Page::attach(fx, "r.md", None).await;
         let session = Arc::clone(page.handle.session());
@@ -3779,7 +3781,7 @@ mod tests {
     /// its slot as it was.
     async fn an_unsettled_removal_is_busy(fx: &Fixture) {
         use chan_workspace::{WatchEvent, WatchKind, WorkspaceGeneration};
-        let docs = &fx.state.doc_sessions;
+        let docs = &fx.state.workspace.docs;
         fx.put("u.md", "one\n");
         let page = Page::attach(fx, "u.md", None).await;
         let session = Arc::clone(page.handle.session());
@@ -3805,7 +3807,7 @@ mod tests {
                 mcp_records(fx),
                 registered(),
                 session.test_lineage_unsettled(),
-                fx.state.gate.test_users("u.md"),
+                fx.state.workspace.gate.test_users("u.md"),
                 temporaries(fx.root.path()),
             ),
             (busy(), None, 0, true, true, 0, Vec::<String>::new()),
@@ -3819,7 +3821,7 @@ mod tests {
     /// create-only once it is retired; a file another writer puts at the
     /// name while the write is held at its commit's handover is kept.
     async fn a_gone_history_is_retired_for_the_disk_path(fx: &Fixture) {
-        let docs = &fx.state.doc_sessions;
+        let docs = &fx.state.workspace.docs;
         docs.test_retiring("g1.md");
         let written = fx.write("g1.md", "new\n", None, None).await;
         let (text, mtime_ns) = file_of(fx, "g1.md");
@@ -3882,7 +3884,7 @@ mod tests {
     /// again.
     async fn a_gone_history_meets_its_admission(fx: &Fixture) {
         use crate::path_gate::doc_sessions::job_holds;
-        let docs = &fx.state.doc_sessions;
+        let docs = &fx.state.workspace.docs;
         let root = fx.workspace.root();
 
         docs.test_retiring("g3.md");
@@ -3963,7 +3965,7 @@ mod tests {
     ) {
         let at = root.clone();
         holds::SELECTED.set(&at, "x.md", move || {
-            if let Some(session) = state.doc_sessions.get("x.md") {
+            if let Some(session) = state.workspace.docs.get("x.md") {
                 session.test_close();
             }
             if closed.fetch_add(1, Ordering::SeqCst) + 1 < SESSION_WRITE_DISPATCHES {
@@ -3981,7 +3983,7 @@ mod tests {
             "x.md",
             Box::new(move || {
                 let runtime = tokio::runtime::Handle::current();
-                let attach = fx_again.state.doc_sessions.attach(
+                let attach = fx_again.state.workspace.docs.attach(
                     &fx_again.workspace,
                     "x.md",
                     "w-again",
@@ -4092,7 +4094,7 @@ mod tests {
         let fx = fixture();
         fx.put("a.md", "kept\n");
         let kept = file_of(&fx, "a.md");
-        let cell = fx.state.workspace_cell.write().await;
+        let cell = fx.state.workspace.cell.write().await;
         let read = fx.read("a.md", 0).await;
         let written = fx.write("a.md", "new\n", None, None).await;
         drop(cell);
@@ -4104,7 +4106,7 @@ mod tests {
                 file_of(&fx, "a.md"),
                 fx.cold_reads("a.md"),
                 crate::path_gate::doc_sessions::job_holds::inventories(fx.workspace.root()),
-                fx.state.gate.test_attempts(),
+                fx.state.workspace.gate.test_attempts(),
             ),
             (busy(), busy(), kept, 0, 0, 0),
         )
@@ -4119,7 +4121,7 @@ mod tests {
         let fx = fixture();
         fx.put("a.md", "kept\n");
         let (kept, store) = (file_of(&fx, "a.md"), fx.store());
-        fx.state.gate.test_close();
+        fx.state.workspace.gate.test_close();
         let read = fx.read("a.md", 0).await;
         let written = fx.write("a.md", "new\n", None, None).await;
         arm(
@@ -4132,7 +4134,7 @@ mod tests {
                 crate::path_gate::doc_sessions::job_holds::inventories(fx.workspace.root()),
                 fx.store() == store,
                 temporaries(fx.root.path()),
-                fx.state.gate.test_users("a.md"),
+                fx.state.workspace.gate.test_users("a.md"),
             ),
             (busy(), busy(), kept, 0, 0, true, vec![], 0),
         )
@@ -4146,7 +4148,7 @@ mod tests {
         let fx = fixture();
         fx.put("f", "a file\n");
         let kept = file_of(&fx, "f");
-        fx.state.gate.test_close();
+        fx.state.workspace.gate.test_close();
         let read = fx.read("f/a.md", 0).await;
         let written = fx.write("f/a.md", "new\n", None, None).await;
         arm(
@@ -4287,7 +4289,8 @@ mod tests {
     async fn canvas(fx: &Fixture, rel: &str) -> (SceneAttachHandle, UnboundedReceiver<String>) {
         let mut handle = fx
             .state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&fx.workspace, rel, "w")
             .await
             .unwrap();
@@ -4444,7 +4447,7 @@ mod tests {
                 format!("{written:?}"),
                 scene_kept(&fx, &session, "g.excalidraw") == before,
                 heard(&mut frames),
-                fx.state.gate.test_users("g.excalidraw"),
+                fx.state.workspace.gate.test_users("g.excalidraw"),
             ),
             (format!("{stale:?}"), true, vec![], 0),
             "(the answer, the scene, its version and the file as they were, the canvas's \
@@ -4561,7 +4564,7 @@ mod tests {
             .await
             .expect("the push reaches its commit")
             .expect("the push is held at its commit");
-        let docs = &fx.state.doc_sessions;
+        let docs = &fx.state.workspace.docs;
         let length = docs.write_deadline_length();
         let records = mcp_records(fx);
         docs.test_set_push_deadline(Duration::from_millis(50));
@@ -4704,17 +4707,17 @@ mod tests {
             .await
             .expect("the write's task ends")
             .expect("the write's task tells its end");
-        fx.state.gate.test_users(rel)
+        fx.state.workspace.gate.test_users(rel)
     }
 
     /// How many holders and waiters `rel`'s key has once the write that
     /// held it let it go.
     async fn let_go(fx: &Fixture, rel: &str) -> usize {
-        let key = tokio::time::timeout(BOUND, fx.state.gate.test_hold_key(rel))
+        let key = tokio::time::timeout(BOUND, fx.state.workspace.gate.test_hold_key(rel))
             .await
             .expect("the write lets its path go");
         drop(key);
-        fx.state.gate.test_users(rel)
+        fx.state.workspace.gate.test_users(rel)
     }
 
     /// A step for a hold on the blocking pool that tells the test it runs
@@ -5012,15 +5015,16 @@ mod tests {
                 chan_version: "test".into(),
             };
             state
+                .workspace
                 .library
-                .export_metadata_archive(&state.workspace_root, &path, options)
+                .export_metadata_archive(&state.workspace.root, &path, options)
                 .unwrap();
             std::fs::read(path).unwrap()
         });
         let (read_step, read_at, read_release) = held_step();
         let (write_step, write_at, write_release) = held_step();
-        holds::SNAPSHOT.set(&state.workspace_root, "r.md", read_step);
-        holds::SNAPSHOT.set(&state.workspace_root, "w.md", write_step);
+        holds::SNAPSHOT.set(&state.workspace.root, "r.md", read_step);
+        holds::SNAPSHOT.set(&state.workspace.root, "w.md", write_step);
         let reading = tokio::spawn({
             let adapter = Arc::clone(&adapter);
             let cancel = Arc::new(AtomicBool::new(false));
@@ -5099,7 +5103,7 @@ mod tests {
         let fx = fixture();
         fx.put("g.md", "one\n");
         let advance = || {
-            let gate = Arc::clone(&fx.state.gate);
+            let gate = Arc::clone(&fx.state.workspace.gate);
             move || gate.test_advance_generation()
         };
         holds::SNAPSHOT.set(fx.root.path(), "g.md", advance());
@@ -5196,7 +5200,13 @@ mod tests {
         let parked = reached.try_recv().is_ok();
         let joining = tokio::spawn({
             let fx = Arc::clone(&fx);
-            async move { fx.state.doc_sessions.ensure_inventory(&fx.workspace).await }
+            async move {
+                fx.state
+                    .workspace
+                    .docs
+                    .ensure_inventory(&fx.workspace)
+                    .await
+            }
         });
         let _ = release.send(());
         let ended = to_its_end(writing).await;
@@ -5238,7 +5248,8 @@ mod tests {
             path_gate::top_level(async move {
                 let admitted = fx
                     .state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .disk_writer(
                         &fx.workspace,
                         "d.md",
@@ -5258,7 +5269,7 @@ mod tests {
         let parked = reached.try_recv().is_ok();
         let _ = release.send(());
         let ended = to_its_end(admitting).await;
-        let inventory = fx.state.doc_sessions.ensure_inventory(&fx.workspace);
+        let inventory = fx.state.workspace.docs.ensure_inventory(&fx.workspace);
         let ensured = tokio::time::timeout(BOUND, inventory).await.is_ok();
         arm(
             label,
@@ -5268,7 +5279,7 @@ mod tests {
                 ended,
                 ensured,
                 job_holds::inventories(&root),
-                fx.state.gate.test_users("d.md"),
+                fx.state.workspace.gate.test_users("d.md"),
             ),
             (true, Some(busy()), true, true, 1, 0),
         )
@@ -5309,7 +5320,7 @@ mod tests {
                 answered,
                 users,
                 attach_loads::begun(&root, rel),
-                fx.state.doc_sessions.get(rel).is_none(),
+                fx.state.workspace.docs.get(rel).is_none(),
                 fx.text(rel),
                 temporaries(fx.root.path()),
             ),
@@ -5343,7 +5354,7 @@ mod tests {
                 answered,
                 users,
                 attach_loads::begun(&root, "l.md"),
-                fx.state.doc_sessions.get("l.md").is_none(),
+                fx.state.workspace.docs.get("l.md").is_none(),
                 fx.text("l.md"),
             ),
             (true, Some(busy()), 0, 0, true, "same\n".to_owned()),
@@ -6175,7 +6186,7 @@ mod tests {
         fx.put("gone.md", "old\n");
         let path = fx.root.path().join("gone.md");
         job_holds::FOLDERS.set(fx.workspace.root(), "gone.md", {
-            let (docs, path) = (Arc::clone(&fx.state.doc_sessions), path.clone());
+            let (docs, path) = (Arc::clone(&fx.state.workspace.docs), path.clone());
             move || {
                 std::fs::remove_file(&path).unwrap();
                 docs.test_retiring("gone.md");
@@ -6370,7 +6381,7 @@ mod tests {
             "top",
             Box::new({
                 let (folders, made) = (
-                    Arc::clone(&fx.state.provisional_folders),
+                    Arc::clone(&fx.state.workspace.provisional),
                     made_folders.clone(),
                 );
                 move || {
@@ -6391,7 +6402,7 @@ mod tests {
         to_its_end(writing).await;
         let ended = write_ended(end).await;
         let users = let_go(&fx, rel).await;
-        let folders = &fx.state.provisional_folders;
+        let folders = &fx.state.workspace.provisional;
         let settled = folders.settled_since(folders.mark(), &made_folders);
         assert_eq!(
             (
@@ -6638,7 +6649,7 @@ mod tests {
         fx.put("frozen.excalidraw", &scene_of(std::slice::from_ref(&x)));
         let (frozen, mut frames) = canvas(&fx, "frozen.excalidraw").await;
         let label = "editors frozen";
-        let freeze = fx.state.scene_sessions.freeze();
+        let freeze = fx.state.workspace.scenes.freeze();
         seen.push(drawing_refused(&fx, &frozen, &mut frames, label, &body, None, None).await);
         drop(freeze);
         owed.push((label, answer(&Err(HostedTextError::Busy)), true, vec![]));

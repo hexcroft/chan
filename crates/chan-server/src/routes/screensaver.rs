@@ -383,7 +383,8 @@ mod tests {
         let app = route_test_app();
         let workspace = app
             .state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("screensaver test workspace");
         let dashboard_path = chan_workspace::dashboard::config_path(&workspace.paths().root);
         let router = crate::router(app.state);

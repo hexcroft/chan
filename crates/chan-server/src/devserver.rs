@@ -6173,9 +6173,10 @@ mod tests {
         .await
         .expect("mount workspace");
         let state = state_rx.await.expect("built app state");
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6205,7 +6206,7 @@ mod tests {
             "host cleared the workspace cell before close_all could flush"
         );
         assert!(
-            state.try_workspace().is_err(),
+            state.workspace.test_workspace().is_err(),
             "workspace cell stayed live after joined shutdown"
         );
     }
@@ -6242,13 +6243,14 @@ mod tests {
         .await
         .expect("mount workspace");
         let state = state_rx.await.expect("built app state");
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let record = workspace
             .paths()
             .editor_sessions
             .join("v1/documents/note.md.json");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6285,7 +6287,8 @@ mod tests {
             (
                 host.mounted_prefixes().unwrap(),
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get("note.md")
                     .map(|session| session.http_read_view().content)
             ),
@@ -6326,13 +6329,14 @@ mod tests {
         .await
         .expect("mount workspace");
         let state = state_rx.await.expect("built app state");
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let record = workspace
             .paths()
             .editor_sessions
             .join("v1/documents/note.md.json");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6351,7 +6355,8 @@ mod tests {
             .expect("push");
         // A flusher pass records the text; its write waits out the debounce.
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
             .await;
         assert!(record.is_file(), "fixture: the text is recorded");
@@ -6418,9 +6423,10 @@ mod tests {
             let root = tempfile::tempdir().expect("workspace");
             std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
             let (host, state) = mounted_with_state(config.path(), root.path(), "/dropped").await;
-            let workspace = state.try_workspace().expect("live workspace");
+            let workspace = state.workspace.test_workspace().expect("live workspace");
             let mut attachment = state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "window-1", None)
                 .await
                 .expect("attach document");
@@ -6607,10 +6613,11 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/neither").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/documents");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6639,14 +6646,15 @@ mod tests {
 
         let removed = host.remove_workspace_for_root(root.path(), false).await;
         let held = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         let mounted = host.is_root_mounted(root.path());
         let closed = heard_closed(&mut frames);
         let pushed = attachment
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -6656,7 +6664,8 @@ mod tests {
             )
             .await;
         let after = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
@@ -6706,10 +6715,11 @@ mod tests {
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/neither-board").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/scenes");
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "board.excalidraw", "window-1")
             .await
             .expect("attach drawing");
@@ -6742,7 +6752,8 @@ mod tests {
 
         let removed = host.remove_workspace_for_root(root.path(), false).await;
         let held = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .get("board.excalidraw")
             .is_some_and(|session| session.http_read_view().content.contains("\"latest\""));
         let mounted = host.is_root_mounted(root.path());
@@ -6777,13 +6788,14 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/mid-close").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let record = workspace
             .paths()
             .editor_sessions
             .join("v1/documents/note.md.json");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6811,7 +6823,7 @@ mod tests {
         at_record.await.expect("the removal reached the record");
         let pushed = attachment
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -6893,7 +6905,7 @@ mod tests {
         let end = view.content.encode_utf16().count() as u64;
         attachment
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -6916,9 +6928,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/earlier").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6966,9 +6979,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/through").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7024,15 +7038,17 @@ mod tests {
         std::fs::create_dir_all(&sub).expect("seed sub");
         std::fs::write(sub.join("other.md"), "keep").expect("seed other");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/overlap").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach note");
         let _frames = attachment.take_frames();
         let mut other = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "sub/other.md", "window-1", None)
             .await
             .expect("attach other");
@@ -7079,7 +7095,7 @@ mod tests {
         let (entered, at_record) = tokio::sync::oneshot::channel();
         let (release_record, record_released) = tokio::sync::oneshot::channel();
         let gated = Arc::clone(attachment.session());
-        crate::routes::on_test_cell_fill(&state.workspace_root, move || {
+        crate::routes::on_test_cell_fill(state.workspace.test_root(), move || {
             gated.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: record_released,
@@ -7093,7 +7109,7 @@ mod tests {
         // The removal's hold has taken its share beside the reset's and waits
         // behind the reset's hold of the cell.
         within("the removal's share of the freeze", async {
-            while state.doc_sessions.freezes().holders() < 2 {
+            while state.workspace.test_docs().freezes().holders() < 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -7138,9 +7154,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/turn-off").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7191,9 +7208,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/in-flight").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach note");
@@ -7308,10 +7326,11 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/off-neither").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/documents");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7340,14 +7359,15 @@ mod tests {
         )
         .await;
         let held = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         let mounted = host.is_root_mounted(root.path());
         let heard = heard_closed(&mut frames);
         let pushed = attachment
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -7357,7 +7377,8 @@ mod tests {
             )
             .await;
         let after = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
@@ -7405,10 +7426,11 @@ mod tests {
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/off-board").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/scenes");
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "board.excalidraw", "window-1")
             .await
             .expect("attach drawing");
@@ -7441,7 +7463,8 @@ mod tests {
         )
         .await;
         let held = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .get("board.excalidraw")
             .is_some_and(|session| session.http_read_view().content.contains("\"latest\""));
         let mounted = host.is_root_mounted(root.path());
@@ -7506,11 +7529,12 @@ mod tests {
             let root = tempfile::tempdir().expect("workspace");
             std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
             let (host, state) = mounted_with_state(config.path(), root.path(), prefix).await;
-            let workspace = state.try_workspace().expect("live workspace");
+            let workspace = state.workspace.test_workspace().expect("live workspace");
             let records = workspace.paths().editor_sessions.join("v1/documents");
             std::fs::create_dir_all(&records).expect("records");
             let mut attachment = state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "window-1", None)
                 .await
                 .expect("attach document");
@@ -7596,15 +7620,17 @@ mod tests {
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/kinds").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach note");
         let _frames = attachment.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "board.excalidraw", "window-1")
             .await
             .expect("attach drawing");
@@ -7624,8 +7650,10 @@ mod tests {
             )
             .expect("change");
         drop(workspace);
-        let frozen =
-            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+        let frozen = || {
+            state.workspace.test_docs().freezes().held()
+                || state.workspace.test_scenes().freezes().held()
+        };
         let (out_of_order, removed) =
             crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
                 attachment.session(),
@@ -7659,15 +7687,17 @@ mod tests {
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/kinds-down").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach note");
         let _frames = attachment.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "board.excalidraw", "window-1")
             .await
             .expect("attach drawing");
@@ -7687,8 +7717,10 @@ mod tests {
             )
             .expect("change");
         drop(workspace);
-        let frozen =
-            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+        let frozen = || {
+            state.workspace.test_docs().freezes().held()
+                || state.workspace.test_scenes().freezes().held()
+        };
         let (out_of_order, down) =
             crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
                 attachment.session(),
@@ -7721,9 +7753,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/terminals").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7799,9 +7832,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/hung").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7964,9 +7998,10 @@ mod tests {
         let first = within("the first tenant's state", states.recv())
             .await
             .expect("the first tenant's state");
-        let workspace = first.try_workspace().expect("live workspace");
+        let workspace = first.workspace.test_workspace().expect("live workspace");
         let mut held = first
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach the first mount's note");
@@ -8017,11 +8052,12 @@ mod tests {
         let second = within("the second tenant's state", states.recv())
             .await
             .expect("the second tenant's state");
-        let workspace = second.try_workspace().expect("live workspace");
+        let workspace = second.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).expect("records");
         let mut attachment = second
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach the second mount's note");
@@ -8037,7 +8073,7 @@ mod tests {
         let view = attachment.session().http_read_view();
         let answered = attachment
             .push(
-                match second.try_workspace() {
+                match second.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -8059,7 +8095,8 @@ mod tests {
         let closed = within("the first close's answer", first_close).await;
         let mounted = host.is_root_mounted(root.path());
         let kept = second
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
@@ -8089,9 +8126,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/detach").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -8153,7 +8191,8 @@ mod tests {
         let mounted = fixture.host.is_root_mounted(fixture.root.path());
         let held = fixture
             ._state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         fixture.writable_again();
@@ -8389,7 +8428,8 @@ mod tests {
             std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
             let (host, state) = mounted_with_state(config.path(), root.path(), "/heard").await;
             let records = state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect("live workspace")
                 .paths()
                 .editor_sessions
@@ -8404,14 +8444,16 @@ mod tests {
             let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
                 || std::fs::write(records.join("probe"), b"").is_ok();
             state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .get("note.md")
                 .expect("the page's session")
                 .apply_replace("c1", "hello unkept")
                 .expect("edit");
             until("the pushed edit", || {
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get("note.md")
                     .is_some_and(|session| session.http_read_view().content == "hello unkept")
             })
@@ -8481,7 +8523,8 @@ mod tests {
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/drawn").await;
         let records = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("live workspace")
             .paths()
             .editor_sessions
@@ -8507,7 +8550,8 @@ mod tests {
         .await;
         until("the pushed change", || {
             state
-                .scene_sessions
+                .workspace
+                .test_scenes()
                 .get("board.excalidraw")
                 .is_some_and(|session| session.http_read_view().content.contains("\"unkept\""))
         })
@@ -8604,7 +8648,8 @@ mod tests {
             .await;
             until("the pushed edit", || {
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get("note.md")
                     .is_some_and(|session| session.http_read_view().content == "hello unconfirmed")
             })
@@ -8623,7 +8668,8 @@ mod tests {
             .await;
             until("the pushed change", || {
                 state
-                    .scene_sessions
+                    .workspace
+                    .test_scenes()
                     .get("board.excalidraw")
                     .is_some_and(|session| {
                         session.http_read_view().content.contains("\"unconfirmed\"")
@@ -8647,7 +8693,7 @@ mod tests {
             seed_note_and_board(root.path());
             let (host, state) = mounted_with_state(config.path(), root.path(), "/graced").await;
             crate::routes::test_set_editor_socket_grace(
-                &state.workspace_root,
+                state.workspace.test_root(),
                 Duration::from_millis(300),
             );
             let (address, server) = serve_host(&host).await;
@@ -8706,13 +8752,15 @@ mod tests {
             };
             if kind == "doc" {
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get(path)
                     .expect("session")
                     .test_hold_next_record(gate);
             } else {
                 state
-                    .scene_sessions
+                    .workspace
+                    .test_scenes()
                     .get(path)
                     .expect("session")
                     .test_hold_next_record(gate);
@@ -8757,7 +8805,7 @@ mod tests {
             seed_note_and_board(root.path());
             let (host, state) = mounted_with_state(config.path(), root.path(), "/closing").await;
             crate::routes::test_set_editor_socket_grace(
-                &state.workspace_root,
+                state.workspace.test_root(),
                 Duration::from_millis(300),
             );
             let (address, server) = serve_host(&host).await;
@@ -8782,10 +8830,10 @@ mod tests {
                 release: release_rx,
             };
             if kind == "doc" {
-                let session = state.doc_sessions.get(path).expect("session");
+                let session = state.workspace.test_docs().get(path).expect("session");
                 host.test_on_next_detach(move || session.test_hold_next_record(gate));
             } else {
-                let session = state.scene_sessions.get(path).expect("session");
+                let session = state.workspace.test_scenes().get(path).expect("session");
                 host.test_on_next_detach(move || session.test_hold_next_record(gate));
             }
             let off = {
@@ -8842,7 +8890,7 @@ mod tests {
         let (host, state, address) = server_runtime.block_on(async {
             let (host, state) = mounted_with_state(config.path(), root.path(), "/exit").await;
             crate::routes::test_set_editor_socket_grace(
-                &state.workspace_root,
+                state.workspace.test_root(),
                 Duration::from_secs(120),
             );
             let (address, _server) = serve_host(&host).await;
@@ -8856,7 +8904,8 @@ mod tests {
             socket
         });
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .expect("session")
             .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
@@ -8912,9 +8961,10 @@ mod tests {
         seed_note_and_board(root.path());
         let outcome = runtime.block_on(async {
             let (host, state) = mounted_with_state(config.path(), root.path(), "/parked").await;
-            let workspace = state.try_workspace().expect("live workspace");
+            let workspace = state.workspace.test_workspace().expect("live workspace");
             let mut handle = state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "w1", None)
                 .await
                 .expect("attach");
@@ -8998,9 +9048,10 @@ mod tests {
             let root = tempfile::tempdir().expect("workspace");
             seed_note_and_board(root.path());
             let (host, state) = mounted_with_state(config.path(), root.path(), "/held").await;
-            let workspace = state.try_workspace().expect("live workspace");
+            let workspace = state.workspace.test_workspace().expect("live workspace");
             let mut page = state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "w1", None)
                 .await
                 .expect("attach");
@@ -9123,7 +9174,7 @@ mod tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         crate::routes::test_hold_editor_socket_end(
-            &state.workspace_root,
+            state.workspace.test_root(),
             crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
@@ -9229,7 +9280,9 @@ mod tests {
         let hold = crate::path_gate::doc_sessions::held_cell::hold(&state.workspace_cell);
         let off = within("the turn-off", host.close_workspace("/beside", false)).await;
         let thawed = tokio::time::timeout(Duration::from_secs(10), async {
-            while state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held() {
+            while state.workspace.test_docs().freezes().held()
+                || state.workspace.test_scenes().freezes().held()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -9272,9 +9325,13 @@ mod tests {
             .await
             .expect("mount A");
         let first_tenant = within("A's state", states.recv()).await.expect("state");
-        let workspace = first_tenant.try_workspace().expect("live workspace");
+        let workspace = first_tenant
+            .workspace
+            .test_workspace()
+            .expect("live workspace");
         let mut held = first_tenant
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "w1", None)
             .await
             .expect("attach");

@@ -169,12 +169,14 @@ mod tests {
             workspace,
         ));
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .test_note_recovery(RecoveryNotice::Conflict {
                 path: "a.md".into(),
             });
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .test_note_recovery(RecoveryNotice::Draft {
                 path: "gone/b.md".into(),
                 draft: "recovered-gone-b.md".into(),
@@ -182,7 +184,8 @@ mod tests {
                 cause: DraftCause::Recovery,
             });
         state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .test_note_recovery(RecoveryNotice::Draft {
                 path: "gone/c.excalidraw".into(),
                 draft: "recovered-gone-c".into(),
@@ -271,7 +274,8 @@ mod tests {
             ("b.md", "recovered-b.md", &id_b, DraftCause::Resolution),
         ] {
             state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .test_note_recovery(RecoveryNotice::Draft {
                     path: path.into(),
                     draft: draft.into(),
@@ -433,7 +437,8 @@ mod tests {
             workspace,
         ));
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .test_note_recovery(RecoveryNotice::Draft {
                 path: "a.md".into(),
                 draft: "recovered-a.md".into(),
@@ -444,7 +449,8 @@ mod tests {
         std::fs::create_dir(&sealed).unwrap();
         std::fs::write(sealed.join("b.md.json"), "{}").unwrap();
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .test_note_recovery(RecoveryNotice::Unusable {
                 path: "b.md".into(),
                 record: sealed.join("b.md.json").to_string_lossy().into_owned(),

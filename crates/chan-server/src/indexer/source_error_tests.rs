@@ -51,7 +51,7 @@ impl Fixture {
 }
 
 async fn settle(app: &Arc<AppState>, path: &str) -> (String, IndexStatus) {
-    let workspace = app.try_workspace().unwrap();
+    let workspace = app.workspace.test_workspace().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
     test_hooks::on_apply_settled(&workspace.root().join(path), move |result, status| {
         tx.send((result, status)).unwrap();

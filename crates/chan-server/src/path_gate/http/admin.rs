@@ -885,10 +885,10 @@ mod tests {
         assert!(issued.ticket, "the row holds a ticket");
         assert_eq!(json(response).await, serde_json::json!({"queued": true}));
 
-        let log = tenant.state.gate.test_witness();
+        let log = tenant.state.workspace.gate.test_witness();
         let record = EffectRecord {
             nonce: issued.nonce,
-            generation: tenant.state.gate.test_generation(),
+            generation: tenant.state.workspace.gate.test_generation(),
             effect: Effect::Admin {
                 op: OpId::RequestRebuild,
                 setting: "index",
@@ -913,8 +913,8 @@ mod tests {
         let ours = tenant(false);
         let theirs = tenant(false);
         assert_eq!(
-            ours.state.gate.test_generation(),
-            theirs.state.gate.test_generation()
+            ours.state.workspace.gate.test_generation(),
+            theirs.state.workspace.gate.test_generation()
         );
         let before = asked(&ours.workspace).await;
         let foreign = minted_admit::<PostIndexRebuild>(&theirs.state, REBUILD, ()).await;
@@ -930,8 +930,8 @@ mod tests {
             json(response).await,
             serde_json::json!({"error": "operation identity mismatch"})
         );
-        assert_eq!(ours.state.gate.test_witness().effects(), []);
-        assert_eq!(theirs.state.gate.test_witness().effects(), []);
+        assert_eq!(ours.state.workspace.gate.test_witness().effects(), []);
+        assert_eq!(theirs.state.workspace.gate.test_witness().effects(), []);
         assert_eq!(ours.workspace.recovery_status().generation, before);
 
         // The tenant's own admit, minted the same way, runs.
@@ -940,7 +940,7 @@ mod tests {
             .workspace
             .op_request_rebuild(own)
             .expect("the tenant's own admit");
-        assert_eq!(ours.state.gate.test_witness().effects().len(), 1);
+        assert_eq!(ours.state.workspace.gate.test_witness().effects().len(), 1);
     }
 
     /// A gate that leaves the request's generation, or closes, between the
@@ -959,8 +959,8 @@ mod tests {
             let tenant = tenant(false);
             let before = asked(&tenant.workspace).await;
             let disturbed = Arc::new(AtomicUsize::new(0));
-            tenant.state.gate.test_witness().on_step({
-                let gate = Arc::downgrade(&tenant.state.gate);
+            tenant.state.workspace.gate.test_witness().on_step({
+                let gate = Arc::downgrade(&tenant.state.workspace.gate);
                 let disturbed = Arc::clone(&disturbed);
                 move |step: Step| {
                     // After the mint, the row's extraction and the admit's
@@ -978,7 +978,7 @@ mod tests {
             let issued = issued(&response);
             assert!(issued.ticket, "{name}: the request was minted");
             assert_eq!(json(response).await["code"], "path_busy", "{name}");
-            let log = tenant.state.gate.test_witness();
+            let log = tenant.state.workspace.gate.test_witness();
             assert_eq!(log.effects(), [], "{name}");
             assert_eq!(log.admissions(), [], "{name}");
             assert_eq!(
@@ -998,7 +998,7 @@ mod tests {
         let response = post(&crate::router(Arc::clone(&tenant.state))).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(response.extensions().get::<MintWitness>(), None);
-        assert_eq!(tenant.state.gate.test_witness().effects(), []);
+        assert_eq!(tenant.state.workspace.gate.test_witness().effects(), []);
         assert_eq!(tenant.workspace.recovery_status().generation, before);
     }
 
@@ -1014,7 +1014,7 @@ mod tests {
             json(response).await,
             serde_json::json!({"error": "workspace cell missing outside a reset or import window"})
         );
-        assert_eq!(state.gate.test_witness().effects(), []);
+        assert_eq!(state.workspace.gate.test_witness().effects(), []);
     }
 
     /// What a reset that is refused does to its tenant, as far as it goes
@@ -1044,12 +1044,12 @@ mod tests {
     async fn no_reset_comes_between_a_rebuilds_last_check_and_its_effect() {
         let tenant = tenant(false);
         let before = asked(&tenant.workspace).await;
-        let generation = tenant.state.gate.test_generation();
+        let generation = tenant.state.workspace.gate.test_generation();
         let reached = Arc::new(AtomicUsize::new(0));
         let reset = Arc::new(AtomicBool::new(false));
-        tenant.state.gate.test_witness().on_step({
-            let cell = Arc::clone(&tenant.state.workspace_cell);
-            let gate = Arc::downgrade(&tenant.state.gate);
+        tenant.state.workspace.gate.test_witness().on_step({
+            let cell = Arc::clone(&tenant.state.workspace.cell);
+            let gate = Arc::downgrade(&tenant.state.workspace.gate);
             let (reached, reset) = (Arc::clone(&reached), Arc::clone(&reset));
             move |step: Step| {
                 if step == Step::Checked {
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let issued = issued(&response);
         assert_eq!(
-            tenant.state.gate.test_witness().effects(),
+            tenant.state.workspace.gate.test_witness().effects(),
             [EffectRecord {
                 nonce: issued.nonce,
                 generation,
@@ -1092,12 +1092,12 @@ mod tests {
                 },
             }]
         );
-        assert_eq!(tenant.state.gate.test_generation(), generation);
+        assert_eq!(tenant.state.workspace.gate.test_generation(), generation);
         assert!(rebuilt, "the rebuild was asked in its own generation");
         // The operation is done, and a reset has the cell at once.
         assert!(refused_reset(
-            &tenant.state.workspace_cell,
-            &tenant.state.gate
+            &tenant.state.workspace.cell,
+            &tenant.state.workspace.gate
         ));
     }
 
@@ -1111,11 +1111,11 @@ mod tests {
     async fn a_rebuild_minted_before_a_reset_that_put_the_workspace_back_is_refused() {
         let tenant = tenant(false);
         let before = asked(&tenant.workspace).await;
-        let generation = tenant.state.gate.test_generation();
+        let generation = tenant.state.workspace.gate.test_generation();
         let reset = Arc::new(AtomicBool::new(false));
-        tenant.state.gate.test_witness().on_step({
-            let cell = Arc::clone(&tenant.state.workspace_cell);
-            let gate = Arc::downgrade(&tenant.state.gate);
+        tenant.state.workspace.gate.test_witness().on_step({
+            let cell = Arc::clone(&tenant.state.workspace.cell);
+            let gate = Arc::downgrade(&tenant.state.workspace.gate);
             let reset = Arc::clone(&reset);
             move |step: Step| {
                 if step == Step::Judged {
@@ -1131,13 +1131,16 @@ mod tests {
             reset.load(Ordering::SeqCst),
             "the reset ran after the operation's first look at the gate"
         );
-        assert_eq!(tenant.state.gate.test_generation(), generation + 1);
-        assert!(tenant.state.gate.test_open());
+        assert_eq!(
+            tenant.state.workspace.gate.test_generation(),
+            generation + 1
+        );
+        assert!(tenant.state.workspace.gate.test_open());
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::RETRY_AFTER], "1");
         assert!(issued(&response).ticket, "the request was minted");
         assert_eq!(json(response).await["code"], "path_busy");
-        let log = tenant.state.gate.test_witness();
+        let log = tenant.state.workspace.gate.test_witness();
         assert_eq!(log.effects(), []);
         assert_eq!(log.admissions(), []);
         assert_eq!(
@@ -1167,9 +1170,9 @@ mod tests {
             let tenant = tenant(false);
             let before = asked(&tenant.workspace).await;
             let held = Arc::new(Mutex::new(None));
-            tenant.state.gate.test_witness().on_step({
-                let cell = Arc::clone(&tenant.state.workspace_cell);
-                let gate = Arc::downgrade(&tenant.state.gate);
+            tenant.state.workspace.gate.test_witness().on_step({
+                let cell = Arc::clone(&tenant.state.workspace.cell);
+                let gate = Arc::downgrade(&tenant.state.workspace.gate);
                 let held = Arc::clone(&held);
                 move |step: Step| {
                     if step != at {
@@ -1207,7 +1210,7 @@ mod tests {
                     "{name}: a held cell in the request's own generation"
                 );
             }
-            let log = tenant.state.gate.test_witness();
+            let log = tenant.state.workspace.gate.test_witness();
             assert_eq!(log.effects(), [], "{name}");
             assert_eq!(log.admissions(), [], "{name}");
             assert_eq!(
@@ -1513,7 +1516,14 @@ mod tests {
             uri: SEMANTIC_ENABLE,
             body: None,
             guarded: true,
-            arrange: |tenant| tenant.state.gate.test_witness().say_model_look(true),
+            arrange: |tenant| {
+                tenant
+                    .state
+                    .workspace
+                    .gate
+                    .test_witness()
+                    .say_model_look(true)
+            },
             reads: |workspace| workspace.semantic_enabled().expect("the flag").to_string(),
             written: Some("true"),
             rebuilds: true,
@@ -1673,8 +1683,8 @@ mod tests {
     /// is at `at`, and count the times.
     fn disturb_at(tenant: &Tenant, at: Step, disturb: fn(&PathGate)) -> Arc<AtomicUsize> {
         let disturbed = Arc::new(AtomicUsize::new(0));
-        tenant.state.gate.test_witness().on_step({
-            let gate = Arc::downgrade(&tenant.state.gate);
+        tenant.state.workspace.gate.test_witness().on_step({
+            let gate = Arc::downgrade(&tenant.state.workspace.gate);
             let disturbed = Arc::clone(&disturbed);
             move |step: Step| {
                 if step == at {
@@ -1695,9 +1705,9 @@ mod tests {
     /// first fence closes the gate into a new generation.
     fn hold_cell_at(tenant: &Tenant, at: Step, fenced: bool) -> HeldCell {
         let held: HeldCell = Arc::new(Mutex::new(None));
-        tenant.state.gate.test_witness().on_step({
-            let cell = Arc::clone(&tenant.state.workspace_cell);
-            let gate = Arc::downgrade(&tenant.state.gate);
+        tenant.state.workspace.gate.test_witness().on_step({
+            let cell = Arc::clone(&tenant.state.workspace.cell);
+            let gate = Arc::downgrade(&tenant.state.workspace.gate);
             let held = Arc::clone(&held);
             move |step: Step| {
                 if step != at || held.lock().unwrap().is_some() {
@@ -1725,7 +1735,7 @@ mod tests {
         assert_eq!(response.headers()[header::RETRY_AFTER], "1", "{name}");
         assert!(issued(&response).ticket, "{name}: the request was minted");
         assert_eq!(json(response).await["code"], "path_busy", "{name}");
-        let log = tenant.state.gate.test_witness();
+        let log = tenant.state.workspace.gate.test_witness();
         assert_eq!(log.effects(), [], "{name}");
         assert_eq!(log.admissions(), [], "{name}");
     }
@@ -1757,11 +1767,11 @@ mod tests {
                 "{name}: {answer}"
             );
 
-            let log = tenant.state.gate.test_witness();
+            let log = tenant.state.workspace.gate.test_witness();
             let (op, setting, value) = case.effect;
             let record = EffectRecord {
                 nonce: issued.nonce,
-                generation: tenant.state.gate.test_generation(),
+                generation: tenant.state.workspace.gate.test_generation(),
                 effect: Effect::Admin {
                     op,
                     setting,
@@ -1911,7 +1921,11 @@ mod tests {
             let response = send(&tenant.state, case.method, case.uri, case.body).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}");
             assert_eq!(response.extensions().get::<MintWitness>(), None, "{name}");
-            assert_eq!(tenant.state.gate.test_witness().effects(), [], "{name}");
+            assert_eq!(
+                tenant.state.workspace.gate.test_witness().effects(),
+                [],
+                "{name}"
+            );
             assert_eq!(stands(&tenant, &case), before, "{name}");
         }
     }
@@ -1924,8 +1938,8 @@ mod tests {
         let name = case.name;
         let (ours, theirs) = (tenant(false), tenant(false));
         assert_eq!(
-            ours.state.gate.test_generation(),
-            theirs.state.gate.test_generation(),
+            ours.state.workspace.gate.test_generation(),
+            theirs.state.workspace.gate.test_generation(),
             "{name}"
         );
         (case.arrange)(&ours);
@@ -1943,8 +1957,16 @@ mod tests {
             serde_json::json!({"error": "operation identity mismatch"}),
             "{name}"
         );
-        assert_eq!(ours.state.gate.test_witness().effects(), [], "{name}");
-        assert_eq!(theirs.state.gate.test_witness().effects(), [], "{name}");
+        assert_eq!(
+            ours.state.workspace.gate.test_witness().effects(),
+            [],
+            "{name}"
+        );
+        assert_eq!(
+            theirs.state.workspace.gate.test_witness().effects(),
+            [],
+            "{name}"
+        );
         assert_eq!(stands(&ours, case), before, "{name}");
     }
 
@@ -1965,7 +1987,11 @@ mod tests {
                 "{name}: the tenant's own admit was refused: {:?}",
                 own.map(|refused| refused.status())
             );
-            assert_eq!(ours.state.gate.test_witness().effects().len(), 1, "{name}");
+            assert_eq!(
+                ours.state.workspace.gate.test_witness().effects().len(),
+                1,
+                "{name}"
+            );
             if let Some(written) = case.written {
                 assert_eq!((case.reads)(&ours.workspace), written, "{name}");
             }
@@ -2037,7 +2063,7 @@ mod tests {
                     serde_json::json!({"error": crate::error::WORKSPACE_BUSY}),
                     "{name}: a held cell in the request's own generation"
                 );
-                let log = tenant.state.gate.test_witness();
+                let log = tenant.state.workspace.gate.test_witness();
                 assert_eq!(log.effects(), [], "{name}");
                 assert_eq!(log.admissions(), [], "{name}");
             }
@@ -2209,12 +2235,12 @@ mod tests {
     async fn no_reset_comes_between_a_decided_rebuilds_last_check_and_its_effect() {
         let tenant = tenant(false);
         let before = asked(&tenant.workspace).await;
-        let generation = tenant.state.gate.test_generation();
+        let generation = tenant.state.workspace.gate.test_generation();
         let reached = Arc::new(AtomicUsize::new(0));
         let reset = Arc::new(AtomicBool::new(false));
-        tenant.state.gate.test_witness().on_step({
-            let cell = Arc::clone(&tenant.state.workspace_cell);
-            let gate = Arc::downgrade(&tenant.state.gate);
+        tenant.state.workspace.gate.test_witness().on_step({
+            let cell = Arc::clone(&tenant.state.workspace.cell);
+            let gate = Arc::downgrade(&tenant.state.workspace.gate);
             let (reached, reset) = (Arc::clone(&reached), Arc::clone(&reset));
             move |step: Step| {
                 if step == Step::Checked {
@@ -2238,16 +2264,19 @@ mod tests {
             "a reset had the cell between the operation's last check and its effect"
         );
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(tenant.state.gate.test_generation(), generation);
-        assert_eq!(tenant.state.gate.test_witness().effects().len(), 1);
+        assert_eq!(tenant.state.workspace.gate.test_generation(), generation);
+        assert_eq!(
+            tenant.state.workspace.gate.test_witness().effects().len(),
+            1
+        );
         assert!(
             tenant.workspace.recovery_status().generation > before,
             "the rebuild was asked in its own generation"
         );
         // The operation is done, and a reset has the cell at once.
         assert!(refused_reset(
-            &tenant.state.workspace_cell,
-            &tenant.state.gate
+            &tenant.state.workspace.cell,
+            &tenant.state.workspace.gate
         ));
     }
 
@@ -2273,8 +2302,16 @@ mod tests {
             serde_json::json!({"error": "operation identity mismatch"}),
             "{row}"
         );
-        assert_eq!(ours.state.gate.test_witness().effects(), [], "{row}");
-        assert_eq!(theirs.state.gate.test_witness().effects(), [], "{row}");
+        assert_eq!(
+            ours.state.workspace.gate.test_witness().effects(),
+            [],
+            "{row}"
+        );
+        assert_eq!(
+            theirs.state.workspace.gate.test_witness().effects(),
+            [],
+            "{row}"
+        );
 
         for (moved, disturb) in DISTURBANCES {
             let name = format!("{row}, {moved}");
@@ -2287,7 +2324,11 @@ mod tests {
             assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE, "{name}");
             assert_eq!(refused.headers()[header::RETRY_AFTER], "1", "{name}");
             assert_eq!(json(refused).await["code"], "path_busy", "{name}");
-            assert_eq!(tenant.state.gate.test_witness().effects(), [], "{name}");
+            assert_eq!(
+                tenant.state.workspace.gate.test_witness().effects(),
+                [],
+                "{name}"
+            );
         }
 
         for (at, fenced) in [
@@ -2318,7 +2359,11 @@ mod tests {
                     "{name}: a held cell in the request's own generation"
                 );
             }
-            assert_eq!(tenant.state.gate.test_witness().effects(), [], "{name}");
+            assert_eq!(
+                tenant.state.workspace.gate.test_witness().effects(),
+                [],
+                "{name}"
+            );
         }
     }
 
@@ -2363,14 +2408,14 @@ mod tests {
         assert!(decided.fetches_model(), "the fetch is left to the route");
         assert!(decided.view().test_same_workspace(&tenant.workspace));
         assert!(decided.view().still_current().is_ok());
-        let effects = tenant.state.gate.test_witness().effects();
+        let effects = tenant.state.workspace.gate.test_witness().effects();
         let [record] = effects.as_slice() else {
             panic!("one record of the admission: {effects:?}");
         };
         assert_eq!(
             (record.generation, &record.effect),
             (
-                tenant.state.gate.test_generation(),
+                tenant.state.workspace.gate.test_generation(),
                 &Effect::Admin {
                     op: OpId::PreflightDecision,
                     setting: "model",
@@ -2430,7 +2475,7 @@ mod tests {
                 serde_json::json!({"error": words}),
                 "{body}"
             );
-            let log = tenant.state.gate.test_witness();
+            let log = tenant.state.workspace.gate.test_witness();
             assert_eq!(log.effects(), [], "{body}");
             assert_eq!(log.admissions(), [], "{body}");
             assert_eq!(
@@ -2452,7 +2497,8 @@ mod tests {
         let tenant = tenant(false);
         let _held = tenant
             .state
-            .workspace_cell
+            .workspace
+            .cell
             .try_write()
             .expect("a free cell");
         for (body, words) in decisions_not_offered() {
@@ -2485,7 +2531,12 @@ mod tests {
     async fn a_semantic_enable_with_no_model_on_disk_writes_nothing() {
         let case = semantic_enable_case();
         let tenant = tenant(false);
-        tenant.state.gate.test_witness().say_model_look(false);
+        tenant
+            .state
+            .workspace
+            .gate
+            .test_witness()
+            .say_model_look(false);
         let before = standing(&tenant, &case).await;
         let at_its_write = disturb_at(&tenant, Step::Released, advance);
         let response = send(&tenant.state, case.method, case.uri, case.body).await;
@@ -2504,7 +2555,7 @@ mod tests {
             0,
             "the operation came to its write"
         );
-        let log = tenant.state.gate.test_witness();
+        let log = tenant.state.workspace.gate.test_witness();
         assert_eq!(log.effects(), []);
         assert_eq!(log.admissions(), []);
         assert_eq!(stands(&tenant, &case), before);
@@ -2525,7 +2576,12 @@ mod tests {
     #[tokio::test]
     async fn the_semantic_flag_and_its_rebuild_are_of_the_one_cell_the_operation_read() {
         let tenant = tenant(false);
-        tenant.state.gate.test_witness().say_model_look(true);
+        tenant
+            .state
+            .workspace
+            .gate
+            .test_witness()
+            .say_model_look(true);
         let before = asked(&tenant.workspace).await;
         let admit = minted_admit::<PostSemanticEnable>(&tenant.state, SEMANTIC_ENABLE, ()).await;
         let held = hold_cell_at(&tenant, Step::Released, false);
@@ -2617,14 +2673,14 @@ mod tests {
             .expect("the download is admitted");
         assert!(view.test_same_workspace(&tenant.workspace));
         assert!(view.still_current().is_ok());
-        let effects = tenant.state.gate.test_witness().effects();
+        let effects = tenant.state.workspace.gate.test_witness().effects();
         let [record] = effects.as_slice() else {
             panic!("one record of the admission: {effects:?}");
         };
         assert_eq!(
             (record.generation, &record.effect),
             (
-                tenant.state.gate.test_generation(),
+                tenant.state.workspace.gate.test_generation(),
                 &Effect::Admin {
                     op: OpId::DownloadSemanticModel,
                     setting: "semantic_model",
@@ -2632,7 +2688,7 @@ mod tests {
                 }
             )
         );
-        assert_eq!(tenant.state.gate.test_witness().admissions(), []);
+        assert_eq!(tenant.state.workspace.gate.test_witness().admissions(), []);
         assert_eq!(tenant.workspace.recovery_status().generation, before);
 
         assert_refusals_off_the_route("model download", hand_download).await;
@@ -2644,6 +2700,6 @@ mod tests {
         let response = send(&guarded, "POST", SEMANTIC_DOWNLOAD, None).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(response.extensions().get::<MintWitness>(), None);
-        assert_eq!(guarded.gate.test_witness().effects(), []);
+        assert_eq!(guarded.workspace.gate.test_witness().effects(), []);
     }
 }

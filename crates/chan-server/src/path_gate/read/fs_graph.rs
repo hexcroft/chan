@@ -2192,7 +2192,7 @@ mod tests {
         use tower::ServiceExt;
 
         let (_cfg, root, state) = crate::routes::tests::served_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         fs::remove_dir_all(root.path()).unwrap();
 
         let err = build_fs_graph(&workspace, FsGraphScope::Directory, "", MAX_DEPTH).unwrap_err();

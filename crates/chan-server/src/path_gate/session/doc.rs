@@ -424,8 +424,8 @@ pub(crate) async fn schedule_ws<S>(socket: S, state: Arc<AppState>, query: DocQu
 where
     S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
-    let workspace = state.try_workspace();
-    let expected = state.gate.test_generation();
+    let workspace = state.workspace.test_workspace();
+    let expected = state.workspace.gate.test_generation();
     upgraded_ws(socket, state, workspace, query, expected).await;
 }
 
@@ -656,8 +656,8 @@ async fn wait_after_sync_attach(state: &AppState) {
 /// then wait until it is let go or dropped.
 #[cfg(test)]
 async fn wait_if_held(waits: &std::sync::Mutex<PushTaskWaits>, state: &AppState) {
-    let root = std::fs::canonicalize(&state.workspace_root)
-        .unwrap_or_else(|_| state.workspace_root.clone());
+    let root = std::fs::canonicalize(&state.workspace.root)
+        .unwrap_or_else(|_| state.workspace.root.clone());
     let taken = waits
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1682,13 +1682,13 @@ pub(crate) mod tests {
                     root: None,
                     draft_id: None,
                 };
-                let workspace = state.try_workspace();
+                let workspace = state.workspace.test_workspace();
                 let ended = tokio::spawn(upgraded_ws(
                     pipe,
                     Arc::clone(state),
                     workspace,
                     query,
-                    state.gate.test_generation(),
+                    state.workspace.gate.test_generation(),
                 ));
                 Self { page, seen, ended }
             }
@@ -1718,9 +1718,9 @@ pub(crate) mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_dial_of_a_held_path_hears_path_busy_and_a_redial_attaches() {
             let (_cfg, _root, state) = note_state();
-            let held = crate::path_gate::top_level(state.gate.admit(
+            let held = crate::path_gate::top_level(state.workspace.gate.admit(
                 crate::path_gate::Op::Attach,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["a.md".to_owned()],
                 None,
             ))
@@ -1742,7 +1742,10 @@ pub(crate) mod tests {
                 ]
             );
             assert_eq!(close, Some((1008, "path-busy".to_string())));
-            assert!(state.doc_sessions.get("a.md").is_none(), "nothing attached");
+            assert!(
+                state.workspace.docs.get("a.md").is_none(),
+                "nothing attached"
+            );
 
             drop(held);
             let mut redial = Route::upgraded(&state, "a.md");
@@ -1761,14 +1764,16 @@ pub(crate) mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_dial_of_a_session_a_move_holds_hears_path_busy_and_a_redial_attaches() {
             let (_cfg, _root, state) = note_state();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let _page = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", "win-0", None)
                 .await
                 .unwrap();
             let (crate::path_gate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
-                .doc_sessions
+                .workspace
+                .docs
                 .test_write_for_move("a.md", &workspace, &state.self_writes)
                 .await
             else {
@@ -1864,14 +1869,17 @@ pub(crate) mod tests {
                 }
                 let (told, seen) = mpsc::unbounded_channel();
                 let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(credit)));
-                let workspace = state.try_workspace().expect("the state's workspace");
+                let workspace = state
+                    .workspace
+                    .test_workspace()
+                    .expect("the state's workspace");
                 let ended = tokio::spawn(doc_ws(
                     pipe,
                     Arc::clone(state),
                     Ok(workspace),
                     query,
                     limit,
-                    state.gate.test_generation(),
+                    state.workspace.gate.test_generation(),
                 ));
                 Self { page, seen, ended }
             }
@@ -1922,9 +1930,13 @@ pub(crate) mod tests {
             state: &AppState,
             window: &str,
         ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
-            let workspace = state.try_workspace().expect("the state's workspace");
+            let workspace = state
+                .workspace
+                .test_workspace()
+                .expect("the state's workspace");
             let mut handle = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", window, None)
                 .await
                 .expect("the peer attaches");
@@ -1967,7 +1979,10 @@ pub(crate) mod tests {
 
         impl StepHold {
             pub(super) fn new(state: &AppState) -> Self {
-                let workspace = state.try_workspace().expect("the state's workspace");
+                let workspace = state
+                    .workspace
+                    .test_workspace()
+                    .expect("the state's workspace");
                 let root = workspace
                     .editor_sessions()
                     .expect("the editor-session store")
@@ -2090,7 +2105,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_committed_push_whose_answer_the_transport_never_takes_is_dropped_by_the_bound() {
             let (_cfg, _root, state) = note_state();
-            state.doc_sessions.test_set_push_deadline(PUSH_DEADLINE);
+            state.workspace.docs.test_set_push_deadline(PUSH_DEADLINE);
             let (peer, _peer_frames) = peer(&state, "win-2").await;
             let hold = StepHold::new(&state);
             // The push is the first thing the route reads, before it writes.
@@ -2102,7 +2117,8 @@ pub(crate) mod tests {
             hold.release();
             let ended = route.ended_after(read_at, LIMIT).await;
             let text = state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("a.md")
                 .map(|session| session.http_read_view().content);
             assert_eq!(
@@ -2164,7 +2180,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_frame_whose_write_blocks_while_an_answer_is_owed_is_dropped_by_the_bound() {
             let (_cfg, _root, state) = note_state();
-            state.doc_sessions.test_set_push_deadline(PUSH_DEADLINE);
+            state.workspace.docs.test_set_push_deadline(PUSH_DEADLINE);
             let (peer, _peer_frames) = peer(&state, "win-2").await;
             let mut route = Route::open(&state, 1, None, LIMIT);
             let opened = route.next().await;
@@ -2195,7 +2211,11 @@ pub(crate) mod tests {
             let (_cfg, _root, state) = note_state();
             let mut route = Route::open(&state, TAKES_ALL, None, LIMIT);
             let opened = route.next().await;
-            let session = state.doc_sessions.get("a.md").expect("the route's session");
+            let session = state
+                .workspace
+                .docs
+                .get("a.md")
+                .expect("the route's session");
             let (entered_tx, entered) = std::sync::mpsc::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
             // The push returns only once the test has seen its answer taken.
@@ -2352,7 +2372,8 @@ pub(crate) mod tests {
             state: &AppState,
         ) -> (stages::Observing, Arc<std::sync::atomic::AtomicUsize>) {
             let root = state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect("the state's workspace")
                 .editor_sessions()
                 .expect("the editor-session store")
@@ -2376,7 +2397,7 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_push_whose_task_starts_past_its_deadline_writes_nothing_and_is_refused() {
             let (_cfg, root, state) = note_state();
-            state.doc_sessions.test_set_push_deadline(PUSH_DEADLINE);
+            state.workspace.docs.test_set_push_deadline(PUSH_DEADLINE);
             let (read, release) = test_wait_before_next_push_task(root.path());
             let mut route = Route::open(&state, TAKES_ALL, None, PUSH_ANSWER_LIMIT);
             let opened = route.next().await;
@@ -2393,7 +2414,8 @@ pub(crate) mod tests {
             let ended = tokio::time::timeout(WAIT, &mut route.ended).await.is_ok();
             drop(counting);
             let text = state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("a.md")
                 .map(|session| session.http_read_view().content);
             assert_eq!(
@@ -2496,14 +2518,17 @@ pub(crate) mod tests {
                 root: None,
                 draft_id: None,
             };
-            let workspace = state.try_workspace().expect("the state's workspace");
+            let workspace = state
+                .workspace
+                .test_workspace()
+                .expect("the state's workspace");
             let ended = tokio::spawn(doc_ws(
                 pipe,
                 Arc::clone(&state),
                 Ok(workspace),
                 query,
                 SHORT,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
             ));
             let mut route = Route { page, seen, ended };
             let opened = route.next().await;
@@ -2563,9 +2588,10 @@ pub(crate) mod tests {
                 }
             }
             assert!(futures::poll!(pump.as_mut()).is_pending());
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let _replacement = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach_wire(&workspace, "a.md", "win-2", None, Some("c"), None, false)
                 .await
                 .unwrap();
@@ -2605,7 +2631,7 @@ pub(crate) mod tests {
                 assert_eq!(route.next().await, "read");
                 assert_eq!(next_queued(&mut frames).await, "updates");
 
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 let (client, resume) = if reason == "superseded" {
                     ("c", None)
                 } else {
@@ -2618,7 +2644,8 @@ pub(crate) mod tests {
                     )
                 };
                 let _replacement = state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .attach_wire(
                         &workspace,
                         "a.md",
@@ -2668,7 +2695,8 @@ pub(crate) mod tests {
             hold.release();
             let heard = next_queued(&mut peer_frames).await;
             let text = state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("a.md")
                 .map(|session| session.http_read_view().content);
             assert_eq!(
@@ -3824,7 +3852,7 @@ pub(crate) mod tests {
         )
         .await;
         assert!(
-            state.doc_sessions.get(DRAFT_SPELLING).is_none(),
+            state.workspace.docs.get(DRAFT_SPELLING).is_none(),
             "the refused dial left a session on the user file"
         );
         assert_eq!(
@@ -3848,7 +3876,7 @@ pub(crate) mod tests {
         ] {
             assert_root_refusal(address, &format!("path=untitled/draft.md&w=win-1&{tag}")).await;
             assert!(
-                state.doc_sessions.get(DRAFT_SPELLING).is_none(),
+                state.workspace.docs.get(DRAFT_SPELLING).is_none(),
                 "`{tag}`: the refused dial left a session on the user file"
             );
         }
@@ -4079,7 +4107,7 @@ pub(crate) mod tests {
             assert_eq!(error["type"], "error", "{extra}: {error}");
             assert_eq!(error["reason"], "attach-failed", "{extra}: {error}");
             assert_policy_close(&mut client, "attach-failed").await;
-            assert!(state.doc_sessions.get("a.md").is_none(), "{extra}");
+            assert!(state.workspace.docs.get("a.md").is_none(), "{extra}");
         }
         server.abort();
     }
@@ -4303,7 +4331,7 @@ pub(crate) mod tests {
         let epoch = epoch_of(&opening);
         let updates = json!([{"clientID":"c","seq":7,"changes":[9,[0,"x"]]}]);
         let push = json!({"type":"push","version":0,"epoch":epoch,"updates":updates});
-        state.doc_sessions.test_set_push_deadline(Duration::ZERO);
+        state.workspace.docs.test_set_push_deadline(Duration::ZERO);
         send_text(&mut named, push.to_string()).await;
         let failed = next_frame(&mut named).await;
         let message = failed["message"].as_str().unwrap();
@@ -4313,7 +4341,8 @@ pub(crate) mod tests {
             json!({"type":"push-failed","version":0,"epoch":epoch,"message":message}),
         );
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_set_push_deadline(Duration::from_millis(1500));
         send_text(&mut named, push.to_string()).await;
         assert_eq!(
@@ -4354,9 +4383,10 @@ pub(crate) mod tests {
             let (address, server) = serve(state.clone()).await;
             let (mut old, first) = open_note_with(address, "client=c").await;
             let epoch = epoch_of(&first);
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let peer = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", "peer", None)
                 .await
                 .unwrap();
@@ -4592,7 +4622,8 @@ pub(crate) mod tests {
     async fn a_resume_naming_no_object_after_a_restart_gets_the_files_text() {
         let (_cfg, _root, state) = note_state();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("a.md", "two note\n")
             .unwrap();
@@ -4627,7 +4658,7 @@ pub(crate) mod tests {
         assert_eq!(refusal["reason"], "wrong-epoch", "{refusal}");
         assert_policy_close(&mut writer, "wrong-epoch").await;
 
-        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        let session = state.workspace.docs.get("a.md").expect("the session lives");
         assert_eq!(session.authority_view().0, "one note\n");
         assert_eq!(session.http_read_view().authority_version, 0);
         // The other attachment hears of the writer leaving and of no update.
@@ -4657,7 +4688,7 @@ pub(crate) mod tests {
             answer[1],
             format!(r#"{{"type":"push-ok","version":1,"epoch":"{epoch}"}}"#)
         );
-        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        let session = state.workspace.docs.get("a.md").expect("the session lives");
         assert_eq!(session.authority_view().0, "one note\nx");
         server.abort();
     }
@@ -4684,7 +4715,7 @@ pub(crate) mod tests {
         assert_eq!(answer["reason"], "malformed-frame", "{answer}");
         assert_eq!(close, Some((1008, "malformed-frame".to_string())));
 
-        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        let session = state.workspace.docs.get("a.md").expect("the session lives");
         assert_eq!(session.authority_view().0, "one note\n");
         assert_eq!(session.http_read_view().authority_version, 0);
         assert_silent(&mut peer, "a refused push fans nothing").await;
@@ -4760,8 +4791,8 @@ pub(crate) mod tests {
         state: &Arc<AppState>,
         root: &std::path::Path,
     ) -> Arc<crate::path_gate::doc_sessions::DocSession> {
-        let workspace = state.try_workspace().unwrap();
-        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        let workspace = state.workspace.test_workspace().unwrap();
+        let session = state.workspace.docs.get("a.md").expect("the session lives");
         std::fs::remove_file(root.join("a.md")).unwrap();
         let removed = WatchEvent::file(
             WatchKind::Removed,
@@ -4769,11 +4800,12 @@ pub(crate) mod tests {
             chan_workspace::WorkspaceGeneration::default(),
         );
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, removed)
             .await;
         session.test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert!(session.is_removed(), "fixture: the session is removed");
         session
     }
@@ -4827,7 +4859,7 @@ pub(crate) mod tests {
         root: &std::path::Path,
         session: &Arc<crate::path_gate::doc_sessions::DocSession>,
     ) -> (bool, String, u64, Option<i64>, bool) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         flush_session(session, &workspace, &SelfWrites::new()).await;
         let view = session.http_read_view();
         (
@@ -4920,8 +4952,8 @@ pub(crate) mod tests {
                 .await;
                 let (_, answer, _) = answer_to_push(&mut peer).await;
                 assert_eq!(answer["type"], "push-ok", "fixture: {answer}");
-                let session = state.doc_sessions.get("a.md").expect("the session lives");
-                let workspace = state.try_workspace().unwrap();
+                let session = state.workspace.docs.get("a.md").expect("the session lives");
+                let workspace = state.workspace.test_workspace().unwrap();
                 assert!(
                     flush_session(&session, &workspace, &SelfWrites::new()).await,
                     "fixture: the peer's edit is written"
@@ -4997,7 +5029,7 @@ pub(crate) mod tests {
     /// a dial that waits for a move counts beside the move.
     async fn path_lock_users_reach(state: &AppState, path: &str, count: usize) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.gate.test_users(path) < count {
+        while state.workspace.gate.test_users(path) < count {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
@@ -5022,7 +5054,7 @@ pub(crate) mod tests {
         let mut outcomes = Vec::new();
         for rename_fails in [true, false] {
             let (_cfg, root, state) = note_state();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (address, server) = serve(state.clone()).await;
             let (mut page, snapshot) = attach_note(address).await;
             let epoch = epoch_of(&snapshot);
@@ -5061,7 +5093,7 @@ pub(crate) mod tests {
             let opening = frames_until_quiet(&mut redial).await;
             send_text(&mut redial, push).await;
             let (_, answer, answer_close) = answer_to_push(&mut redial).await;
-            let session = state.doc_sessions.get("a.md").expect("the session lives");
+            let session = state.workspace.docs.get("a.md").expect("the session lives");
             flush_session(&session, &workspace, &SelfWrites::new()).await;
             let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
             outcomes.push((
@@ -5143,7 +5175,7 @@ pub(crate) mod tests {
     async fn dials_while_a_moves_renames_hold_the_tree_hear_path_busy_and_attach_once_it_ends() {
         let ten = std::time::Duration::from_secs(10);
         let (_cfg, root, state) = note_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("other.md", "other\n").unwrap();
         let (address, server) = serve(state.clone()).await;
         let (mut page, snapshot) = attach_note(address).await;
@@ -5166,16 +5198,17 @@ pub(crate) mod tests {
         );
         let tree_exclusive = crate::path_gate::top_level(async {
             state
+                .workspace
                 .gate
                 .try_admit(
                     crate::path_gate::Op::Flush,
-                    state.gate.test_generation(),
+                    state.workspace.gate.test_generation(),
                     "c.md",
                 )
                 .is_none()
         })
         .await
-            && state.gate.test_users("a.md") == 1;
+            && state.workspace.gate.test_users("a.md") == 1;
         let pushed = std::time::Instant::now();
         send_text(&mut page, push.clone()).await;
         let (_, refusal, refusal_close) = answer_to_push(&mut page).await;
@@ -5276,7 +5309,8 @@ pub(crate) mod tests {
         use chan_workspace::sidecar_store::stages::{self, Stage};
         let (_cfg, _root, state) = note_state();
         let root = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .editor_sessions()
             .unwrap()
@@ -5305,7 +5339,8 @@ pub(crate) mod tests {
         let (_, answer, close) = answer_to_push(&mut page).await;
         let message = answer["message"].as_str().unwrap_or_default();
         let text = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .map(|session| session.http_read_view().content);
         assert_eq!(
@@ -5348,7 +5383,8 @@ pub(crate) mod tests {
         }
         let (_cfg, _root, state) = note_state();
         let records = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .paths()
             .editor_sessions
@@ -5371,7 +5407,8 @@ pub(crate) mod tests {
         .await;
         let (_, answer, close) = answer_to_push(&mut page).await;
         let text = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .map(|session| session.http_read_view().content);
         assert_eq!(
@@ -5404,7 +5441,8 @@ pub(crate) mod tests {
         use chan_workspace::sidecar_store::stages::{self, Stage};
         let (_cfg, _root, state) = note_state();
         let root = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .editor_sessions()
             .unwrap()
@@ -5461,7 +5499,8 @@ pub(crate) mod tests {
         let (before, answer, close) = answer_to_push(&mut page).await;
         let update = next_frame(&mut peer).await;
         let text = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .map(|session| session.http_read_view().content);
         let echo: Value = serde_json::from_str(&format!(
@@ -5558,7 +5597,8 @@ pub(crate) mod tests {
         /// The note's text as its session holds it.
         fn text(state: &AppState) -> String {
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("a.md")
                 .expect("the note's session")
                 .http_read_view()
@@ -5583,7 +5623,7 @@ pub(crate) mod tests {
                 Arc::clone(state),
                 body,
                 answer_limit,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
             ))
             .await;
             let status = response.status();
@@ -5637,7 +5677,8 @@ pub(crate) mod tests {
             );
             assert!(snapshot["mtime_ns"].is_string(), "{snapshot}");
             let session = state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("a.md")
                 .expect("the sync loads the note");
             assert_eq!(
@@ -5737,9 +5778,10 @@ pub(crate) mod tests {
         async fn a_stale_push_and_a_reset_answer_are_still_followed_by_the_forced_flush() {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let peer = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", "peer", None)
                 .await
                 .unwrap();
@@ -5888,7 +5930,7 @@ pub(crate) mod tests {
                     "{what}: {answer}"
                 );
                 assert!(
-                    state.doc_sessions.get("a.md").is_none(),
+                    state.workspace.docs.get("a.md").is_none(),
                     "{what}: the registry was asked for the path"
                 );
             }
@@ -5899,7 +5941,7 @@ pub(crate) mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "{answer}");
             assert!(
-                state.doc_sessions.get("a.md").is_some(),
+                state.workspace.docs.get("a.md").is_some(),
                 "fixture: the attach the refusals stand for loads the note"
             );
         }
@@ -5913,7 +5955,7 @@ pub(crate) mod tests {
         async fn a_push_header_off_the_requests_base_is_refused_400_before_a_lost_base_rotates() {
             let (_cfg, _root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let session = state.doc_sessions.get("a.md").unwrap();
+            let session = state.workspace.docs.get("a.md").unwrap();
             let lost = at(&epoch, 5, "one note\n");
             let head = push(&epoch, 5, 1, json!([9, [0, "x"]]));
             let mut no_epoch = head.clone();
@@ -5975,10 +6017,11 @@ pub(crate) mod tests {
         async fn a_push_whose_updates_are_not_an_array_is_refused_400_before_a_lost_base_rotates() {
             let (_cfg, _root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let workspace = state.try_workspace().unwrap();
-            let session = state.doc_sessions.get("a.md").unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
+            let session = state.workspace.docs.get("a.md").unwrap();
             let live = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach_wire(&workspace, "a.md", "win-2", None, Some("c1"), None, false)
                 .await
                 .unwrap();
@@ -6010,7 +6053,7 @@ pub(crate) mod tests {
                 let (status, answer) = post_sync(&state, body).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
                 assert!(
-                    state.doc_sessions.get("a.md").is_none(),
+                    state.workspace.docs.get("a.md").is_none(),
                     "{what}: the registry was asked for the path"
                 );
             }
@@ -6112,7 +6155,7 @@ pub(crate) mod tests {
                 let (status, answer) = post_sync_raw(&state, content_type, body).await;
                 assert_eq!(status, refused, "{what}: {answer}");
             }
-            assert!(state.doc_sessions.get("a.md").is_none());
+            assert!(state.workspace.docs.get("a.md").is_none());
         }
 
         /// The route's body limit is 64 MiB, inclusive: an attach padded to
@@ -6308,7 +6351,8 @@ pub(crate) mod tests {
             let (_cfg, _root, state) = note_state();
             let (epoch, _) = opened(&state).await;
             let store = state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .unwrap()
                 .editor_sessions()
                 .unwrap()
@@ -6382,7 +6426,7 @@ pub(crate) mod tests {
         async fn a_push_held_past_the_answer_limit_is_answered_503_and_its_exchange_still_ends() {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let session = state.doc_sessions.get("a.md").unwrap();
+            let session = state.workspace.docs.get("a.md").unwrap();
             let (read, release) = test_wait_before_next_push_task(root.path());
             let body = with(
                 with(
@@ -6427,7 +6471,7 @@ pub(crate) mod tests {
         async fn a_newer_attach_of_the_client_while_the_push_waits_ends_the_answer_superseded() {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (read, release) = test_wait_before_next_push_task(root.path());
             let body = with(
                 with(
@@ -6447,7 +6491,8 @@ pub(crate) mod tests {
                 .expect("the push is read within the window")
                 .expect("the hold says so");
             let newer = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach_wire(&workspace, "a.md", "win-2", None, Some("c1"), None, false)
                 .await
                 .unwrap();
@@ -6467,7 +6512,7 @@ pub(crate) mod tests {
             assert!(!newer.terminated(), "the newer attachment stands");
             assert_eq!(text(&state), "one note\n");
             assert_eq!(
-                state.doc_sessions.get("a.md").unwrap().attach_count(),
+                state.workspace.docs.get("a.md").unwrap().attach_count(),
                 1,
                 "the newer attachment's alone"
             );
@@ -6483,9 +6528,10 @@ pub(crate) mod tests {
         async fn a_socket_of_the_client_attached_while_the_forced_flush_waits_supersedes_nothing() {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let peer = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", "peer", None)
                 .await
                 .unwrap();
@@ -6500,7 +6546,7 @@ pub(crate) mod tests {
             )
             .await
             .expect("fixture: the peer's push commits");
-            let session = state.doc_sessions.get("a.md").unwrap();
+            let session = state.workspace.docs.get("a.md").unwrap();
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
             session.test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
@@ -6525,7 +6571,7 @@ pub(crate) mod tests {
             let (address, server) = serve(Arc::clone(&state)).await;
             let dialing = tokio::spawn(open_note_with(address, "client=c1"));
             tokio::time::timeout(ATTACH_WINDOW, async {
-                while state.gate.test_users("a.md") < 2 {
+                while state.workspace.gate.test_users("a.md") < 2 {
                     tokio::task::yield_now().await;
                 }
             })
@@ -6594,7 +6640,7 @@ pub(crate) mod tests {
         async fn a_close_while_the_push_is_held_ends_the_answer_closed_with_no_flush() {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (read, release) = test_wait_before_next_push_task(root.path());
             let body = with(
                 with(
@@ -6614,7 +6660,8 @@ pub(crate) mod tests {
                 .expect("the push is read within the window")
                 .expect("the hold says so");
             let _closed = state
-                .doc_sessions
+                .workspace
+                .docs
                 .close_all("reset", Some(&workspace), &state.self_writes)
                 .await;
             let _ = release.send(());
@@ -6639,9 +6686,10 @@ pub(crate) mod tests {
             workspace: &Arc<Workspace>,
             stop: chan_library::StopKind,
         ) {
-            state.doc_sessions.record_all(workspace).await;
+            state.workspace.docs.record_all(workspace).await;
             let _closed = state
-                .doc_sessions
+                .workspace
+                .docs
                 .close_all_at_shutdown(Some(workspace), &state.self_writes, stop)
                 .await;
         }
@@ -6654,7 +6702,7 @@ pub(crate) mod tests {
         async fn an_exit_while_the_push_is_held_is_answered_503() {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (read, release) = test_wait_before_next_push_task(root.path());
             let body = with(
                 with(
@@ -6699,9 +6747,10 @@ pub(crate) mod tests {
         ) -> (StatusCode, Value) {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let peer = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", "peer", None)
                 .await
                 .unwrap();
@@ -6716,7 +6765,7 @@ pub(crate) mod tests {
             )
             .await
             .expect("fixture: the peer's push commits");
-            let session = state.doc_sessions.get("a.md").unwrap();
+            let session = state.workspace.docs.get("a.md").unwrap();
             session.test_fail_after_preflight();
             assert!(
                 !flush_session(&session, &workspace, &state.self_writes).await,
@@ -6803,8 +6852,8 @@ pub(crate) mod tests {
         async fn a_close_before_the_forced_flush_writes_nothing_and_answers_the_flush_state() {
             let (_cfg, root, state) = note_state();
             let (epoch, token) = opened(&state).await;
-            state.doc_sessions.test_set_push_deadline(HELD);
-            let session = state.doc_sessions.get("a.md").unwrap();
+            state.workspace.docs.test_set_push_deadline(HELD);
+            let session = state.workspace.docs.get("a.md").unwrap();
             let (reached, release) = test_wait_before_next_forced_flush(root.path());
             let body = with(
                 with(
@@ -6826,7 +6875,8 @@ pub(crate) mod tests {
             // With no workspace the close writes nothing: the pushed text
             // stays unwritten, kept in its record.
             let closed = state
-                .doc_sessions
+                .workspace
+                .docs
                 .close_all("reset", None, &state.self_writes)
                 .await;
             let file = root.path().join("a.md");
@@ -6885,8 +6935,8 @@ pub(crate) mod tests {
         ) {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            state.doc_sessions.test_set_push_deadline(HELD);
-            let session = state.doc_sessions.get("a.md").unwrap();
+            state.workspace.docs.test_set_push_deadline(HELD);
+            let session = state.workspace.docs.get("a.md").unwrap();
             let file = root.path().join("a.md");
             let before = std::fs::read(&file).unwrap();
             let (reached, release) = test_wait_before_next_forced_flush(root.path());
@@ -6907,7 +6957,7 @@ pub(crate) mod tests {
                 .await
                 .expect("the exchange reaches its forced flush within the window")
                 .expect("the hold says so");
-            state.gate.test_advance_generation();
+            state.workspace.gate.test_advance_generation();
             let _ = release.send(());
             let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
                 .await
@@ -6944,9 +6994,9 @@ pub(crate) mod tests {
         async fn a_dropped_request_cancels_nothing_its_exchange_began() {
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            state.doc_sessions.test_set_push_deadline(HELD);
-            let session = state.doc_sessions.get("a.md").unwrap();
-            let workspace = state.try_workspace().unwrap();
+            state.workspace.docs.test_set_push_deadline(HELD);
+            let session = state.workspace.docs.get("a.md").unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (read, release) = test_wait_before_next_push_task(root.path());
             let edit = push(&epoch, 0, 1, json!([9, [0, "x"]]));
             let body = with(at(&epoch, 0, "one note\n"), "push", edit.clone());
@@ -6967,7 +7017,8 @@ pub(crate) mod tests {
             let ended = attachments_reach(&session, 0).await;
             let base = sha("one note\n");
             let mut newer = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach_wire(
                     &workspace,
                     "a.md",
@@ -7006,9 +7057,10 @@ pub(crate) mod tests {
             const LIMIT: Duration = Duration::from_millis(300);
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let mut peer = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", "peer", None)
                 .await
                 .unwrap();
@@ -7025,7 +7077,7 @@ pub(crate) mod tests {
             .await
             .expect("fixture: the peer's push commits");
             while peer_frames.try_recv().is_ok() {}
-            let session = state.doc_sessions.get("a.md").unwrap();
+            let session = state.workspace.docs.get("a.md").unwrap();
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
             session.test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
@@ -7100,8 +7152,8 @@ pub(crate) mod tests {
             use super::answer_bound::{next_with_reason, Route};
             let (_cfg, root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            state.doc_sessions.test_set_push_deadline(HELD);
-            let session = state.doc_sessions.get("a.md").unwrap();
+            state.workspace.docs.test_set_push_deadline(HELD);
+            let session = state.workspace.docs.get("a.md").unwrap();
             let query = DocQuery {
                 h: None,
                 path: "a.md".to_string(),
@@ -7174,9 +7226,9 @@ pub(crate) mod tests {
         async fn a_newer_attach_while_the_push_is_recorded_hears_it_landed_once() {
             let (_cfg, _root, state) = note_state();
             let (epoch, _) = opened(&state).await;
-            state.doc_sessions.test_set_push_deadline(HELD);
-            let workspace = state.try_workspace().unwrap();
-            let session = state.doc_sessions.get("a.md").unwrap();
+            state.workspace.docs.test_set_push_deadline(HELD);
+            let workspace = state.workspace.test_workspace().unwrap();
+            let session = state.workspace.docs.get("a.md").unwrap();
             let hold = super::answer_bound::StepHold::new(&state);
             let body = with(
                 at(&epoch, 0, "one note\n"),
@@ -7193,7 +7245,8 @@ pub(crate) mod tests {
                 let workspace = Arc::clone(&workspace);
                 async move {
                     state
-                        .doc_sessions
+                        .workspace
+                        .docs
                         .attach_wire(&workspace, "a.md", "win-2", None, Some("c1"), None, false)
                         .await
                 }
@@ -7306,7 +7359,7 @@ pub(crate) mod tests {
 
         /// The tenant's admission log.
         fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
-            state.gate.test_witness().admissions()
+            state.workspace.gate.test_witness().admissions()
         }
 
         /// One admission the gate granted: `op` over the key `path`, in
@@ -7399,12 +7452,13 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn a_document_socket_dialled_through_the_tenants_router_attaches_once() {
             let (_cfg, _root, state) = note_state();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
             let (mut client, snapshot) = attach_note(address).await;
             assert_eq!(snapshot["doc"], "one note\n", "{snapshot}");
             let session = state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("a.md")
                 .expect("the dial loads the note");
             assert_eq!(session.attach_count(), 1, "the socket holds its attachment");
@@ -7428,7 +7482,7 @@ pub(crate) mod tests {
         async fn a_sync_exchange_through_the_tenants_router_attaches_and_flushes_under_one_ticket()
         {
             let (_cfg, _root, state) = note_state();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let body = json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true});
             let response = sync_response(&state, body).await;
             assert_eq!(response.status(), StatusCode::OK);
@@ -7443,7 +7497,8 @@ pub(crate) mod tests {
                 ]
             );
             let session = state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("a.md")
                 .expect("the sync loads the note");
             assert_eq!(
@@ -7498,8 +7553,8 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(admissions(&state), [], "a rejected request admits nothing");
-            assert!(state.doc_sessions.get("a.md").is_none());
-            assert!(state.scene_sessions.get("b.excalidraw").is_none());
+            assert!(state.workspace.docs.get("a.md").is_none());
+            assert!(state.workspace.scenes.get("b.excalidraw").is_none());
         }
 
         /// A GET of a socket row whose query names a path and no window,
@@ -7541,8 +7596,8 @@ pub(crate) mod tests {
                 );
             }
             assert_eq!(admissions(&state), [], "a rejected request admits nothing");
-            assert!(state.doc_sessions.get("a.md").is_none());
-            assert!(state.scene_sessions.get("b.excalidraw").is_none());
+            assert!(state.workspace.docs.get("a.md").is_none());
+            assert!(state.workspace.scenes.get("b.excalidraw").is_none());
         }
 
         /// A sync whose body no exchange can start from, here a push beside
@@ -7571,7 +7626,7 @@ pub(crate) mod tests {
                 json!({"error": "a push cannot go with a forced snapshot"})
             );
             assert_eq!(admissions(&state), [], "a refused body admits nothing");
-            assert!(state.doc_sessions.get("a.md").is_none());
+            assert!(state.workspace.docs.get("a.md").is_none());
         }
 
         /// The body of a first sync of client `c1` on the note that asks for
@@ -7591,14 +7646,14 @@ pub(crate) mod tests {
         async fn a_sync_admit_minted_by_another_tenant_is_refused() {
             let (_cfg, _root, ours) = note_state();
             let (_their_cfg, _their_root, theirs) = note_state();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             let foreign = minted_admit::<PostDocSync>(&theirs, "/api/doc/sync", sync_input()).await;
             let response = top_level(ours.workspace.op_doc_sync(&ours, foreign)).await;
             let status = response.status();
             assert_identity_refused(status, &body_of(response).await);
-            assert!(ours.doc_sessions.get("a.md").is_none());
-            assert!(theirs.doc_sessions.get("a.md").is_none());
+            assert!(ours.workspace.docs.get("a.md").is_none());
+            assert!(theirs.workspace.docs.get("a.md").is_none());
             assert_eq!(admissions(&ours), []);
             assert_eq!(admissions(&theirs), []);
 
@@ -7671,8 +7726,8 @@ pub(crate) mod tests {
         async fn a_document_socket_admit_minted_by_another_tenant_is_refused() {
             let (_cfg, _root, ours) = note_state();
             let (_their_cfg, _their_root, theirs) = note_state();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             let (address, server, mut answers) = serve_socket_admits(&theirs, &ours).await;
             let dial = tokio_tungstenite::connect_async(format!(
                 "ws://{address}/api/doc/ws?path=a.md&w=win-1"
@@ -7687,8 +7742,8 @@ pub(crate) mod tests {
             }
             let (status, body) = answers.recv().await.expect("the operation answered");
             assert_identity_refused(status, &body);
-            assert!(ours.doc_sessions.get("a.md").is_none());
-            assert!(theirs.doc_sessions.get("a.md").is_none());
+            assert!(ours.workspace.docs.get("a.md").is_none());
+            assert!(theirs.workspace.docs.get("a.md").is_none());
             assert_eq!(admissions(&ours), []);
             assert_eq!(admissions(&theirs), []);
             server.abort();
@@ -7716,13 +7771,13 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn a_dial_minted_before_a_new_generation_hears_path_busy() {
             let (_cfg, _root, state) = note_state();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let running = Arc::clone(&state);
             let advanced =
                 move |row: Row<GetDocWs>, Query(query): Query<DocQuery>, ws: WebSocketUpgrade| {
                     let running = Arc::clone(&running);
                     async move {
-                        running.gate.test_advance_generation();
+                        running.workspace.gate.test_advance_generation();
                         running
                             .workspace
                             .op_doc_socket(&running, row.admit((query, ws)))
@@ -7742,11 +7797,14 @@ pub(crate) mod tests {
             );
             assert_policy_close(&mut client, "path-busy").await;
             assert_eq!(
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 generation + 1,
                 "the handler began one generation"
             );
-            assert!(state.doc_sessions.get("a.md").is_none(), "nothing attached");
+            assert!(
+                state.workspace.docs.get("a.md").is_none(),
+                "nothing attached"
+            );
             assert_eq!(admissions(&state), [], "the attach was not admitted");
             server.abort();
         }
@@ -7761,7 +7819,7 @@ pub(crate) mod tests {
         async fn a_sync_minted_before_a_new_generation_answers_503_path_busy() {
             let (_cfg, _root, state) = note_state();
             let admit = minted_admit::<PostDocSync>(&state, "/api/doc/sync", sync_input()).await;
-            state.gate.test_advance_generation();
+            state.workspace.gate.test_advance_generation();
             let response = top_level(state.workspace.op_doc_sync(&state, admit)).await;
             let status = response.status();
             let retry_after = response
@@ -7779,7 +7837,10 @@ pub(crate) mod tests {
                 ),
                 "{answer}"
             );
-            assert!(state.doc_sessions.get("a.md").is_none(), "nothing attached");
+            assert!(
+                state.workspace.docs.get("a.md").is_none(),
+                "nothing attached"
+            );
             assert_eq!(admissions(&state), [], "the attach was not admitted");
         }
     }

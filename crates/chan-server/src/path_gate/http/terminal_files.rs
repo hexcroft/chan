@@ -169,7 +169,7 @@ mod tests {
         branch: Branch,
     ) {
         assert!(!issued.ticket, "{branch:?}: the row holds no ticket");
-        let log = state.gate.test_witness();
+        let log = state.workspace.gate.test_witness();
         let record = BranchRecord {
             table: TenantTable::Terminal,
             verb,

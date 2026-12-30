@@ -456,8 +456,8 @@ const EDITOR_SOCKET_SHUTDOWN_GRACE: std::time::Duration =
 pub(crate) fn editor_socket_shutdown_grace(state: &crate::state::AppState) -> std::time::Duration {
     #[cfg(test)]
     {
-        let root = std::fs::canonicalize(&state.workspace_root)
-            .unwrap_or_else(|_| state.workspace_root.clone());
+        let root = std::fs::canonicalize(state.workspace.test_root())
+            .unwrap_or_else(|_| state.workspace.test_root().clone());
         let graces = TEST_EDITOR_SOCKET_GRACES
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -483,8 +483,8 @@ static TEST_EDITOR_SOCKET_GRACES: std::sync::LazyLock<
 pub(super) async fn at_editor_socket_end(state: &crate::state::AppState) {
     #[cfg(test)]
     {
-        let root = std::fs::canonicalize(&state.workspace_root)
-            .unwrap_or_else(|_| state.workspace_root.clone());
+        let root = std::fs::canonicalize(state.workspace.test_root())
+            .unwrap_or_else(|_| state.workspace.test_root().clone());
         let gate = TEST_EDITOR_SOCKET_END_HOLDS
             .lock()
             .unwrap_or_else(|error| error.into_inner())

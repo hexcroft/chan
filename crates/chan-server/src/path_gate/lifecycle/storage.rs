@@ -810,7 +810,7 @@ mod tests {
             let test = runtime.block_on(async { reset_test_state() });
             let state = test.state.clone();
             let answered = runtime.block_on(async {
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("live.md", "original").unwrap();
                 workspace
                     .write_text(
@@ -822,9 +822,9 @@ mod tests {
                     let dir = tempfile::tempdir().unwrap();
                     let path = dir.path().join("metadata.tar.zst");
                     state
-                        .library
+                        .workspace.library
                         .export_metadata_archive(
-                            &state.workspace_root,
+                            &state.workspace.root,
                             &path,
                             chan_workspace::MetadataExportOptions {
                                 chan_version: "test".into(),
@@ -834,14 +834,14 @@ mod tests {
                     std::fs::read(path).unwrap()
                 });
                 let mut doc = state
-                    .doc_sessions
+                    .workspace.docs
                     .attach(&workspace, "live.md", "w1", None)
                     .await
                     .unwrap();
                 let _doc_frames = doc.take_frames();
                 doc.session().apply_replace("writer", "dirty content").unwrap();
                 let mut canvas = state
-                    .scene_sessions
+                    .workspace.scenes
                     .attach(&workspace, "board.excalidraw", "w1")
                     .await
                     .unwrap();
@@ -896,15 +896,16 @@ mod tests {
         for import in [false, true] {
             let test = reset_test_state();
             let state = test.state.clone();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("live.md", "original").unwrap();
             let archive = import.then(|| {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("metadata.tar.zst");
                 state
+                    .workspace
                     .library
                     .export_metadata_archive(
-                        &state.workspace_root,
+                        &state.workspace.root,
                         &path,
                         chan_workspace::MetadataExportOptions {
                             chan_version: "test".into(),
@@ -914,7 +915,8 @@ mod tests {
                 std::fs::read(path).unwrap()
             });
             let mut doc = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "live.md", "w1", None)
                 .await
                 .unwrap();
@@ -936,7 +938,7 @@ mod tests {
             drop((doc, frames));
             let filled = tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    match state.try_workspace() {
+                    match state.workspace.test_workspace() {
                         Ok(workspace) => break workspace,
                         Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
                     }
@@ -947,7 +949,7 @@ mod tests {
                 panic!(
                     "the {} whose request was dropped left the tenant with no workspace: {:?}",
                     if import { "import" } else { "reset" },
-                    state.try_workspace().map(drop)
+                    state.workspace.test_workspace().map(drop)
                 );
             };
             // Both swaps retain the document history. Save against the
@@ -974,11 +976,16 @@ mod tests {
                  request was dropped",
                 if import { "import" } else { "reset" }
             );
-            let writer = state.doc_sessions.get("live.md").unwrap();
+            let writer = state.workspace.docs.get("live.md").unwrap();
             assert_eq!(writer.epoch(), epoch);
             assert_eq!(writer.attach_count(), 0);
             assert_eq!(
-                state.try_workspace().unwrap().read_text("live.md").unwrap(),
+                state
+                    .workspace
+                    .test_workspace()
+                    .unwrap()
+                    .read_text("live.md")
+                    .unwrap(),
                 "saved"
             );
         }
@@ -999,7 +1006,7 @@ mod tests {
             let test = runtime.block_on(async { reset_test_state() });
             let state = test.state.clone();
             let outcome = runtime.block_on(async {
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 let path = if drawing {
                     workspace
                         .write_text(
@@ -1035,7 +1042,7 @@ mod tests {
                     "a.md"
                 };
                 assert!(
-                    state.doc_sessions.get(path).is_none() && state.scene_sessions.get(path).is_none(),
+                    state.workspace.docs.get(path).is_none() && state.workspace.scenes.get(path).is_none(),
                     "fixture: no session holds the record"
                 );
                 let (entered_tx, entered) = tokio::sync::oneshot::channel();
@@ -1045,9 +1052,9 @@ mod tests {
                     release: release_rx,
                 };
                 if drawing {
-                    state.scene_sessions.test_hold_next_read(gate);
+                    state.workspace.scenes.test_hold_next_read(gate);
                 } else {
-                    state.doc_sessions.test_hold_next_read(gate);
+                    state.workspace.docs.test_hold_next_read(gate);
                 }
                 // The attach answers its session's text and the session it
                 // built, by address.
@@ -1056,7 +1063,7 @@ mod tests {
                     tokio::spawn(crate::path_gate::top_level(async move {
                         if drawing {
                             state
-                                .scene_sessions
+                                .workspace.scenes
                                 .attach(&workspace, path, "w1")
                                 .await
                                 .map(|handle| {
@@ -1068,7 +1075,7 @@ mod tests {
                                 .map_err(|error| error.to_string())
                         } else {
                             state
-                                .doc_sessions
+                                .workspace.docs
                                 .attach(&workspace, path, "w1", None)
                                 .await
                                 .map(|handle| {
@@ -1100,12 +1107,12 @@ mod tests {
                 // The session the registry holds for the path once both ended.
                 let holds = if drawing {
                     state
-                        .scene_sessions
+                        .workspace.scenes
                         .get(path)
                         .map(|session| Arc::as_ptr(&session) as usize)
                 } else {
                     state
-                        .doc_sessions
+                        .workspace.docs
                         .get(path)
                         .map(|session| Arc::as_ptr(&session) as usize)
                 };
@@ -1145,15 +1152,16 @@ mod tests {
         use crate::terminal_sessions::{CreateOptions, SessionEvent};
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "original").unwrap();
         let archive_dir = tempfile::tempdir().unwrap();
         let archive = if import {
             let path = archive_dir.path().join("metadata.tar.zst");
             state
+                .workspace
                 .library
                 .export_metadata_archive(
-                    &state.workspace_root,
+                    &state.workspace.root,
                     &path,
                     chan_workspace::MetadataExportOptions {
                         chan_version: "test".into(),
@@ -1165,7 +1173,8 @@ mod tests {
             None
         };
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -1199,7 +1208,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let doc_open = state.doc_sessions.get("live.md").is_some();
+        let doc_open = state.workspace.docs.get("live.md").is_some();
         let terminal_open = state
             .terminal_sessions
             .roster()
@@ -1217,7 +1226,10 @@ mod tests {
         eprintln!("import={import}, status={}, doc_open={doc_open}, terminal_open={terminal_open}, doc_closed={doc_closed}, terminal_closed={terminal_closed}", busy.status());
         assert_eq!(busy.status(), StatusCode::CONFLICT);
         assert!(doc_open && terminal_open && !doc_closed && !terminal_closed);
-        assert!(Arc::ptr_eq(&workspace, &state.try_workspace().unwrap()));
+        assert!(Arc::ptr_eq(
+            &workspace,
+            &state.workspace.test_workspace().unwrap()
+        ));
         let old_workspace = Arc::downgrade(&workspace);
         drop(workspace);
         let mut success = session_operation(state.clone(), archive.as_deref()).await;
@@ -1230,16 +1242,21 @@ mod tests {
             success = session_operation(state.clone(), archive.as_deref()).await;
         }
         assert_eq!(success.status(), StatusCode::OK);
-        assert!(state.doc_sessions.get("live.md").is_none());
+        assert!(state.workspace.docs.get("live.md").is_none());
         assert!(state.terminal_sessions.roster().is_empty());
         assert!(old_workspace.upgrade().is_none());
         assert_eq!(
-            state.try_workspace().unwrap().read_text("live.md").unwrap(),
+            state
+                .workspace
+                .test_workspace()
+                .unwrap()
+                .read_text("live.md")
+                .unwrap(),
             "dirty content"
         );
         assert!(matches!(
             doc.push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -1267,15 +1284,16 @@ mod tests {
     async fn check_a_raised_fence_refuses_the_first_root_fence(import: bool) {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "original").unwrap();
         let archive_dir = tempfile::tempdir().unwrap();
         let archive = import.then(|| {
             let path = archive_dir.path().join("metadata.tar.zst");
             state
+                .workspace
                 .library
                 .export_metadata_archive(
-                    &state.workspace_root,
+                    &state.workspace.root,
                     &path,
                     chan_workspace::MetadataExportOptions {
                         chan_version: "test".into(),
@@ -1285,18 +1303,20 @@ mod tests {
             std::fs::read(path).unwrap()
         });
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
         let mut frames = doc.take_frames();
         let fence = ["notes".to_owned()];
         state
+            .workspace
             .gate
             .fences()
             .try_raise(&fence)
             .expect("fixture: a fence raised by hand");
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         // The test keeps no reference to the workspace: a route its first
         // root fence does not refuse goes on to its drain and its close.
         let started_with = Arc::downgrade(&workspace);
@@ -1327,7 +1347,8 @@ mod tests {
             closed |= frame["type"] == "closed";
         }
         let same_workspace = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .is_ok_and(|current| std::sync::Weak::ptr_eq(&started_with, &Arc::downgrade(&current)));
         assert_eq!(
             (
@@ -1335,10 +1356,11 @@ mod tests {
                 named_busy,
                 retry_after.as_deref() == if import { None } else { Some("1") },
                 same_workspace,
-                state.gate.test_open(),
-                state.gate.test_generation() == generation,
+                state.workspace.gate.test_open(),
+                state.workspace.gate.test_generation() == generation,
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("live.md")
                     .is_some_and(|live| Arc::ptr_eq(&live, doc.session())),
                 closed,
@@ -1358,7 +1380,7 @@ mod tests {
              session open, a session closed)"
         );
 
-        state.gate.fences().lower(&fence);
+        state.workspace.gate.fences().lower(&fence);
         let mut success = session_operation(state.clone(), archive.as_deref()).await;
         for _ in 0..10 {
             if success.status() == StatusCode::OK {
@@ -1370,7 +1392,7 @@ mod tests {
         }
         assert_eq!(success.status(), StatusCode::OK, "import {import}");
         assert!(
-            state.doc_sessions.get("live.md").is_none(),
+            state.workspace.docs.get("live.md").is_none(),
             "import {import}: the session is closed"
         );
         assert!(
@@ -1447,14 +1469,15 @@ mod tests {
         let test = reset_test_state_stopped_by(Some(stopped));
         let state = test.state.clone();
         // This reference is the owner that keeps the route's first wait busy.
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let archive_dir = tempfile::tempdir().unwrap();
         let archive = import.then(|| {
             let path = archive_dir.path().join("metadata.tar.zst");
             state
+                .workspace
                 .library
                 .export_metadata_archive(
-                    &state.workspace_root,
+                    &state.workspace.root,
                     &path,
                     chan_workspace::MetadataExportOptions {
                         chan_version: "test".into(),
@@ -1478,7 +1501,8 @@ mod tests {
                 )
                 .unwrap();
             let mut handle = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, path, "window")
                 .await
                 .unwrap();
@@ -1496,7 +1520,8 @@ mod tests {
         } else {
             workspace.write_text(path, "original").unwrap();
             let mut handle = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, path, "window", None)
                 .await
                 .unwrap();
@@ -1529,7 +1554,7 @@ mod tests {
 
         match stop_sent {
             StopSent::BeforeTheRoute => stop.send(true).expect("the tenant's state listens"),
-            StopSent::InsideTheFill => on_test_cell_fill(&state.workspace_root, move || {
+            StopSent::InsideTheFill => on_test_cell_fill(&state.workspace.root, move || {
                 stop.send(true).expect("the tenant's state listens");
             }),
         }
@@ -1548,9 +1573,9 @@ mod tests {
              edit unflushed: {path} reads {on_disk:?}"
         );
         let session_open = if drawing {
-            state.scene_sessions.get(path).is_some()
+            state.workspace.scenes.get(path).is_some()
         } else {
-            state.doc_sessions.get(path).is_some()
+            state.workspace.docs.get(path).is_some()
         };
         assert!(
             !session_open,
@@ -1588,7 +1613,7 @@ mod tests {
             "a busy route told a terminal that it closed at a stop"
         );
         assert!(
-            Arc::ptr_eq(&workspace, &state.try_workspace().unwrap()),
+            Arc::ptr_eq(&workspace, &state.workspace.test_workspace().unwrap()),
             "a busy route did not put back the workspace it started with"
         );
     }
@@ -1597,7 +1622,8 @@ mod tests {
     async fn perform_reset_answers_busy_when_the_cell_is_already_taken() {
         let test = reset_test_state();
         test.state
-            .workspace_cell
+            .workspace
+            .cell
             .try_write()
             .expect("workspace cell lock")
             .take()
@@ -1606,7 +1632,7 @@ mod tests {
         let error = perform_reset(
             &test.state,
             ResetMode::State,
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await
         .expect_err("reset must be busy");
@@ -1621,7 +1647,7 @@ mod tests {
     async fn poisoned_server_config_does_not_remove_the_workspace_cell() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let original = state.try_workspace().expect("workspace");
+        let original = state.workspace.test_workspace().expect("workspace");
         let poison_state = state.clone();
         let _ = std::thread::spawn(move || {
             let _guard = poison_state.server_config.lock().expect("server config");
@@ -1629,13 +1655,21 @@ mod tests {
         })
         .join();
 
-        let result = perform_reset(&state, ResetMode::State, state.gate.test_generation()).await;
+        let result = perform_reset(
+            &state,
+            ResetMode::State,
+            state.workspace.gate.test_generation(),
+        )
+        .await;
 
         assert!(matches!(
             result,
             Err(ResetError::Poisoned("server config lock"))
         ));
-        let restored = state.try_workspace().expect("workspace remains installed");
+        let restored = state
+            .workspace
+            .test_workspace()
+            .expect("workspace remains installed");
         assert!(Arc::ptr_eq(&original, &restored));
     }
 
@@ -1643,7 +1677,10 @@ mod tests {
     async fn poisoned_server_config_does_not_remove_a_busy_workspace_cell() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let external = state.try_workspace().expect("external workspace holder");
+        let external = state
+            .workspace
+            .test_workspace()
+            .expect("external workspace holder");
         let poison_state = state.clone();
         let _ = std::thread::spawn(move || {
             let _guard = poison_state.server_config.lock().expect("server config");
@@ -1651,13 +1688,21 @@ mod tests {
         })
         .join();
 
-        let result = perform_reset(&state, ResetMode::State, state.gate.test_generation()).await;
+        let result = perform_reset(
+            &state,
+            ResetMode::State,
+            state.workspace.gate.test_generation(),
+        )
+        .await;
 
         assert!(matches!(
             result,
             Err(ResetError::Poisoned("server config lock"))
         ));
-        let restored = state.try_workspace().expect("workspace remains installed");
+        let restored = state
+            .workspace
+            .test_workspace()
+            .expect("workspace remains installed");
         assert!(Arc::ptr_eq(&external, &restored));
     }
 
@@ -1669,7 +1714,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             FaultingResetWorkspaceOps::failing_reset(),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
@@ -1679,7 +1724,8 @@ mod tests {
                 if message == "injected reset failure"
         ));
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("failed reset must reinstall the workspace");
     }
 
@@ -1692,7 +1738,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             Arc::clone(&ops),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
@@ -1704,7 +1750,8 @@ mod tests {
         assert_eq!(ops.open_failures_remaining.load(Ordering::SeqCst), 0);
         assert_eq!(ops.open_calls.load(Ordering::SeqCst), 2);
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("reopen recovery must reinstall the workspace");
     }
 
@@ -1722,7 +1769,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             Arc::clone(&ops),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
@@ -1738,7 +1785,8 @@ mod tests {
         let meanwhile = err_state(
             &test
                 .state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect_err("both of the reset's reopens failed"),
         );
         let answered = (
@@ -1746,7 +1794,7 @@ mod tests {
             meanwhile.headers().get(RETRY_AFTER).is_some(),
         );
         let filled = tokio::time::timeout(Duration::from_secs(20), async {
-            while test.state.try_workspace().is_err() {
+            while test.state.workspace.test_workspace().is_err() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -1772,7 +1820,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             Arc::clone(&ops),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
         // Past several of a retry's waits.
@@ -1791,7 +1839,8 @@ mod tests {
         let response = err_state(
             &test
                 .state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect_err("no workspace fills the cell"),
         );
         assert_eq!(
@@ -1821,7 +1870,7 @@ mod tests {
                 let state = test.state.clone();
                 let archive_dir = tempfile::tempdir().unwrap();
                 let archive = {
-                    let workspace = state.try_workspace().unwrap();
+                    let workspace = state.workspace.test_workspace().unwrap();
                     workspace.write_text("a.md", "base").unwrap();
                     crate::path_gate::doc_sessions::leave_dirty_record_in(
                         &workspace,
@@ -1832,9 +1881,10 @@ mod tests {
                     import.then(|| {
                         let path = archive_dir.path().join("metadata.tar.zst");
                         state
+                            .workspace
                             .library
                             .export_metadata_archive(
-                                &state.workspace_root,
+                                &state.workspace.root,
                                 &path,
                                 chan_workspace::MetadataExportOptions {
                                     chan_version: "test".into(),
@@ -1850,8 +1900,13 @@ mod tests {
                 let status = session_operation(state.clone(), archive.as_deref())
                     .await
                     .status();
-                let loaded = state.doc_sessions.get("a.md").is_some();
-                let on_disk = state.try_workspace().unwrap().read_text("a.md").unwrap();
+                let loaded = state.workspace.docs.get("a.md").is_some();
+                let on_disk = state
+                    .workspace
+                    .test_workspace()
+                    .unwrap()
+                    .read_text("a.md")
+                    .unwrap();
                 assert_eq!(
                     (status, loaded, on_disk.as_str()),
                     (
@@ -1875,7 +1930,8 @@ mod tests {
     async fn handler_reports_a_missing_cell_as_a_permanent_fault() {
         let test = reset_test_state();
         test.state
-            .workspace_cell
+            .workspace
+            .cell
             .try_write()
             .expect("workspace cell lock")
             .take()
@@ -1896,22 +1952,24 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn watcher_failure_keeps_a_successful_reset_serving() {
         let test = reset_test_state();
-        inject_test_watch_registration_failure(&test.state.workspace_root);
+        inject_test_watch_registration_failure(&test.state.workspace.root);
 
         let result = perform_reset(
             &test.state,
             ResetMode::State,
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
         assert!(result.is_ok());
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("watcher failure must keep the workspace serving");
         let cell = test
             .state
-            .workspace_cell
+            .workspace
+            .cell
             .try_read()
             .expect("workspace cell lock");
         assert!(cell
@@ -1926,27 +1984,30 @@ mod tests {
         let test = reset_test_state();
         let external = test
             .state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("external workspace holder");
-        inject_test_watch_registration_failure(&test.state.workspace_root);
+        inject_test_watch_registration_failure(&test.state.workspace.root);
 
         let result = perform_reset(
             &test.state,
             ResetMode::State,
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
         assert!(matches!(result, Err(ResetError::Busy)));
         let restored = test
             .state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("watcher failure must restore the busy workspace");
         assert!(Arc::ptr_eq(&external, &restored));
         drop(restored);
         let cell = test
             .state
-            .workspace_cell
+            .workspace
+            .cell
             .try_read()
             .expect("workspace cell lock");
         assert!(cell
@@ -1975,7 +2036,10 @@ mod tests {
     async fn handler_reset_restores_busy_cell_and_succeeds_after_holder_drops() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let external = state.try_workspace().expect("external workspace holder");
+        let external = state
+            .workspace
+            .test_workspace()
+            .expect("external workspace holder");
         let old_workspace = Arc::downgrade(&external);
 
         let busy = crate::path_gate::top_level(api_storage_reset(
@@ -1988,7 +2052,10 @@ mod tests {
 
         assert_eq!(busy.status(), StatusCode::CONFLICT);
         assert_eq!(busy.headers().get(RETRY_AFTER).unwrap(), "1");
-        let restored = state.try_workspace().expect("restored workspace");
+        let restored = state
+            .workspace
+            .test_workspace()
+            .expect("restored workspace");
         assert!(Arc::ptr_eq(&external, &restored));
         drop(restored);
         drop(external);
@@ -2025,7 +2092,10 @@ mod tests {
             old_workspace.upgrade().is_none(),
             "the successful retry must replace the old workspace generation"
         );
-        state.try_workspace().expect("new workspace generation");
+        state
+            .workspace
+            .test_workspace()
+            .expect("new workspace generation");
     }
 
     /// A view kept across a reset pins its workspace, so the reset answers
@@ -2058,7 +2128,7 @@ mod tests {
 
         let test = reset_test_state();
         let state = test.state.clone();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let kept = state
             .workspace
             .read_view()
@@ -2074,13 +2144,16 @@ mod tests {
         .await;
         assert_eq!(busy.status(), StatusCode::CONFLICT);
 
-        let restored = state.try_workspace().expect("restored workspace");
+        let restored = state
+            .workspace
+            .test_workspace()
+            .expect("restored workspace");
         let fresh = state.workspace.read_view().expect("a view after the reset");
         assert_eq!(
             (
                 before,
                 kept.test_same_workspace(&restored),
-                state.gate.test_generation() - generation,
+                state.workspace.gate.test_generation() - generation,
                 reads(&kept),
                 fresh.test_same_workspace(&restored),
                 reads(&fresh),
@@ -2210,9 +2283,10 @@ mod tests {
         let archive = import.then(|| {
             let path = archive_dir.path().join("metadata.tar.zst");
             state
+                .workspace
                 .library
                 .export_metadata_archive(
-                    &state.workspace_root,
+                    &state.workspace.root,
                     &path,
                     chan_workspace::MetadataExportOptions {
                         chan_version: "test".into(),
@@ -2221,7 +2295,7 @@ mod tests {
                 .unwrap();
             std::fs::read(path).unwrap()
         });
-        let started_with = Arc::downgrade(&state.try_workspace().unwrap());
+        let started_with = Arc::downgrade(&state.workspace.test_workspace().unwrap());
         let route_bound = if import {
             super::super::metadata::IMPORT_DRAIN_DEADLINE
         } else {
@@ -2251,7 +2325,7 @@ mod tests {
         // The session close runs between the route's count and its drop.
         let (counted, at_the_close) = tokio::sync::oneshot::channel();
         let (go_on, gone_on) = std::sync::mpsc::channel();
-        install_test_session_close_gate(&state.workspace_root, counted, gone_on);
+        install_test_session_close_gate(&state.workspace.root, counted, gone_on);
         let mut route = tokio::spawn({
             let state = state.clone();
             async move { session_operation(state, archive.as_deref()).await }
@@ -2383,7 +2457,8 @@ mod tests {
             .ok()
             .and_then(|body| body.get("error")?.as_str().map(str::to_owned));
         let same_workspace = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .map(|workspace| std::sync::Weak::ptr_eq(&started_with, &Arc::downgrade(&workspace)));
         drop(answered);
         if let Err(panic) = holder.join() {
@@ -2607,7 +2682,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             Arc::clone(&ops),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
@@ -2620,7 +2695,8 @@ mod tests {
             result.as_ref().err()
         );
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("the reopen after the other process let go fills the cell");
     }
 
@@ -2634,7 +2710,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             Arc::clone(&ops),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
@@ -2647,9 +2723,9 @@ mod tests {
             result.as_ref().err()
         );
         assert!(
-            test.state.try_workspace().is_ok(),
+            test.state.workspace.test_workspace().is_ok(),
             "a reset left its cell empty beside a lock that was let go inside its reopen's bound: {:?}",
-            test.state.try_workspace().err()
+            test.state.workspace.test_workspace().err()
         );
     }
 
@@ -2663,7 +2739,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             Arc::clone(&ops),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
@@ -2673,7 +2749,8 @@ mod tests {
             result.as_ref().err()
         );
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("the reopen after the other process let go fills the cell");
     }
 
@@ -2687,7 +2764,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             Arc::clone(&ops),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
@@ -2697,7 +2774,8 @@ mod tests {
             result.as_ref().err()
         );
         test.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("the reopen after the other process let go fills the cell");
     }
 
@@ -2712,7 +2790,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             Arc::clone(&ops),
-            test.state.gate.test_generation(),
+            test.state.workspace.gate.test_generation(),
         )
         .await;
 
@@ -2745,11 +2823,12 @@ mod tests {
         let meanwhile = err_state(
             &test
                 .state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect_err("no workspace while the other process holds the lock"),
         );
         let filled = tokio::time::timeout(RESET_DRAIN_DEADLINE * 10, async {
-            while test.state.try_workspace().is_err() {
+            while test.state.workspace.test_workspace().is_err() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -2809,10 +2888,11 @@ mod tests {
     async fn an_everything_reset_refuses_over_unwritten_text_and_closes_nothing() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "base").unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -2827,13 +2907,16 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "unsaved_documents");
         assert_eq!(body["paths"], serde_json::json!(["live.md"]));
-        assert!(state.doc_sessions.get("live.md").is_some());
+        assert!(state.workspace.docs.get("live.md").is_some());
         assert!(state
             .terminal_sessions
             .roster()
             .iter()
             .any(|entry| entry.id == terminal.id()));
-        assert!(state.try_workspace().is_ok(), "the cell is restored");
+        assert!(
+            state.workspace.test_workspace().is_ok(),
+            "the cell is restored"
+        );
         assert!(!std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
             serde_json::from_str::<serde_json::Value>(&frame).unwrap()["type"] == "closed"
         }));
@@ -2849,10 +2932,11 @@ mod tests {
         let bound = Duration::from_secs(10);
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -2890,11 +2974,11 @@ mod tests {
         // Queued behind the record pass's admission, a holder takes the
         // path's key as the pass lets it go, so the close meets it held.
         let behind = tokio::spawn({
-            let gate = Arc::clone(&state.gate);
+            let gate = Arc::clone(&state.workspace.gate);
             async move { gate.test_hold_key("live.md").await }
         });
         tokio::time::timeout(bound, async {
-            while state.gate.test_users("live.md") < 2 {
+            while state.workspace.gate.test_users("live.md") < 2 {
                 tokio::task::yield_now().await;
             }
         })
@@ -2914,7 +2998,7 @@ mod tests {
             (
                 status,
                 roster(&state) == before,
-                state.doc_sessions.get("live.md").is_some(),
+                state.workspace.docs.get("live.md").is_some(),
             ),
             (StatusCode::CONFLICT, true, true),
             "(the reset's answer, the terminal roster as it was, the document's session open): \
@@ -2931,18 +3015,20 @@ mod tests {
     async fn a_push_during_an_everything_reset_is_refused() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("live.excalidraw", board).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
         let _doc_frames = doc.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "live.excalidraw", "window")
             .await
             .unwrap();
@@ -2950,7 +3036,7 @@ mod tests {
         drop(workspace);
         let (entered, at_close) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        install_test_session_close_gate(&state.workspace_root, entered, released);
+        install_test_session_close_gate(&state.workspace.root, entered, released);
         let resetting = {
             let state = state.clone();
             tokio::spawn(async move { reset(&state, ResetModeView::Everything).await })
@@ -2958,7 +3044,7 @@ mod tests {
         at_close.await.unwrap();
         let pushed = doc
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -3004,11 +3090,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let doc = {
             let mut doc = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "live.md", "window", None)
                 .await
                 .unwrap();
@@ -3024,7 +3111,7 @@ mod tests {
         drop(workspace);
         let (entered, at_close) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        install_test_session_close_gate(&state.workspace_root, entered, released);
+        install_test_session_close_gate(&state.workspace.root, entered, released);
         let resetting = {
             let state = state.clone();
             tokio::spawn(async move { reset(&state, ResetModeView::Everything).await })
@@ -3038,7 +3125,8 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["paths"], serde_json::json!(["live.md"]));
         let kept = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("live.md")
             .expect("the session is still in its registry");
         assert_eq!(
@@ -3065,18 +3153,20 @@ mod tests {
     async fn a_push_during_a_workspace_reset_is_refused() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("live.excalidraw", board).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
         let _doc_frames = doc.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "live.excalidraw", "window")
             .await
             .unwrap();
@@ -3084,7 +3174,7 @@ mod tests {
         drop(workspace);
         let (entered, at_close) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        install_test_session_close_gate(&state.workspace_root, entered, released);
+        install_test_session_close_gate(&state.workspace.root, entered, released);
         let resetting = {
             let state = state.clone();
             tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await })
@@ -3092,7 +3182,7 @@ mod tests {
         at_close.await.unwrap();
         let pushed = doc
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -3139,10 +3229,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -3155,7 +3246,7 @@ mod tests {
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         drop(workspace);
-        let root = state.workspace_root.clone();
+        let root = state.workspace.root.clone();
         let mode = |dir: &std::path::Path, mode| {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
         };
@@ -3165,7 +3256,8 @@ mod tests {
             || std::fs::write(records.join("probe"), b"").is_ok();
         let (status, body) = reset(&state, ResetModeView::Workspace).await;
         let kept = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("live.md")
             .map(|session| session.http_read_view().content);
         let closed = std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
@@ -3173,7 +3265,7 @@ mod tests {
         });
         let pushed = doc
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -3215,10 +3307,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -3227,7 +3320,7 @@ mod tests {
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         drop(workspace);
-        let root = state.workspace_root.clone();
+        let root = state.workspace.root.clone();
         let mode = |dir: &std::path::Path, mode| {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
         };
@@ -3244,7 +3337,7 @@ mod tests {
         }
         let pushed = doc
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -3257,7 +3350,8 @@ mod tests {
             )
             .await;
         let kept = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("live.md")
             .map(|session| session.http_read_view().content);
         let stored = ["live.md.json", "live.md.journal"]
@@ -3347,7 +3441,7 @@ mod tests {
             state,
             ResetMode::Everything,
             Arc::new(BesideLateFiles(files)),
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
         )
         .await;
         let error = refused.expect_err("the guard at the wipe refuses over the late files");
@@ -3411,8 +3505,9 @@ mod tests {
             let test = reset_test_state();
             let state = test.state.clone();
             let store = state
+                .workspace
                 .library
-                .workspace_paths_for(&state.workspace_root)
+                .workspace_paths_for(&state.workspace.root)
                 .unwrap()
                 .editor_sessions;
             let mut names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
@@ -3458,7 +3553,7 @@ mod tests {
     /// process that ended before its flush leaves them: a record no session
     /// of `state` holds.
     async fn leave_dirty_record(state: &AppState, path: &str, changes: serde_json::Value) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let before = Arc::new(crate::path_gate::doc_sessions::DocRegistry::new());
         let mut page = before
             .attach(&workspace, path, "w-before", None)
@@ -3484,7 +3579,8 @@ mod tests {
 
     fn record_of(state: &AppState, path: &str) -> std::path::PathBuf {
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .paths()
             .editor_sessions
@@ -3500,12 +3596,13 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("a.md", "hello")
             .unwrap();
         leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
-        let file = state.workspace_root.join("a.md");
+        let file = state.workspace.root.join("a.md");
 
         let (status, body) = reset(&state, ResetModeView::Everything).await;
         assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
@@ -3520,14 +3617,14 @@ mod tests {
     async fn an_everything_reset_refuses_over_a_marked_path_and_writes_none_of_it() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
         drop(crate::path_gate::doc_sessions::recovery::ArmedMark::arm(
             &workspace, "a.md",
         ));
         drop(workspace);
-        let file = state.workspace_root.join("a.md");
+        let file = state.workspace.root.join("a.md");
 
         let (status, body) = reset(&state, ResetModeView::Everything).await;
         assert_eq!(
@@ -3561,24 +3658,26 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("sub/a.md", "hello")
             .unwrap();
         leave_dirty_record(&state, "sub/a.md", serde_json::json!([5, [0, "Y"]])).await;
         let record = record_of(&state, "sub/a.md");
         let open = {
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("b.md", "other").unwrap();
             let mut tab = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "b.md", "window", None)
                 .await
                 .unwrap();
             let _frames = tab.take_frames();
             Arc::clone(tab.session())
         };
-        let sub = state.workspace_root.join("sub");
+        let sub = state.workspace.root.join("sub");
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
         let privileged = std::fs::read_dir(&sub).is_ok();
         let (status, body) = reset(&state, ResetModeView::Everything).await;
@@ -3604,12 +3703,16 @@ mod tests {
         );
         assert!(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("b.md")
                 .is_some_and(|session| Arc::ptr_eq(&session, &open)),
             "the refusal closed the session open on another file: {body}"
         );
-        assert!(state.try_workspace().is_ok(), "the cell is restored");
+        assert!(
+            state.workspace.test_workspace().is_ok(),
+            "the cell is restored"
+        );
 
         let (status, body) = reset(&state, ResetModeView::Everything).await;
         assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
@@ -3630,17 +3733,19 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("a.md", "hello")
             .unwrap();
         leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
         let record = record_of(&state, "a.md");
         let open = {
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("b.md", "other").unwrap();
             let mut tab = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "b.md", "window", None)
                 .await
                 .unwrap();
@@ -3683,7 +3788,8 @@ mod tests {
         );
         assert!(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("b.md")
                 .is_some_and(|session| Arc::ptr_eq(&session, &open)),
             "the refusal closed the session open on another file: {body}"
@@ -3700,7 +3806,7 @@ mod tests {
         let (status, body) = reset(&state, ResetModeView::Everything).await;
         assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
         assert_eq!(
-            std::fs::read_to_string(state.workspace_root.join("a.md")).unwrap(),
+            std::fs::read_to_string(state.workspace.root.join("a.md")).unwrap(),
             "helloY"
         );
     }
@@ -3715,7 +3821,8 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("sub/a.md", "hello")
             .unwrap();
@@ -3756,7 +3863,8 @@ mod tests {
 
     fn leave_unusable_record(state: &AppState, path: &str) {
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .editor_sessions()
             .unwrap()
@@ -3829,11 +3937,12 @@ mod tests {
     async fn an_open_tab_does_not_let_a_reset_wipe_a_record_it_cannot_use() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("x.md", "hello").unwrap();
         leave_unusable_record(&state, "x.md");
         let mut tab = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "x.md", "window", None)
             .await
             .unwrap();
@@ -3864,7 +3973,7 @@ mod tests {
     /// Leave an element of the drawing at `path` confirmed and recorded but
     /// not written, as a process that ended before its flush leaves it.
     async fn leave_dirty_scene_record(state: &AppState, path: &str) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let before = Arc::new(crate::path_gate::scene_sessions::SceneRegistry::new());
         let mut canvas = before.attach(&workspace, path, "w-before").await.unwrap();
         let _frames = canvas.take_frames();
@@ -3908,17 +4017,19 @@ mod tests {
             let case = format!("{path}, parent a file: {parent_is_a_file}");
             let test = reset_test_state();
             let state = test.state.clone();
-            let root = state.workspace_root.clone();
+            let root = state.workspace.root.clone();
             if drawing {
                 state
-                    .try_workspace()
+                    .workspace
+                    .test_workspace()
                     .unwrap()
                     .write_text(path, board)
                     .unwrap();
                 leave_dirty_scene_record(&state, path).await;
             } else {
                 state
-                    .try_workspace()
+                    .workspace
+                    .test_workspace()
                     .unwrap()
                     .write_text(path, "hello")
                     .unwrap();
@@ -3942,9 +4053,9 @@ mod tests {
                 "{case}: {body}"
             );
             let notices = if drawing {
-                state.scene_sessions.recovery_notices()
+                state.workspace.scenes.recovery_notices()
             } else {
-                state.doc_sessions.recovery_notices()
+                state.workspace.docs.recovery_notices()
             };
             let [crate::path_gate::collab_sessions::RecoveryNotice::Draft { draft, .. }] =
                 notices.as_slice()
@@ -3972,7 +4083,8 @@ mod tests {
             };
             let kept = std::fs::read_to_string(
                 state
-                    .try_workspace()
+                    .workspace
+                    .test_workspace()
                     .unwrap()
                     .drafts_dir()
                     .join(draft)
@@ -3996,7 +4108,12 @@ mod tests {
                 ),
                 "{case}: {body}"
             );
-            state.try_workspace().unwrap().discard_draft(draft).unwrap();
+            state
+                .workspace
+                .test_workspace()
+                .unwrap()
+                .discard_draft(draft)
+                .unwrap();
             let (status, body) = reset(&state, ResetModeView::Everything).await;
             assert_ne!(
                 body["code"], "unsaved_documents",
@@ -4015,7 +4132,8 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("sub/a.md", "hello")
             .unwrap();
@@ -4043,7 +4161,7 @@ mod tests {
         let (status, body) = reset(&state, ResetModeView::Everything).await;
         assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
         assert_eq!(
-            std::fs::read_to_string(state.workspace_root.join("sub/a.md")).unwrap(),
+            std::fs::read_to_string(state.workspace.root.join("sub/a.md")).unwrap(),
             "helloY"
         );
     }
@@ -4057,12 +4175,14 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_note_recovery(RecoveryNotice::Conflict {
                 path: "a.md".into(),
             });
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .test_note_recovery(RecoveryNotice::Conflict {
                 path: "b.excalidraw".into(),
             });
@@ -4070,8 +4190,8 @@ mod tests {
         assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
         assert_eq!(
             (
-                state.doc_sessions.recovery_notices(),
-                state.scene_sessions.recovery_notices()
+                state.workspace.docs.recovery_notices(),
+                state.workspace.scenes.recovery_notices()
             ),
             (Vec::new(), Vec::new()),
             "the reset answered {status}: {body}"
@@ -4086,7 +4206,8 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("live.md", "one")
             .unwrap();
@@ -4132,7 +4253,7 @@ mod tests {
         let test = reset_test_state();
         let state = test.state.clone();
         state
-            .try_workspace()
+            .workspace.test_workspace()
             .unwrap()
             .write_text(
                 "live.excalidraw",
@@ -4235,7 +4356,8 @@ mod tests {
     /// record and a document's journal, each as it is, or none.
     fn stored_for(state: &AppState, dir: &str, name: &str) -> Vec<Option<Vec<u8>>> {
         let store = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .paths()
             .editor_sessions
@@ -4257,10 +4379,11 @@ mod tests {
     ) -> (StatusCode, serde_json::Value, bool) {
         let (status, body) = reset(state, ResetModeView::Workspace).await;
         let restored = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .is_ok_and(|current| Arc::ptr_eq(&current, kept))
-            && state.gate.test_open()
-            && state.gate.test_generation() == generation + 1;
+            && state.workspace.gate.test_open()
+            && state.workspace.gate.test_generation() == generation + 1;
         (status, body, restored)
     }
 
@@ -4278,9 +4401,9 @@ mod tests {
         use futures::SinkExt;
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let app = axum::Router::new()
             .route(
                 "/api/doc/ws",
@@ -4314,7 +4437,8 @@ mod tests {
             .is_some_and(|frame| frame["type"] == "error" && frame["reason"] == "resetting");
         let accepted = heard.iter().any(|frame| frame["type"] == "push-ok");
         let text = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("live.md")
             .map(|session| session.http_read_view().content);
         assert_eq!(
@@ -4324,7 +4448,7 @@ mod tests {
                 close,
                 text.as_deref(),
                 stored_for(&state, "documents", "live.md") == stored,
-                std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap()
+                std::fs::read_to_string(state.workspace.root.join("live.md")).unwrap()
             ),
             (
                 true,
@@ -4352,10 +4476,10 @@ mod tests {
         use futures::SinkExt;
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("live.excalidraw", board).unwrap();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let app = axum::Router::new()
             .route(
                 "/api/scene/ws",
@@ -4366,10 +4490,14 @@ mod tests {
             dial_served(app, "/api/scene/ws?path=live.excalidraw&w=win-1").await;
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
         let view = |state: &Arc<AppState>| {
-            state.scene_sessions.get("live.excalidraw").map(|session| {
-                let view = session.http_read_view();
-                (view.content, view.authority_version)
-            })
+            state
+                .workspace
+                .scenes
+                .get("live.excalidraw")
+                .map(|session| {
+                    let view = session.http_read_view();
+                    (view.content, view.authority_version)
+                })
         };
 
         let (status, body, restored) = busy_restore(&state, &workspace, generation).await;
@@ -4407,7 +4535,7 @@ mod tests {
                 close,
                 view(&state) == held && held.is_some(),
                 stored_for(&state, "scenes", "live.excalidraw") == stored,
-                std::fs::read_to_string(state.workspace_root.join("live.excalidraw")).unwrap()
+                std::fs::read_to_string(state.workspace.root.join("live.excalidraw")).unwrap()
             ),
             (
                 true,
@@ -4440,7 +4568,7 @@ mod tests {
         use sha2::Digest;
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let lock_dir = workspace.paths().lock.clone();
         drop(workspace);
@@ -4467,7 +4595,7 @@ mod tests {
             },
         );
         let (attached, release) =
-            crate::path_gate::session::doc::test_wait_after_next_sync_attach(&state.workspace_root);
+            crate::path_gate::session::doc::test_wait_after_next_sync_attach(&state.workspace.root);
         let body = serde_json::json!({
             "path": "live.md", "w": "win-1", "client": "c1",
             "epoch": epoch, "version": 0,
@@ -4485,9 +4613,12 @@ mod tests {
             .await
             .expect("the sync attaches within the window")
             .expect("the hold says so");
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let (reset_status, reset_body) = reset(&state, ResetModeView::Workspace).await;
-        let restored = (state.gate.test_open(), state.gate.test_generation());
+        let restored = (
+            state.workspace.gate.test_open(),
+            state.workspace.gate.test_generation(),
+        );
         let stored = stored_for(&state, "documents", "live.md");
         let _ = release.send(());
         let (status, answer) = tokio::time::timeout(Duration::from_secs(10), answering)
@@ -4500,7 +4631,8 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         let text = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("live.md")
             .map(|session| session.http_read_view().content);
         assert_eq!(
@@ -4511,7 +4643,7 @@ mod tests {
                 (&last["type"], &last["reason"]),
                 text.as_deref(),
                 stored_for(&state, "documents", "live.md") == stored,
-                std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap()
+                std::fs::read_to_string(state.workspace.root.join("live.md")).unwrap()
             ),
             (
                 StatusCode::CONFLICT,
@@ -4548,10 +4680,11 @@ mod tests {
     async fn one_holders_end_thaws_none_of_the_others() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -4561,7 +4694,7 @@ mod tests {
             let view = doc.session().http_read_view();
             let end = view.content.encode_utf16().count();
             doc.push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -4630,10 +4763,11 @@ mod tests {
     async fn an_everything_reset_refuses_over_a_draft_that_holds_text_and_closes_nothing() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -4661,13 +4795,16 @@ mod tests {
             "{body}"
         );
         assert!(drafts.join("untitled-1/draft.md").is_file());
-        assert!(state.doc_sessions.get("live.md").is_some());
+        assert!(state.workspace.docs.get("live.md").is_some());
         assert!(state
             .terminal_sessions
             .roster()
             .iter()
             .any(|entry| entry.id == terminal.id()));
-        assert!(state.try_workspace().is_ok(), "the cell is restored");
+        assert!(
+            state.workspace.test_workspace().is_ok(),
+            "the cell is restored"
+        );
         assert!(!std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
             serde_json::from_str::<serde_json::Value>(&frame).unwrap()["type"] == "closed"
         }));
@@ -4681,7 +4818,7 @@ mod tests {
     async fn an_everything_reset_goes_ahead_over_a_draft_that_holds_no_text() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .create_draft("untitled-1", "draft.md", "")
             .unwrap();
@@ -4706,7 +4843,7 @@ mod tests {
         let state = test.state.clone();
         let (doc, canvas) = dirty_note_and_board(&state).await;
         let frozen =
-            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+            || state.workspace.docs.freezes().held() || state.workspace.scenes.freezes().held();
         let (out_of_order, (status, body)) =
             crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
                 doc.session(),
@@ -4733,18 +4870,20 @@ mod tests {
         crate::path_gate::doc_sessions::DocAttachHandle,
         crate::path_gate::scene_sessions::SceneAttachHandle,
     ) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("live.excalidraw", board).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
         let _ = doc.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "live.excalidraw", "window")
             .await
             .unwrap();
@@ -4785,7 +4924,7 @@ mod tests {
         let (doc, canvas) = dirty_note_and_board(&state).await;
         stop.send(true).expect("the tenant's state listens");
         let frozen =
-            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+            || state.workspace.docs.freezes().held() || state.workspace.scenes.freezes().held();
         let (out_of_order, ()) =
             crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
                 doc.session(),
@@ -4794,10 +4933,10 @@ mod tests {
                 || {
                     let state = state.clone();
                     tokio::spawn(crate::path_gate::top_level(async move {
-                        let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
+                        let mut cell = Arc::clone(&state.workspace.cell).write_owned().await;
                         let workspace = cell.take().expect("a filled cell").workspace;
                         let aggression = workspace_search_aggression(&state).unwrap();
-                        let owner = state.gate.test_generation();
+                        let owner = state.workspace.gate.test_generation();
                         install_workspace_cell(&state, &mut cell, workspace, aggression, owner)
                             .await
                             .expect("the fill is in the gate's generation");
@@ -4810,7 +4949,7 @@ mod tests {
             "the refill at a stop wrote the document's file before the drawing's record"
         );
         assert_eq!(
-            std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap(),
+            std::fs::read_to_string(state.workspace.root.join("live.md")).unwrap(),
             "oneY"
         );
     }
@@ -4836,15 +4975,16 @@ mod tests {
     async fn check_a_close_that_meets_a_busy_path(import: bool) {
         let test = reset_test_state();
         let state = test.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("live.md", "one").unwrap();
         let archive_dir = tempfile::tempdir().unwrap();
         let archive = import.then(|| {
             let path = archive_dir.path().join("metadata.tar.zst");
             state
+                .workspace
                 .library
                 .export_metadata_archive(
-                    &state.workspace_root,
+                    &state.workspace.root,
                     &path,
                     chan_workspace::MetadataExportOptions {
                         chan_version: "test".into(),
@@ -4854,7 +4994,8 @@ mod tests {
             std::fs::read(path).unwrap()
         });
         let doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -4867,12 +5008,13 @@ mod tests {
         let recorded = std::fs::read(&record).expect("fixture: the text is recorded");
         drop(workspace);
 
-        let held = state.gate.test_hold_key("live.md").await;
+        let held = state.workspace.gate.test_hold_key("live.md").await;
         let busy = session_operation(state.clone(), archive.as_deref()).await;
         assert_eq!(busy.status(), StatusCode::CONFLICT, "import {import}: busy");
         assert!(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("live.md")
                 .is_some_and(|live| Arc::ptr_eq(&live, doc.session())),
             "import {import}: the session stays open"
@@ -4884,20 +5026,20 @@ mod tests {
             "import {import}: its record"
         );
         assert_eq!(
-            std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap(),
+            std::fs::read_to_string(state.workspace.root.join("live.md")).unwrap(),
             "one"
         );
         assert!(
-            state.try_workspace().is_ok(),
+            state.workspace.test_workspace().is_ok(),
             "import {import}: the cell is restored"
         );
         assert!(
-            state.gate.test_open(),
+            state.workspace.gate.test_open(),
             "import {import}: the gate is open again"
         );
-        assert!(crate::path_gate::top_level(state.gate.admit(
+        assert!(crate::path_gate::top_level(state.workspace.gate.admit(
             crate::path_gate::Op::Read,
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
             vec!["other.md".to_owned()],
             None,
         ))
@@ -4918,9 +5060,9 @@ mod tests {
             answer = session_operation(state.clone(), archive.as_deref()).await;
         }
         assert_eq!(answer.status(), StatusCode::OK, "import {import}");
-        assert!(state.doc_sessions.get("live.md").is_none());
+        assert!(state.workspace.docs.get("live.md").is_none());
         assert_eq!(
-            std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap(),
+            std::fs::read_to_string(state.workspace.root.join("live.md")).unwrap(),
             "oneY"
         );
     }
@@ -4937,27 +5079,27 @@ mod tests {
         let state = test.state.clone();
         // A swap's first fence closed the gate; a lifecycle close holds a
         // path through it.
-        let fence = top_level(state.gate.fence(None, None))
+        let fence = top_level(state.workspace.gate.fence(None, None))
             .await
             .expect("a free tree");
         fence.close();
         drop(fence);
-        let lease = top_level(state.gate.admit(
+        let lease = top_level(state.workspace.gate.admit(
             Op::Close,
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
             vec!["a.md".to_owned()],
             None,
         ))
         .await
         .expect("lifecycle work is admitted through a closed gate");
-        let attempts = state.gate.test_attempts();
+        let attempts = state.workspace.gate.test_attempts();
         let filling = tokio::spawn(top_level({
             let state = state.clone();
             async move {
-                let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
+                let mut cell = Arc::clone(&state.workspace.cell).write_owned().await;
                 let workspace = cell.take().expect("a filled cell").workspace;
                 let aggression = workspace_search_aggression(&state).unwrap();
-                let owner = state.gate.test_generation();
+                let owner = state.workspace.gate.test_generation();
                 install_workspace_cell(&state, &mut cell, workspace, aggression, owner)
                     .await
                     .expect("the fill is in the gate's generation");
@@ -4965,7 +5107,7 @@ mod tests {
         }));
         // The fence's first try, then past its first deadline.
         tokio::time::timeout(Duration::from_secs(10), async {
-            while state.gate.test_attempts() == attempts {
+            while state.workspace.gate.test_attempts() == attempts {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -4976,10 +5118,13 @@ mod tests {
             !filling.is_finished(),
             "the fill waits for its root fence past one deadline"
         );
-        assert!(!state.gate.test_open(), "the gate stays closed meanwhile");
+        assert!(
+            !state.workspace.gate.test_open(),
+            "the gate stays closed meanwhile"
+        );
         assert!(
             matches!(
-                state.try_workspace(),
+                state.workspace.test_workspace(),
                 Err(crate::state::StateAccessError::Busy)
             ),
             "the cell stays held meanwhile"
@@ -4990,8 +5135,11 @@ mod tests {
             .await
             .expect("the fill ends once the tree is free")
             .unwrap();
-        assert!(state.try_workspace().is_ok(), "the cell is filled");
-        assert!(state.gate.test_open(), "the gate is open");
+        assert!(
+            state.workspace.test_workspace().is_ok(),
+            "the cell is filled"
+        );
+        assert!(state.workspace.gate.test_open(), "the gate is open");
     }
 
     /// While a reset or an import holds its workspace out of the cell, its
@@ -5011,9 +5159,10 @@ mod tests {
             let archive = import.then(|| {
                 let path = archive_dir.path().join("metadata.tar.zst");
                 state
+                    .workspace
                     .library
                     .export_metadata_archive(
-                        &state.workspace_root,
+                        &state.workspace.root,
                         &path,
                         chan_workspace::MetadataExportOptions {
                             chan_version: "test".into(),
@@ -5022,31 +5171,34 @@ mod tests {
                     .unwrap();
                 std::fs::read(path).unwrap()
             });
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let (entered, at_close) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel();
-            install_test_session_close_gate(&state.workspace_root, entered, released);
+            install_test_session_close_gate(&state.workspace.root, entered, released);
             let swapping = tokio::spawn({
                 let state = state.clone();
                 async move { session_operation(state, archive.as_deref()).await }
             });
             at_close.await.unwrap();
             assert_eq!(
-                (state.gate.test_open(), state.gate.test_generation()),
+                (
+                    state.workspace.gate.test_open(),
+                    state.workspace.gate.test_generation()
+                ),
                 (false, generation + 1),
                 "import {import}: the gate is closed into a new generation"
             );
             assert!(
                 matches!(
-                    state.try_workspace(),
+                    state.workspace.test_workspace(),
                     Err(crate::state::StateAccessError::Busy)
                 ),
                 "import {import}: a request meets the held cell"
             );
             let start = std::time::Instant::now();
-            let refused = crate::path_gate::top_level(state.gate.admit(
+            let refused = crate::path_gate::top_level(state.workspace.gate.admit(
                 crate::path_gate::Op::Write,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["a.md".to_owned()],
                 None,
             ))
@@ -5060,10 +5212,13 @@ mod tests {
             release.send(()).unwrap();
             let response = swapping.await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "import {import}");
-            assert!(state.gate.test_open(), "import {import}: open again");
-            let lease = crate::path_gate::top_level(state.gate.admit(
+            assert!(
+                state.workspace.gate.test_open(),
+                "import {import}: open again"
+            );
+            let lease = crate::path_gate::top_level(state.workspace.gate.admit(
                 crate::path_gate::Op::Read,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["a.md".to_owned()],
                 None,
             ))
@@ -5083,7 +5238,7 @@ mod tests {
 
     /// The tenant's admission log.
     fn admissions(state: &AppState) -> Vec<crate::path_gate::witness::AdmissionRecord> {
-        state.gate.test_witness().admissions()
+        state.workspace.gate.test_witness().admissions()
     }
 
     /// A workspace-mode reset of `state`, or with `archive` an import of it,
@@ -5117,9 +5272,10 @@ mod tests {
         let exported = tempfile::tempdir().unwrap();
         let path = exported.path().join("metadata.tar.zst");
         state
+            .workspace
             .library
             .export_metadata_archive(
-                &state.workspace_root,
+                &state.workspace.root,
                 &path,
                 chan_workspace::MetadataExportOptions {
                     chan_version: "test".into(),
@@ -5160,12 +5316,16 @@ mod tests {
         use super::super::metadata::test_hold_next_swap;
         let test = reset_test_state();
         let state = test.state.clone();
-        let generation = state.gate.test_generation();
-        let started_with =
-            Arc::downgrade(&state.try_workspace().expect("the cell holds a workspace"));
+        let generation = state.workspace.gate.test_generation();
+        let started_with = Arc::downgrade(
+            &state
+                .workspace
+                .test_workspace()
+                .expect("the cell holds a workspace"),
+        );
         let archive = import.then(|| own_metadata_archive(&state));
 
-        let (held, let_it_go) = test_hold_next_swap(&state.workspace_root);
+        let (held, let_it_go) = test_hold_next_swap(&state.workspace.root);
         let waiting = tokio::spawn({
             let state = state.clone();
             async move { swap_on_its_own_admit(&state, archive.as_deref()).await }
@@ -5177,7 +5337,7 @@ mod tests {
 
         let (entered, at_close) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        install_test_session_close_gate(&state.workspace_root, entered, released);
+        install_test_session_close_gate(&state.workspace.root, entered, released);
         let other = tokio::spawn({
             let state = state.clone();
             async move { swap_on_its_own_admit(&state, None).await }
@@ -5187,7 +5347,10 @@ mod tests {
             .expect("the other reset reaches its close")
             .expect("the close gate's signal");
         assert_eq!(
-            (state.gate.test_generation(), state.gate.test_open()),
+            (
+                state.workspace.gate.test_generation(),
+                state.workspace.gate.test_open()
+            ),
             (generation + 1, false),
             "fixture: (the generation, the gate open) once the other reset's first fence closed"
         );
@@ -5204,7 +5367,8 @@ mod tests {
         // would wait for.
         let put_there = Arc::downgrade(
             &state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect("the other reset filled the cell"),
         );
 
@@ -5232,7 +5396,10 @@ mod tests {
         } else {
             "workspace busy: in-flight requests still hold the workspace; retry in a moment"
         };
-        let current = state.try_workspace().expect("the cell holds a workspace");
+        let current = state
+            .workspace
+            .test_workspace()
+            .expect("the cell holds a workspace");
         assert_eq!(
             (
                 status,
@@ -5240,8 +5407,8 @@ mod tests {
                 error.as_deref(),
                 std::sync::Weak::ptr_eq(&put_there, &Arc::downgrade(&current)),
                 std::sync::Weak::ptr_eq(&started_with, &Arc::downgrade(&current)),
-                state.gate.test_generation(),
-                state.gate.test_open(),
+                state.workspace.gate.test_generation(),
+                state.workspace.gate.test_open(),
             ),
             (
                 StatusCode::CONFLICT,
@@ -5272,8 +5439,11 @@ mod tests {
         for import in [false, true] {
             let test = reset_test_state();
             let state = test.state.clone();
-            let generation = state.gate.test_generation();
-            let kept = state.try_workspace().expect("the cell holds a workspace");
+            let generation = state.workspace.gate.test_generation();
+            let kept = state
+                .workspace
+                .test_workspace()
+                .expect("the cell holds a workspace");
             kept.write_text("live.md", "live").unwrap();
             kept.write_text("recorded.md", "base").unwrap();
             // Taken before the record is left, so the import puts none back.
@@ -5286,7 +5456,8 @@ mod tests {
             )
             .await;
             let mut live = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&kept, "live.md", "window", None)
                 .await
                 .unwrap();
@@ -5313,8 +5484,8 @@ mod tests {
                 (
                     busy.status(),
                     recovered,
-                    state.gate.test_generation(),
-                    state.gate.test_open()
+                    state.workspace.gate.test_generation(),
+                    state.workspace.gate.test_open()
                 ),
                 (
                     StatusCode::CONFLICT,
@@ -5330,7 +5501,7 @@ mod tests {
             let mut tries = 0;
             loop {
                 tries += 1;
-                let begun = state.gate.test_generation() + 1;
+                let begun = state.workspace.gate.test_generation() + 1;
                 let from = admissions(&state).len();
                 let response = swap_on_its_own_admit(&state, archive.as_deref()).await;
                 let (closes, recoveries) =
@@ -5349,7 +5520,10 @@ mod tests {
                         "import {import}: the run that swapped the cell closed no session"
                     );
                     assert_eq!(
-                        (state.gate.test_generation(), state.gate.test_open()),
+                        (
+                            state.workspace.gate.test_generation(),
+                            state.workspace.gate.test_open()
+                        ),
                         (begun, true),
                         "import {import}: (the generation, the gate open) after the swap"
                     );
@@ -5370,7 +5544,7 @@ mod tests {
     async fn cell_is_empty(state: &AppState) -> bool {
         tokio::time::timeout(STEP_GUARD, async {
             loop {
-                if let Ok(cell) = state.workspace_cell.try_read() {
+                if let Ok(cell) = state.workspace.cell.try_read() {
                     return cell.is_none();
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5448,15 +5622,15 @@ mod tests {
     async fn a_fill_handed_a_stale_generation_at_its_reopening_fence_answers_500_and_stays_owed() {
         let test = reset_test_state();
         let state = test.state.clone();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         assert_eq!(
             state.index_events_tx.receiver_count(),
             1,
             "fixture: the cell's indexer is the index channel's one receiver"
         );
         let ops = Arc::new(OpensHeldPastTheFirst::default());
-        on_test_cell_fill(&state.workspace_root, {
-            let gate = Arc::clone(&state.gate);
+        on_test_cell_fill(&state.workspace.root, {
+            let gate = Arc::clone(&state.workspace.gate);
             move || gate.test_advance_generation()
         });
 
@@ -5471,8 +5645,8 @@ mod tests {
         assert_eq!(
             (
                 cell_is_empty(&state).await,
-                state.gate.test_open(),
-                state.gate.test_generation(),
+                state.workspace.gate.test_open(),
+                state.workspace.gate.test_generation(),
                 owed(&state),
             ),
             (true, false, generation + 2, true),
@@ -5501,12 +5675,16 @@ mod tests {
         );
 
         ops.let_through.store(true, Ordering::SeqCst);
-        let filled = within_the_guard(|| state.try_workspace().is_ok() && !owed(&state)).await;
+        let filled =
+            within_the_guard(|| state.workspace.test_workspace().is_ok() && !owed(&state)).await;
         assert!(
             filled,
             "no owed ask filled the cell once the opens were let through"
         );
-        assert!(state.gate.test_open(), "the owed fill opened the gate");
+        assert!(
+            state.workspace.gate.test_open(),
+            "the owed fill opened the gate"
+        );
     }
 
     /// A restore whose recovery load is stale starts nothing: a reset held
@@ -5523,24 +5701,28 @@ mod tests {
         use super::super::metadata::take_test_watch_registration_failure;
         let test = reset_test_state();
         let state = test.state.clone();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let receivers = state.index_events_tx.receiver_count();
         // A live session, which the close pass is refused over. No reference
         // to the workspace is kept: one would hold the reset's drain.
         let mut live = {
-            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            let workspace = state
+                .workspace
+                .test_workspace()
+                .expect("the cell holds a workspace");
             workspace.write_text("live.md", "live").unwrap();
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "live.md", "window", None)
                 .await
                 .unwrap()
         };
         let _frames = live.take_frames();
-        inject_test_watch_registration_failure(&state.workspace_root);
+        inject_test_watch_registration_failure(&state.workspace.root);
         let (entered, at_close) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        install_test_session_close_gate(&state.workspace_root, entered, released);
+        install_test_session_close_gate(&state.workspace.root, entered, released);
         let ops = FaultingResetWorkspaceOps::failing_open(usize::MAX);
 
         let resetting = tokio::spawn(crate::path_gate::top_level({
@@ -5552,11 +5734,11 @@ mod tests {
             .expect("the reset reaches its close")
             .expect("the close gate's signal");
         assert_eq!(
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
             generation + 1,
             "fixture: the reset's first fence began a generation"
         );
-        state.gate.test_advance_generation();
+        state.workspace.gate.test_advance_generation();
         release.send(()).expect("the reset waits at its close");
         let error = tokio::time::timeout(STEP_GUARD, resetting)
             .await
@@ -5568,10 +5750,10 @@ mod tests {
         assert_eq!(
             (
                 err_from_reset(&error).status(),
-                take_test_watch_registration_failure(&state.workspace_root),
+                take_test_watch_registration_failure(&state.workspace.root),
                 state.index_events_tx.receiver_count() <= receivers,
                 cell_is_empty(&state).await,
-                state.gate.test_open(),
+                state.workspace.gate.test_open(),
                 owed(&state),
             ),
             (
@@ -5598,9 +5780,12 @@ mod tests {
         use crate::path_gate::Op;
         let test = reset_test_state();
         let state = test.state.clone();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         {
-            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            let workspace = state
+                .workspace
+                .test_workspace()
+                .expect("the cell holds a workspace");
             workspace.write_text("recorded.md", "base").unwrap();
             crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
@@ -5619,7 +5804,8 @@ mod tests {
             "the reset's own reopen was refused: {:?}",
             result.as_ref().err()
         );
-        let filled = within_the_guard(|| state.try_workspace().is_ok() && !owed(&state)).await;
+        let filled =
+            within_the_guard(|| state.workspace.test_workspace().is_ok() && !owed(&state)).await;
         assert!(filled, "no owed ask filled the cell");
         let recovered: Vec<u64> = admissions(&state)[from..]
             .iter()
@@ -5628,8 +5814,8 @@ mod tests {
             .collect();
         assert_eq!(
             (
-                state.gate.test_generation(),
-                state.gate.test_open(),
+                state.workspace.gate.test_generation(),
+                state.workspace.gate.test_open(),
                 recovered
             ),
             (generation + 2, true, vec![generation + 2]),
@@ -5706,7 +5892,10 @@ mod tests {
         state: &Arc<AppState>,
     ) -> (tokio::task::JoinHandle<Response>, Arc<Workspace>) {
         use super::super::metadata::{set_test_wait_bounds, TestWaitBounds};
-        let kept = state.try_workspace().expect("the cell holds a workspace");
+        let kept = state
+            .workspace
+            .test_workspace()
+            .expect("the cell holds a workspace");
         set_test_wait_bounds(
             &kept.paths().lock,
             TestWaitBounds {
@@ -5714,12 +5903,13 @@ mod tests {
                 ..TestWaitBounds::default()
             },
         );
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let resetting = tokio::spawn({
             let state = Arc::clone(state);
             async move { swap_on_its_own_admit(&state, None).await }
         });
-        let fenced = within_the_guard(|| state.gate.test_generation() == generation + 1).await;
+        let fenced =
+            within_the_guard(|| state.workspace.gate.test_generation() == generation + 1).await;
         assert!(
             fenced,
             "fixture: the reset's first fence began a generation"
@@ -5736,7 +5926,7 @@ mod tests {
         state: &AppState,
         workspace: &Workspace,
     ) -> (bool, Option<Vec<u8>>, Option<Vec<u8>>, usize, usize) {
-        let log = state.gate.test_witness();
+        let log = state.workspace.gate.test_witness();
         (
             state.terminal_sessions.is_window_persisted(WINDOW),
             workspace.get_session(WINDOW).expect("the session store"),
@@ -5891,7 +6081,7 @@ mod tests {
 
         /// The tenant's admission log.
         fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
-            state.gate.test_witness().admissions()
+            state.workspace.gate.test_witness().admissions()
         }
 
         /// One admission the gate granted: `op` over the key `path`, in
@@ -5930,8 +6120,11 @@ mod tests {
         async fn a_reset_the_settings_guard_refuses_is_never_minted() {
             let test = settings_locked_state();
             let state = test.state.clone();
-            let generation = state.gate.test_generation();
-            let workspace = state.try_workspace().expect("the cell holds a workspace");
+            let generation = state.workspace.gate.test_generation();
+            let workspace = state
+                .workspace
+                .test_workspace()
+                .expect("the cell holds a workspace");
             let response = reset_through_router(&state).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
             assert_eq!(
@@ -5942,12 +6135,15 @@ mod tests {
             assert!(
                 Arc::ptr_eq(
                     &workspace,
-                    &state.try_workspace().expect("the cell holds a workspace")
+                    &state
+                        .workspace
+                        .test_workspace()
+                        .expect("the cell holds a workspace")
                 ),
                 "the cell holds the workspace it held"
             );
-            assert_eq!(state.gate.test_generation(), generation);
-            assert!(state.gate.test_open());
+            assert_eq!(state.workspace.gate.test_generation(), generation);
+            assert!(state.workspace.gate.test_open());
             assert_eq!(admissions(&state), []);
         }
 
@@ -5966,14 +6162,18 @@ mod tests {
         async fn a_reset_through_the_tenants_router_swaps_the_cell_under_its_ticket() {
             let test = reset_test_state();
             let state = test.state.clone();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             // No reference to the workspace is kept across the reset: one
             // would hold its drain.
             let (mut doc, replaced) = {
-                let workspace = state.try_workspace().expect("the cell holds a workspace");
+                let workspace = state
+                    .workspace
+                    .test_workspace()
+                    .expect("the cell holds a workspace");
                 workspace.write_text("live.md", "original").unwrap();
                 let doc = state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .attach(&workspace, "live.md", "window", None)
                     .await
                     .unwrap();
@@ -5991,24 +6191,28 @@ mod tests {
             assert!(answer["removed_entries"].is_u64(), "{answer}");
 
             assert_eq!(
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 generation + 1,
                 "the reset's first fence began one generation"
             );
-            assert!(state.gate.test_open(), "the fill opened the gate again");
+            assert!(
+                state.workspace.gate.test_open(),
+                "the fill opened the gate again"
+            );
             assert!(
                 replaced.upgrade().is_none(),
                 "the cell holds another workspace than it held"
             );
             assert_eq!(
                 state
-                    .try_workspace()
+                    .workspace
+                    .test_workspace()
                     .expect("the cell holds a workspace")
                     .read_text("live.md")
                     .unwrap(),
                 "dirty content"
             );
-            assert!(state.doc_sessions.get("live.md").is_none());
+            assert!(state.workspace.docs.get("live.md").is_none());
             assert!(
                 std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
                     let frame: Value = serde_json::from_str(&frame).unwrap();
@@ -6043,9 +6247,14 @@ mod tests {
         async fn a_reset_admit_minted_by_another_tenant_is_refused() {
             let (our_test, their_test) = (reset_test_state(), reset_test_state());
             let (ours, theirs) = (our_test.state.clone(), their_test.state.clone());
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
-            let held = Arc::downgrade(&ours.try_workspace().expect("the cell holds a workspace"));
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
+            let held = Arc::downgrade(
+                &ours
+                    .workspace
+                    .test_workspace()
+                    .expect("the cell holds a workspace"),
+            );
             let foreign =
                 minted_admit::<PostStorageReset>(&theirs, "/api/storage/reset", reset_input())
                     .await;
@@ -6056,14 +6265,17 @@ mod tests {
                 json!({"error": "operation identity mismatch"})
             );
             for (name, state) in [("ours", &ours), ("theirs", &theirs)] {
-                assert_eq!(state.gate.test_generation(), generation, "{name}");
-                assert!(state.gate.test_open(), "{name}");
+                assert_eq!(state.workspace.gate.test_generation(), generation, "{name}");
+                assert!(state.workspace.gate.test_open(), "{name}");
                 assert_eq!(admissions(state), [], "{name}");
             }
             assert!(
                 held.upgrade().is_some_and(|workspace| Arc::ptr_eq(
                     &workspace,
-                    &ours.try_workspace().expect("the cell holds a workspace")
+                    &ours
+                        .workspace
+                        .test_workspace()
+                        .expect("the cell holds a workspace")
                 )),
                 "the cell holds the workspace it held"
             );
@@ -6072,9 +6284,9 @@ mod tests {
                 minted_admit::<PostStorageReset>(&ours, "/api/storage/reset", reset_input()).await;
             let response = top_level(ours.workspace.op_storage_reset(&ours, own)).await;
             assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(ours.gate.test_generation(), generation + 1);
-            assert!(ours.gate.test_open());
-            assert_eq!(theirs.gate.test_generation(), generation);
+            assert_eq!(ours.workspace.gate.test_generation(), generation + 1);
+            assert!(ours.workspace.gate.test_open());
+            assert_eq!(theirs.workspace.gate.test_generation(), generation);
         }
     }
 }

@@ -702,17 +702,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn attachment_creation_obeys_a_held_suffix_and_a_held_missing_folder() {
         let (_cfg, root, state) = attachment_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_bytes("top/image.png", b"original").unwrap();
         for (dir, key) in [("./top//", "top/image-1.png"), ("top/a/b", "top/a")] {
-            let held = state.gate.test_hold_key(key).await;
+            let held = state.workspace.gate.test_hold_key(key).await;
             let (status, retry, body) = post_attachment(&state, dir, "image.png", b"mine").await;
             drop(held);
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{key}: {body}");
             assert_eq!(retry.as_deref(), Some("1"));
             assert_eq!(body["code"], "path_busy");
-            assert_eq!(state.gate.test_keys_in_use(), 0);
-            assert!(state.gate.fences().is_empty());
+            assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
+            assert!(state.workspace.gate.fences().is_empty());
         }
         assert_eq!(workspace.read("top/image.png").unwrap(), b"original");
         assert_eq!(
@@ -727,7 +727,7 @@ mod tests {
         use crate::self_writes::SelfWriteOrigin;
 
         let (_cfg, _root, state) = attachment_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("top").unwrap();
         let leaf = "top/a/b/image.png";
         let seen = Arc::new(Mutex::new(None));
@@ -737,8 +737,8 @@ mod tests {
             move || {
                 let keys = ["top", "top/a", "top/a/b", leaf];
                 *seen.lock().unwrap() = Some((
-                    keys.map(|key| state.gate.test_users(key)),
-                    keys.map(|key| state.gate.fences().covers(key)),
+                    keys.map(|key| state.workspace.gate.test_users(key)),
+                    keys.map(|key| state.workspace.gate.fences().covers(key)),
                     state.self_writes.origin(leaf),
                 ));
             }
@@ -755,14 +755,14 @@ mod tests {
             ))
         );
         assert_eq!(workspace.read(leaf).unwrap(), b"mine");
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
+        assert!(state.workspace.gate.fences().is_empty());
     }
 
     #[tokio::test]
     async fn attachment_creation_takes_back_only_its_own_empty_folders() {
         let (_cfg, root, state) = attachment_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let theirs = workspace.root().join("their");
         let _hook = chan_workspace::judged_publish_hooks::set(&theirs, {
             let theirs = theirs.clone();
@@ -778,18 +778,19 @@ mod tests {
             0
         );
         assert!(!state.self_writes.should_suppress("their/a/b/note.md"));
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
+        assert!(state.workspace.gate.fences().is_empty());
     }
 
     #[tokio::test]
     async fn attachment_creation_refuses_a_dirty_deletion_without_trying_a_suffix() {
         let (_cfg, root, state) = attachment_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "top/note.md";
         workspace.write_text(path, "base").unwrap();
         let page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, path, "w", None)
             .await
             .unwrap();
@@ -826,7 +827,7 @@ mod tests {
     #[tokio::test]
     async fn attachment_creation_retires_a_gone_history_only_after_thaw() {
         let (_cfg, _root, state) = attachment_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "note.md";
         workspace.write_text(path, "same").unwrap();
         let stat = workspace.stat(path).unwrap();
@@ -839,9 +840,9 @@ mod tests {
         );
         let history =
             || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         workspace.remove(path).unwrap();
-        let frozen = state.scene_sessions.freeze();
+        let frozen = state.workspace.scenes.freeze();
         let (status, retry, body) = post_attachment(&state, "", path, b"same").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(retry.as_deref(), Some("1"));
@@ -872,7 +873,7 @@ mod tests {
     async fn an_attachment_whose_preparation_meets_a_freeze_answers_frozen_and_writes_nothing() {
         use chan_workspace::sidecar_store::stages::{self, Stage};
         let (_cfg, root, state) = attachment_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "note.md";
         workspace.write_text(path, "same").unwrap();
         let stat = workspace.stat(path).unwrap();
@@ -886,7 +887,8 @@ mod tests {
         let stored =
             || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, path, "w", None)
             .await
             .unwrap();
@@ -908,7 +910,7 @@ mod tests {
         }));
         let observing = stages::observe({
             let (docs, closes, marker) = (
-                Arc::clone(&state.doc_sessions),
+                Arc::clone(&state.workspace.docs),
                 Arc::clone(&closes),
                 marker.clone(),
             );
@@ -950,7 +952,8 @@ mod tests {
             .unwrap();
         let still_held = std::mem::take(&mut *closes.lock().unwrap()).len();
         let registered = state
-            .doc_sessions
+            .workspace
+            .docs
             .get(path)
             .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
         let mut told = false;
@@ -969,8 +972,8 @@ mod tests {
                 ),
                 (page.session().is_removed(), told, registered, stored()),
                 (
-                    state.gate.test_keys_in_use(),
-                    state.gate.fences().is_empty()
+                    state.workspace.gate.test_keys_in_use(),
+                    state.workspace.gate.fences().is_empty()
                 ),
             ),
             (
@@ -998,8 +1001,12 @@ mod tests {
     async fn concurrent_attachment_uploads_keep_both_payloads() {
         let state = crate::state::test_support::make_test_state(false);
         let root = tempfile::tempdir().unwrap();
-        state.library.register_workspace(root.path()).unwrap();
-        let workspace = state.library.open_workspace(root.path()).unwrap();
+        state
+            .workspace
+            .library
+            .register_workspace(root.path())
+            .unwrap();
+        let workspace = state.workspace.library.open_workspace(root.path()).unwrap();
         let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
             workspace.clone(),
             state.index_events_tx.subscribe(),
@@ -1008,7 +1015,7 @@ mod tests {
             Arc::new(chan_workspace::NoProgress),
             state.events_tx.clone(),
         ));
-        *state.workspace_cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
+        *state.workspace.cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
             workspace: workspace.clone(),
             watch_handle: None,
             indexer,
@@ -1546,7 +1553,7 @@ mod tests {
 
         fn drafted() -> Drafted {
             let (cfg, root, state) = attachment_state();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let id = workspace.create_draft("b", "draft.md", "# seed\n").unwrap();
             let folder = workspace.drafts_dir().join("b");
             Drafted {
@@ -1596,8 +1603,8 @@ mod tests {
         /// times.
         fn move_gate_at(state: &Arc<AppState>, at: Step, moved: Moved) -> Arc<AtomicUsize> {
             let count = Arc::new(AtomicUsize::new(0));
-            state.gate.test_witness().on_step({
-                let gate = Arc::downgrade(&state.gate);
+            state.workspace.gate.test_witness().on_step({
+                let gate = Arc::downgrade(&state.workspace.gate);
                 let count = Arc::clone(&count);
                 move |step: Step| {
                     if step == at {
@@ -1651,8 +1658,8 @@ mod tests {
         #[tokio::test]
         async fn a_workspace_attachment_takes_the_workspace_branch_and_admits_its_name() {
             let (_cfg, root, state) = attachment_state();
-            let generation = state.gate.test_generation();
-            let log = state.gate.test_witness();
+            let generation = state.workspace.gate.test_generation();
+            let log = state.workspace.gate.test_witness();
             let request = attach_request("/api/attachments?w=w-1", file_form("made", b"mine"));
             let response = send(&state, request).await;
             let minted = issued(&response);
@@ -1694,8 +1701,8 @@ mod tests {
         #[tokio::test]
         async fn a_draft_attachment_takes_the_draft_branch_pins_and_admits_nothing() {
             let fx = drafted();
-            let generation = fx.state.gate.test_generation();
-            let log = fx.state.gate.test_witness();
+            let generation = fx.state.workspace.gate.test_generation();
+            let log = fx.state.workspace.gate.test_witness();
             let response = fx.attach(b"draft bytes").await;
             let minted = issued(&response);
             let (status, _, body) = answer(response).await;
@@ -1753,7 +1760,7 @@ mod tests {
         #[tokio::test]
         async fn an_attachment_refused_before_its_arm_takes_no_branch_and_writes_nothing() {
             let fx = drafted();
-            let log = fx.state.gate.test_witness();
+            let log = fx.state.workspace.gate.test_witness();
             let before = names_in(&fx.folder);
             let id = fx.id.as_bytes();
             let file: Part<'_> = ("file", Some("image.png"), &b"mine"[..]);
@@ -1927,15 +1934,15 @@ mod tests {
         async fn another_tenants_attach_admit_writes_nothing() {
             let (_cfg, root, ours) = attachment_state();
             let (_their_cfg, their_root, theirs) = attachment_state();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             let foreign = file_admit(&theirs, b"theirs").await;
             let response = top_level(ours.workspace.op_attach_file(&ours, foreign)).await;
             assert_identity_refused(response).await;
             assert_eq!(names_in(root.path()), Vec::<String>::new());
             assert_eq!(names_in(their_root.path()), Vec::<String>::new());
-            assert_eq!(ours.gate.test_witness().admissions(), []);
-            assert_eq!(theirs.gate.test_witness().admissions(), []);
+            assert_eq!(ours.workspace.gate.test_witness().admissions(), []);
+            assert_eq!(theirs.workspace.gate.test_witness().admissions(), []);
 
             let own = file_admit(&ours, b"mine").await;
             let response = top_level(ours.workspace.op_attach_file(&ours, own)).await;
@@ -1945,7 +1952,7 @@ mod tests {
                 Some(b"mine".to_vec())
             );
             assert_eq!(
-                ours.gate.test_witness().admissions(),
+                ours.workspace.gate.test_witness().admissions(),
                 [created(&["", "image.png"], generation)]
             );
         }
@@ -1959,21 +1966,22 @@ mod tests {
             let fx = drafted();
             let ours = &fx.state;
             let (_their_cfg, _their_root, theirs) = attachment_state();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             let before = names_in(&fx.folder);
             let foreign = draft_admit(&theirs, &fx.id, b"theirs").await;
             let response = top_level(ours.workspace.op_draft_attach(ours, foreign)).await;
             assert_identity_refused(response).await;
             assert_eq!(names_in(&fx.folder), before);
-            assert_eq!(ours.gate.test_witness().effects(), []);
-            assert_eq!(theirs.gate.test_witness().effects(), []);
+            assert_eq!(ours.workspace.gate.test_witness().effects(), []);
+            assert_eq!(theirs.workspace.gate.test_witness().effects(), []);
 
             let own = draft_admit(ours, &fx.id, b"mine").await;
             let response = top_level(ours.workspace.op_draft_attach(ours, own)).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(fx.attached(), Some(b"mine".to_vec()));
             let effects: Vec<_> = ours
+                .workspace
                 .gate
                 .test_witness()
                 .effects()
@@ -2001,7 +2009,7 @@ mod tests {
                 ]
             );
             assert_eq!(
-                ours.gate.test_witness().admissions(),
+                ours.workspace.gate.test_witness().admissions(),
                 [],
                 "an attachment of a draft admits no path"
             );
@@ -2024,7 +2032,7 @@ mod tests {
                 let response = fx.attach(b"draft bytes").await;
                 assert_eq!(count.load(Ordering::SeqCst), 1, "{name}");
                 let minted = assert_path_busy(response, &name).await;
-                let log = fx.state.gate.test_witness();
+                let log = fx.state.workspace.gate.test_witness();
                 assert_eq!(log.branches(), [took(Branch::Draft, minted)], "{name}");
                 assert_eq!(log.effects(), [], "{name}: no pin and no write");
                 assert_eq!(log.admissions(), [], "{name}");
@@ -2053,9 +2061,9 @@ mod tests {
                 let fx = drafted();
                 let before = names_in(&fx.folder);
                 let held = Arc::new(Mutex::new(None));
-                fx.state.gate.test_witness().on_step({
-                    let cell = Arc::clone(&fx.state.workspace_cell);
-                    let gate = Arc::downgrade(&fx.state.gate);
+                fx.state.workspace.gate.test_witness().on_step({
+                    let cell = Arc::clone(&fx.state.workspace.cell);
+                    let gate = Arc::downgrade(&fx.state.workspace.gate);
                     let held = Arc::clone(&held);
                     move |step: Step| {
                         if step != at {
@@ -2097,7 +2105,7 @@ mod tests {
                     assert!(minted.ticket, "{name}: the request was minted");
                     minted
                 };
-                let log = fx.state.gate.test_witness();
+                let log = fx.state.workspace.gate.test_witness();
                 assert_eq!(log.branches(), [took(Branch::Draft, minted)], "{name}");
                 assert_eq!(log.effects(), [], "{name}: no pin and no write");
                 assert_eq!(log.admissions(), [], "{name}");
@@ -2116,7 +2124,7 @@ mod tests {
             for moved in [Moved::NewGeneration, Moved::Closed] {
                 let name = format!("{moved:?}");
                 let fx = drafted();
-                let generation = fx.state.gate.test_generation();
+                let generation = fx.state.workspace.gate.test_generation();
                 let before = names_in(&fx.folder);
                 // In the upload's job, the draft pinned and the name picked,
                 // before the job's own look at the gate.
@@ -2128,7 +2136,7 @@ mod tests {
                     "{name}: the upload came to its write once"
                 );
                 let minted = assert_path_busy(response, &name).await;
-                let log = fx.state.gate.test_witness();
+                let log = fx.state.workspace.gate.test_witness();
                 assert_eq!(log.branches(), [took(Branch::Draft, minted)], "{name}");
                 assert_eq!(
                     log.effects(),
@@ -2153,7 +2161,7 @@ mod tests {
             for moved in [None, Some(Moved::NewGeneration), Some(Moved::Closed)] {
                 let name = format!("{moved:?}");
                 let fx = drafted();
-                let generation = fx.state.gate.test_generation();
+                let generation = fx.state.workspace.gate.test_generation();
                 fx.workspace
                     .draft_files()
                     .unwrap()
@@ -2161,8 +2169,8 @@ mod tests {
                     .unwrap();
                 let before = names_in(&fx.folder);
                 let tries = Arc::new(AtomicUsize::new(0));
-                fx.state.gate.test_witness().on_step({
-                    let gate = Arc::downgrade(&fx.state.gate);
+                fx.state.workspace.gate.test_witness().on_step({
+                    let gate = Arc::downgrade(&fx.state.workspace.gate);
                     let tries = Arc::clone(&tries);
                     move |step: Step| {
                         if step != Step::Released {
@@ -2182,7 +2190,7 @@ mod tests {
                     "{name}: the upload came to a write twice"
                 );
                 let second = std::fs::read(fx.folder.join("image-1.png")).ok();
-                let log = fx.state.gate.test_witness();
+                let log = fx.state.workspace.gate.test_witness();
                 if moved.is_some() {
                     let minted = assert_path_busy(response, &name).await;
                     assert_eq!(

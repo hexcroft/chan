@@ -2065,7 +2065,7 @@ mod tests {
 
     async fn assert_collision_retry(uri: &str, leaf: &str, seed: &str) {
         let app = route_test_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         COLLIDE_NEXT_NAME
             .lock()
             .unwrap()
@@ -2506,8 +2506,13 @@ mod tests {
     async fn draft_list_keeps_new_row_after_indexed_file_vanishes() {
         let app = route_test_app();
         let router = crate::router(app.state.clone());
-        let workspace = app.state.try_workspace().unwrap();
-        let indexer = app.state.try_indexer().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
+        let indexer = app
+            .state
+            .workspace
+            .test_snapshot()
+            .map(|(_, indexer)| indexer)
+            .unwrap();
         workspace
             .write_text("vanishing.md", "# Vanishing\n\nindexable text\n")
             .unwrap();
@@ -2605,7 +2610,7 @@ mod tests {
         let router = crate::router(app.state.clone());
         let (status, healthy) = post_create_draft(&router, None).await;
         assert_eq!(status, StatusCode::OK);
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         let id = healthy["primary"]["draft_id"].as_str().unwrap();
         workspace
             .draft_files()
@@ -2636,7 +2641,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (status, second) = post_create_draft(&router, None).await;
         assert_eq!(status, StatusCode::OK);
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         let id = first["primary"]["draft_id"].as_str().unwrap().to_owned();
         let held = workspace.pin_draft("untitled", &id).unwrap();
         let closing = workspace.clone();
@@ -2761,7 +2766,7 @@ mod tests {
         let router = crate::router(app.state.clone());
         let (status, draft) = post_create_draft(&router, None).await;
         assert_eq!(status, StatusCode::OK);
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         let id = draft["primary"]["draft_id"].as_str().unwrap();
         workspace
             .draft_files()
@@ -2867,7 +2872,8 @@ mod tests {
         let diagram_created = next_draft_event(&mut events).await;
         assert_eq!(diagram_created["source"], diagram["primary"]);
         app.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .create_dir("boards")
             .unwrap();
@@ -2898,7 +2904,8 @@ mod tests {
         // Seeded with EXACTLY the slides content (frontmatter + heading).
         assert_eq!(
             app.state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect("slides draft test workspace")
                 .draft_files()
                 .unwrap()
@@ -2957,7 +2964,7 @@ mod tests {
         let router = crate::router(app.state.clone());
         let (status, draft) = post_create_draft(&router, None).await;
         assert_eq!(status, StatusCode::OK);
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         std::fs::remove_file(workspace.drafts_dir().join("untitled/.chan-draft-id")).unwrap();
         let source = draft["primary"].clone();
 
@@ -3003,7 +3010,7 @@ mod tests {
         let router = crate::router(app.state.clone());
         let (status, draft) = post_create_draft(&router, None).await;
         assert_eq!(status, StatusCode::OK);
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         std::fs::remove_file(workspace.drafts_dir().join("untitled/draft.md")).unwrap();
 
         let response = router
@@ -3052,7 +3059,8 @@ mod tests {
         let id = body["primary"]["draft_id"].as_str().unwrap();
         assert_eq!(
             app.state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect("markdown draft test workspace")
                 .draft_files()
                 .unwrap()
@@ -3081,7 +3089,8 @@ mod tests {
         // Nothing was created for the refused request.
         assert!(!app
             .state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("draft test workspace")
             .drafts_dir()
             .join("untitled")
@@ -3201,8 +3210,8 @@ mod tests {
         /// The keys in use, and whether no fence is raised.
         fn clean(&self) -> (usize, bool) {
             (
-                self.state.gate.test_keys_in_use(),
-                self.state.gate.fences().is_empty(),
+                self.state.workspace.gate.test_keys_in_use(),
+                self.state.workspace.gate.fences().is_empty(),
             )
         }
 
@@ -3217,9 +3226,9 @@ mod tests {
             super::Asker {
                 window: None,
                 records: super::Records {
-                    gate: Arc::clone(&self.state.gate),
+                    gate: Arc::clone(&self.state.workspace.gate),
                     nonce: Nonce::draw(),
-                    generation: self.state.gate.test_generation(),
+                    generation: self.state.workspace.gate.test_generation(),
                 },
             }
         }
@@ -3231,8 +3240,8 @@ mod tests {
         /// in the generation the gate is in, and names that draft by that
         /// lifetime.
         fn recorded(&self, source: &Value) -> Vec<&'static str> {
-            let records = self.state.gate.test_witness().effects();
-            let generation = self.state.gate.test_generation();
+            let records = self.state.workspace.gate.test_witness().effects();
+            let generation = self.state.workspace.gate.test_generation();
             let lifetime = source["draft_id"].as_str().unwrap();
             records
                 .iter()
@@ -3416,7 +3425,7 @@ mod tests {
     /// operation of its own.
     #[cfg(unix)]
     async fn reads(fx: &Promo, path: &str) -> bool {
-        let (gate, path) = (Arc::clone(&fx.state.gate), path.to_owned());
+        let (gate, path) = (Arc::clone(&fx.state.workspace.gate), path.to_owned());
         crate::path_gate::top_level(async move {
             gate.try_admit(crate::path_gate::Op::Read, gate.test_generation(), &path)
                 .is_some()
@@ -3477,7 +3486,7 @@ mod tests {
         });
         let promoting = fx.promote(&source, SAVED, Some("w-1"));
         held.reached().await;
-        let gate = &fx.state.gate;
+        let gate = &fx.state.workspace.gate;
         let at_stage = (
             gate.test_users(SAVED),
             gate.test_users("notes"),
@@ -3524,7 +3533,7 @@ mod tests {
         let _at = promotion_hooks::at(&fx.draft_dir(), At::Staged, hook);
         let promoting = fx.promote(&source, SAVED, None);
         held.reached().await;
-        let gate = &fx.state.gate;
+        let gate = &fx.state.workspace.gate;
         let at_stage = (
             gate.test_tree_free(),
             gate.test_keys_in_use(),
@@ -3587,14 +3596,17 @@ mod tests {
         let source = fx.draft(true);
         let stem_users = Arc::new(Mutex::new(None));
         let _names = set(fx.workspace.root(), SAVED, Step::Names, {
-            let (gate, users) = (Arc::clone(&fx.state.gate), Arc::clone(&stem_users));
+            let (gate, users) = (
+                Arc::clone(&fx.state.workspace.gate),
+                Arc::clone(&stem_users),
+            );
             move || *users.lock().unwrap() = Some(gate.test_users("notes/saved"))
         });
         let (hook, held) = holding();
         let _at = promotion_hooks::at(&fx.draft_dir(), At::Staged, hook);
         let promoting = fx.promote(&source, SAVED, None);
         held.reached().await;
-        let fences = fx.state.gate.fences();
+        let fences = fx.state.workspace.gate.fences();
         let at_stage = (
             fences.covers("notes/saved/draft.md"),
             fences.covers("notes/saved/image.png"),
@@ -3653,7 +3665,7 @@ mod tests {
             published.reached().await;
             let at_published = (
                 reads(&fx, "other.md").await,
-                fx.state.gate.fences().covers("notes/saved"),
+                fx.state.workspace.gate.fences().covers("notes/saved"),
             );
             published.release();
             settled.reached().await;
@@ -3687,12 +3699,12 @@ mod tests {
         let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, hook);
         let promoting = fx.promote(&source, SAVED, None);
         held.reached().await;
-        let key = fx.state.gate.test_hold_key("notes").await;
+        let key = fx.state.workspace.gate.test_hold_key("notes").await;
         let before = stage_entries(&fx.path("notes"));
-        let attempts = fx.state.gate.test_attempts();
+        let attempts = fx.state.workspace.gate.test_attempts();
         held.release();
         until_yielding("the promotion's first re-entry", || {
-            fx.state.gate.test_attempts() > attempts
+            fx.state.workspace.gate.test_attempts() > attempts
         })
         .await;
         let first = tokio::time::Instant::now();
@@ -3733,11 +3745,11 @@ mod tests {
         let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, hook);
         let promoting = fx.promote(&source, SAVED, Some("w-6"));
         held.reached().await;
-        let key = fx.state.gate.test_hold_key("notes").await;
-        let attempts = fx.state.gate.test_attempts();
+        let key = fx.state.workspace.gate.test_hold_key("notes").await;
+        let attempts = fx.state.workspace.gate.test_attempts();
         held.release();
         until_yielding("the promotion's first re-entry", || {
-            fx.state.gate.test_attempts() > attempts
+            fx.state.workspace.gate.test_attempts() > attempts
         })
         .await;
         let first = tokio::time::Instant::now();
@@ -3750,7 +3762,7 @@ mod tests {
         let left = (
             stage_entries(&fx.path("notes")),
             fx.pinnable(&source),
-            fx.state.gate.fences().is_empty(),
+            fx.state.workspace.gate.fences().is_empty(),
             fx.origin("notes/saved"),
         );
         drop(key);
@@ -3832,7 +3844,7 @@ mod tests {
         });
         let tree_free = Arc::new(Mutex::new(Vec::new()));
         let _discard = set(fx.workspace.root(), SAVED, Step::Discard, {
-            let (gate, tree_free) = (Arc::clone(&fx.state.gate), Arc::clone(&tree_free));
+            let (gate, tree_free) = (Arc::clone(&fx.state.workspace.gate), Arc::clone(&tree_free));
             move || {
                 let fenced = gate.fences().covers("notes/saved");
                 tree_free
@@ -3966,17 +3978,20 @@ mod tests {
             .workspace
             .pin_draft("untitled", source["draft_id"].as_str().unwrap())
             .unwrap();
-        let attempts = fx.state.gate.test_attempts();
+        let attempts = fx.state.workspace.gate.test_attempts();
         let promoting = fx.promote(&source, "saved.md", None);
         until_yielding("the promotion's first try", || {
-            fx.state.gate.test_attempts() > attempts
+            fx.state.workspace.gate.test_attempts() > attempts
         })
         .await;
         let first = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(pin);
         let (status, _, _) = answered_within(ADMISSION_WAIT * 2, promoting).await;
-        let (waited, tries) = (first.elapsed(), fx.state.gate.test_attempts() - attempts);
+        let (waited, tries) = (
+            first.elapsed(),
+            fx.state.workspace.gate.test_attempts() - attempts,
+        );
         assert_eq!(
             (status, tries >= 2, waited < ADMISSION_WAIT),
             (StatusCode::OK, true, true),
@@ -3995,10 +4010,10 @@ mod tests {
             let source = fx.draft(false);
             let id = source["draft_id"].as_str().unwrap();
             let pin = fx.workspace.pin_draft("untitled", id).unwrap();
-            let attempts = fx.state.gate.test_attempts();
+            let attempts = fx.state.workspace.gate.test_attempts();
             let promoting = fx.promote(&source, SAVED, None);
             until_yielding("the promotion's first try", || {
-                fx.state.gate.test_attempts() > attempts
+                fx.state.workspace.gate.test_attempts() > attempts
             })
             .await;
             let first = tokio::time::Instant::now();
@@ -4018,7 +4033,7 @@ mod tests {
         let keyed = {
             let fx = Promo::new();
             let source = fx.draft(false);
-            let key = fx.state.gate.test_hold_key("notes").await;
+            let key = fx.state.workspace.gate.test_hold_key("notes").await;
             let promoting = fx.promote(&source, SAVED, None);
             let (status, retry, body) = answered_within(ADMISSION_WAIT * 2, promoting).await;
             drop(key);
@@ -4035,13 +4050,13 @@ mod tests {
             let source = fx.draft(false);
             let id = source["draft_id"].as_str().unwrap();
             let pin = fx.workspace.pin_draft("untitled", id).unwrap();
-            let attempts = fx.state.gate.test_attempts();
+            let attempts = fx.state.workspace.gate.test_attempts();
             let promoting = fx.promote(&source, SAVED, None);
             until_yielding("the promotion's first try", || {
-                fx.state.gate.test_attempts() > attempts
+                fx.state.workspace.gate.test_attempts() > attempts
             })
             .await;
-            let key = fx.state.gate.test_hold_key("notes").await;
+            let key = fx.state.workspace.gate.test_hold_key("notes").await;
             let (status, retry, body) = answered_within(ADMISSION_WAIT * 2, promoting).await;
             drop(key);
             drop(pin);
@@ -4104,13 +4119,14 @@ mod tests {
         };
         let page = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&fx.workspace, path, "w", None)
             .await
             .unwrap();
         std::fs::remove_file(fx.path(path)).unwrap();
         let source = fx.draft(false);
-        let frozen = fx.state.scene_sessions.freeze();
+        let frozen = fx.state.workspace.scenes.freeze();
         let (status, retry, _) = answered(fx.promote(&source, path, None)).await;
         let seen = (
             status,
@@ -4156,7 +4172,8 @@ mod tests {
         );
         let _page = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&fx.workspace, path, "w", None)
             .await
             .unwrap();
@@ -4165,7 +4182,7 @@ mod tests {
         let store = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
         let closes = Arc::new(Mutex::new(Vec::new()));
         let _observing = stages::observe({
-            let (docs, closes) = (Arc::clone(&fx.state.doc_sessions), Arc::clone(&closes));
+            let (docs, closes) = (Arc::clone(&fx.state.workspace.docs), Arc::clone(&closes));
             move |at, named, reached| {
                 if at == store.as_path()
                     && named == "lineage/f/saved.md/record"
@@ -4217,7 +4234,8 @@ mod tests {
                 (at == Step::Fallback).then(|| promotion_hooks::force_no_native(&fx.workspace));
             let frozen = Arc::new(Mutex::new(Vec::new()));
             let _step = set(fx.workspace.root(), SAVED, at, {
-                let (scenes, frozen) = (Arc::clone(&fx.state.scene_sessions), Arc::clone(&frozen));
+                let (scenes, frozen) =
+                    (Arc::clone(&fx.state.workspace.scenes), Arc::clone(&frozen));
                 move || frozen.lock().unwrap().push(scenes.freeze())
             });
             let (status, retry, _) = answered(fx.promote(&source, SAVED, None)).await;
@@ -4313,7 +4331,7 @@ mod tests {
                 body["error"].clone(),
                 staged.load(Ordering::SeqCst),
                 fx.pinnable(&source),
-                fx.state.gate.fences().is_empty()
+                fx.state.workspace.gate.fences().is_empty()
             ),
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -4342,7 +4360,8 @@ mod tests {
         let (status, _, body) = answered(promoting).await;
         dropping.join().unwrap();
         until_yielding("the promotion let go", || {
-            stage_entries(&fx.path("notes")).is_empty() && fx.state.gate.fences().is_empty()
+            stage_entries(&fx.path("notes")).is_empty()
+                && fx.state.workspace.gate.fences().is_empty()
         })
         .await;
         assert_eq!(
@@ -4369,11 +4388,11 @@ mod tests {
         let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, hook);
         let promoting = fx.promote(&source, SAVED, None);
         held.reached().await;
-        let key = fx.state.gate.test_hold_key("notes").await;
-        let attempts = fx.state.gate.test_attempts();
+        let key = fx.state.workspace.gate.test_hold_key("notes").await;
+        let attempts = fx.state.workspace.gate.test_attempts();
         held.release();
         until_yielding("the promotion's first re-entry", || {
-            fx.state.gate.test_attempts() > attempts
+            fx.state.workspace.gate.test_attempts() > attempts
         })
         .await;
         let dropping = shut_down(&mut fx).await;
@@ -4383,11 +4402,11 @@ mod tests {
         dropping.join().unwrap();
         until_yielding("the promotion let go", || {
             stage_entries(&fx.path("notes")).is_empty()
-                && fx.state.gate.fences().is_empty()
+                && fx.state.workspace.gate.fences().is_empty()
                 && lane_counts(&fx.tenant) == (0, 0)
         })
         .await;
-        let held_key = fx.state.gate.test_users("notes");
+        let held_key = fx.state.workspace.gate.test_users("notes");
         drop(key);
         assert_eq!(
             (
@@ -4417,9 +4436,9 @@ mod tests {
         let fx = Promo::new();
         let source = fx.draft(true);
         let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&fx.tenant);
-        let attempts = fx.state.gate.test_attempts();
+        let attempts = fx.state.workspace.gate.test_attempts();
         let (status, retry, _) = answered(fx.promote(&source, SAVED, None)).await;
-        let tries = fx.state.gate.test_attempts() - attempts;
+        let tries = fx.state.workspace.gate.test_attempts() - attempts;
         let single = fx.draft_named("single", false);
         let (single_status, _, _) = answered(fx.promote(&single, "notes/single.md", None)).await;
         drop(releases);
@@ -4452,7 +4471,7 @@ mod tests {
             }
             let source = fx.draft(companion);
             let folder = if merge { "notes/saved" } else { "notes" };
-            let hold = fx.state.provisional_folders.hold(&[folder.to_owned()]);
+            let hold = fx.state.workspace.provisional.hold(&[folder.to_owned()]);
             let (status, retry, body) = answered(fx.promote(&source, SAVED, None)).await;
             drop(hold);
             let placed = if companion {
@@ -4612,14 +4631,15 @@ mod tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release_attach, released) = tokio::sync::oneshot::channel();
         fx.state
-            .scene_sessions
+            .workspace
+            .scenes
             .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: released,
             });
         let attach = tokio::spawn(crate::path_gate::top_level({
             let (scenes, workspace) = (
-                Arc::clone(&fx.state.scene_sessions),
+                Arc::clone(&fx.state.workspace.scenes),
                 Arc::clone(&fx.workspace),
             );
             async move {
@@ -4645,7 +4665,7 @@ mod tests {
             .unwrap();
         held.release();
         let (status, _, body) = answered(promoting).await;
-        let registered = fx.state.scene_sessions.get(drawing).is_some();
+        let registered = fx.state.workspace.scenes.get(drawing).is_some();
         assert_eq!(
             (
                 handle.is_ok(),
@@ -4688,10 +4708,15 @@ mod tests {
             None,
             1,
         );
-        fx.state.doc_sessions.ensure_inventory(&fx.workspace).await;
+        fx.state
+            .workspace
+            .docs
+            .ensure_inventory(&fx.workspace)
+            .await;
         let indexed = || {
             fx.state
-                .doc_sessions
+                .workspace
+                .docs
                 .indexed_paths(&["notes/saved".to_owned()])
                 .unwrap()
                 .contains(&"notes/saved/old.md".to_owned())
@@ -4745,13 +4770,14 @@ mod tests {
             });
             let tree_free = Arc::new(Mutex::new(Vec::new()));
             let _discard = set(&root, SAVED, Step::Discard, {
-                let (gate, tree_free) = (Arc::clone(&fx.state.gate), Arc::clone(&tree_free));
+                let (gate, tree_free) =
+                    (Arc::clone(&fx.state.workspace.gate), Arc::clone(&tree_free));
                 move || tree_free.lock().unwrap().push(gate.test_tree_free())
             });
             let (status, _, body) = answered(fx.promote(&source, SAVED, None)).await;
             until_yielding("the promotion let go", || {
                 stage_entries(&fx.path("notes")).is_empty()
-                    && fx.state.gate.fences().is_empty()
+                    && fx.state.workspace.gate.fences().is_empty()
                     && lane_counts(&fx.tenant) == (0, 0)
             })
             .await;
@@ -4783,7 +4809,7 @@ mod tests {
         let payload: super::TaggedDraftPromotePayload =
             serde_json::from_value(json!({"source": source, "target": SAVED})).unwrap();
         let state = Arc::clone(&fx.state);
-        let generation = fx.state.gate.test_generation();
+        let generation = fx.state.workspace.gate.test_generation();
         let promoting = super::promotion(
             state,
             Arc::clone(&fx.workspace),
@@ -4823,7 +4849,7 @@ mod tests {
         let source = fx.draft(true);
         let record = Arc::new(Mutex::new(None));
         let _discard = set(fx.workspace.root(), SAVED, Step::Discard, {
-            let (gate, record) = (Arc::clone(&fx.state.gate), Arc::clone(&record));
+            let (gate, record) = (Arc::clone(&fx.state.workspace.gate), Arc::clone(&record));
             move || {
                 let name = std::thread::current().name().map(str::to_owned);
                 *record.lock().unwrap() =
@@ -4844,7 +4870,7 @@ mod tests {
         let clean = || {
             (
                 stage_entries(&fx.path("notes")).is_empty(),
-                fx.state.gate.fences().is_empty(),
+                fx.state.workspace.gate.fences().is_empty(),
                 crate::bulk_transfer::test_support::active_jobs(&fx.tenant),
             )
         };
@@ -4888,7 +4914,7 @@ mod tests {
         let source = fx.draft(true);
         let record = Arc::new(Mutex::new(None));
         let _discard = set(fx.workspace.root(), SAVED, Step::Discard, {
-            let (gate, record) = (Arc::clone(&fx.state.gate), Arc::clone(&record));
+            let (gate, record) = (Arc::clone(&fx.state.workspace.gate), Arc::clone(&record));
             move || *record.lock().unwrap() = Some((gate.test_tree_free(), gate.test_keys_in_use()))
         });
         let publication = runtime.block_on(crate::path_gate::top_level(issued_publication(
@@ -4901,8 +4927,10 @@ mod tests {
         })
         .join()
         .unwrap();
-        let clean =
-            || stage_entries(&fx.path("notes")).is_empty() && fx.state.gate.fences().is_empty();
+        let clean = || {
+            stage_entries(&fx.path("notes")).is_empty()
+                && fx.state.workspace.gate.fences().is_empty()
+        };
         holds_within(HOLD_BOUND, clean);
         let record = *record.lock().unwrap();
         assert_eq!(
@@ -4927,7 +4955,7 @@ mod tests {
                 workspace.discard_draft("untitled").unwrap();
             }
         });
-        let attempts = fx.state.gate.test_attempts();
+        let attempts = fx.state.workspace.gate.test_attempts();
         let (status, _, body) = answered(fx.promote(&source, "saved.md", None)).await;
         assert_eq!(
             (
@@ -4935,7 +4963,7 @@ mod tests {
                 body["code"].clone(),
                 body["name"].clone(),
                 fx.path("saved.md").exists(),
-                fx.state.gate.test_attempts() - attempts
+                fx.state.workspace.gate.test_attempts() - attempts
             ),
             (
                 StatusCode::CONFLICT,
@@ -4960,11 +4988,11 @@ mod tests {
         use super::promotion_step::{set, Step};
         let fx = Promo::new();
         let source = fx.draft(false);
-        let gate = Arc::clone(&fx.state.gate);
+        let gate = Arc::clone(&fx.state.workspace.gate);
         let _looked = set(fx.workspace.root(), SAVED, Step::Looked, move || {
             gate.test_advance_generation();
         });
-        let attempts = fx.state.gate.test_attempts();
+        let attempts = fx.state.workspace.gate.test_attempts();
         let (status, retry, body) = answered(fx.promote(&source, SAVED, None)).await;
         assert_eq!(
             (
@@ -4972,7 +5000,7 @@ mod tests {
                 fx.pinnable(&source),
                 fx.recorded(&source),
                 fx.path(SAVED).exists(),
-                fx.state.gate.test_attempts() - attempts,
+                fx.state.workspace.gate.test_attempts() - attempts,
                 fx.clean(),
             ),
             (
@@ -5040,7 +5068,7 @@ mod tests {
                 taken: std::fs::read_to_string(fx.path(SAVED)).ok(),
                 stem: stem.exists().then(|| entries(&stem)),
                 stages: stage_entries(&fx.path("notes")),
-                let_go: fx.pinnable(source) && fx.state.gate.fences().is_empty(),
+                let_go: fx.pinnable(source) && fx.state.workspace.gate.fences().is_empty(),
                 origins: noted.iter().map(|path| fx.origin(path)).collect(),
             }
         }
@@ -5353,7 +5381,7 @@ mod tests {
         let Ok(slot) = super::promotion_slot(state).await else {
             panic!("fixture: the promotion takes a slot");
         };
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let Ok(admitted) = super::admit_with_lifecycle(state, workspace, &plan, generation).await
         else {
             panic!("fixture: the promotion is admitted");
@@ -5395,10 +5423,15 @@ mod tests {
             None,
             3,
         );
-        fx.state.doc_sessions.ensure_inventory(&fx.workspace).await;
+        fx.state
+            .workspace
+            .docs
+            .ensure_inventory(&fx.workspace)
+            .await;
         let indexed = || {
             fx.state
-                .doc_sessions
+                .workspace
+                .docs
                 .indexed_paths(&[SAVED.to_owned()])
                 .unwrap()
                 .contains(&below.to_owned())
@@ -5436,17 +5469,21 @@ mod tests {
         let fx = Promo::new();
         let source = fx.draft(false);
         let id = source["draft_id"].as_str().unwrap();
-        fx.state.doc_sessions.ensure_inventory(&fx.workspace).await;
+        fx.state
+            .workspace
+            .docs
+            .ensure_inventory(&fx.workspace)
+            .await;
         let plan = fx.workspace.plan_promotion("untitled", id, SAVED).unwrap();
-        let key = fx.state.gate.test_hold_key("notes").await;
+        let key = fx.state.workspace.gate.test_hold_key("notes").await;
         let mut admitting = Box::pin(crate::path_gate::top_level(super::admit_with_lifecycle(
             &fx.state,
             &fx.workspace,
             &plan,
-            fx.state.gate.test_generation(),
+            fx.state.workspace.gate.test_generation(),
         )));
         let waiting = poll_fn(|cx| Poll::Ready(admitting.as_mut().poll(cx).is_pending())).await;
-        let users = fx.state.gate.test_users("notes");
+        let users = fx.state.workspace.gate.test_users("notes");
         tokio::time::advance(ADMISSION_WAIT + Duration::from_millis(1)).await;
         drop(key);
         let code = match admitting.await {
@@ -5470,10 +5507,10 @@ mod tests {
         let source = fx.draft(false);
         let id = source["draft_id"].as_str().unwrap();
         let pin = fx.workspace.pin_draft("untitled", id).unwrap();
-        let attempts = fx.state.gate.test_attempts();
+        let attempts = fx.state.workspace.gate.test_attempts();
         let promoting = fx.promote(&source, SAVED, None);
         until_yielding("the promotion's first try", || {
-            fx.state.gate.test_attempts() > attempts
+            fx.state.workspace.gate.test_attempts() > attempts
         })
         .await;
         let between = fx.clean();
@@ -5513,14 +5550,18 @@ mod tests {
     async fn a_pace_wait_polled_past_the_deadline_on_the_real_clock_is_draft_busy() {
         let fx = Promo::new();
         // Inventoried first, so no try of the promotion waits for it.
-        fx.state.doc_sessions.ensure_inventory(&fx.workspace).await;
+        fx.state
+            .workspace
+            .docs
+            .ensure_inventory(&fx.workspace)
+            .await;
         let source = fx.draft(false);
         let id = source["draft_id"].as_str().unwrap();
         let pin = fx.workspace.pin_draft("untitled", id).unwrap();
-        let attempts = fx.state.gate.test_attempts();
+        let attempts = fx.state.workspace.gate.test_attempts();
         let promoting = fx.promote(&source, SAVED, None);
         until_yielding("the promotion's first try", || {
-            fx.state.gate.test_attempts() > attempts
+            fx.state.workspace.gate.test_attempts() > attempts
         })
         .await;
         std::thread::sleep(ADMISSION_WAIT + Duration::from_millis(100));
@@ -6267,11 +6308,11 @@ mod tests {
         let _at = promotion_hooks::at(&fx.draft_dir(), At::Compared, hook);
         let promoting = fx.promote(&source, SAVED, Some("w-r"));
         held.reached().await;
-        let key = fx.state.gate.test_hold_key("notes").await;
-        let attempts = fx.state.gate.test_attempts();
+        let key = fx.state.workspace.gate.test_hold_key("notes").await;
+        let attempts = fx.state.workspace.gate.test_attempts();
         held.release();
         until_yielding("the promotion's first re-entry", || {
-            fx.state.gate.test_attempts() > attempts
+            fx.state.workspace.gate.test_attempts() > attempts
         })
         .await;
         replace_file(&primary, "# replaced\n");
@@ -6288,7 +6329,7 @@ mod tests {
                 stage_entries(&fx.path("notes")),
                 std::fs::read_to_string(&primary).ok(),
                 fx.pinnable(&source),
-                fx.state.gate.fences().is_empty(),
+                fx.state.workspace.gate.fences().is_empty(),
                 fx.origin("notes/saved"),
                 fx.recorded(&source)
             ),
@@ -6506,7 +6547,7 @@ mod tests {
         let fx = Promo::new();
         let source = fx.draft(false);
         let hold = Mutex::new(Some(
-            fx.state.provisional_folders.hold(&["notes".to_owned()]),
+            fx.state.workspace.provisional.hold(&["notes".to_owned()]),
         ));
         let _names = set(fx.workspace.root(), SAVED, Step::Names, move || {
             let hold = hold.lock().unwrap().take();
@@ -6594,7 +6635,7 @@ mod tests {
         let source = fx.draft(true);
         let record = Arc::new(Mutex::new(None));
         let _discard = set(fx.workspace.root(), SAVED, Step::Discard, {
-            let (gate, record) = (Arc::clone(&fx.state.gate), Arc::clone(&record));
+            let (gate, record) = (Arc::clone(&fx.state.workspace.gate), Arc::clone(&record));
             move || {
                 let name = std::thread::current().name().map(str::to_owned);
                 *record.lock().unwrap() =
@@ -6613,7 +6654,7 @@ mod tests {
         let clean = || {
             (
                 stage_entries(&fx.path("notes")).is_empty(),
-                fx.state.gate.fences().is_empty(),
+                fx.state.workspace.gate.fences().is_empty(),
                 crate::bulk_transfer::test_support::active_jobs(&fx.tenant),
             )
         };
@@ -6751,7 +6792,7 @@ mod tests {
         impl Store {
             fn meeting(change: Change) -> Self {
                 let app = route_test_app();
-                let workspace = app.state.try_workspace().unwrap();
+                let workspace = app.state.workspace.test_workspace().unwrap();
                 let id = match change {
                     Change::Note | Change::Diagram => None,
                     Change::Discard | Change::DiscardBroken => Some(
@@ -6828,8 +6869,8 @@ mod tests {
             /// tenant reaches `at`, and count the times.
             fn move_gate_at(&self, at: Step, moved: Moved) -> Arc<AtomicUsize> {
                 let count = Arc::new(AtomicUsize::new(0));
-                self.app.state.gate.test_witness().on_step({
-                    let gate = Arc::downgrade(&self.app.state.gate);
+                self.app.state.workspace.gate.test_witness().on_step({
+                    let gate = Arc::downgrade(&self.app.state.workspace.gate);
                     let count = Arc::clone(&count);
                     move |step: Step| {
                         if step == at {
@@ -6858,7 +6899,7 @@ mod tests {
                         "{name}: the draft takes a pin"
                     );
                 }
-                let log = self.app.state.gate.test_witness();
+                let log = self.app.state.workspace.gate.test_witness();
                 assert_eq!(log.effects(), [], "{name}");
                 assert_eq!(log.admissions(), [], "{name}");
             }
@@ -6886,7 +6927,7 @@ mod tests {
         /// The tenant's records hold `effect` alone, under `nonce` and in
         /// `generation`, and no admission of a path.
         fn assert_one_record(state: &AppState, nonce: Nonce, generation: u64, effect: Effect) {
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             let record = EffectRecord {
                 nonce,
                 generation,
@@ -6915,7 +6956,7 @@ mod tests {
         /// it was minted in, and no path admitted.
         async fn a_create_is_witnessed(change: Change, leaf: &str, seed: &str, op: OpId) {
             let store = Store::meeting(change);
-            let generation = store.app.state.gate.test_generation();
+            let generation = store.app.state.workspace.gate.test_generation();
             let response = store.ask().await;
             let minted = issued(&response);
             let (status, _, body) = parts(response).await;
@@ -6985,7 +7026,7 @@ mod tests {
         async fn a_draft_discard_writes_its_one_sidecar_record_and_admits_no_path() {
             for change in [Change::Discard, Change::DiscardBroken] {
                 let store = Store::meeting(change);
-                let generation = store.app.state.gate.test_generation();
+                let generation = store.app.state.workspace.gate.test_generation();
                 let response = store.ask().await;
                 let minted = issued(&response);
                 assert_eq!(response.status(), StatusCode::NO_CONTENT, "{change:?}");
@@ -7027,8 +7068,8 @@ mod tests {
             let (ours, theirs) = (Store::meeting(Change::Note), Store::meeting(Change::Note));
             let (state, their_state) = (&ours.app.state, &theirs.app.state);
             assert_eq!(
-                state.gate.test_generation(),
-                their_state.gate.test_generation()
+                state.workspace.gate.test_generation(),
+                their_state.workspace.gate.test_generation()
             );
             let input = || {
                 (
@@ -7059,8 +7100,8 @@ mod tests {
             );
             let (state, their_state) = (&ours.app.state, &theirs.app.state);
             assert_eq!(
-                state.gate.test_generation(),
-                their_state.gate.test_generation()
+                state.workspace.gate.test_generation(),
+                their_state.workspace.gate.test_generation()
             );
             let foreign =
                 minted_admit::<PostDiagramsNew>(their_state, NEW, MutationWindowQuery::default())
@@ -7089,8 +7130,8 @@ mod tests {
             );
             let (state, their_state) = (&ours.app.state, &theirs.app.state);
             assert_eq!(
-                state.gate.test_generation(),
-                their_state.gate.test_generation()
+                state.workspace.gate.test_generation(),
+                their_state.workspace.gate.test_generation()
             );
             let id = ours.id.clone().expect("the store's draft");
             let input = || {
@@ -7203,9 +7244,9 @@ mod tests {
                     let name = format!("{change:?}, at {at:?}, fenced {fenced}");
                     let store = Store::meeting(change);
                     let held = Arc::new(Mutex::new(None));
-                    store.app.state.gate.test_witness().on_step({
-                        let cell = Arc::clone(&store.app.state.workspace_cell);
-                        let gate = Arc::downgrade(&store.app.state.gate);
+                    store.app.state.workspace.gate.test_witness().on_step({
+                        let cell = Arc::clone(&store.app.state.workspace.cell);
+                        let gate = Arc::downgrade(&store.app.state.workspace.gate);
                         let held = Arc::clone(&held);
                         move |step: Step| {
                             if step != at {
@@ -7311,7 +7352,7 @@ mod tests {
         /// of `minted`'s request and in `generation`, and none of another
         /// request.
         fn assert_records(state: &AppState, minted: Issued, generation: u64, effects: Vec<Effect>) {
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             let records: Vec<EffectRecord> = effects
                 .into_iter()
                 .map(|effect| EffectRecord {
@@ -7337,12 +7378,12 @@ mod tests {
             let fx = Promo::new();
             let source = fx.draft(false);
             let id = source["draft_id"].as_str().unwrap();
-            let generation = fx.state.gate.test_generation();
+            let generation = fx.state.workspace.gate.test_generation();
             let at_publication = Arc::new(Mutex::new(None));
             let _published = promotion_hooks::at(&fx.draft_dir(), At::Published, {
                 let (state, seen) = (Arc::clone(&fx.state), Arc::clone(&at_publication));
                 move || {
-                    let log = state.gate.test_witness();
+                    let log = state.workspace.gate.test_witness();
                     *seen.lock().unwrap() = Some((log.admissions().len(), log.effects().len()));
                 }
             });
@@ -7369,7 +7410,7 @@ mod tests {
             );
             assert!(!fx.draft_dir().exists(), "the draft is retired");
             assert_eq!(
-                fx.state.gate.test_witness().admissions(),
+                fx.state.workspace.gate.test_witness().admissions(),
                 [AdmissionRecord {
                     op: Op::Create,
                     keys: vec!["notes".to_owned(), SAVED.to_owned()],
@@ -7396,12 +7437,12 @@ mod tests {
             let fx = Promo::new();
             let source = fx.draft(true);
             let id = source["draft_id"].as_str().unwrap();
-            let generation = fx.state.gate.test_generation();
+            let generation = fx.state.workspace.gate.test_generation();
             let at_stage = Arc::new(Mutex::new(None));
             let _staged = promotion_hooks::at(&fx.draft_dir(), At::Staged, {
                 let (state, seen) = (Arc::clone(&fx.state), Arc::clone(&at_stage));
                 move || {
-                    let (gate, log) = (&state.gate, state.gate.test_witness());
+                    let (gate, log) = (&state.workspace.gate, state.workspace.gate.test_witness());
                     *seen.lock().unwrap() = Some((
                         log.admissions().len(),
                         log.effects().len(),
@@ -7414,7 +7455,7 @@ mod tests {
             let _published = promotion_hooks::at(&fx.draft_dir(), At::Published, {
                 let (state, seen) = (Arc::clone(&fx.state), Arc::clone(&at_publication));
                 move || {
-                    let log = state.gate.test_witness();
+                    let log = state.workspace.gate.test_witness();
                     *seen.lock().unwrap() = Some((log.admissions().len(), log.effects().len()));
                 }
             });
@@ -7443,7 +7484,7 @@ mod tests {
             );
             let keys: Vec<String> = ["notes", "notes/saved", SAVED].map(str::to_owned).to_vec();
             assert_eq!(
-                fx.state.gate.test_witness().admissions(),
+                fx.state.workspace.gate.test_witness().admissions(),
                 [
                     AdmissionRecord {
                         op: Op::Create,
@@ -7471,8 +7512,8 @@ mod tests {
         async fn another_tenants_admit_promotes_nothing() {
             let (ours, theirs) = (Promo::new(), Promo::new());
             assert_eq!(
-                ours.state.gate.test_generation(),
-                theirs.state.gate.test_generation()
+                ours.state.workspace.gate.test_generation(),
+                theirs.state.workspace.gate.test_generation()
             );
             let source = ours.draft(false);
             let input = || {
@@ -7485,7 +7526,7 @@ mod tests {
                 top_level(ours.state.workspace.op_promote_draft(&ours.state, foreign)).await;
             assert_identity_refused(response).await;
             for fx in [&ours, &theirs] {
-                let log = fx.state.gate.test_witness();
+                let log = fx.state.workspace.gate.test_witness();
                 assert_eq!(log.admissions(), []);
                 assert_eq!(log.effects(), []);
                 assert!(!fx.path(SAVED).exists(), "nothing is published");
@@ -7523,7 +7564,7 @@ mod tests {
                 minted.ticket,
                 "the request held its row's ticket when its body was refused"
             );
-            let log = fx.state.gate.test_witness();
+            let log = fx.state.workspace.gate.test_witness();
             assert_eq!(log.admissions(), [], "a rejected request admits nothing");
             assert_eq!(log.effects(), []);
             assert!(!fx.path(SAVED).exists(), "nothing is published");

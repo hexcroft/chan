@@ -607,7 +607,7 @@ mod tests {
     /// The tenant's gate recorded nothing: no effect, no admission of a
     /// path, and no branch.
     fn assert_no_record(state: &AppState, name: &str) {
-        let log = state.gate.test_witness();
+        let log = state.workspace.gate.test_witness();
         assert_eq!(log.effects(), [], "{name}");
         assert_eq!(log.admissions(), [], "{name}");
         assert_eq!(log.branches(), [], "{name}");
@@ -643,8 +643,8 @@ mod tests {
         mut disturb: impl FnMut(&PathGate) + Send + 'static,
     ) -> Arc<Mutex<Vec<Step>>> {
         let steps = Arc::new(Mutex::new(Vec::new()));
-        state.gate.test_witness().on_step({
-            let gate = Arc::downgrade(&state.gate);
+        state.workspace.gate.test_witness().on_step({
+            let gate = Arc::downgrade(&state.workspace.gate);
             let steps = Arc::clone(&steps);
             move |step: Step| {
                 steps.lock().unwrap().push(step);
@@ -670,7 +670,7 @@ mod tests {
     async fn a_put_on_a_live_cell_stores_the_blob_marks_the_window_and_writes_one_record() {
         let tenant = tenant();
         let (state, workspace) = (&tenant.state, Some(&*tenant.workspace));
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let mut events = state.events_tx.subscribe();
         let steps = watch_steps(state);
         let response = ask_workspace(state, Ask::Put).await;
@@ -690,7 +690,7 @@ mod tests {
     /// The request `issued` names left one effect record, its own, in
     /// `generation`, and nothing else at the gate.
     fn assert_one_record(state: &AppState, ask: Ask, issued: Issued, generation: u64) {
-        let log = state.gate.test_witness();
+        let log = state.workspace.gate.test_witness();
         let record = EffectRecord {
             nonce: issued.nonce,
             generation,
@@ -732,7 +732,7 @@ mod tests {
             if ask == Ask::MoveOut {
                 bind_terminal(state);
             }
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let mut events = state.events_tx.subscribe();
             let steps = watch_steps(state);
             let response = ask_workspace(state, ask).await;
@@ -827,7 +827,10 @@ mod tests {
                 [Step::Verified],
                 "{name}: the generation moved once, and the operation went no further"
             );
-            assert!(state.gate.test_open(), "{name}: the gate stayed open");
+            assert!(
+                state.workspace.gate.test_open(),
+                "{name}: the gate stayed open"
+            );
             assert_eq!(seen(state, workspace), before, "{name}");
             assert_no_record(state, &name);
             assert!(session_frames(&mut events).is_empty(), "{name}");
@@ -966,8 +969,8 @@ mod tests {
         let theirs = tenant();
         let (state, workspace) = (&ours.state, Some(&*ours.workspace));
         assert_eq!(
-            state.gate.test_generation(),
-            theirs.state.gate.test_generation()
+            state.workspace.gate.test_generation(),
+            theirs.state.workspace.gate.test_generation()
         );
         let steps = watch_steps(state);
 
@@ -990,7 +993,7 @@ mod tests {
             "only the tenant's own admit reached the operation's checks"
         );
         assert_eq!(
-            state.gate.test_witness().effects().len(),
+            state.workspace.gate.test_witness().effects().len(),
             1,
             "the own write's record"
         );
@@ -1006,7 +1009,7 @@ mod tests {
         assert_identity_refused(refused).await;
         assert_eq!(seen(state, workspace), before, "a discard");
         assert_eq!(
-            state.gate.test_witness().effects().len(),
+            state.workspace.gate.test_witness().effects().len(),
             1,
             "no record of a discard"
         );
@@ -1015,7 +1018,7 @@ mod tests {
             panic!("the tenant's own discard did not run");
         };
         assert_eq!(seen(state, workspace), Ask::Discard.done());
-        assert_eq!(state.gate.test_witness().effects().len(), 2);
+        assert_eq!(state.workspace.gate.test_witness().effects().len(), 2);
 
         // The tenant whose admits were handed over did nothing.
         assert_eq!(
@@ -1061,7 +1064,7 @@ mod tests {
                     let mut events = state.events_tx.subscribe();
                     let held = Arc::new(Mutex::new(None));
                     let steps = watch(&state, at, {
-                        let lock = Arc::clone(&state.workspace_cell);
+                        let lock = Arc::clone(&state.workspace.cell);
                         let held = Arc::clone(&held);
                         move |gate: &PathGate| {
                             if cell == NotLive::Held {
@@ -1113,17 +1116,17 @@ mod tests {
                     let state = make_test_state(false);
                     seed(&state, None, ask);
                     let _held = (cell == NotLive::Held).then(|| {
-                        Arc::clone(&state.workspace_cell)
+                        Arc::clone(&state.workspace.cell)
                             .try_write_owned()
                             .expect("the cell is free")
                     });
                     if closed {
-                        state.gate.test_close();
+                        state.workspace.gate.test_close();
                         if cell == NotLive::Held {
-                            state.gate.test_advance_generation();
+                            state.workspace.gate.test_advance_generation();
                         }
                     }
-                    let generation = state.gate.test_generation();
+                    let generation = state.workspace.gate.test_generation();
                     let mut events = state.events_tx.subscribe();
                     let steps = watch_steps(&state);
                     let response = ask_workspace(&state, ask).await;
@@ -1137,8 +1140,8 @@ mod tests {
                     assert_eq!(seen(&state, None), ask.fallen_back(), "{name}");
                     assert_no_record(&state, &name);
                     assert_eq!(session_frames(&mut events), [ask.frame()], "{name}");
-                    assert_eq!(state.gate.test_generation(), generation, "{name}");
-                    assert_eq!(state.gate.test_open(), !closed, "{name}");
+                    assert_eq!(state.workspace.gate.test_generation(), generation, "{name}");
+                    assert_eq!(state.workspace.gate.test_open(), !closed, "{name}");
                 }
             }
         }
@@ -1196,8 +1199,8 @@ mod tests {
             );
             assert_eq!(session_frames(&mut events), [Ask::Put.frame()], "{name}");
 
-            state.gate.test_close();
-            state.gate.test_advance_generation();
+            state.workspace.gate.test_close();
+            state.workspace.gate.test_advance_generation();
             let response = crate::terminal_router(Arc::clone(&state))
                 .oneshot(Ask::Discard.request())
                 .await

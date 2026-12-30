@@ -10013,10 +10013,14 @@ mod file_browser_listing_tests {
 
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
         std::fs::create_dir(root.path().join("vanished")).unwrap();
-        REMOVE_BEFORE_PREFLIGHT
-            .lock()
-            .unwrap()
-            .push(state.try_workspace().unwrap().root().join("vanished"));
+        REMOVE_BEFORE_PREFLIGHT.lock().unwrap().push(
+            state
+                .workspace
+                .test_workspace()
+                .unwrap()
+                .root()
+                .join("vanished"),
+        );
         let response = crate::router(state)
             .oneshot(
                 Request::builder()
@@ -10077,7 +10081,8 @@ mod file_browser_listing_tests {
 
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("a/file.md", "# source\n")
             .unwrap();
@@ -10155,7 +10160,7 @@ mod file_browser_listing_tests {
         use tower::ServiceExt;
 
         let (_cfg, root, state) = crate::routes::tests::served_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         std::fs::create_dir(root.path().join("sub")).unwrap();
         std::fs::write(root.path().join(".chan-note"), "user").unwrap();
         std::fs::write(root.path().join("sub/.hidden"), "user").unwrap();
@@ -11025,7 +11030,7 @@ mod write_tests {
     #[tokio::test]
     async fn cold_get_and_stream_label_only_a_proved_raw_checkpoint() {
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
-        let ws = state.try_workspace().unwrap();
+        let ws = state.workspace.test_workspace().unwrap();
         for (path, text) in [
             ("match.service", "one\n"),
             ("crlf.md", "one\r\n"),
@@ -11077,7 +11082,7 @@ mod write_tests {
                         Some(&serde_json::Value::Null)
                     );
                 }
-                assert!(state.doc_sessions.get(path).is_none());
+                assert!(state.workspace.docs.get(path).is_none());
             }
         }
     }
@@ -11086,7 +11091,7 @@ mod write_tests {
     #[tokio::test]
     async fn cold_get_and_stream_leave_no_store_or_transient_write_probe() {
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
-        let ws = state.try_workspace().unwrap();
+        let ws = state.workspace.test_workspace().unwrap();
         std::fs::write(root.path().join("note.md"), "text").unwrap();
         let dir = std::fs::File::open(root.path()).unwrap();
         let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
@@ -11096,7 +11101,7 @@ mod write_tests {
             assert_eq!(meta["writable"], true);
             assert_eq!(dir.metadata().unwrap().modified().unwrap(), old);
             assert!(!ws.paths().editor_sessions.exists());
-            assert!(state.doc_sessions.get("note.md").is_none());
+            assert!(state.workspace.docs.get("note.md").is_none());
         }
         ws.ensure_writable("note.md").unwrap();
         assert_ne!(dir.metadata().unwrap().modified().unwrap(), old);
@@ -11116,7 +11121,7 @@ mod write_tests {
             ),
         ] {
             let (_cfg, root, state) = super::doc_divert_tests::divert_app();
-            let ws = state.try_workspace().unwrap();
+            let ws = state.workspace.test_workspace().unwrap();
             std::fs::write(root.path().join(path), &text).unwrap();
             let epoch = crate::path_gate::doc_sessions::seed_cold_checkpoint(
                 &ws,
@@ -11136,7 +11141,7 @@ mod write_tests {
                 .await;
                 assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
             }
-            let session = Arc::clone(&state.doc_sessions);
+            let session = Arc::clone(&state.workspace.docs);
             let (seen, mut checked) = tokio::sync::oneshot::channel();
             let _hook = chan_workspace::look_hooks::before_chunked_read_first_change_time(
                 &ws.root().join(path),
@@ -11155,15 +11160,15 @@ mod write_tests {
             let reading = tokio::spawn(async move { disk_get(&app, path, true).await });
             assert!(held.entered(), "stream never reached its metadata send");
             assert_eq!(checked.try_recv().unwrap(), (1, true));
-            assert_eq!(state.gate.test_users(path), 0);
-            assert!(!state.doc_sessions.has_read_pin(path));
+            assert_eq!(state.workspace.gate.test_users(path), 0);
+            assert!(!state.workspace.docs.has_read_pin(path));
 
             // Replace the file through the session and reap it before the
             // first send. The stream still owes the original bytes and label.
             let progress = std::time::Duration::from_secs(8);
-            state.doc_sessions.test_set_push_deadline(progress);
+            state.workspace.docs.test_set_push_deadline(progress);
             tokio::time::timeout(progress, async {
-                let docs = &state.doc_sessions;
+                let docs = &state.workspace.docs;
                 let page = docs.attach(&ws, path, "writer", None).await.unwrap();
                 let base = if large { text.as_str() } else { "one\n" };
                 assert_eq!(page.session().authority_view().0, base);
@@ -11544,7 +11549,7 @@ mod write_tests {
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
         let (id, _reply, _progress) = state.window_bus.register_export("late.pdf".into());
         let job = state.window_bus.export_job(&id).unwrap();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let writes = Arc::clone(&state.self_writes);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let worker = tokio::task::spawn_blocking(move || {
@@ -11697,7 +11702,7 @@ mod write_tests {
     async fn a_transfer_records_the_requesting_window_in_its_notes() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("copy.md", "copy").unwrap();
         workspace.write_text("move.md", "move").unwrap();
         std::fs::create_dir(root.path().join("dest")).unwrap();
@@ -11759,7 +11764,7 @@ mod write_tests {
         let (lane, saturator) = crate::bulk_transfer::test_support::isolated_tenant();
         let (_cfg, root, state) =
             super::doc_divert_tests::divert_app_with_tenant(lane.tenant(), None);
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_bytes("copied.bin", b"payload").unwrap();
         workspace.write_bytes("moved.bin", b"payload").unwrap();
         std::fs::create_dir(root.path().join("dest")).unwrap();
@@ -13554,7 +13559,7 @@ mod write_tests {
             "delete named no window"
         );
 
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("old.md", "# Old\n").unwrap();
         workspace
             .write_text("src.md", "see [target](./old.md) for context\n")
@@ -13857,7 +13862,12 @@ mod write_tests {
                 }
             };
             let _hook = if late {
-                let key = state.try_workspace().unwrap().root().join("made");
+                let key = state
+                    .workspace
+                    .test_workspace()
+                    .unwrap()
+                    .root()
+                    .join("made");
                 Some(chan_workspace::judged_publish_hooks::set(&key, mark))
             } else {
                 mark();
@@ -13918,7 +13928,12 @@ mod write_tests {
                 move || std::os::unix::fs::symlink(outside, link).unwrap()
             };
             let _hook = if late {
-                let key = state.try_workspace().unwrap().root().join("made");
+                let key = state
+                    .workspace
+                    .test_workspace()
+                    .unwrap()
+                    .root()
+                    .join("made");
                 Some(chan_workspace::judged_publish_hooks::set(&key, make))
             } else {
                 make();
@@ -20506,7 +20521,7 @@ mod doc_divert_tests {
                     .unwrap();
                 let (_cfg, _root, state) = runtime.block_on(async { divert_app() });
                 let outcome = runtime.block_on(async {
-                    let workspace = state.try_workspace().unwrap();
+                    let workspace = state.workspace.test_workspace().unwrap();
                     workspace.write_text(path, content).unwrap();
                     let mut bodies = Vec::new();
                     let mut writes = Vec::new();
@@ -20543,14 +20558,16 @@ mod doc_divert_tests {
                         tokio::spawn(crate::path_gate::top_level(async move {
                             if path.ends_with(".excalidraw") {
                                 state
-                                    .scene_sessions
+                                    .workspace
+                                    .scenes
                                     .attach(&workspace, path, "w1")
                                     .await
                                     .map(drop)
                                     .map_err(|error| error.to_string())
                             } else {
                                 state
-                                    .doc_sessions
+                                    .workspace
+                                    .docs
                                     .attach(&workspace, path, "w1", None)
                                     .await
                                     .map(drop)
@@ -20607,12 +20624,13 @@ mod doc_divert_tests {
             .unwrap();
         let (_cfg, _root, state) = runtime.block_on(async { divert_app() });
         let (held, free, ended) = runtime.block_on(async {
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "seed").unwrap();
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .test_hold_next_build(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
@@ -20622,7 +20640,8 @@ mod doc_divert_tests {
                 let workspace = workspace.clone();
                 tokio::spawn(async move {
                     state
-                        .doc_sessions
+                        .workspace
+                        .docs
                         .attach(&workspace, "a.md", "w1", None)
                         .await
                         .map(drop)
@@ -20694,11 +20713,12 @@ mod doc_divert_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_classic_write_whose_session_closed_meanwhile_is_judged_by_its_replacement() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "base").unwrap();
         let (first, first_frames) = {
             let mut handle = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", "w1", None)
                 .await
                 .unwrap();
@@ -20738,11 +20758,13 @@ mod doc_divert_tests {
         drop(first);
         drop(first_frames);
         state
-            .doc_sessions
+            .workspace
+            .docs
             .close_all("reset", Some(&workspace), &state.self_writes)
             .await;
         let mut second = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w2", None)
             .await
             .unwrap();
@@ -20843,7 +20865,8 @@ mod doc_divert_tests {
     async fn multipart_upload_rejects_non_utf8_editable_text_with_415() {
         let (_cfg, root, state) = divert_app();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("note.md", "original")
             .unwrap();
@@ -20889,7 +20912,12 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn multipart_upload_streams_after_destination_metadata() {
         let (_cfg, root, state) = divert_app();
-        state.try_workspace().unwrap().create_dir("docs").unwrap();
+        state
+            .workspace
+            .test_workspace()
+            .unwrap()
+            .create_dir("docs")
+            .unwrap();
         let router = crate::router(state.clone());
         let boundary = "chan-upload-boundary";
         let body = format!(
@@ -21000,7 +21028,8 @@ mod doc_divert_tests {
     async fn workspace_upload_prologue_accepts_path_as_the_destination() {
         let (_cfg, root, state) = divert_app();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("note.txt", "original")
             .unwrap();
@@ -21044,7 +21073,8 @@ mod doc_divert_tests {
     async fn workspace_router_serves_the_fs_namespace_only() {
         let (_cfg, _root, state) = divert_app();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("alias.md", "namespace probe")
             .unwrap();
@@ -21104,7 +21134,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn tagged_delete_refuses_to_remove_the_same_named_user_file() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("untitled/draft.md", "# user file\n")
             .unwrap();
@@ -21150,7 +21180,7 @@ mod doc_divert_tests {
 
     fn tagged_post_fixture() -> (TempDir, TempDir, Arc<AppState>, String) {
         let (cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("untitled/draft.md", "# user file\n")
             .unwrap();
@@ -21198,7 +21228,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn tagged_create_refuses_to_write_beside_the_same_named_user_file() {
         let (_cfg, _root, state, id) = tagged_post_fixture();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let router = crate::router(state);
         let body =
             serde_json::json!({"path":"untitled/new.md","is_dir":false,"content":"wrong root"});
@@ -21225,7 +21255,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn tagged_move_refuses_to_rename_the_same_named_user_file() {
         let (_cfg, _root, state, id) = tagged_post_fixture();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let router = crate::router(state);
         let body = serde_json::json!({"from":"untitled/draft.md","to":"untitled/moved.md"});
         for (suffix, tagged_body) in tagged_json_cases(body, &id) {
@@ -21341,7 +21371,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn tagged_transfer_refuses_to_move_the_same_named_user_file() {
         let (_cfg, _root, state, id) = tagged_post_fixture();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("target").unwrap();
         let router = crate::router(state);
         let body =
@@ -21370,7 +21400,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn tagged_upload_refuses_to_replace_the_same_named_user_file() {
         let (_cfg, root, state, id) = tagged_post_fixture();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let router = crate::router(state);
         let absolute_user_dir = root.path().join("untitled").to_string_lossy().into_owned();
         let cases = [
@@ -21473,7 +21503,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn tagged_draft_read_does_not_alias_the_same_named_user_file() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("untitled/draft.md", "# user file\n")
             .unwrap();
@@ -21517,7 +21547,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn tagged_draft_write_does_not_overwrite_the_same_named_user_file() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("untitled/draft.md", "# user file\n")
             .unwrap();
@@ -21563,7 +21593,7 @@ mod doc_divert_tests {
         use futures::StreamExt;
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_draft_dir("untitled").unwrap();
         let id = workspace.draft_id("untitled").unwrap();
         workspace
@@ -21737,7 +21767,8 @@ mod doc_divert_tests {
         let prev = "y".repeat(3 * 1024 * 1024);
         std::fs::write(root.path().join("legacy.md"), &prev).unwrap();
         let token_ns = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .stat("legacy.md")
             .unwrap()
@@ -21843,11 +21874,12 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn get_divert_serves_authority_text_and_session_token_in_all_modes() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "disk v1\n").unwrap();
 
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -22121,7 +22153,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn session_download_sandboxes_only_active_content() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let disk = "<p>disk</p>\n";
         let live = "<script>top.chan = 1</script>\n";
 
@@ -22132,7 +22164,8 @@ mod doc_divert_tests {
         ] {
             workspace.write_text(path, disk).unwrap();
             let mut handle = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, path, "win-1", None)
                 .await
                 .unwrap();
@@ -22259,10 +22292,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn put_divert_cas_matrix() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -22370,10 +22404,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn put_divert_changed_body_without_authority_version_is_precondition_required() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -22396,10 +22431,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn put_divert_stale_authority_or_missing_disk_token_is_rejected() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -22437,7 +22473,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn oversized_stream_stops_early_and_leaves_target_unchanged() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "original\n").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         let chunks_seen = Arc::new(AtomicUsize::new(0));
@@ -22480,7 +22516,7 @@ mod doc_divert_tests {
         const CAP: u64 = 4096;
         let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
         let (_cfg, root, state) = divert_app_with_tenant(bulk, Some(CAP));
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("docs").unwrap();
         workspace.write_bytes("docs/a.txt", b"a").unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -22542,7 +22578,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn streamed_put_preserves_an_external_edit_during_the_body() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "original\n").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
@@ -22602,7 +22638,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn streamed_put_accepts_a_legacy_file_larger_than_fifty_mib() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         // A text write, so the budget under test is the semantic one rather
         // than the transfer ceiling; fifty MiB is simply well past it.
         let replacement_size = 50 * 1024 * 1024 + 64 * 1024;
@@ -22643,10 +22679,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn put_divert_equal_body_forces_durable_flush() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -22736,10 +22773,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn put_divert_refuses_conflicted_doc_without_dropping_body() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "base\n").unwrap();
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -22890,14 +22928,15 @@ mod doc_divert_tests {
         }
 
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "guarded.md";
         workspace.write_text(path, "theirs\n").unwrap();
         put_guarded_pair(&workspace, path, "base\n", "mine\n");
         // The load finds a file that is not the judged publication's target:
         // the session holds its text in a protected conflict.
         let handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, path, "win-1", None)
             .await
             .unwrap();
@@ -22984,10 +23023,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn conflict_resolution_route_reloads_disk_and_overwrites_from_doc_authority() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("resolve.md", "baseline\n").unwrap();
         let handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "resolve.md", "win-1", None)
             .await
             .unwrap();
@@ -23045,13 +23085,14 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn conflict_resolution_route_refuses_a_body_that_names_another_root() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         std::fs::create_dir_all(root.path().join("untitled")).unwrap();
         workspace
             .write_text("untitled/draft.md", "baseline\n")
             .unwrap();
         let handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "untitled/draft.md", "win-1", None)
             .await
             .unwrap();
@@ -23098,10 +23139,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn conflict_resolution_route_takes_the_workspace_root_by_name() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("resolve.md", "baseline\n").unwrap();
         let handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "resolve.md", "win-1", None)
             .await
             .unwrap();
@@ -23136,10 +23178,11 @@ mod doc_divert_tests {
         use std::os::unix::fs::PermissionsExt;
 
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -23200,10 +23243,11 @@ mod doc_divert_tests {
         // sends removed-state PUTs down the classic path, which
         // recreates.
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -23212,7 +23256,8 @@ mod doc_divert_tests {
 
         std::fs::remove_file(root.path().join("n.md")).unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(
                 &workspace,
                 WatchEvent::file(
@@ -23224,7 +23269,7 @@ mod doc_divert_tests {
             .await;
         // Absence corroborates across two observations.
         session.test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert_eq!(session.token(), None, "removed state");
 
         // Equal content, no CAS token: must recreate on disk, not 200
@@ -23333,16 +23378,17 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn requests_on_a_held_path_answer_path_busy_and_change_nothing() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
-        let held = crate::path_gate::top_level(state.gate.admit(
+        let held = crate::path_gate::top_level(state.workspace.gate.admit(
             crate::path_gate::Op::Attach,
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
             vec!["a.md".to_owned(), "new.md".to_owned()],
             None,
         ))
@@ -23393,15 +23439,17 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn a_sync_of_a_session_a_move_holds_answers_path_busy_and_changes_nothing() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
         let (crate::path_gate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
-            .doc_sessions
+            .workspace
+            .docs
             .test_write_for_move("a.md", &workspace, &state.self_writes)
             .await
         else {
@@ -23443,24 +23491,28 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_delete_under_a_standing_claim_answers_path_busy_on_a_paced_retry() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("notes/a.md", "one\n").unwrap();
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        state.workspace.docs.ensure_inventory(&workspace).await;
         let prefixes = ["notes".to_owned()];
-        let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+        let planned = state.workspace.docs.indexed_paths(&prefixes).unwrap();
         let claim = state
-            .doc_sessions
+            .workspace
+            .docs
             .try_claim(&prefixes, &planned)
             .unwrap()
             .expect("the test claims the folder");
-        let (start, before) = (tokio::time::Instant::now(), state.gate.test_attempts());
+        let (start, before) = (
+            tokio::time::Instant::now(),
+            state.workspace.gate.test_attempts(),
+        );
         let answer = answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
         assert_eq!(answer, path_busy());
         assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
-        let made = state.gate.test_attempts() - before;
+        let made = state.workspace.gate.test_attempts() - before;
         assert!((2..=101).contains(&made), "{made} attempts in a second");
         assert!(workspace.try_exists("notes/a.md").unwrap());
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
 
         drop(claim);
         let (status, _, _) = answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
@@ -23477,10 +23529,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn a_mutations_lease_holds_the_key_of_a_prefix_nothing_names_yet() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
-        let paths = crate::path_gate::top_level(state.admit_mutation(
+        let workspace = state.workspace.test_workspace().unwrap();
+        let paths = crate::path_gate::top_level(state.workspace.admit_mutation(
             &workspace,
             crate::path_gate::Op::Create,
+            state.workspace.gate.test_generation(),
             &["new.md".to_owned()],
             &[crate::path_gate::ROOT_KEY.to_owned()],
             None,
@@ -23491,10 +23544,14 @@ mod doc_divert_tests {
             (
                 paths.keys.clone(),
                 paths.lease.holds("new.md"),
-                state.gate.test_users("new.md"),
-                state.gate.fences().covers("new.md"),
+                state.workspace.gate.test_users("new.md"),
+                state.workspace.gate.fences().covers("new.md"),
                 paths.lease.holds(crate::path_gate::ROOT_KEY),
-                state.gate.fences().covers(crate::path_gate::ROOT_KEY),
+                state
+                    .workspace
+                    .gate
+                    .fences()
+                    .covers(crate::path_gate::ROOT_KEY),
             ),
             (
                 vec![crate::path_gate::ROOT_KEY.to_owned(), "new.md".to_owned()],
@@ -23510,8 +23567,8 @@ mod doc_divert_tests {
         drop(paths);
         assert_eq!(
             (
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty()
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty()
             ),
             (0, true)
         );
@@ -23525,10 +23582,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn a_turned_mutation_reenters_its_prefix_and_its_exact_key() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
-        let fenced = crate::path_gate::top_level(state.admit_mutation(
+        let workspace = state.workspace.test_workspace().unwrap();
+        let fenced = crate::path_gate::top_level(state.workspace.admit_mutation(
             &workspace,
             crate::path_gate::Op::Create,
+            state.workspace.gate.test_generation(),
             &["new.md".to_owned()],
             &[crate::path_gate::ROOT_KEY.to_owned()],
             None,
@@ -23536,7 +23594,7 @@ mod doc_divert_tests {
         .await
         .expect("a free path admits")
         .into_fenced();
-        let gate = &state.gate;
+        let gate = &state.workspace.gate;
         let turned = (
             gate.test_keys_in_use(),
             gate.test_tree_free(),
@@ -23594,10 +23652,11 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn a_turned_mutation_reenters_exclusive_and_downgrades_over_the_tenants_claim() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
-        let fenced = crate::path_gate::top_level(state.admit_mutation(
+        let workspace = state.workspace.test_workspace().unwrap();
+        let fenced = crate::path_gate::top_level(state.workspace.admit_mutation(
             &workspace,
             crate::path_gate::Op::Create,
+            state.workspace.gate.test_generation(),
             &["new.md".to_owned()],
             &[crate::path_gate::ROOT_KEY.to_owned()],
             None,
@@ -23605,7 +23664,7 @@ mod doc_divert_tests {
         .await
         .expect("a free path admits")
         .into_fenced();
-        let gate = &state.gate;
+        let gate = &state.workspace.gate;
         let sealed = fenced.sealed_keys().to_vec();
         let lease = crate::path_gate::top_level(
             fenced.reenter_exclusive(crate::path_gate::Op::Create, None),
@@ -23622,16 +23681,17 @@ mod doc_divert_tests {
             gate.fences().covers(crate::path_gate::ROOT_KEY),
             gate.fences().covers("new.md"),
         );
-        let mut read = Box::pin(state.doc_sessions.http_read(
+        let mut read = Box::pin(state.workspace.docs.http_read(
             "other.md",
             None,
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
         ));
         let held_back = futures::poll!(read.as_mut()).is_pending();
         let lease = lease.downgrade();
         let answered = read.await.is_ok();
         let share = state
-            .doc_sessions
+            .workspace
+            .docs
             .covering(&lease, "new.md")
             .expect("the registry takes the lease as covering new.md");
         let root_held = lease.holds(crate::path_gate::ROOT_KEY);
@@ -23699,7 +23759,7 @@ mod doc_divert_tests {
         count: usize,
         requests: &[&tokio::task::JoinHandle<T>],
     ) {
-        while state.gate.test_users(path) < count {
+        while state.workspace.gate.test_users(path) < count {
             assert!(
                 !requests.iter().any(|request| request.is_finished()),
                 "{path:?} never had {count} holders and waiters: a request answered first"
@@ -23748,7 +23808,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_create_holds_its_parent_its_missing_folders_and_its_leaf() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::fs::create_dir(root.join("top")).unwrap();
         for (leaf, is_dir, deepest) in [
@@ -23761,7 +23821,7 @@ mod doc_divert_tests {
             let (_hook, _) = asked_to_make(&workspace, deepest, {
                 let (state, seen, keys) = (Arc::clone(&state), Arc::clone(&seen), keys.clone());
                 move || {
-                    let gate = &state.gate;
+                    let gate = &state.workspace.gate;
                     *seen.lock().unwrap() = Some((
                         keys.iter()
                             .map(|key| gate.test_users(key))
@@ -23795,9 +23855,9 @@ mod doc_divert_tests {
             }
             assert_eq!(
                 (
-                    state.gate.test_keys_in_use(),
-                    state.gate.test_tree_free(),
-                    state.gate.fences().is_empty()
+                    state.workspace.gate.test_keys_in_use(),
+                    state.workspace.gate.test_tree_free(),
+                    state.workspace.gate.fences().is_empty()
                 ),
                 (0, true, true),
                 "{leaf}: (the keys in use, the tree free, no fence) once it answered"
@@ -23812,14 +23872,15 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_create_at_the_root_holds_the_root_key_and_claims_its_leaf_alone() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("other/a.md", "one\n").unwrap();
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        state.workspace.docs.ensure_inventory(&workspace).await;
         let claim = |prefix: &str| {
             let prefixes = [prefix.to_owned()];
-            let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+            let planned = state.workspace.docs.indexed_paths(&prefixes).unwrap();
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .try_claim(&prefixes, &planned)
                 .unwrap()
                 .expect("the test claims the path")
@@ -23829,7 +23890,7 @@ mod doc_divert_tests {
         let (_hook, _) = asked_to_make(&workspace, "new.md", {
             let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
             move || {
-                let gate = &state.gate;
+                let gate = &state.workspace.gate;
                 *seen.lock().unwrap() = Some((
                     gate.test_users(crate::path_gate::ROOT_KEY),
                     gate.test_users("new.md"),
@@ -23864,7 +23925,7 @@ mod doc_divert_tests {
         assert_eq!(answer, path_busy());
         assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
         assert!(!workspace.root().join("mine.md").exists());
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
         drop(mine);
     }
 
@@ -23876,10 +23937,10 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn creates_in_one_folder_take_turns_on_the_folders_key() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::fs::create_dir(root.join("notes")).unwrap();
-        let folder = state.gate.test_hold_key("notes").await;
+        let folder = state.workspace.gate.test_hold_key("notes").await;
         let x = spawn_create(&state, "notes/x.md");
         let y = spawn_create(&state, "notes/y.md");
         until_queued(&state, "notes", 3, &[&x, &y]).await;
@@ -23895,7 +23956,7 @@ mod doc_divert_tests {
             assert_eq!(std::fs::read_to_string(root.join(leaf)).unwrap(), leaf);
         }
 
-        let folder = state.gate.test_hold_key("notes").await;
+        let folder = state.workspace.gate.test_hold_key("notes").await;
         let start = tokio::time::Instant::now();
         let answer = answered(
             &state,
@@ -23907,7 +23968,11 @@ mod doc_divert_tests {
         assert_eq!(answer, path_busy());
         assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
         assert!(!root.join("notes/z.md").exists());
-        assert_eq!(state.gate.test_keys_in_use(), 1, "the test's key alone");
+        assert_eq!(
+            state.workspace.gate.test_keys_in_use(),
+            1,
+            "the test's key alone"
+        );
         drop(folder);
     }
 
@@ -23920,7 +23985,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_create_whose_folders_changed_plans_again_once() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let made_by_another = |rel: &str| -> Box<dyn FnOnce() + Send> {
             let at = root.join(rel);
@@ -23930,7 +23995,7 @@ mod doc_divert_tests {
         let (_a, asked_a) = asked_to_make(&workspace, "a", || {});
         let (_b, asked_b) = asked_to_make(&workspace, "a/b", || {});
         super::create_plan_hold::set(&root, "a/b/x.md", made_by_another("a"));
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let (status, _, answer) = answered(
             &state,
             "POST",
@@ -23943,7 +24008,7 @@ mod doc_divert_tests {
                 status,
                 asked_a.load(Ordering::SeqCst),
                 asked_b.load(Ordering::SeqCst),
-                state.gate.test_attempts() - before
+                state.workspace.gate.test_attempts() - before
             ),
             (StatusCode::CREATED, false, true, 2),
             "(the status, asked to make a, asked to make a/b, admission attempts): {answer}"
@@ -23972,9 +24037,9 @@ mod doc_divert_tests {
                 asked_c.load(Ordering::SeqCst),
                 asked_d.load(Ordering::SeqCst),
                 root.join("c/d/x.md").exists(),
-                state.gate.test_keys_in_use(),
-                state.gate.test_tree_free(),
-                state.gate.fences().is_empty()
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.test_tree_free(),
+                state.workspace.gate.fences().is_empty()
             ),
             (false, false, false, 0, true, true),
             "(asked to make c, asked to make c/d, the leaf made, the keys in use, the tree free, \
@@ -23990,7 +24055,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_create_planned_again_keeps_its_first_deadline() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let (reached, at_second) = tokio::sync::oneshot::channel::<()>();
         let (go, wait) = std::sync::mpsc::channel::<()>();
@@ -24005,14 +24070,18 @@ mod doc_divert_tests {
                 super::create_plan_hold::set(&root, "a/b/x.md", second);
             })
         });
-        let parent = state.gate.test_hold_key(crate::path_gate::ROOT_KEY).await;
+        let parent = state
+            .workspace
+            .gate
+            .test_hold_key(crate::path_gate::ROOT_KEY)
+            .await;
         let start = tokio::time::Instant::now();
         let mut create = spawn_create(&state, "a/b/x.md");
         until_queued(&state, crate::path_gate::ROOT_KEY, 2, &[&create]).await;
         tokio::time::sleep(crate::path_gate::ADMISSION_WAIT * 3 / 5).await;
         drop(parent);
         let leaf = tokio::select! {
-            _ = at_second => state.gate.test_hold_key("a/b/x.md").await,
+            _ = at_second => state.workspace.gate.test_hold_key("a/b/x.md").await,
             answer = &mut create => {
                 panic!("the create answered {answer:?} before a second admission")
             }
@@ -24026,7 +24095,7 @@ mod doc_divert_tests {
         );
         assert!(!root.join("a/b").exists());
         drop(leaf);
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// A text one byte past the write limit: its create is refused at the
@@ -24058,7 +24127,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_create_of_a_name_that_is_not_text_makes_no_folder() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let entries = entries_in(&root);
         let (_a, asked_a) = asked_to_make(&workspace, "a", || {});
@@ -24073,7 +24142,7 @@ mod doc_divert_tests {
                 asked_a.load(Ordering::SeqCst),
                 asked_b.load(Ordering::SeqCst),
                 entries_in(&root) == entries,
-                state.gate.test_keys_in_use()
+                state.workspace.gate.test_keys_in_use()
             ),
             (
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -24095,7 +24164,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_refused_leaf_takes_back_the_folders_its_create_made() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let text = past_the_write_limit();
         let (refused, refusal) = refused_at_the_root(&state, &text).await;
@@ -24117,7 +24186,7 @@ mod doc_divert_tests {
             "(asked to make a/b, a made before it, the status, the body)"
         );
         assert!(!root.join("a").exists(), "a folder the create made is left");
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// A create whose leaf's name another program takes at the leaf's
@@ -24127,7 +24196,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_take_back_stops_at_a_folder_that_holds_an_entry() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let (_made, asked) = asked_to_make(&workspace, "a/b", || {});
         let (_leaf, _) = asked_to_make(&workspace, "a/b/x.md", {
@@ -24167,7 +24236,7 @@ mod doc_divert_tests {
             ),
             "(the file at the leaf's name, what a holds, what a/b holds)"
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// A folder of a create's chain that a file takes at the folder's own
@@ -24177,7 +24246,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_folder_taken_by_a_file_at_its_mkdir_is_the_answer() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let (_made, _) = asked_to_make(&workspace, "a/b", {
             let at = root.join("a/b");
@@ -24212,7 +24281,7 @@ mod doc_divert_tests {
             (Some("theirs".to_owned()), Some(vec!["b".to_owned()])),
             "(the file at a/b, what a holds)"
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// A create whose deeper folder another program moves away at the
@@ -24222,7 +24291,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_take_back_stops_at_a_folder_gone_from_its_path() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let (_leaf, _) = asked_to_make(&workspace, "a/b/x.md", {
             let (from, to) = (root.join("a/b"), root.join("moved"));
@@ -24245,7 +24314,7 @@ mod doc_divert_tests {
             (Some(Vec::new()), Some(Vec::new())),
             "(what a holds, what the moved folder holds)"
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// A folder of a create's chain that another program makes at the
@@ -24256,7 +24325,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_take_back_keeps_a_folder_another_program_made() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let text = past_the_write_limit();
         let (refused, _) = refused_at_the_root(&state, &text).await;
@@ -24276,7 +24345,7 @@ mod doc_divert_tests {
             (Some(Vec::new()), None),
             "(what a holds, what a/b holds)"
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// Two creates under one missing chain, each planned from a look taken
@@ -24286,7 +24355,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn two_creates_under_one_missing_chain_both_make_their_files() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let looked = Arc::new(std::sync::Barrier::new(2));
         for leaf in ["a/b/x.md", "a/b/y.md"] {
@@ -24299,14 +24368,14 @@ mod doc_divert_tests {
                 }),
             );
         }
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let (x, y) = (
             spawn_create(&state, "a/b/x.md"),
             spawn_create(&state, "a/b/y.md"),
         );
         let (x, y) = (x.await.unwrap(), y.await.unwrap());
         assert_eq!(
-            (x.0, y.0, state.gate.test_attempts() - before),
+            (x.0, y.0, state.workspace.gate.test_attempts() - before),
             (StatusCode::CREATED, StatusCode::CREATED, 3),
             "(x, y, admission attempts): {x:?} {y:?}"
         );
@@ -24317,7 +24386,7 @@ mod doc_divert_tests {
                 Some(vec!["x.md".to_owned(), "y.md".to_owned()])
             )
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// A create whose path runs through a file answers what the look at its
@@ -24326,7 +24395,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_create_through_a_file_answers_its_look_and_makes_nothing() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::fs::write(root.join("f"), "file").unwrap();
         let entries = entries_in(&root);
@@ -24335,18 +24404,22 @@ mod doc_divert_tests {
             let status = looked.status();
             let looked = to_bytes(looked.into_body(), usize::MAX).await.unwrap();
             let looked: Value = serde_json::from_slice(&looked).unwrap();
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let body = serde_json::json!({"path": leaf, "is_dir": false}).to_string();
             let (answered_status, _, answer) = answered(&state, "POST", "/api/fs", &body).await;
             assert_eq!(
-                (answered_status, answer, state.gate.test_attempts() - before),
+                (
+                    answered_status,
+                    answer,
+                    state.workspace.gate.test_attempts() - before
+                ),
                 (status, looked, 0),
                 "{leaf}: (the status, the body, admission attempts)"
             );
         }
         assert_eq!(entries_in(&root), entries);
         assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "file");
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// A create holds one admission from its first folder to its answer,
@@ -24358,7 +24431,7 @@ mod doc_divert_tests {
     #[tokio::test(start_paused = true)]
     async fn a_create_and_its_take_back_run_under_one_admission() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let text = past_the_write_limit();
         let (refused, _) = refused_at_the_root(&state, &text).await;
@@ -24367,23 +24440,23 @@ mod doc_divert_tests {
         let (_hook, _) = asked_to_make(&workspace, "a/b", {
             let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
             move || {
-                let gate = &state.gate;
+                let gate = &state.workspace.gate;
                 *seen.lock().unwrap() = Some((
                     keys.map(|key| gate.test_users(key)),
                     gate.test_keys_in_use(),
                 ));
             }
         });
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let body = create_body("a/b/x.md", &text);
         let (status, _, answer) = answered(&state, "POST", "/api/fs", &body).await;
         assert_eq!(
             (
                 status,
                 seen.lock().unwrap().take(),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 root.join("a").exists(),
-                state.gate.test_keys_in_use()
+                state.workspace.gate.test_keys_in_use()
             ),
             (refused, Some(([1; 4], 4)), 1, false, 0),
             "(the status, the holders and waiters of each of {keys:?} and the keys in use at the \
@@ -24395,7 +24468,7 @@ mod doc_divert_tests {
     /// waiters, within ten seconds.
     async fn until_users(state: &AppState, path: &str, count: usize) {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while state.gate.test_users(path) < count {
+            while state.workspace.gate.test_users(path) < count {
                 tokio::task::yield_now().await;
             }
         })
@@ -24425,10 +24498,11 @@ mod doc_divert_tests {
                 .unwrap();
             runtime.block_on(async {
                 let (_cfg, _root, state) = divert_app();
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("a.md", "one\n").unwrap();
                 let page = state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .attach(&workspace, "a.md", "w1", None)
                     .await
                     .unwrap();
@@ -24449,19 +24523,24 @@ mod doc_divert_tests {
                         let cutoff =
                             tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                         state
-                            .doc_sessions
+                            .workspace
+                            .docs
                             .forced_flush(
                                 &session,
                                 &workspace,
                                 &state.self_writes,
                                 cutoff,
-                                state.gate.test_generation(),
+                                state.workspace.gate.test_generation(),
                             )
                             .await
                     }
                 }));
                 at_gate.await.expect("the flush reached its write");
-                assert_eq!(state.gate.test_users("a.md"), 1, "the flush holds the path");
+                assert_eq!(
+                    state.workspace.gate.test_users("a.md"),
+                    1,
+                    "the flush holds the path"
+                );
 
                 let put = tokio::spawn({
                     let state = state.clone();
@@ -24519,7 +24598,11 @@ mod doc_divert_tests {
                     (status, workspace.read_text("a.md").unwrap().as_str()),
                     expected
                 );
-                assert_eq!(state.gate.test_keys_in_use(), 0, "no key outlives them");
+                assert_eq!(
+                    state.workspace.gate.test_keys_in_use(),
+                    0,
+                    "no key outlives them"
+                );
             });
             let _ = done.send(());
         });
@@ -24544,10 +24627,11 @@ mod doc_divert_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_empty_discard_flushes_under_the_deletes_own_lease() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("e.md", "gone").unwrap();
         let page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "e.md", "w1", None)
             .await
             .unwrap();
@@ -24559,7 +24643,7 @@ mod doc_divert_tests {
                 entered,
                 release: released,
             });
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let mut deleting = tokio::spawn({
             let state = state.clone();
             async move { answered(&state, "DELETE", "/api/fs/e.md?if_empty=1", "").await }
@@ -24572,8 +24656,8 @@ mod doc_divert_tests {
         }
         assert_eq!(
             (
-                state.gate.test_users("e.md"),
-                state.gate.test_attempts() - before
+                state.workspace.gate.test_users("e.md"),
+                state.workspace.gate.test_attempts() - before
             ),
             (1, 1),
             "the flush runs under the delete's one admission"
@@ -24582,7 +24666,7 @@ mod doc_divert_tests {
         let (status, _, body) = deleting.await.unwrap();
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         assert!(!root.path().join("e.md").exists());
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// A document session over `n.md` holding `text`, with its snapshot
@@ -24591,10 +24675,11 @@ mod doc_divert_tests {
         state: &Arc<AppState>,
         text: &str,
     ) -> (crate::path_gate::doc_sessions::DocAttachHandle, Value) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", text).unwrap();
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -24663,7 +24748,7 @@ mod doc_divert_tests {
         assert_eq!(written["authority_epoch"], epoch.as_str(), "{written}");
 
         // A session in disk conflict: the refusal, then the resolution.
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         session.apply_replace("c-1", "local\n").unwrap();
         workspace.write_text("n.md", "disk\n").unwrap();
         let stat = workspace.stat("n.md").unwrap();
@@ -24692,7 +24777,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn epoch_is_absent_from_answers_where_no_session_holds_the_path() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
 
@@ -24785,7 +24870,7 @@ mod doc_divert_tests {
     #[tokio::test]
     async fn epoch_named_on_a_write_is_not_compared_where_no_object_takes_the_write() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
 
@@ -24814,7 +24899,8 @@ mod doc_divert_tests {
         // A session in the removed state does not take the write either:
         // the write recreates the file on the disk path.
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
@@ -24822,7 +24908,8 @@ mod doc_divert_tests {
         let session = handle.session().clone();
         std::fs::remove_file(root.path().join("n.md")).unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(
                 &workspace,
                 WatchEvent::file(
@@ -24833,7 +24920,7 @@ mod doc_divert_tests {
             )
             .await;
         session.test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert_eq!(session.token(), None, "removed state");
         let (status, recreated) = http(
             &state,
@@ -24926,18 +25013,20 @@ mod scene_divert_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_classic_write_is_refused_with_a_retry_while_the_editors_are_frozen() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let board = scene_body(json!([elem("x", 5, 10, "a1")]));
         workspace.write_text("b.excalidraw", &board).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
         let _doc_frames = doc.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -25020,19 +25109,21 @@ mod scene_divert_tests {
         crate::path_gate::doc_sessions::DocAttachHandle,
         crate::path_gate::scene_sessions::SceneAttachHandle,
     ) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         workspace
             .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
         let _ = doc.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -25134,7 +25225,8 @@ mod scene_divert_tests {
         let (_cfg, root, state) = divert_app();
         let (doc, canvas) = conflicted_note_and_board(&state).await;
         let store = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .paths()
             .editor_sessions
@@ -25196,7 +25288,7 @@ mod scene_divert_tests {
             let state = state.clone();
             async move {
                 tokio::time::timeout(bound, async {
-                    while state.gate.test_users(path) < count {
+                    while state.workspace.gate.test_users(path) < count {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -25207,7 +25299,7 @@ mod scene_divert_tests {
         for path in ["n.md", "b.excalidraw"] {
             let before = seen(path);
             assert!(before.0, "{path}: the fixture holds a conflict");
-            let held = state.gate.test_hold_key(path).await;
+            let held = state.workspace.gate.test_hold_key(path).await;
             let resolving = tokio::spawn({
                 let state = state.clone();
                 async move { resolve(&state, path, "overwrite").await }
@@ -25218,7 +25310,7 @@ mod scene_divert_tests {
             // that look, so the drawing's own admission meets the holder.
             let held = if path == "b.excalidraw" {
                 let behind = tokio::spawn({
-                    let gate = std::sync::Arc::clone(&state.gate);
+                    let gate = std::sync::Arc::clone(&state.workspace.gate);
                     async move { gate.test_hold_key(path).await }
                 });
                 until_users(path, 3).await;
@@ -25272,10 +25364,11 @@ mod scene_divert_tests {
     async fn a_documents_write_whose_forced_flush_is_busy_answers_write_unflushed() {
         let bound = std::time::Duration::from_secs(10);
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "win-1", None)
             .await
             .unwrap();
@@ -25309,7 +25402,7 @@ mod scene_divert_tests {
             .unwrap();
         // The write let its lease go after its identity check: the path is
         // taken before its forced flush is admitted to it again.
-        let held = tokio::time::timeout(bound, state.gate.test_hold_key("a.md"))
+        let held = tokio::time::timeout(bound, state.workspace.gate.test_hold_key("a.md"))
             .await
             .expect("the write holds no key at its commit");
         release.send(()).unwrap();
@@ -25347,7 +25440,8 @@ mod scene_divert_tests {
         drop(held);
         crate::path_gate::top_level(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .flush_pass(&workspace, &state.self_writes),
         )
         .await;
@@ -25365,12 +25459,13 @@ mod scene_divert_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_drawings_write_on_a_held_path_answers_path_busy_and_applies_nothing() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -25391,7 +25486,7 @@ mod scene_divert_tests {
                 Some(before.0),
             )
         };
-        let held = state.gate.test_hold_key("b.excalidraw").await;
+        let held = state.workspace.gate.test_hold_key("b.excalidraw").await;
         let busy = put().await;
         let status = busy.status();
         let body = body_json(busy).await;
@@ -25402,14 +25497,14 @@ mod scene_divert_tests {
         );
         assert_eq!(seen(), before, "the session took nothing of the write");
         drop(held);
-        let attempts = state.gate.test_attempts();
+        let attempts = state.workspace.gate.test_attempts();
         let landed = put().await;
         assert_eq!(landed.status(), StatusCode::OK);
         let file: Value =
             serde_json::from_str(&workspace.read_text("b.excalidraw").unwrap()).unwrap();
         assert_eq!(
             (
-                state.gate.test_attempts() - attempts,
+                state.workspace.gate.test_attempts() - attempts,
                 file["elements"][0]["version"].clone(),
             ),
             (1, json!(2)),
@@ -25438,7 +25533,7 @@ mod scene_divert_tests {
             ("b.excalidraw", scene_body(json!([elem("x", 3, 4, "a1")]))),
         ] {
             let uri = format!("/api/fs/{path}");
-            let key = state.gate.test_hold_key(path).await;
+            let key = state.workspace.gate.test_hold_key(path).await;
             let start = tokio::time::Instant::now();
             let held = answered(&state, "PUT", &uri, &body).await;
             let waited = start.elapsed();
@@ -25479,15 +25574,15 @@ mod scene_divert_tests {
         let bound = std::time::Duration::from_secs(10);
         let (_cfg, _root, state) = divert_app();
         let (_doc, canvas) = conflicted_note_and_board(&state).await;
-        let workspace = state.try_workspace().unwrap();
-        let key = state.gate.test_hold_key("b.excalidraw").await;
+        let workspace = state.workspace.test_workspace().unwrap();
+        let key = state.workspace.gate.test_hold_key("b.excalidraw").await;
         let written = scene_body(json!([elem("x", 2, 3, "a1")]));
         let writing = tokio::spawn({
             let (state, written) = (state.clone(), written.clone());
             async move { answered(&state, "PUT", "/api/fs/b.excalidraw", &written).await }
         });
         tokio::time::timeout(bound, async {
-            while state.gate.test_users("b.excalidraw") < 2 {
+            while state.workspace.gate.test_users("b.excalidraw") < 2 {
                 tokio::task::yield_now().await;
             }
         })
@@ -25530,20 +25625,22 @@ mod scene_divert_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_copy_of_live_sources_takes_what_their_pages_typed() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         workspace
             .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
         workspace.create_dir("to").unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
         let _doc_frames = doc.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -25610,7 +25707,7 @@ mod scene_divert_tests {
     async fn a_copy_of_conflicted_sources_takes_their_files_and_leaves_the_conflicts() {
         let (_cfg, _root, state) = divert_app();
         let (doc, canvas) = conflicted_note_and_board(&state).await;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("to").unwrap();
         let disk_scene = workspace.read_text("b.excalidraw").unwrap();
         let seen = || {
@@ -25658,11 +25755,12 @@ mod scene_divert_tests {
         const SOURCE: &str = "held-by-its-copy.md";
         let bound = std::time::Duration::from_secs(10);
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text(SOURCE, "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, SOURCE, "win-1", None)
             .await
             .unwrap();
@@ -25699,9 +25797,9 @@ mod scene_divert_tests {
             .unwrap();
         assert_eq!(
             (
-                state.gate.test_users(SOURCE),
-                state.gate.fences().covers(SOURCE),
-                state.gate.test_tree_free()
+                state.workspace.gate.test_users(SOURCE),
+                state.workspace.gate.fences().covers(SOURCE),
+                state.workspace.gate.test_tree_free()
             ),
             (0, true, true),
             "(the source key's users, the source fenced, the tree free) inside the byte copy"
@@ -25717,7 +25815,8 @@ mod scene_divert_tests {
         drop(page);
         crate::path_gate::top_level(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .flush_pass(&workspace, &state.self_writes),
         )
         .await;
@@ -25734,15 +25833,16 @@ mod scene_divert_tests {
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(
             (
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty()
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty()
             ),
             (0, true),
             "(keys in use, no fence) once the copy ends"
         );
         crate::path_gate::top_level(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .flush_pass(&workspace, &state.self_writes),
         )
         .await;
@@ -26014,16 +26114,16 @@ mod scene_divert_tests {
     ) {
         watcher_saw(state, paths).await;
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let workspace = state.try_workspace().unwrap();
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        state.scene_sessions.reconcile_pending(&workspace).await;
+        let workspace = state.workspace.test_workspace().unwrap();
+        state.workspace.docs.reconcile_pending(&workspace).await;
+        state.workspace.scenes.reconcile_pending(&workspace).await;
     }
 
     /// The watcher reports a change of each of `paths` on disk, once: each
     /// session at one of them reconciles it as the watcher's loop does,
     /// before the change can have held for the corroboration window.
     async fn watcher_saw(state: &std::sync::Arc<crate::state::AppState>, paths: &[&str]) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         for path in paths {
             let event = || {
                 WatchEvent::file(
@@ -26033,11 +26133,13 @@ mod scene_divert_tests {
                 )
             };
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .reconcile_event(&workspace, event())
                 .await;
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .reconcile_event(&workspace, event())
                 .await;
         }
@@ -26069,7 +26171,13 @@ mod scene_divert_tests {
             .unwrap();
         drop(file);
         assert_eq!(
-            state.try_workspace().unwrap().stat(path).unwrap().mtime_ns,
+            state
+                .workspace
+                .test_workspace()
+                .unwrap()
+                .stat(path)
+                .unwrap()
+                .mtime_ns,
             Some(ns),
             "fixture: the workspace reads the time set on {path}"
         );
@@ -26105,19 +26213,21 @@ mod scene_divert_tests {
         crate::path_gate::doc_sessions::DocAttachHandle,
         crate::path_gate::scene_sessions::SceneAttachHandle,
     ) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         workspace
             .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-1", None)
             .await
             .unwrap();
         let _ = doc.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -26172,7 +26282,7 @@ mod scene_divert_tests {
         let mut expected = Vec::new();
         for change in ["wrote", "removed", "created"] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (doc, canvas) = if change == "created" {
                 conflicted_over_removal(&state, root.path()).await
             } else {
@@ -26456,10 +26566,11 @@ mod scene_divert_tests {
     async fn a_conflicted_documents_file_rewritten_with_the_same_bytes_is_told_to_its_pages() {
         const LATER: i64 = 1_700_000_000_000_000_777;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (doc, _canvas) = conflicted_note_and_board(&state).await;
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-2", None)
             .await
             .unwrap();
@@ -26538,14 +26649,15 @@ mod scene_divert_tests {
         let mut expected = Vec::new();
         for change in ["wrote", "touched", "removed", "created"] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (_doc, canvas) = if change == "created" {
                 conflicted_over_removal(&state, root.path()).await
             } else {
                 conflicted_note_and_board(&state).await
             };
             let mut page = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "b.excalidraw", "win-2")
                 .await
                 .unwrap();
@@ -26677,16 +26789,18 @@ mod scene_divert_tests {
     async fn an_overwrite_over_a_write_that_kept_the_files_time_takes_nothing() {
         let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (doc, canvas) = conflicted_note_and_board(&state).await;
         let mut doc_page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-2", None)
             .await
             .unwrap();
         let mut doc_frames = doc_page.take_frames();
         let mut board_page = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-2")
             .await
             .unwrap();
@@ -26816,7 +26930,7 @@ mod scene_divert_tests {
     async fn an_overwrites_write_takes_nothing_over_a_change_after_its_look_that_kept_the_time() {
         let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (doc, canvas) = conflicted_note_and_board(&state).await;
         let captured = {
             let view = doc.session().http_read_view();
@@ -26931,10 +27045,11 @@ mod scene_divert_tests {
         let mut outcomes = Vec::new();
         for change in ["wrote", "removed", "garbled"] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (_doc, canvas) = conflicted_note_and_board(&state).await;
             let mut page = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "b.excalidraw", "win-2")
                 .await
                 .unwrap();
@@ -27021,7 +27136,7 @@ mod scene_divert_tests {
         let mut expected = Vec::new();
         for gone in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (doc, canvas) = if gone {
                 conflicted_over_removal(&state, root.path()).await
             } else {
@@ -27034,12 +27149,14 @@ mod scene_divert_tests {
                 panic!("fixture: both sessions are in conflict");
             };
             let mut doc_page = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "n.md", "win-2", None)
                 .await
                 .unwrap();
             let mut board_page = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "b.excalidraw", "win-2")
                 .await
                 .unwrap();
@@ -27097,10 +27214,11 @@ mod scene_divert_tests {
             ));
         }
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("c.md", "clean\n").unwrap();
         let mut clean = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "c.md", "win-1", None)
             .await
             .unwrap();
@@ -27125,15 +27243,17 @@ mod scene_divert_tests {
     async fn a_conflict_entered_again_at_another_time_tells_its_pages_the_time() {
         const LATER: i64 = 1_700_000_000_000_000_999;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (doc, canvas) = conflicted_note_and_board(&state).await;
         let mut doc_page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-2", None)
             .await
             .unwrap();
         let mut board_page = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-2")
             .await
             .unwrap();
@@ -27221,15 +27341,17 @@ mod scene_divert_tests {
     async fn an_overwrite_chosen_before_a_write_that_kept_the_time_was_taken_in_takes_nothing() {
         let theirs_board = scene_body(json!([elem("z", 1, 1, "a1")]));
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (doc, canvas) = conflicted_note_and_board(&state).await;
         let mut doc_page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-2", None)
             .await
             .unwrap();
         let mut board_page = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-2")
             .await
             .unwrap();
@@ -27414,7 +27536,7 @@ mod scene_divert_tests {
         let mut expected = Vec::new();
         for gone in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (doc, canvas) = if gone {
                 conflicted_over_removal(&state, root.path()).await
             } else {
@@ -27423,12 +27545,14 @@ mod scene_divert_tests {
             let doc_read = read_names_disk_side(&state, "n.md").await;
             let board_read = read_names_disk_side(&state, "b.excalidraw").await;
             let mut doc_page = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "n.md", "win-2", None)
                 .await
                 .unwrap();
             let mut board_page = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "b.excalidraw", "win-2")
                 .await
                 .unwrap();
@@ -27484,7 +27608,8 @@ mod scene_divert_tests {
             let refusals = (refusal(doc_put).await, refusal(board_put).await);
             let epoch = doc.session().epoch().to_string();
             let mut resumed = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(
                     &workspace,
                     "n.md",
@@ -27563,10 +27688,11 @@ mod scene_divert_tests {
             ));
         }
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("c.md", "clean\n").unwrap();
         let mut clean = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "c.md", "win-1", None)
             .await
             .unwrap();
@@ -27599,10 +27725,11 @@ mod scene_divert_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_documents_overwrite_that_fails_names_the_side_its_conflict_holds_again() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (doc, _canvas) = conflicted_note_and_board(&state).await;
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "win-2", None)
             .await
             .unwrap();
@@ -27684,15 +27811,17 @@ mod scene_divert_tests {
         type Named = (Option<Value>, Option<Value>);
         for put_time_back in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (doc, canvas) = conflicted_note_and_board(&state).await;
             let mut doc_page = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "n.md", "win-2", None)
                 .await
                 .unwrap();
             let mut board_page = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "b.excalidraw", "win-2")
                 .await
                 .unwrap();
@@ -27864,10 +27993,11 @@ mod scene_divert_tests {
     async fn a_reload_from_disk_asked_over_a_passed_version_discards_nothing() {
         for gone in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("n.md", "one\n").unwrap();
             let mut doc = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "n.md", "win-1", None)
                 .await
                 .unwrap();
@@ -27921,12 +28051,13 @@ mod scene_divert_tests {
     #[tokio::test]
     async fn get_divert_serves_the_scene_file_form_under_the_session_token() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
         let mut handle = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -27976,12 +28107,13 @@ mod scene_divert_tests {
     #[tokio::test]
     async fn put_divert_cas_replace_and_bad_body() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("b.excalidraw", &scene_body(json!([elem("x", 5, 10, "a1")])))
             .unwrap();
         let mut handle = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -28070,11 +28202,12 @@ mod scene_divert_tests {
     #[tokio::test]
     async fn put_divert_rejects_stale_scene_authority_with_matching_disk_token() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let baseline = scene_body(json!([elem("x", 1, 1, "a1")]));
         workspace.write_text("b.excalidraw", &baseline).unwrap();
         let handle = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -28129,12 +28262,13 @@ mod scene_divert_tests {
     #[tokio::test]
     async fn epoch_is_neither_answered_nor_compared_by_a_drawing_session() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
         let handle = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -28184,11 +28318,12 @@ mod scene_divert_tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let baseline = scene_body(json!([elem("x", 1, 1, "a1")]));
             workspace.write_text("b.excalidraw", &baseline).unwrap();
             let mut handle = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "b.excalidraw", "win-1")
                 .await
                 .unwrap();
@@ -28244,14 +28379,15 @@ mod scene_divert_tests {
     #[tokio::test]
     async fn put_divert_refuses_conflicted_scene_without_dropping_body() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let mut baseline = elem("x", 1, 1, "a1");
         baseline["angle"] = json!(0);
         workspace
             .write_text("b.excalidraw", &scene_body(json!([baseline])))
             .unwrap();
         let mut handle = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -28294,14 +28430,15 @@ mod scene_divert_tests {
     #[tokio::test]
     async fn conflict_resolution_route_reloads_and_overwrites_scene_authority() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let mut baseline = elem("x", 1, 1, "a1");
         baseline["angle"] = json!(0);
         workspace
             .write_text("resolve.excalidraw", &scene_body(json!([baseline])))
             .unwrap();
         let handle = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "resolve.excalidraw", "win-1")
             .await
             .unwrap();
@@ -28378,7 +28515,7 @@ mod scene_divert_tests {
     #[tokio::test]
     async fn conflict_resolution_route_refuses_a_scene_body_that_names_another_root() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "untitled-1/untitled-1.excalidraw";
         std::fs::create_dir_all(root.path().join("untitled-1")).unwrap();
         let mut baseline = elem("x", 1, 1, "a1");
@@ -28387,7 +28524,8 @@ mod scene_divert_tests {
             .write_text(path, &scene_body(json!([baseline])))
             .unwrap();
         let handle = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, path, "win-1")
             .await
             .unwrap();
@@ -28436,12 +28574,13 @@ mod scene_divert_tests {
     #[tokio::test]
     async fn put_on_a_removed_state_session_falls_through_to_classic() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
         let mut handle = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-1")
             .await
             .unwrap();
@@ -28450,7 +28589,8 @@ mod scene_divert_tests {
 
         std::fs::remove_file(root.path().join("b.excalidraw")).unwrap();
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .reconcile_event(
                 &workspace,
                 WatchEvent::file(
@@ -28462,7 +28602,7 @@ mod scene_divert_tests {
             .await;
         // Absence corroborates across two observations.
         session.test_backdate_pending_removal();
-        state.scene_sessions.reconcile_pending(&workspace).await;
+        state.workspace.scenes.reconcile_pending(&workspace).await;
         assert_eq!(session.token(), None, "removed state");
         while frames.try_recv().is_ok() {}
 
@@ -28580,9 +28720,10 @@ mod text_safety_tests {
         path: &str,
         window: &str,
     ) -> (DocAttachHandle, UnboundedReceiver<String>, Value) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let mut handle = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, path, window, None)
             .await
             .expect("attach");
@@ -28668,7 +28809,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_classic_write_after_a_restart_meets_the_recovered_session() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello\n").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         {
@@ -28744,7 +28885,7 @@ mod text_safety_tests {
     async fn a_late_classic_write_naming_the_version_lands_once_and_the_first_attach_edit_is_stale()
     {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
         let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
@@ -28821,7 +28962,7 @@ mod text_safety_tests {
                 push; the attach fence refuses only a write that arrived before the attach"]
     async fn known_defect_a_late_classic_write_naming_the_version_doubles_the_first_attach_edit() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
         let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
@@ -28862,7 +29003,8 @@ mod text_safety_tests {
         .unwrap();
 
         let text = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("n.md")
             .unwrap()
             .http_read_view()
@@ -28880,7 +29022,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_classic_write_that_arrived_before_a_first_attach_and_names_its_version_is_fenced() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
         let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
@@ -28923,7 +29065,8 @@ mod text_safety_tests {
         }
 
         let text = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("n.md")
             .unwrap()
             .http_read_view()
@@ -28941,7 +29084,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_save_made_after_a_tab_left_live_editing_at_its_version_is_not_fenced() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
         let (tab, _frames, snapshot) = attach_page(&state, "n.md", "w-tab").await;
@@ -28961,7 +29104,8 @@ mod text_safety_tests {
         assert_eq!(written, StatusCode::OK, "{answer}");
         assert_eq!(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("n.md")
                 .unwrap()
                 .http_read_view()
@@ -28980,7 +29124,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_classic_write_in_flight_across_a_first_attach_is_refused_by_the_new_session() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
 
@@ -28991,7 +29135,8 @@ mod text_safety_tests {
         let written = finish(put, body, "helloY").await;
         advance_mtime(root.path(), "n.md");
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(
                 &workspace,
                 WatchEvent::file(WatchKind::Modified, "n.md", WorkspaceGeneration::default()),
@@ -29019,7 +29164,8 @@ mod text_safety_tests {
         }
 
         let text = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("n.md")
             .unwrap()
             .http_read_view()
@@ -29074,7 +29220,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_retried_classic_write_that_landed_succeeds_as_it_is() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         let uri = format!("/api/fs/n.md?expected_mtime_ns={token}");
@@ -29095,7 +29241,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_classic_write_naming_its_base_is_refused_by_a_disk_change_that_kept_the_file_time() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         workspace.write_text("n.md", "theirs").unwrap();
@@ -29169,8 +29315,8 @@ mod text_safety_tests {
         }
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
-        let docs = &state.doc_sessions;
+        let workspace = state.workspace.test_workspace().unwrap();
+        let docs = &state.workspace.docs;
         let path = "old.md";
         workspace.write_text(path, "same").unwrap();
         let mut old = docs
@@ -29307,7 +29453,7 @@ mod text_safety_tests {
     async fn a_failed_retirement_probe_cannot_revive_a_deleted_history_after_reap() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let epoch = page.session().epoch();
         assert!(flush_session(page.session(), &workspace, &state.self_writes).await);
@@ -29325,10 +29471,11 @@ mod text_safety_tests {
         );
         drop(page);
         state
-            .doc_sessions
+            .workspace
+            .docs
             .flush_pass(&workspace, &state.self_writes)
             .await;
-        state.doc_sessions.test_reap_detached("a.md");
+        state.workspace.docs.test_reap_detached("a.md");
         workspace.write_text("a.md", "helloY").unwrap();
         let (_new, _, snapshot) = attach_page(&state, "a.md", "new").await;
         assert_ne!(snapshot["epoch"], epoch);
@@ -29339,7 +29486,7 @@ mod text_safety_tests {
     async fn delete_reports_a_failed_conflict_record_and_keeps_the_unwritten_text() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let (fault, count) = fail_in_store(&state, Stage::PublishStart, "v1/documents/a.md.json");
         let (status, body) = http(&state, "DELETE", "/api/fs/a.md", "").await;
@@ -29363,9 +29510,9 @@ mod text_safety_tests {
     async fn a_dropped_directory_delete_holds_descendants_through_retirement() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let source = cold_history(&workspace, "notes/a.md");
-        let docs = &state.doc_sessions;
+        let docs = &state.workspace.docs;
         docs.load_recoveries(&workspace).await;
         let held = StoreHold::new(&state, Stage::Unlink, "lineage/d/notes/f/a.md/record");
         let removing = tokio::spawn({
@@ -29377,8 +29524,11 @@ mod text_safety_tests {
         let _ = removing.await;
         assert!(!workspace.try_exists("notes").unwrap());
         assert_eq!(docs.gate().test_users("notes/a.md"), 1);
-        let mut pending =
-            std::pin::pin!(docs.http_read("notes/new.md", None, state.gate.test_generation()));
+        let mut pending = std::pin::pin!(docs.http_read(
+            "notes/new.md",
+            None,
+            state.workspace.gate.test_generation()
+        ));
         assert!(futures::poll!(&mut pending).is_pending());
         assert!(!docs.has_read_pin("notes/new.md"));
         held.release();
@@ -29391,11 +29541,11 @@ mod text_safety_tests {
     #[tokio::test]
     async fn directory_delete_retires_live_and_unloaded_children_and_preserves_dirty_text() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let cold = cold_history(&workspace, "notes/sub/cold.md");
         let sibling = cold_history(&workspace, "notes2/sub/cold.md");
         let original = sibling();
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         workspace.write_text("notes/live.md", "same").unwrap();
         let (old, _frames, before) = attach_page(&state, "notes/live.md", "old").await;
         let (dirty, _dirty_frames) = confirmed_unwritten_edit(&state, "notes/dirty.md").await;
@@ -29457,7 +29607,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_file_delete_answers_while_the_index_writers_are_held() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let hold = chan_workspace::removal_hooks::hold_index_locks(&workspace);
         let answered = tokio::time::timeout(
@@ -29503,7 +29653,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_file_delete_leaves_no_search_hit_for_its_note() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("gone.md", "# Gone\nglimmerwick\n")
             .unwrap();
@@ -29551,12 +29701,13 @@ mod text_safety_tests {
     async fn a_folder_put_at_a_files_name_after_its_plan_refuses_the_delete() {
         use chan_workspace::removal_hooks::{at, Step};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "text\n").unwrap();
         workspace.write_text("b.excalidraw", BOARD).unwrap();
         let (page, _page_frames, _) = attach_page(&state, "a.md", "w1").await;
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "w2")
             .await
             .unwrap();
@@ -29642,7 +29793,7 @@ mod text_safety_tests {
     async fn a_file_replaced_under_its_removal_is_kept_beside_its_name() {
         use chan_workspace::removal_hooks::{at, Step};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "first\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "w1").await;
         let name = root.path().join("a.md");
@@ -29707,7 +29858,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::{at, Step};
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "text\n").unwrap();
         workspace.write_text("dir/n.md", "inside\n").unwrap();
         super::delete_looked_step::set(
@@ -29782,13 +29933,14 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_delete_answers_its_looks_refusals_ahead_of_its_admission() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("notes/a.md", "one\n").unwrap();
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        state.workspace.docs.ensure_inventory(&workspace).await;
         let prefixes = ["notes".to_owned()];
-        let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+        let planned = state.workspace.docs.indexed_paths(&prefixes).unwrap();
         let _claim = state
-            .doc_sessions
+            .workspace
+            .docs
             .try_claim(&prefixes, &planned)
             .unwrap()
             .expect("the test claims the folder");
@@ -29827,7 +29979,10 @@ mod text_safety_tests {
         .chain(link)
         .collect();
         let names: Vec<&str> = expected.iter().map(|answer| answer.0).collect();
-        let (start, before) = (tokio::time::Instant::now(), state.gate.test_attempts());
+        let (start, before) = (
+            tokio::time::Instant::now(),
+            state.workspace.gate.test_attempts(),
+        );
         let mut answers = Vec::new();
         for name in names {
             let (status, _, body) =
@@ -29847,7 +30002,7 @@ mod text_safety_tests {
             (
                 answers,
                 start.elapsed(),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 trash_entries(&workspace)
             ),
             (expected, std::time::Duration::ZERO, 0, Vec::<String>::new()),
@@ -29864,13 +30019,14 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_refused_file_delete_gives_its_reservation_back() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("notes/a.md", "one\n").unwrap();
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        state.workspace.docs.ensure_inventory(&workspace).await;
         let prefixes = ["notes".to_owned()];
-        let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+        let planned = state.workspace.docs.indexed_paths(&prefixes).unwrap();
         let claim = state
-            .doc_sessions
+            .workspace
+            .docs
             .try_claim(&prefixes, &planned)
             .unwrap()
             .expect("the test claims the folder");
@@ -29878,14 +30034,14 @@ mod text_safety_tests {
             (
                 root.path().join("notes/a.md").exists(),
                 trash_entries(&workspace),
-                state.gate.test_keys_in_use(),
+                state.workspace.gate.test_keys_in_use(),
             )
         };
         let busy =
             super::doc_divert_tests::answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
         let busy_left = left();
         drop(claim);
-        let frozen = state.doc_sessions.freeze();
+        let frozen = state.workspace.docs.freeze();
         let (status, retry, _) =
             super::doc_divert_tests::answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
         let frozen_left = left();
@@ -29912,13 +30068,14 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_settles_the_live_drawings_it_takes() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let canvas = |path: &'static str| {
             let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
             async move {
                 workspace.write_text(path, BOARD).unwrap();
                 let mut canvas = state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .attach(&workspace, path, path)
                     .await
                     .unwrap();
@@ -29976,10 +30133,11 @@ mod text_safety_tests {
     async fn a_canvas_drawing_through_a_files_delete_is_refused_moving_then_removed() {
         use chan_workspace::removal_hooks::{at, Step};
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("c.excalidraw", BOARD).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "c.excalidraw", "w1")
             .await
             .unwrap();
@@ -30005,7 +30163,7 @@ mod text_safety_tests {
         });
         let held = (
             format!("{:?}", canvas.push(vec![element("held", 1)], None, None)),
-            state.gate.test_keys_in_use(),
+            state.workspace.gate.test_keys_in_use(),
         );
         let _ = release.send(());
         let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
@@ -30034,12 +30192,13 @@ mod text_safety_tests {
     async fn a_canvas_drawing_through_a_folders_delete_is_refused_moving_then_removed() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let _source = cold_history(&workspace, "notes/a.md");
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         workspace.write_text("notes/d.excalidraw", BOARD).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "notes/d.excalidraw", "w1")
             .await
             .unwrap();
@@ -30162,7 +30321,7 @@ mod text_safety_tests {
         tokio::task::JoinHandle<(StatusCode, Option<String>, Value)>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (at, release) = super::delete_gap_hold::hold(workspace.root(), path);
         let uri = format!("/api/fs/{path}");
         let mut deleting = tokio::spawn({
@@ -30235,9 +30394,9 @@ mod text_safety_tests {
     async fn a_folders_delete_renames_it_into_the_trash_and_settles_what_was_under_it() {
         use chan_workspace::removal_hooks::{at, Step};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let cold = cold_history(&workspace, "f/cold.md");
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         workspace.write_text("f/clean.md", "clean\n").unwrap();
         let (clean, mut clean_frames, _) = attach_page(&state, "f/clean.md", "w-clean").await;
         let (dirty, mut dirty_frames) = confirmed_unwritten_edit(&state, "f/dirty.md").await;
@@ -30246,7 +30405,8 @@ mod text_safety_tests {
             async move {
                 workspace.write_text(path, BOARD).unwrap();
                 let mut canvas = state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .attach(&workspace, path, path)
                     .await
                     .unwrap();
@@ -30372,13 +30532,13 @@ mod text_safety_tests {
         use crate::path_gate::Op;
         use chan_workspace::removal_hooks::Step;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "a\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "f/a.md", "w-page").await;
         let held = RemovalHold::new(&workspace, "f", Step::Checked);
         let (deleting, release) = held_delete(&state, "f").await;
         let hidden = hidden_name(&workspace);
-        let fences = state.gate.fences();
+        let fences = state.workspace.gate.fences();
         let at_gap = (
             held_by_gate(&state),
             (fences.covers("f"), fences.covers(&hidden)),
@@ -30391,16 +30551,21 @@ mod text_safety_tests {
         let reached = held.entered();
         let other = crate::path_gate::top_level(async {
             state
+                .workspace
                 .gate
-                .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                .try_admit(
+                    Op::Flush,
+                    state.workspace.gate.test_generation(),
+                    "other.md",
+                )
                 .is_some()
         })
         .await;
         let under = (
             reached,
             other,
-            state.gate.test_users("f"),
-            state.gate.test_users(&hidden),
+            state.workspace.gate.test_users("f"),
+            state.workspace.gate.test_users(&hidden),
             push_at_end(&page, &workspace, "Z").await,
         );
         held.release();
@@ -30460,13 +30625,16 @@ mod text_safety_tests {
         let ten = std::time::Duration::from_secs(10);
         {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
-            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            let workspace = state.workspace.test_workspace().unwrap();
+            state
+                .workspace
+                .docs
+                .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (page, mut frames) = confirmed_unwritten_edit(&state, "f/a.md").await;
             let (deleting, release) = held_delete(&state, "f").await;
-            let other = crate::path_gate::top_level(state.gate.admit(
+            let other = crate::path_gate::top_level(state.workspace.gate.admit(
                 Op::Write,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -30489,9 +30657,9 @@ mod text_safety_tests {
                     trash_entries(&workspace),
                     state.self_writes.origin("f"),
                     (
-                        state.gate.fences().is_empty(),
-                        state.gate.test_keys_in_use(),
-                        state.gate.test_users("other.md"),
+                        state.workspace.gate.fences().is_empty(),
+                        state.workspace.gate.test_keys_in_use(),
+                        state.workspace.gate.test_users("other.md"),
                     ),
                 ),
                 (
@@ -30512,12 +30680,15 @@ mod text_safety_tests {
         }
         {
             let (_cfg, root, state) = noting_app();
-            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            state
+                .workspace
+                .docs
+                .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (_page, _frames) = confirmed_unwritten_edit(&state, "f/a.md").await;
             let (deleting, release) = held_delete(&state, "f").await;
-            let other = crate::path_gate::top_level(state.gate.admit(
+            let other = crate::path_gate::top_level(state.workspace.gate.admit(
                 Op::Write,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -30552,12 +30723,12 @@ mod text_safety_tests {
     async fn a_session_that_comes_under_a_folder_in_its_deletes_gap_refuses_the_delete() {
         use chan_workspace::removal_hooks::Step;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "f/a.md").await;
         workspace.write_text("f/new.md", "new\n").unwrap();
         let (checked, _checked) = step_reached(&workspace, "f", Step::Checked);
         let (deleting, release) = held_delete(&state, "f").await;
-        state.gate.fences().lower(&["f".to_owned()]);
+        state.workspace.gate.fences().lower(&["f".to_owned()]);
         let (late, _late_frames, _) = attach_page(&state, "f/new.md", "w-late").await;
         let answer = release_delete(deleting, release).await;
         assert_eq!(
@@ -30600,7 +30771,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_folder_replaced_in_its_deletes_gap_is_refused_by_the_removals_own_look() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "a\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "f/a.md", "w-page").await;
         let (deleting, release) = held_delete(&state, "f").await;
@@ -30649,7 +30820,7 @@ mod text_safety_tests {
     async fn a_folder_whose_name_is_taken_under_its_removal_is_kept_beside_it() {
         use chan_workspace::removal_hooks::{at, Step};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/clean.md", "clean\n").unwrap();
         let (clean, mut clean_frames, _) = attach_page(&state, "f/clean.md", "w-clean").await;
         let (dirty, mut dirty_frames) = confirmed_unwritten_edit(&state, "f/dirty.md").await;
@@ -30719,9 +30890,9 @@ mod text_safety_tests {
         use crate::path_gate::Op;
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let _cold = cold_history(&workspace, "f/cold.md");
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         workspace.write_text("f/a.md", "a\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "f/a.md", "w-page").await;
         let held = StoreHold::new(&state, Stage::Unlink, "lineage/d/f/f/cold.md/record");
@@ -30733,8 +30904,13 @@ mod text_safety_tests {
         let hidden = hidden_name(&workspace);
         let other = crate::path_gate::top_level(async {
             state
+                .workspace
                 .gate
-                .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                .try_admit(
+                    Op::Flush,
+                    state.workspace.gate.test_generation(),
+                    "other.md",
+                )
                 .is_some()
         })
         .await;
@@ -30742,8 +30918,9 @@ mod text_safety_tests {
             reached,
             root.path().join("f").exists(),
             other,
-            ["f", "f/a.md", "f/cold.md", hidden.as_str()].map(|key| state.gate.test_users(key)),
-            state.gate.fences().is_empty(),
+            ["f", "f/a.md", "f/cold.md", hidden.as_str()]
+                .map(|key| state.workspace.gate.test_users(key)),
+            state.workspace.gate.fences().is_empty(),
             page.session().is_removed(),
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -30788,12 +30965,13 @@ mod text_safety_tests {
         use crate::path_gate::ADMISSION_WAIT;
         use chan_workspace::removal_hooks::Step;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "a\n").unwrap();
         workspace.write_text("f/b.excalidraw", BOARD).unwrap();
         let (_page, _frames, _) = attach_page(&state, "f/a.md", "w-page").await;
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "f/b.excalidraw", "w-canvas")
             .await
             .unwrap();
@@ -30807,7 +30985,8 @@ mod text_safety_tests {
         let start = std::time::Instant::now();
         let document = matches!(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "f/a.md", "w-again", None)
                 .await,
             Err(crate::path_gate::doc_sessions::AttachError::Busy)
@@ -30816,7 +30995,8 @@ mod text_safety_tests {
         let start = std::time::Instant::now();
         let drawing = matches!(
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "f/b.excalidraw", "w-again")
                 .await,
             Err(crate::path_gate::scene_sessions::AttachError::Busy)
@@ -30834,13 +31014,15 @@ mod text_safety_tests {
                 .collect()
         };
         let mut late_page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "f/a.md", "w-late", None)
             .await
             .expect("a new attach of the document is taken");
         let late_document = kinds(&mut late_page.take_frames());
         let mut late_canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "f/b.excalidraw", "w-late")
             .await
             .expect("a new attach of the drawing is taken");
@@ -30879,14 +31061,16 @@ mod text_safety_tests {
     async fn a_tick_a_reap_and_a_report_in_a_folders_delete_gap_leave_its_sessions_held() {
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_set_push_deadline(std::time::Duration::from_secs(3600));
         let (_page, mut frames) = confirmed_unwritten_edit(&state, "f/a.md").await;
         workspace.write_text("f/d.excalidraw", BOARD).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "f/d.excalidraw", "w-canvas")
             .await
             .unwrap();
@@ -30899,11 +31083,13 @@ mod text_safety_tests {
         drain(&mut frames);
         drain(&mut canvas_frames);
         let document = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("f/a.md")
             .expect("the document's session");
         let drawing = state
-            .scene_sessions
+            .workspace
+            .scenes
             .get("f/d.excalidraw")
             .expect("the drawing's session");
         let modified = |path: &str| {
@@ -30912,24 +31098,28 @@ mod text_safety_tests {
         let read = |path: &str| std::fs::read_to_string(root.path().join(path)).unwrap();
 
         state
-            .doc_sessions
+            .workspace
+            .docs
             .flush_pass(&workspace, &state.self_writes)
             .await;
-        state.doc_sessions.reap_pass();
+        state.workspace.docs.reap_pass();
         let start = tokio::time::Instant::now();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, modified("f/a.md"))
             .await;
         let document_report = start.elapsed();
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .flush_pass(&workspace, &state.self_writes)
             .await;
-        state.scene_sessions.reap_pass();
+        state.workspace.scenes.reap_pass();
         let start = tokio::time::Instant::now();
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .reconcile_event(&workspace, modified("f/d.excalidraw"))
             .await;
         let drawing_report = start.elapsed();
@@ -30937,7 +31127,8 @@ mod text_safety_tests {
             (
                 document_report,
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("f/a.md")
                     .is_some_and(|session| Arc::ptr_eq(&session, &document)),
                 document.is_removed(),
@@ -30947,7 +31138,8 @@ mod text_safety_tests {
             (
                 drawing_report,
                 state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .get("f/d.excalidraw")
                     .is_some_and(|session| Arc::ptr_eq(&session, &drawing)),
                 drawing.is_removed(),
@@ -30996,7 +31188,7 @@ mod text_safety_tests {
     async fn a_file_the_plan_finds_where_the_look_found_a_folder_refuses_the_delete() {
         use chan_workspace::removal_hooks::Step;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "a\n").unwrap();
         super::delete_looked_step::set(
             workspace.root(),
@@ -31043,7 +31235,7 @@ mod text_safety_tests {
         let mut answers = Vec::new();
         for forced in [true, false] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("f/a.md", "a\n").unwrap();
             backdate_tree(workspace.root(), "f");
             let (page, mut frames, _) = attach_page(&state, "f/a.md", "w-page").await;
@@ -31125,7 +31317,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_folders_delete_forgets_its_rows_under_its_claim_alone_within_its_bound() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "one\n").unwrap();
         let hold = chan_workspace::removal_hooks::hold_index_locks(&workspace);
         let deleting = tokio::spawn({
@@ -31155,7 +31347,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_folders_delete_leaves_no_search_hit_for_its_notes() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("f/gone.md", "# Gone\nglimmerwick\n")
             .unwrap();
@@ -31203,9 +31395,10 @@ mod text_safety_tests {
     ) {
         let (cfg, root, state) = divert_app();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_set_push_deadline(std::time::Duration::from_secs(3600));
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "a\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "f/a.md", "w-page").await;
         (cfg, root, state, page)
@@ -31239,7 +31432,7 @@ mod text_safety_tests {
             )
         };
         let left = |root: &std::path::Path, state: &Arc<AppState>| {
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             (
                 root.join("f/a.md").exists(),
                 trash_entries(&workspace),
@@ -31248,12 +31441,13 @@ mod text_safety_tests {
         };
         let claimed = {
             let (_cfg, root, state, page) = folder_with_a_page().await;
-            let workspace = state.try_workspace().unwrap();
-            state.doc_sessions.ensure_inventory(&workspace).await;
+            let workspace = state.workspace.test_workspace().unwrap();
+            state.workspace.docs.ensure_inventory(&workspace).await;
             let prefixes = ["f".to_owned()];
-            let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+            let planned = state.workspace.docs.indexed_paths(&prefixes).unwrap();
             let claim = state
-                .doc_sessions
+                .workspace
+                .docs
                 .try_claim(&prefixes, &planned)
                 .unwrap()
                 .expect("the test claims the folder");
@@ -31267,8 +31461,8 @@ mod text_safety_tests {
         };
         let frozen = {
             let (_cfg, root, state, page) = folder_with_a_page().await;
-            let workspace = state.try_workspace().unwrap();
-            let freeze = state.doc_sessions.freeze();
+            let workspace = state.workspace.test_workspace().unwrap();
+            let freeze = state.workspace.docs.freeze();
             let answer = request(Arc::clone(&state)).await;
             drop(freeze);
             (
@@ -31282,11 +31476,12 @@ mod text_safety_tests {
             // inventory the attach builds names it.
             let (_cfg, root, state) = divert_app();
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .test_set_push_deadline(std::time::Duration::from_secs(3600));
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let _history = cold_history(&workspace, "f/bad.md");
-            state.doc_sessions.ensure_inventory(&workspace).await;
+            state.workspace.docs.ensure_inventory(&workspace).await;
             let record = workspace
                 .paths()
                 .editor_sessions
@@ -31303,24 +31498,26 @@ mod text_safety_tests {
         };
         let token = {
             let (_cfg, root, state, page) = folder_with_a_page().await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("f/b.excalidraw", BOARD).unwrap();
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "f/b.excalidraw", "w-canvas")
                 .await
                 .unwrap();
             let _canvas_frames = canvas.take_frames();
-            let lease = crate::path_gate::top_level(state.gate.admit(
+            let lease = crate::path_gate::top_level(state.workspace.gate.admit(
                 Op::Delete,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["f/b.excalidraw".to_owned()],
                 None,
             ))
             .await
             .expect("the test's own lease");
             let token = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .prepare_for_move("f/b.excalidraw", &lease)
                 .expect("the test's flag is set")
                 .expect("a live drawing is at the path");
@@ -31390,7 +31587,7 @@ mod text_safety_tests {
         use crate::self_writes::SelfWriteOrigin;
         use chan_workspace::removal_hooks::{at, Step};
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "a\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "f/a.md", "w-page").await;
         let _panics = at(&workspace.root().join("f"), Step::Checked, || {
@@ -31522,8 +31719,9 @@ mod text_safety_tests {
         chan_workspace::removal_hooks::Guard,
     ) {
         let fx = super::workspace_upload_ordering_tests::Fixture::new();
-        let forced =
-            chan_workspace::removal_hooks::force_cross_device(&fx.state.try_workspace().unwrap());
+        let forced = chan_workspace::removal_hooks::force_cross_device(
+            &fx.state.workspace.test_workspace().unwrap(),
+        );
         (fx, forced)
     }
 
@@ -31624,7 +31822,7 @@ mod text_safety_tests {
         state: &Arc<AppState>,
         path: &str,
     ) -> (DocAttachHandle, UnboundedReceiver<String>) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text(path, "hello").unwrap();
         backdate(workspace.root(), path);
         let (page, mut frames, snapshot) = attach_page(state, path, "w-page").await;
@@ -31677,7 +31875,7 @@ mod text_safety_tests {
         tokio::sync::oneshot::Sender<()>,
     ) {
         use tokio::sync::oneshot::error::TryRecvError;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (mut at, release) = super::delete_gap_hold::hold(workspace.root(), path);
         let deleting = start_delete(state, path);
         let start = std::time::Instant::now();
@@ -31757,7 +31955,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::Step;
         let (clean, clean_body) = {
             let (fx, _forced) = staged_app();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "clean\n").unwrap();
             backdate(workspace.root(), "a.md");
             let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
@@ -31782,7 +31980,7 @@ mod text_safety_tests {
         };
         let (dirty, dirty_body) = {
             let (fx, _forced) = staged_app();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             let (page, mut frames) = backdated_unwritten_edit(&fx.state, "a.md").await;
             let (status, body) = http(&fx.state, "DELETE", "/api/fs/a.md", "").await;
             let payload = trash_entries(&workspace).first().and_then(|id| {
@@ -31849,7 +32047,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::Step;
         let (fx, _forced) = staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         for (path, text) in [
             ("a.md", "a\n"),
             ("read.md", "read\n"),
@@ -31868,7 +32066,7 @@ mod text_safety_tests {
         let (deleting, release) = staged_delete_at_gap(state, "a.md").await;
         let hidden = hidden_name(&workspace);
         let fenced = || {
-            let fences = state.gate.fences();
+            let fences = state.workspace.gate.fences();
             (fences.covers("a.md"), fences.covers(&hidden))
         };
         let at_gap = (
@@ -31888,7 +32086,8 @@ mod text_safety_tests {
             answered(state, "GET", "/api/fs/a.md", "").await,
         );
         let attached = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "attached.md", "win-2", None)
             .await
             .map(drop)
@@ -31899,7 +32098,8 @@ mod text_safety_tests {
         drop(live);
         crate::path_gate::top_level(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .flush_pass(&workspace, &state.self_writes),
         )
         .await;
@@ -31908,16 +32108,21 @@ mod text_safety_tests {
         let reached = checked.entered();
         let other = crate::path_gate::top_level(async {
             state
+                .workspace
                 .gate
-                .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                .try_admit(
+                    Op::Flush,
+                    state.workspace.gate.test_generation(),
+                    "other.md",
+                )
                 .is_some()
         })
         .await;
         let at_checks = (
             reached,
             other,
-            state.gate.test_users("a.md"),
-            state.gate.test_users(&hidden),
+            state.workspace.gate.test_users("a.md"),
+            state.workspace.gate.test_users(&hidden),
         );
         checked.release();
         let at_check = (
@@ -31988,11 +32193,11 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_full_lane_refuses_a_file_on_another_device_and_no_other_delete() {
         let fx = super::workspace_upload_ordering_tests::Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
         let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&fx.tenant);
-        let asked = fx.state.gate.test_attempts();
+        let asked = fx.state.workspace.gate.test_attempts();
         let forced = chan_workspace::removal_hooks::force_cross_device(&workspace);
         let refused =
             super::doc_divert_tests::answered(&fx.state, "DELETE", "/api/fs/a.md", "").await;
@@ -32000,7 +32205,7 @@ mod text_safety_tests {
         let after = (
             workspace.root().join("a.md").exists(),
             trash_entries(&workspace),
-            fx.state.gate.test_attempts() - asked,
+            fx.state.workspace.gate.test_attempts() - asked,
         );
         let (other, _) = http(&fx.state, "DELETE", "/api/fs/b.md", "").await;
         let other = (other, workspace.root().join("b.md").exists());
@@ -32033,7 +32238,7 @@ mod text_safety_tests {
     async fn a_file_whose_plan_finds_another_device_is_deleted_through_a_staged_copy() {
         use chan_workspace::removal_hooks::{at, fail_probe, Step};
         let fx = super::workspace_upload_ordering_tests::Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let _probe = fail_probe(&workspace, std::io::ErrorKind::CrossesDevices);
         workspace.write_text("a.md", "a\n").unwrap();
         backdate(workspace.root(), "a.md");
@@ -32105,17 +32310,23 @@ mod text_safety_tests {
         {
             let (fx, _forced) = noting_staged_app();
             let state = &fx.state;
-            let workspace = state.try_workspace().unwrap();
-            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            let workspace = state.workspace.test_workspace().unwrap();
+            state
+                .workspace
+                .docs
+                .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (page, mut frames) = confirmed_unwritten_edit(state, "a.md").await;
             let (staged, _staged) = step_reached(&workspace, "a.md", Step::Staged);
             let (checked, _checked) = step_reached(&workspace, "a.md", Step::Checked);
             let (deleting, release) = staged_delete_at_gap(state, "a.md").await;
-            let key = state.gate.test_hold_key("a.md").await;
-            let (asked, start) = (state.gate.test_attempts(), tokio::time::Instant::now());
+            let key = state.workspace.gate.test_hold_key("a.md").await;
+            let (asked, start) = (
+                state.workspace.gate.test_attempts(),
+                tokio::time::Instant::now(),
+            );
             assert!(release.send(()).is_ok(), "the delete waits at its gap");
             until_yielding("the delete's first re-entry waits for the held key", || {
-                state.gate.test_users("a.md") == 2
+                state.workspace.gate.test_users("a.md") == 2
             })
             .await;
             tokio::time::sleep_until(
@@ -32125,7 +32336,10 @@ mod text_safety_tests {
             let early = deleting.is_finished();
             tokio::time::sleep_until(start + ADMISSION_WAIT * 3).await;
             let answer = delete_answer(deleting).await;
-            let (waited, attempts) = (start.elapsed(), state.gate.test_attempts() - asked);
+            let (waited, attempts) = (
+                start.elapsed(),
+                state.workspace.gate.test_attempts() - asked,
+            );
             let slot = slot_freed(&fx).await;
             assert_eq!(
                 (
@@ -32145,9 +32359,9 @@ mod text_safety_tests {
                     ),
                     state.self_writes.origin("a.md"),
                     (
-                        state.gate.fences().is_empty(),
-                        state.gate.test_keys_in_use(),
-                        state.gate.test_users("a.md"),
+                        state.workspace.gate.fences().is_empty(),
+                        state.workspace.gate.test_keys_in_use(),
+                        state.workspace.gate.test_users("a.md"),
                         slot,
                     ),
                 ),
@@ -32174,16 +32388,16 @@ mod text_safety_tests {
         {
             let (fx, _forced) = noting_staged_app();
             let state = &fx.state;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             backdate(workspace.root(), "a.md");
             let (staged, _staged) = step_reached(&workspace, "a.md", Step::Staged);
             let (deleting, release) = staged_delete_at_gap(state, "a.md").await;
-            let key = state.gate.test_hold_key("a.md").await;
+            let key = state.workspace.gate.test_hold_key("a.md").await;
             let start = tokio::time::Instant::now();
             assert!(release.send(()).is_ok(), "the delete waits at its gap");
             until_yielding("the delete's first re-entry waits for the held key", || {
-                state.gate.test_users("a.md") == 2
+                state.workspace.gate.test_users("a.md") == 2
             })
             .await;
             tokio::time::sleep_until(start + ADMISSION_WAIT + std::time::Duration::from_millis(5))
@@ -32216,9 +32430,9 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::Step;
         let before = {
             let (fx, _forced) = staged_app();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
-            let frozen = fx.state.doc_sessions.freeze();
+            let frozen = fx.state.workspace.docs.freeze();
             let (status, retry, _) =
                 super::doc_divert_tests::answered(&fx.state, "DELETE", "/api/fs/a.md", "").await;
             drop(frozen);
@@ -32233,14 +32447,14 @@ mod text_safety_tests {
         };
         let after = {
             let (fx, _forced) = staged_app();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let (page, _frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
             let staged = RemovalHold::new(&workspace, "a.md", Step::Staged);
             let (checked, _checked) = step_reached(&workspace, "a.md", Step::Checked);
             let deleting = start_delete(&fx.state, "a.md");
             let reached = staged.entered();
-            let frozen = fx.state.doc_sessions.freeze();
+            let frozen = fx.state.workspace.docs.freeze();
             staged.release();
             let (status, retry, _) =
                 tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
@@ -32321,7 +32535,7 @@ mod text_safety_tests {
         };
         let at_stage = {
             let (fx, _forced) = staged_app();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "old\n").unwrap();
             let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
             let (tombstoned, _tombstoned) = step_reached(&workspace, "a.md", Step::Tombstoned);
@@ -32346,7 +32560,7 @@ mod text_safety_tests {
         };
         let at_gap = {
             let (fx, _forced) = staged_app();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "old\n").unwrap();
             let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
             let (staged, _staged) = step_reached(&workspace, "a.md", Step::Staged);
@@ -32407,7 +32621,7 @@ mod text_safety_tests {
     async fn a_file_replaced_under_its_staged_removal_is_kept_beside_its_name() {
         use chan_workspace::removal_hooks::{at, Step};
         let (fx, _forced) = staged_app();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "first\n").unwrap();
         backdate(workspace.root(), "a.md");
         let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
@@ -32467,7 +32681,7 @@ mod text_safety_tests {
     async fn a_file_written_after_its_copy_is_copied_again_once_and_deleted() {
         use chan_workspace::removal_hooks::{at, Step};
         let (fx, _forced) = staged_app();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         backdate(workspace.root(), "a.md");
         let _written = at(
@@ -32510,7 +32724,7 @@ mod text_safety_tests {
     async fn a_file_that_changes_again_as_it_is_copied_again_is_kept_and_named() {
         use chan_workspace::removal_hooks::{at, Step};
         let (fx, _forced) = staged_app();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         backdate(workspace.root(), "a.md");
         let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
@@ -32584,7 +32798,7 @@ mod text_safety_tests {
         {
             let (fx, _forced) = staged_app();
             let state = &fx.state;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             backdate(workspace.root(), "a.md");
             let (page, mut frames, _) = attach_page(state, "a.md", "w-page").await;
@@ -32592,12 +32806,12 @@ mod text_safety_tests {
             let deleting = start_delete(state, "a.md");
             assert!(verifying.reached().await, "the delete reaches its check");
             let hidden = hidden_name(&workspace);
-            let key = state.gate.test_hold_key("a.md").await;
+            let key = state.workspace.gate.test_hold_key("a.md").await;
             let start = tokio::time::Instant::now();
             verifying.release();
             until_yielding(
                 "the cleanup's first re-entry waits for the held key",
-                || state.gate.test_users("a.md") == 2,
+                || state.workspace.gate.test_users("a.md") == 2,
             )
             .await;
             tokio::time::sleep_until(
@@ -32624,9 +32838,9 @@ mod text_safety_tests {
                     ),
                     (page.session().is_removed(), heard_removed(&mut frames)),
                     (
-                        state.gate.fences().is_empty(),
-                        state.gate.test_keys_in_use(),
-                        state.gate.test_users("a.md"),
+                        state.workspace.gate.fences().is_empty(),
+                        state.workspace.gate.test_keys_in_use(),
+                        state.workspace.gate.test_users("a.md"),
                     ),
                 ),
                 (
@@ -32652,18 +32866,18 @@ mod text_safety_tests {
         {
             let (fx, _forced) = staged_app();
             let state = &fx.state;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             backdate(workspace.root(), "a.md");
             let verifying = RemovalHold::new(&workspace, "a.md", Step::Verifying);
             let deleting = start_delete(state, "a.md");
             assert!(verifying.reached().await, "the delete reaches its check");
-            let key = state.gate.test_hold_key("a.md").await;
+            let key = state.workspace.gate.test_hold_key("a.md").await;
             let start = tokio::time::Instant::now();
             verifying.release();
             until_yielding(
                 "the cleanup's first re-entry waits for the held key",
-                || state.gate.test_users("a.md") == 2,
+                || state.workspace.gate.test_users("a.md") == 2,
             )
             .await;
             tokio::time::sleep_until(start + ADMISSION_WAIT + std::time::Duration::from_millis(5))
@@ -32703,7 +32917,7 @@ mod text_safety_tests {
         let at_gap = {
             let (mut fx, _forced) = staged_app();
             let state = Arc::clone(&fx.state);
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
             let (deleting, release) = staged_delete_at_gap(&state, "a.md").await;
@@ -32727,7 +32941,7 @@ mod text_safety_tests {
         let issued = {
             let (mut fx, _forced) = staged_app();
             let state = Arc::clone(&fx.state);
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             backdate(workspace.root(), "a.md");
             let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
@@ -32801,7 +33015,7 @@ mod text_safety_tests {
         let mut seen = Vec::new();
         for dropped_at in ["the gap", "the check"] {
             let (fx, _forced) = staged_app();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             backdate(workspace.root(), "a.md");
             let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
@@ -32816,9 +33030,10 @@ mod text_safety_tests {
                 drop_delete(&deleting).await;
                 verifying.release();
             }
-            let ended =
-                within_ten_seconds(|| fx.state.gate.fences().is_empty() && lane_of(&fx) == (0, 0))
-                    .await;
+            let ended = within_ten_seconds(|| {
+                fx.state.workspace.gate.fences().is_empty() && lane_of(&fx) == (0, 0)
+            })
+            .await;
             seen.push((
                 dropped_at,
                 ended,
@@ -32913,7 +33128,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::Step;
         let (fx, _forced) = staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("f/clean.md", "clean\n").unwrap();
         workspace.write_text("f/clean.excalidraw", BOARD).unwrap();
@@ -32924,14 +33139,15 @@ mod text_safety_tests {
         std::os::unix::fs::symlink("clean.md", root.join("f/link")).unwrap();
         backdate_tree(&root, "f");
         let cold = backdated_cold_history(&workspace, "f/cold.md");
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         let (clean, mut clean_frames, _) = attach_page(state, "f/clean.md", "w-clean").await;
         let (dirty, mut dirty_frames) = backdated_unwritten_edit(state, "f/dirty.md").await;
         let canvas = |path: &'static str| {
             let (state, workspace) = (Arc::clone(state), Arc::clone(&workspace));
             async move {
                 let mut canvas = state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .attach(&workspace, path, path)
                     .await
                     .unwrap();
@@ -33056,7 +33272,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::Step;
         let (fx, _forced) = staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         for (path, text) in [
             ("f/a.md", "a\n"),
             ("read.md", "read\n"),
@@ -33076,14 +33292,19 @@ mod text_safety_tests {
         let (deleting, release) = staged_delete_at_gap(state, "f").await;
         let hidden = hidden_name(&workspace);
         let fenced = || {
-            let fences = state.gate.fences();
+            let fences = state.workspace.gate.fences();
             (fences.covers("f"), fences.covers(&hidden))
         };
         let other = || {
             crate::path_gate::top_level(async move {
                 state
+                    .workspace
                     .gate
-                    .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                    .try_admit(
+                        Op::Flush,
+                        state.workspace.gate.test_generation(),
+                        "other.md",
+                    )
                     .is_some()
             })
         };
@@ -33102,7 +33323,8 @@ mod text_safety_tests {
             push_at_end(&page, &workspace, "Z").await,
         );
         let attached = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "attached.md", "win-2", None)
             .await
             .map(drop)
@@ -33113,7 +33335,8 @@ mod text_safety_tests {
         drop(live);
         crate::path_gate::top_level(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .flush_pass(&workspace, &state.self_writes),
         )
         .await;
@@ -33122,8 +33345,8 @@ mod text_safety_tests {
         let at_checks = (
             checked.entered(),
             other().await,
-            state.gate.test_users("f"),
-            state.gate.test_users(&hidden),
+            state.workspace.gate.test_users("f"),
+            state.workspace.gate.test_users(&hidden),
             push_at_end(&page, &workspace, "Z").await,
         );
         checked.release();
@@ -33138,9 +33361,9 @@ mod text_safety_tests {
             batch.entered(),
             other().await,
             [
-                state.gate.test_users("f"),
-                state.gate.test_users("f/a.md"),
-                state.gate.test_users(&hidden),
+                state.workspace.gate.test_users("f"),
+                state.workspace.gate.test_users("f/a.md"),
+                state.workspace.gate.test_users(&hidden),
             ],
         );
         batch.release();
@@ -33209,25 +33432,28 @@ mod text_safety_tests {
         {
             let (fx, _forced) = noting_staged_app();
             let state = &fx.state;
-            let workspace = state.try_workspace().unwrap();
-            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            let workspace = state.workspace.test_workspace().unwrap();
+            state
+                .workspace
+                .docs
+                .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (page, mut frames) = backdated_unwritten_edit(state, "f/a.md").await;
             let (staged, _staged) = step_reached(&workspace, "f", Step::Staged);
             let (checked, _checked) = step_reached(&workspace, "f", Step::Checked);
             let (deleting, release) = staged_delete_at_gap(state, "f").await;
-            let other = crate::path_gate::top_level(state.gate.admit(
+            let other = crate::path_gate::top_level(state.workspace.gate.admit(
                 Op::Write,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
             .await
             .expect("the test's own lease");
-            let asked = state.gate.test_attempts();
+            let asked = state.workspace.gate.test_attempts();
             assert!(release.send(()).is_ok(), "the delete waits at its gap");
             until_yielding(
                 "the delete's first exclusive admission tries the tree",
-                || state.gate.test_attempts() > asked,
+                || state.workspace.gate.test_attempts() > asked,
             )
             .await;
             let start = tokio::time::Instant::now();
@@ -33258,9 +33484,9 @@ mod text_safety_tests {
                     ),
                     state.self_writes.origin("f"),
                     (
-                        state.gate.fences().is_empty(),
-                        state.gate.test_keys_in_use(),
-                        state.gate.test_users("other.md"),
+                        state.workspace.gate.fences().is_empty(),
+                        state.workspace.gate.test_keys_in_use(),
+                        state.workspace.gate.test_users("other.md"),
                         slot,
                     ),
                 ),
@@ -33287,24 +33513,27 @@ mod text_safety_tests {
         {
             let (fx, _forced) = noting_staged_app();
             let state = &fx.state;
-            let workspace = state.try_workspace().unwrap();
-            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            let workspace = state.workspace.test_workspace().unwrap();
+            state
+                .workspace
+                .docs
+                .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (_page, _frames) = backdated_unwritten_edit(state, "f/a.md").await;
             let (staged, _staged) = step_reached(&workspace, "f", Step::Staged);
             let (deleting, release) = staged_delete_at_gap(state, "f").await;
-            let other = crate::path_gate::top_level(state.gate.admit(
+            let other = crate::path_gate::top_level(state.workspace.gate.admit(
                 Op::Write,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
             .await
             .expect("the test's own lease");
-            let asked = state.gate.test_attempts();
+            let asked = state.workspace.gate.test_attempts();
             assert!(release.send(()).is_ok(), "the delete waits at its gap");
             until_yielding(
                 "the delete's first exclusive admission tries the tree",
-                || state.gate.test_attempts() > asked,
+                || state.workspace.gate.test_attempts() > asked,
             )
             .await;
             let start = tokio::time::Instant::now();
@@ -33342,7 +33571,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::Step;
         let (fx, _forced) = staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/new.md", "new\n").unwrap();
         backdate_tree(workspace.root(), "f");
         let (page, mut frames) = backdated_unwritten_edit(state, "f/a.md").await;
@@ -33350,7 +33579,7 @@ mod text_safety_tests {
         let (checked, _checked) = step_reached(&workspace, "f", Step::Checked);
         let deleting = start_delete(state, "f");
         assert!(staged.entered(), "the delete reaches its stage");
-        state.gate.fences().lower(&["f".to_owned()]);
+        state.workspace.gate.fences().lower(&["f".to_owned()]);
         let (late, _late_frames, _) = attach_page(state, "f/new.md", "w-late").await;
         staged.release();
         let answer = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
@@ -33397,7 +33626,7 @@ mod text_safety_tests {
     async fn a_folder_whose_plan_finds_another_device_is_deleted_through_a_staged_copy() {
         use chan_workspace::removal_hooks::{at, fail_probe, Step};
         let fx = super::workspace_upload_ordering_tests::Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let _probe = fail_probe(&workspace, std::io::ErrorKind::CrossesDevices);
         workspace.write_text("f/a.md", "a\n").unwrap();
         backdate_tree(workspace.root(), "f");
@@ -33481,7 +33710,7 @@ mod text_safety_tests {
         let ten = std::time::Duration::from_secs(10);
         let (fx, _forced) = staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         for n in 0..40 {
             workspace
                 .write_text(&format!("f/{n:02}.md"), &format!("{n}\n"))
@@ -33504,7 +33733,7 @@ mod text_safety_tests {
         let writer = tokio::spawn({
             let state = Arc::clone(state);
             async move {
-                let mut waiting = Box::pin(state.gate.test_hold_tree());
+                let mut waiting = Box::pin(state.workspace.gate.test_hold_tree());
                 // One poll queues the writer behind the batch's share of the
                 // tree.
                 let first =
@@ -33571,7 +33800,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::{at, Step};
         let (fx, _forced) = staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("f/a.md", "a\n").unwrap();
         workspace.write_text("f/sub/b.md", "b\n").unwrap();
@@ -33649,18 +33878,18 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_full_lane_refuses_a_folder_on_another_device_and_no_other_delete() {
         let fx = super::workspace_upload_ordering_tests::Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "a\n").unwrap();
         workspace.write_text("g/b.md", "b\n").unwrap();
         let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&fx.tenant);
-        let asked = fx.state.gate.test_attempts();
+        let asked = fx.state.workspace.gate.test_attempts();
         let forced = chan_workspace::removal_hooks::force_cross_device(&workspace);
         let refused = super::doc_divert_tests::answered(&fx.state, "DELETE", "/api/fs/f", "").await;
         drop(forced);
         let after = (
             workspace.root().join("f/a.md").exists(),
             trash_entries(&workspace),
-            fx.state.gate.test_attempts() - asked,
+            fx.state.workspace.gate.test_attempts() - asked,
         );
         let (other, _) = http(&fx.state, "DELETE", "/api/fs/g", "").await;
         let other = (other, workspace.root().join("g").exists());
@@ -33696,7 +33925,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::{at, Step};
         let (fx, _forced) = noting_staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("f/a.md", "a\n").unwrap();
         backdate_tree(workspace.root(), "f");
         let (page, mut frames, _) = attach_page(state, "f/a.md", "w-page").await;
@@ -33757,7 +33986,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::{at, Step};
         let (fx, forced) = staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let folder = format!("{dir}/f");
         workspace
             .write_text(&format!("{folder}/a.md"), "old")
@@ -33773,12 +34002,12 @@ mod text_safety_tests {
         let id = trash_entries(&workspace)
             .pop()
             .expect("one delete in flight");
-        let key = state.gate.test_hold_key(&folder).await;
+        let key = state.workspace.gate.test_hold_key(&folder).await;
         let start = tokio::time::Instant::now();
         verifying.release();
         until_yielding(
             "the cleanup's first re-entry waits for the held key",
-            || state.gate.test_users(&folder) == 2,
+            || state.workspace.gate.test_users(&folder) == 2,
         )
         .await;
         tokio::time::sleep_until(start + ADMISSION_WAIT * 3).await;
@@ -33852,7 +34081,7 @@ mod text_safety_tests {
             lane,
             tenant,
         } = fx;
-        let closed = Arc::downgrade(&state.try_workspace().unwrap());
+        let closed = Arc::downgrade(&state.workspace.test_workspace().unwrap());
         drop((state, tenant, lane));
         until_yielding("the workspace is closed", || closed.upgrade().is_none()).await;
         let library = chan_workspace::Library::open_at(_cfg.path().join("config.toml")).unwrap();
@@ -33917,7 +34146,12 @@ mod text_safety_tests {
         let (fx, id, forced) = unfinished_staged_delete("p").await;
         drop(forced);
         let state = &fx.state;
-        let root = state.try_workspace().unwrap().root().to_path_buf();
+        let root = state
+            .workspace
+            .test_workspace()
+            .unwrap()
+            .root()
+            .to_path_buf();
         let answer = super::doc_divert_tests::answered(
             state,
             "POST",
@@ -33954,7 +34188,7 @@ mod text_safety_tests {
         let (fx, id, forced) = unfinished_staged_delete("p").await;
         drop(forced);
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("r").unwrap();
         let root = workspace.root().to_path_buf();
         drop(workspace);
@@ -33994,7 +34228,7 @@ mod text_safety_tests {
         let (fx, id, forced) = unfinished_staged_delete("p").await;
         drop(forced);
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let answer = super::doc_divert_tests::answered(state, "DELETE", "/api/fs/p", "").await;
         assert_eq!(
@@ -34026,7 +34260,7 @@ mod text_safety_tests {
     async fn a_staged_delete_of_a_folder_above_an_unfinished_delete_is_refused() {
         let (fx, id, _forced) = unfinished_staged_delete("p").await;
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let answer = super::doc_divert_tests::answered(state, "DELETE", "/api/fs/p", "").await;
         assert_eq!(
@@ -34058,7 +34292,7 @@ mod text_safety_tests {
         let (fx, id, forced) = unfinished_staged_delete("a/p").await;
         drop(forced);
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let moved = super::doc_divert_tests::answered(
             state,
@@ -34107,7 +34341,7 @@ mod text_safety_tests {
         let (fx, id, forced) = unfinished_staged_delete("p").await;
         drop(forced);
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("p/g.md", "g\n").unwrap();
         workspace.write_text("s/s2/b.md", "b\n").unwrap();
@@ -34138,7 +34372,7 @@ mod text_safety_tests {
         let moved = http(state, "POST", "/api/move", r#"{"from":"s","to":"t"}"#)
             .await
             .0;
-        let fenced = crate::path_gate::top_level(state.gate.fence(None, None))
+        let fenced = crate::path_gate::top_level(state.workspace.gate.fence(None, None))
             .now_or_never()
             .is_some_and(|fence| fence.is_ok());
         assert_eq!(
@@ -34180,7 +34414,7 @@ mod text_safety_tests {
     async fn a_folder_above_a_finished_staged_delete_moves() {
         let (fx, _forced) = staged_app();
         let state = &fx.state;
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("p/f/a.md", "old").unwrap();
         backdate(workspace.root(), "p/f/a.md");
         let (deleted, _, body) =
@@ -34226,7 +34460,7 @@ mod text_safety_tests {
         let mut seen = Vec::new();
         for (path, note, beside) in [("a.md", "a.md", "a copy.md"), ("f", "f/live.md", "f copy")] {
             let (fx, _forced) = staged_app();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             if path == "f" {
                 workspace.write_text("f/old.md", "old\n").unwrap();
@@ -34352,7 +34586,7 @@ mod text_safety_tests {
     async fn a_staged_delete_of_an_old_file_begins_its_check_at_once() {
         use chan_workspace::removal_hooks::{at, Step};
         let (fx, _forced) = staged_app();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "old\n").unwrap();
         backdate(workspace.root(), "a.md");
         let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -34408,7 +34642,7 @@ mod text_safety_tests {
         use chan_workspace::removal_hooks::{at, Step};
         let (mut fx, _forced) = staged_app();
         let state = Arc::clone(&fx.state);
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         super::delete_settle_length::set(workspace.root(), SHUT_DOWN_WAIT);
         workspace.write_text("a.md", "saved\n").unwrap();
         let (published, _published) = step_reached(&workspace, "a.md", Step::MetaPublished);
@@ -34452,12 +34686,12 @@ mod text_safety_tests {
     #[tokio::test]
     async fn unloaded_put_keeps_history_and_a_base_hash_cannot_override_a_stale_position() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let cold = cold_history(&workspace, "notes/n.md");
         let id = cold().unwrap().0;
         let hash = hex(&chan_workspace::loaded_text_sha256("same"));
         let token = workspace.stat("notes/n.md").unwrap().mtime_ns.unwrap();
-        assert!(state.doc_sessions.get("notes/n.md").is_none());
+        assert!(state.workspace.docs.get("notes/n.md").is_none());
         for (query, expected) in [
             (
                 format!("authority_epoch={id}&authority_version=6&base_sha256={hash}"),
@@ -34483,7 +34717,7 @@ mod text_safety_tests {
             assert_eq!(body["current_authority_version"], 7);
             assert_eq!(workspace.read_text("notes/n.md").unwrap(), "same");
         }
-        let writer = state.doc_sessions.get("notes/n.md").unwrap();
+        let writer = state.workspace.docs.get("notes/n.md").unwrap();
         assert_eq!(writer.attach_count(), 0);
         let uri = format!("/api/fs/notes/n.md?authority_epoch={id}&authority_version=7");
         for text in ["new\r\n", "new\r"] {
@@ -34508,7 +34742,7 @@ mod text_safety_tests {
     async fn a_put_naming_nothing_merges_over_a_history_and_is_required_without_one() {
         for live in [false, true] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let cold = cold_history(&workspace, "n.md");
             let id = cold().unwrap().0;
             let _page = if live {
@@ -34529,7 +34763,7 @@ mod text_safety_tests {
             );
         }
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "same").unwrap();
         let (_page, _frames, _) = attach_page(&state, "n.md", "reader").await;
         let (status, body) = http(&state, "PUT", "/api/fs/n.md", "mine").await;
@@ -34543,7 +34777,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn checkpoint_time_alone_requires_the_same_bytes_and_a_clean_head() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "same").unwrap();
         let time = stamp_past_mtime(root.path(), "n.md");
         let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
@@ -34592,7 +34826,7 @@ mod text_safety_tests {
     async fn unloaded_resolution_loads_the_conflict_before_checking_the_choice() {
         for action in ["reload", "overwrite"] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("n.md", "base").unwrap();
             crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
@@ -34606,7 +34840,7 @@ mod text_safety_tests {
             let (status, body) = http(&state, "POST", route, &choice.to_string()).await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["code"], "stale_resolution");
-            let session = state.doc_sessions.get("n.md").unwrap();
+            let session = state.workspace.docs.get("n.md").unwrap();
             assert_eq!(session.attach_count(), 0);
             let view = session.http_read_view();
             assert!(view.disk_conflicted);
@@ -34631,7 +34865,7 @@ mod text_safety_tests {
     async fn put_answers_its_own_position_when_a_peer_push_lands_during_flush() {
         for fail in [false, true] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let cold = cold_history(&workspace, "n.md");
             let id = cold().unwrap().0;
             let (page, _frames, _) = attach_page(&state, "n.md", "reader").await;
@@ -34677,7 +34911,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn streamed_put_rechecks_unloaded_history_before_rename() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "base").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         let (put, body) = put_judged_at_start(&state, root.path(), token).await;
@@ -34691,7 +34925,7 @@ mod text_safety_tests {
         let (status, body) = finish_answered(put, body, "lost").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(workspace.read_text("n.md").unwrap(), "base");
-        assert!(state.doc_sessions.get("n.md").is_none());
+        assert!(state.workspace.docs.get("n.md").is_none());
         let (_page, _, snapshot) = attach_page(&state, "n.md", "reader").await;
         assert_eq!(snapshot["epoch"], id);
         assert_eq!(snapshot["version"], 7);
@@ -34701,7 +34935,7 @@ mod text_safety_tests {
     async fn creating_put_retires_identical_live_and_unloaded_histories() {
         for live in [false, true] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let cold = cold_history(&workspace, "gone.md");
             let id = cold().unwrap().0;
             let old = if live {
@@ -34730,10 +34964,10 @@ mod text_safety_tests {
     #[tokio::test]
     async fn post_retires_a_missing_unloaded_history_even_for_identical_content() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let cold = cold_history(&workspace, "gone.md");
         let id = cold().unwrap().0;
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         workspace.remove("gone.md").unwrap();
         let (status, body) = http(
             &state,
@@ -34753,7 +34987,7 @@ mod text_safety_tests {
     async fn move_and_transfer_retire_the_checked_subtrees_including_duplicate_basenames() {
         for op in ["rename", "move", "copy"] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let source = cold_history(&workspace, "one/notes/sub/a.md");
             let source_id = source();
             let other = cold_history(&workspace, "two/notes/sub/a.md");
@@ -34763,7 +34997,7 @@ mod text_safety_tests {
             let first = cold_history(&workspace, "to/notes copy/sub/a.md");
             let second = cold_history(&workspace, "to/notes copy 2/sub/a.md");
             let second_id = second();
-            state.doc_sessions.load_recoveries(&workspace).await;
+            state.workspace.docs.load_recoveries(&workspace).await;
             workspace.write_text("one/notes/live.md", "same").unwrap();
             workspace
                 .write_text("to/notes copy/live.md", "same")
@@ -34804,7 +35038,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unresolved_destination_child_blocks_copy_and_move() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("notes/sub/a.md", "replacement")
             .unwrap();
@@ -34847,10 +35081,10 @@ mod text_safety_tests {
     #[tokio::test]
     async fn damaged_unloaded_metadata_blocks_removal_before_mutation() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "notes/bad.md";
         let _history = cold_history(&workspace, path);
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        state.workspace.docs.ensure_inventory(&workspace).await;
         let record = workspace
             .paths()
             .editor_sessions
@@ -34883,9 +35117,9 @@ mod text_safety_tests {
     async fn creating_put_retries_unloaded_retirement_before_publishing() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let read = cold_history(&workspace, "a.md");
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        state.workspace.docs.ensure_inventory(&workspace).await;
         let (fault, count) = fail_in_store(&state, Stage::Unlink, "lineage/f/a.md/record");
         let (status, _) = http(&state, "DELETE", "/api/fs/a.md", "").await;
         drop(fault);
@@ -34901,7 +35135,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_refused_move_preserves_the_removed_destination_handle() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("to.md", "old").unwrap();
         let (old, _, _) = attach_page(&state, "to.md", "old").await;
         assert_eq!(
@@ -34959,10 +35193,11 @@ mod text_safety_tests {
         crate::path_gate::scene_sessions::SceneAttachHandle,
         UnboundedReceiver<String>,
     ) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text(path, BOARD).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, path, "w-canvas")
             .await
             .unwrap();
@@ -35018,7 +35253,7 @@ mod text_safety_tests {
         for deleted in [true, false] {
             for (uri, body, words) in INTO_TO {
                 let (_cfg, _root, state) = divert_app();
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 workspace
                     .write_text("d.excalidraw", &board_with("replacement"))
                     .unwrap();
@@ -35105,7 +35340,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("notes/a.md", "replacement").unwrap();
             let (mut canvases, mut deletes) = (Vec::new(), Vec::new());
             for path in held {
@@ -35151,13 +35386,14 @@ mod text_safety_tests {
         let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
         for (uri, body, _) in INTO_TO {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace
                 .write_text("d.excalidraw", &board_with("replacement"))
                 .unwrap();
             workspace.write_text(target, BOARD).unwrap();
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, target, "w-canvas")
                 .await
                 .unwrap();
@@ -35169,7 +35405,8 @@ mod text_safety_tests {
             let (status, answer) = http(&state, "POST", uri, body).await;
             let (read_status, read) = http(&state, "GET", &format!("/api/fs/{target}"), "").await;
             let snapshot = match state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, target, "w-fresh")
                 .await
             {
@@ -35217,13 +35454,14 @@ mod text_safety_tests {
         let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
         for copy in [true, false] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace
                 .write_text("d.excalidraw", &board_with("replacement"))
                 .unwrap();
             workspace.write_text(target, &board_with("old")).unwrap();
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, target, "w-canvas")
                 .await
                 .unwrap();
@@ -35295,7 +35533,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_document_in_its_removal_conflict_refuses_a_move_into_its_name() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("src/to.md", "replacement").unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "to.md").await;
         let deleted = http(&state, "DELETE", "/api/fs/to.md", "").await.0;
@@ -35353,7 +35591,7 @@ mod text_safety_tests {
         let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
         for path in ["d.excalidraw", "a.md"] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (fixture, _held): (StatusCode, Box<dyn std::any::Any + Send>) =
                 if path.ends_with(".excalidraw") {
                     let held = drawn_canvas(&state, path).await;
@@ -35402,9 +35640,9 @@ mod text_safety_tests {
     async fn a_destination_whose_history_cannot_be_retired_stays_a_server_error() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let _history = cold_history(&workspace, "to/a.md");
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        state.workspace.docs.ensure_inventory(&workspace).await;
         workspace.write_text("a.md", "replacement").unwrap();
         let (fault, _count) = fail_in_store(&state, Stage::Unlink, "lineage/d/to/f/a.md/record");
         let (deleted, _) = http(&state, "DELETE", "/api/fs/to/a.md", "").await;
@@ -35458,7 +35696,7 @@ mod text_safety_tests {
         use tokio::time::{timeout, Duration};
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "x/sub/doc.md";
         workspace.write_text(path, "hello").unwrap();
         workspace.write_text("y/sub/other.md", "world").unwrap();
@@ -35492,12 +35730,13 @@ mod text_safety_tests {
         use tokio::time::{timeout, Duration};
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "x/sub/d.excalidraw";
         workspace.write_text(path, BOARD).unwrap();
         workspace.write_text("y/sub/other.md", "world").unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, path, "source")
             .await
             .unwrap();
@@ -35526,7 +35765,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unloaded_recovery_pair_blocks_source_removal_before_publication() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "notes/sub/a.md";
         workspace.write_text(path, "base").unwrap();
         let record = crate::path_gate::doc_sessions::leave_dirty_record_in(
@@ -35535,7 +35774,7 @@ mod text_safety_tests {
             json!([[4, "mine"]]),
         )
         .await;
-        assert!(state.doc_sessions.get(path).is_none());
+        assert!(state.workspace.docs.get(path).is_none());
         for (method, uri, body) in [
             ("POST", "/api/move", r#"{"from":"notes","to":"saved"}"#),
             (
@@ -35563,7 +35802,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_incomplete_inventory_blocks_subtree_changes_before_publication() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("notes/sub/a.md", "intact").unwrap();
         workspace
             .editor_sessions()
@@ -35574,8 +35813,12 @@ mod text_safety_tests {
                 |sink| sink.write_chunk(b"unknown"),
             )
             .unwrap();
-        state.doc_sessions.load_recoveries(&workspace).await;
-        assert!(state.doc_sessions.indexed_paths(&["notes".into()]).is_err());
+        state.workspace.docs.load_recoveries(&workspace).await;
+        assert!(state
+            .workspace
+            .docs
+            .indexed_paths(&["notes".into()])
+            .is_err());
         for (method, uri, body) in [
             ("POST", "/api/move", r#"{"from":"notes","to":"saved"}"#),
             (
@@ -35606,13 +35849,13 @@ mod text_safety_tests {
     async fn a_transfer_replans_a_taken_name_and_skips_the_same_parent_before_locking() {
         for op in ["move", "copy"] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let stale = cold_history(&workspace, "to/a copy.md");
-            state.doc_sessions.load_recoveries(&workspace).await;
+            state.workspace.docs.load_recoveries(&workspace).await;
             workspace.remove("to/a copy.md").unwrap();
             workspace.write_text("a.md", "same").unwrap();
-            let taken = state.gate.test_hold_key("to/a.md").await;
-            let _skipped = state.gate.test_hold_key("to/skip.md").await;
+            let taken = state.workspace.gate.test_hold_key("to/a.md").await;
+            let _skipped = state.workspace.gate.test_hold_key("to/skip.md").await;
             let request = tokio::spawn({
                 let state = Arc::clone(&state);
                 let sources = if op == "move" {
@@ -35625,7 +35868,7 @@ mod text_safety_tests {
             });
             let deadline = std::time::Duration::from_secs(10);
             tokio::time::timeout(deadline, async {
-                while state.gate.test_users("to/a.md") < 2 {
+                while state.workspace.gate.test_users("to/a.md") < 2 {
                     assert!(
                         !request.is_finished(),
                         "did not wait for the first destination"
@@ -35659,14 +35902,17 @@ mod text_safety_tests {
     async fn a_transfer_whose_new_name_is_taken_too_answers_path_busy_and_changes_nothing() {
         for op in ["move", "copy"] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "same").unwrap();
             workspace.create_dir("to").unwrap();
             let held = [
-                ("to/a.md", state.gate.test_hold_key("to/a.md").await),
+                (
+                    "to/a.md",
+                    state.workspace.gate.test_hold_key("to/a.md").await,
+                ),
                 (
                     "to/a copy.md",
-                    state.gate.test_hold_key("to/a copy.md").await,
+                    state.workspace.gate.test_hold_key("to/a copy.md").await,
                 ),
             ];
             let request = tokio::spawn({
@@ -35678,7 +35924,7 @@ mod text_safety_tests {
             // Each plan's name is taken while the transfer waits for it.
             for (name, key) in held {
                 tokio::time::timeout(deadline, async {
-                    while state.gate.test_users(name) < 2 {
+                    while state.workspace.gate.test_users(name) < 2 {
                         assert!(!request.is_finished(), "{op}: did not wait for {name}");
                         tokio::task::yield_now().await;
                     }
@@ -35712,8 +35958,8 @@ mod text_safety_tests {
             );
             assert_eq!(
                 (
-                    state.gate.test_keys_in_use(),
-                    state.gate.fences().is_empty()
+                    state.workspace.gate.test_keys_in_use(),
+                    state.workspace.gate.fences().is_empty()
                 ),
                 (0, true),
                 "{op}: nothing is held after the refusal"
@@ -35731,12 +35977,12 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("to").unwrap();
             let live = cold_history(&workspace, "from/live.md");
             let cold = cold_history(&workspace, "from/sub/cold.md");
             let old_cold = cold().unwrap().0;
-            state.doc_sessions.load_recoveries(&workspace).await;
+            state.workspace.docs.load_recoveries(&workspace).await;
             let (old, _frames, before) = attach_page(&state, "from/live.md", "old").await;
             assert_eq!(before["version"], 7);
             let (at_settle, settle) = super::move_settle_hold::hold(workspace.root(), "from");
@@ -35768,7 +36014,7 @@ mod text_safety_tests {
     async fn a_move_preserves_the_source_history_only_when_the_destination_is_an_alias() {
         for to in ["./Note.md", "note.md"] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let history = cold_history(&workspace, "Note.md");
             let before = history();
             let alias = workspace.try_exists(to).unwrap();
@@ -35787,7 +36033,7 @@ mod text_safety_tests {
     async fn a_move_refuses_a_destination_that_switched_between_alias_and_absence() {
         for was_alias in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let history = cold_history(&workspace, "source.md");
             let before = history();
             let src = root.path().join("source.md");
@@ -35813,10 +36059,10 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_collision_does_not_reselect_a_name_or_retire_the_failed_source() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("to").unwrap();
         let first = cold_history(&workspace, "first.md");
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         let (page, _frames) = confirmed_unwritten_edit(&state, "last.md").await;
         let (moving, held) = held_at_rename(
             &state,
@@ -35847,19 +36093,19 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_move_keeps_the_claim_and_retires_unloaded_source_descendants() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let source = cold_history(&workspace, "from/sub/a.md");
         let destination = cold_history(&workspace, "to/sub/a.md");
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state.workspace.docs.load_recoveries(&workspace).await;
         workspace.remove("to").unwrap();
         let (moving, held) = held_move(&state, "from", "to").await;
         moving.abort();
         let _ = moving.await;
-        let docs = &state.doc_sessions;
+        let docs = &state.workspace.docs;
         assert_eq!(destination(), None);
         assert!(source().is_some());
         assert_eq!(docs.gate().test_users("to/sub/a.md"), 0);
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let mut pending_source = std::pin::pin!(docs.http_read("from/new.md", None, generation));
         assert!(futures::poll!(&mut pending_source).is_pending());
         assert!(!docs.has_read_pin("from/new.md"));
@@ -35885,7 +36131,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_within_the_flush_delay_takes_the_confirmed_edit_with_the_file() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
         page.push(
@@ -35909,7 +36155,8 @@ mod text_safety_tests {
         // The page rekeys its tab: it releases the old path.
         drop(page);
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(
                 &workspace,
                 WatchEvent::rename(
@@ -35921,7 +36168,7 @@ mod text_safety_tests {
                 ),
             )
             .await;
-        let old = state.doc_sessions.get("a.md");
+        let old = state.workspace.docs.get("a.md");
         let flushed_old = match &old {
             Some(old) => flush_session(old, &workspace, &state.self_writes).await,
             None => false,
@@ -35945,7 +36192,7 @@ mod text_safety_tests {
         state: &Arc<AppState>,
         path: &str,
     ) -> (DocAttachHandle, UnboundedReceiver<String>) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text(path, "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(state, path, "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
@@ -35976,7 +36223,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_folder_move_takes_the_confirmed_edits_under_it_with_its_files() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let _pages = [
             confirmed_unwritten_edit(&state, "notes/a.md").await,
@@ -36023,10 +36270,11 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_drawing_moved_within_the_flush_delay_takes_its_confirmed_elements_with_it() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "d.excalidraw", "w-page")
             .await
             .unwrap();
@@ -36060,7 +36308,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_over_edits_it_cannot_write_is_refused_and_moves_nothing() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         workspace.write_text("t.md", "plain").unwrap();
         workspace.write_text("gone/keep.md", "kept").unwrap();
@@ -36085,9 +36333,13 @@ mod text_safety_tests {
             "gone/r.md",
             WorkspaceGeneration::default(),
         );
-        state.doc_sessions.reconcile_event(&workspace, event).await;
+        state
+            .workspace
+            .docs
+            .reconcile_event(&workspace, event)
+            .await;
         removed.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert_eq!(
             (
                 conflicted.session().http_write_view().conflict_mtime_ns,
@@ -36201,7 +36453,7 @@ mod text_safety_tests {
         tokio::task::JoinHandle<(StatusCode, Value)>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (at, release) = super::move_gap_hold::hold(workspace.root(), from);
         let mut moving = tokio::spawn({
             let state = Arc::clone(state);
@@ -36331,9 +36583,9 @@ mod text_safety_tests {
     /// flusher's tick looks again.
     async fn past_the_corroboration_window(state: &Arc<AppState>) {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let workspace = state.try_workspace().unwrap();
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        state.scene_sessions.reconcile_pending(&workspace).await;
+        let workspace = state.workspace.test_workspace().unwrap();
+        state.workspace.docs.reconcile_pending(&workspace).await;
+        state.workspace.scenes.reconcile_pending(&workspace).await;
     }
 
     /// A move marks each document session it writes before it lets go of
@@ -36350,7 +36602,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for window in ["before the rename", "after the rename"] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let epoch = page.session().epoch().to_string();
             let (_other, mut other_frames, _) = attach_page(&state, "a.md", "w-other").await;
@@ -36368,7 +36620,8 @@ mod text_safety_tests {
                 let pushed = late().await;
                 let (moved, _) = release_move(moving, held).await;
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .reconcile_event(&workspace, renamed("a.md", "b.md"))
                     .await;
                 (moved, pushed)
@@ -36381,7 +36634,8 @@ mod text_safety_tests {
                 )
                 .await;
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .reconcile_event(&workspace, renamed("a.md", "b.md"))
                     .await;
                 (moved, late().await)
@@ -36465,10 +36719,11 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for window in ["before the rename", "after the rename"] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("d.excalidraw", BOARD).unwrap();
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "d.excalidraw", "w-page")
                 .await
                 .unwrap();
@@ -36481,7 +36736,8 @@ mod text_safety_tests {
                 "fixture: the element is confirmed"
             );
             let mut other = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "d.excalidraw", "w-other")
                 .await
                 .unwrap();
@@ -36492,7 +36748,8 @@ mod text_safety_tests {
                 let pushed = late();
                 let (moved, _) = release_move(moving, held).await;
                 state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .reconcile_event(&workspace, renamed("d.excalidraw", "e.excalidraw"))
                     .await;
                 (moved, pushed)
@@ -36505,7 +36762,8 @@ mod text_safety_tests {
                 )
                 .await;
                 state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .reconcile_event(&workspace, renamed("d.excalidraw", "e.excalidraw"))
                     .await;
                 (moved, late())
@@ -36567,7 +36825,7 @@ mod text_safety_tests {
         };
 
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let epoch = page.session().epoch().to_string();
         let (moving, held) = held_move(&state, "a.md", "b.md").await;
@@ -36576,7 +36834,8 @@ mod text_safety_tests {
         let reported = tokio::time::timeout(
             bounded,
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .reconcile_event(&workspace, modified("a.md")),
         )
         .await
@@ -36591,7 +36850,8 @@ mod text_safety_tests {
             .await;
         let (moved, answer) = release_move(moving, held).await;
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, modified("a.md"))
             .await;
         let document = (
@@ -36606,7 +36866,8 @@ mod text_safety_tests {
 
         workspace.write_text("d.excalidraw", BOARD).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "d.excalidraw", "w-page")
             .await
             .unwrap();
@@ -36618,7 +36879,8 @@ mod text_safety_tests {
         let reported = tokio::time::timeout(
             bounded,
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .reconcile_event(&workspace, modified("d.excalidraw")),
         )
         .await
@@ -36626,7 +36888,8 @@ mod text_safety_tests {
         let pushed = canvas.push(vec![element("late", 1)], None, None);
         let (moved, answer) = release_move(moving, held).await;
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .reconcile_event(&workspace, modified("d.excalidraw"))
             .await;
         let file = std::fs::read_to_string(root.path().join("d.excalidraw")).unwrap_or_default();
@@ -36676,14 +36939,15 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_whose_rename_fails_leaves_the_sessions_it_wrote_as_they_were() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("b.md", "other").unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
         workspace.write_text("e.excalidraw", BOARD).unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let epoch = page.session().epoch().to_string();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "d.excalidraw", "w-page")
             .await
             .unwrap();
@@ -36775,14 +37039,14 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, held) = held_at_rename(&state, "a.md", uri, body.to_string()).await;
             // The move wrote the session: a tab that reads the file now gets
             // this time.
             let token = workspace.stat("a.md").unwrap().mtime_ns.unwrap();
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let write = tokio::spawn({
                 let state = Arc::clone(&state);
                 let uri = format!("/api/fs/a.md?expected_mtime_ns={token}");
@@ -36794,15 +37058,15 @@ mod text_safety_tests {
             });
             let mut most = 0;
             until("the write asked the gate", || {
-                most = most.max(state.gate.test_users("a.md"));
-                write.is_finished() || state.gate.test_attempts() > before
+                most = most.max(state.workspace.gate.test_users("a.md"));
+                write.is_finished() || state.workspace.gate.test_attempts() > before
             })
             .await;
             let (written, most_users) =
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
                     let mut most = most;
                     while !write.is_finished() {
-                        most = most.max(state.gate.test_users("a.md"));
+                        most = most.max(state.workspace.gate.test_users("a.md"));
                         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                     }
                     (write.await.unwrap(), most)
@@ -36933,10 +37197,11 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .test_set_push_deadline(std::time::Duration::from_secs(3600));
             workspace.write_text(path, "hello").unwrap();
             let (page, _frames, _) = attach_page(&state, path, "w-page").await;
@@ -36953,7 +37218,7 @@ mod text_safety_tests {
                 async move { http(&state, "POST", uri, body).await }
             });
             until_yielding("the move holds the session's key", || {
-                state.gate.test_users(path) > 0
+                state.workspace.gate.test_users(path) > 0
             })
             .await;
             for _ in 0..64 {
@@ -37037,11 +37302,12 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             workspace.write_text(path, BOARD).unwrap();
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, path, "w-page")
                 .await
                 .unwrap();
@@ -37153,13 +37419,14 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             if let Some(cutoff) = cutoff {
                 super::move_cutoff_length::set(workspace.root(), cutoff);
             }
             workspace.create_dir("shelf").unwrap();
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .test_set_push_deadline(std::time::Duration::from_secs(3600));
             let (page_a, _frames_a) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/b.md", "hello").unwrap();
@@ -37201,9 +37468,9 @@ mod text_safety_tests {
             let file_a = workspace.read_text("d/a.md").ok();
             let pushed_a = push_at_end(&page_a, &workspace, "Z").await;
             let gate = (
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
-                state.gate.test_tree_free(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
+                state.workspace.gate.test_tree_free(),
             );
             release_b.send(()).unwrap();
             until_yielding("the held push of d/b.md is answered", || {
@@ -37264,7 +37531,7 @@ mod text_safety_tests {
     async fn a_refused_move_frees_every_flag() {
         let refused = {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (conflicted, _conflicted_frames) = confirmed_unwritten_edit(&state, "c.md").await;
             let stat = workspace.stat("c.md").unwrap();
@@ -37273,7 +37540,8 @@ mod text_safety_tests {
                 .test_force_conflict("theirs\n".to_string(), &stat);
             workspace.write_text("d.excalidraw", BOARD).unwrap();
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "d.excalidraw", "w-page")
                 .await
                 .unwrap();
@@ -37301,14 +37569,15 @@ mod text_safety_tests {
         };
         let late = {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, held) = held_move(&state, "a.md", "b.md").await;
             workspace.write_text("b.md", "taken\n").unwrap();
             let (moved, _) = release_move(moving, held).await;
             workspace.write_text("d.excalidraw", BOARD).unwrap();
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, "d.excalidraw", "w-page")
                 .await
                 .unwrap();
@@ -37373,9 +37642,9 @@ mod text_safety_tests {
     /// raised in `state`'s gate: `(0, true, true)` where nothing is held.
     fn gate_held(state: &AppState) -> (usize, bool, bool) {
         (
-            state.gate.test_keys_in_use(),
-            state.gate.test_tree_free(),
-            state.gate.fences().is_empty(),
+            state.workspace.gate.test_keys_in_use(),
+            state.workspace.gate.test_tree_free(),
+            state.workspace.gate.fences().is_empty(),
         )
     }
 
@@ -37424,7 +37693,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, asked_to_make};
         use std::sync::atomic::Ordering;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::fs::create_dir(root.join("top")).unwrap();
         workspace.write_text("a.md", "moved\n").unwrap();
@@ -37434,7 +37703,7 @@ mod text_safety_tests {
             let (state, seen, shallower) =
                 (Arc::clone(&state), Arc::clone(&seen), root.join("top/x"));
             move || {
-                let gate = &state.gate;
+                let gate = &state.workspace.gate;
                 *seen.lock().unwrap() = Some((
                     keys.map(|key| gate.test_users(key)),
                     gate.test_keys_in_use(),
@@ -37444,7 +37713,7 @@ mod text_safety_tests {
             }
         });
         let (_shallower, asked_shallower) = asked_to_make(&workspace, "top/x", || {});
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let (status, _, answer) = answered(
             &state,
             "POST",
@@ -37458,7 +37727,7 @@ mod text_safety_tests {
                 answer["renamed"].clone(),
                 seen.lock().unwrap().take(),
                 asked_shallower.load(Ordering::SeqCst),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
             ),
             (
                 StatusCode::OK,
@@ -37482,7 +37751,7 @@ mod text_safety_tests {
         );
 
         workspace.write_text("c.md", "into top\n").unwrap();
-        let folder = state.gate.test_hold_key("top").await;
+        let folder = state.workspace.gate.test_hold_key("top").await;
         let (status, _, answer) = answered(
             &state,
             "POST",
@@ -37490,7 +37759,7 @@ mod text_safety_tests {
             r#"{"from":"c.md","to":"top/c.md"}"#,
         )
         .await;
-        let users = state.gate.test_users("top");
+        let users = state.workspace.gate.test_users("top");
         drop(folder);
         assert_eq!(
             (
@@ -37516,7 +37785,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, asked_to_make, entries_in};
         use std::sync::atomic::Ordering;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
@@ -37533,7 +37802,7 @@ mod text_safety_tests {
         let (_deepest, _) = asked_to_make(&workspace, "new/sub", {
             let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
             move || {
-                let gate = &state.gate;
+                let gate = &state.workspace.gate;
                 *seen.lock().unwrap() = Some((
                     keys.map(|key| gate.test_users(key)),
                     gate.test_keys_in_use(),
@@ -37542,7 +37811,7 @@ mod text_safety_tests {
             }
         });
         let (_shallower, asked_shallower) = asked_to_make(&workspace, "new", || {});
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let (status, _, answer) = answered(
             &state,
             "POST",
@@ -37556,7 +37825,7 @@ mod text_safety_tests {
                 answer["moved"].clone(),
                 seen.lock().unwrap().take(),
                 asked_shallower.load(Ordering::SeqCst),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
             ),
             (
                 StatusCode::OK,
@@ -37614,7 +37883,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
             let (_shallower, asked_shallower) = asked_to_make(&workspace, "new", || {});
@@ -37622,7 +37891,7 @@ mod text_safety_tests {
                 let at = root.join("a.md");
                 move || std::fs::remove_file(at).unwrap()
             });
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let (status, _, answer) = answered(&state, "POST", uri, body).await;
             answers.push((
                 route,
@@ -37631,7 +37900,7 @@ mod text_safety_tests {
                 status,
                 root.join("new").exists(),
                 gate_held(&state),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
             ));
             expected.push((
                 route,
@@ -37665,7 +37934,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, asked_to_make, entries_in};
         let theirs = {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
             let (_shallower, _) = asked_to_make(&workspace, "new", {
@@ -37693,7 +37962,7 @@ mod text_safety_tests {
         };
         let not_empty = {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
             let (status, _, answer) = answered_with_steps(
@@ -37725,7 +37994,7 @@ mod text_safety_tests {
         };
         let later_item = {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.write_text("b.md", "b\n").unwrap();
@@ -37836,7 +38105,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
             let frozen = Arc::new(std::sync::Mutex::new(None));
@@ -37890,21 +38159,21 @@ mod text_safety_tests {
         use crate::path_gate::Op;
         let frozen_answer = parts_of(super::editors_frozen_response("move")).await;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         let (moving, release) = held_move_answered(&state, "a.md", "new/a.md").await;
-        let other = crate::path_gate::top_level(state.gate.admit(
+        let other = crate::path_gate::top_level(state.workspace.gate.admit(
             Op::Write,
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
             vec!["other.md".to_owned()],
             None,
         ))
         .await
         .expect("the test's own lease");
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         assert!(release.send(()).is_ok(), "the move waits at its gap");
         until("the move tries its exclusive re-entry", || {
-            state.gate.test_attempts() > before
+            state.workspace.gate.test_attempts() > before
         })
         .await;
         let freeze = crate::routes::EditorFreeze::new(&state);
@@ -37966,7 +38235,7 @@ mod text_safety_tests {
         ] {
             let once = {
                 let (_cfg, _root, state) = divert_app();
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 let root = workspace.root().to_path_buf();
                 workspace.write_text("a.md", "a\n").unwrap();
                 let (_p, asked_p) = asked_to_make(&workspace, "p", || {});
@@ -37974,7 +38243,7 @@ mod text_safety_tests {
                 let (_q, asked_q) = asked_to_make(&workspace, "p/q", {
                     let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
                     move || {
-                        let gate = &state.gate;
+                        let gate = &state.workspace.gate;
                         *seen.lock().unwrap() = Some((
                             ["p", "p/q", crate::path_gate::ROOT_KEY]
                                 .map(|key| gate.test_users(key)),
@@ -37983,7 +38252,7 @@ mod text_safety_tests {
                     }
                 });
                 super::create_plan_hold::set(&root, planned_at, made_by_another(root.join("p")));
-                let before = state.gate.test_attempts();
+                let before = state.workspace.gate.test_attempts();
                 let (status, _, answer) = answered(&state, "POST", uri, body).await;
                 let held = seen.lock().unwrap().take();
                 (
@@ -37991,14 +38260,14 @@ mod text_safety_tests {
                     asked_p.load(Ordering::SeqCst),
                     asked_q.load(Ordering::SeqCst),
                     held,
-                    state.gate.test_attempts() - before,
+                    state.workspace.gate.test_attempts() - before,
                     std::fs::read_to_string(root.join(planned_at)).ok(),
                     answer.to_string(),
                 )
             };
             let twice = {
                 let (_cfg, _root, state) = divert_app();
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 let root = workspace.root().to_path_buf();
                 workspace.write_text("a.md", "a\n").unwrap();
                 let (_p, asked_p) = asked_to_make(&workspace, "p", || {});
@@ -38085,18 +38354,18 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), cutoff);
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.create_dir("to").unwrap();
-            let held = state.gate.test_hold_key("a.md").await;
+            let held = state.workspace.gate.test_hold_key("a.md").await;
             let start = tokio::time::Instant::now();
             let answer = answered(&state, "POST", uri, body).await;
             let waited = start.elapsed();
             let after = (
                 root.path().join("to/a.md").exists(),
-                state.gate.test_keys_in_use(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.fences().is_empty(),
             );
             drop(held);
             answers.push((route, answer, waited.min(ADMISSION_WAIT), after));
@@ -38139,7 +38408,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
             std::fs::create_dir(root.join("e")).unwrap();
@@ -38147,19 +38416,20 @@ mod text_safety_tests {
             let (_made, asked) = asked_to_make(&workspace, "e", {
                 let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
                 move || {
-                    *seen.lock().unwrap() = Some(state.gate.test_users(crate::path_gate::ROOT_KEY));
+                    *seen.lock().unwrap() =
+                        Some(state.workspace.gate.test_users(crate::path_gate::ROOT_KEY));
                 }
             });
             super::create_plan_hold::set(&root, planned_at, {
                 let at = root.join("e");
                 Box::new(move || std::fs::remove_dir(at).unwrap())
             });
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let (status, _, answer) = answered(&state, "POST", uri, body).await;
             answers.push((
                 route,
                 status,
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 asked.load(Ordering::SeqCst),
                 seen.lock().unwrap().take(),
                 std::fs::read_to_string(root.join(planned_at)).ok(),
@@ -38195,7 +38465,7 @@ mod text_safety_tests {
     async fn a_move_planned_again_keeps_its_first_deadline() {
         use super::doc_divert_tests::{answered, path_busy, until_queued};
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("s.md", "s\n").unwrap();
         let (reached, at_second) = tokio::sync::oneshot::channel::<()>();
@@ -38211,7 +38481,11 @@ mod text_safety_tests {
                 super::create_plan_hold::set(&root, "a/b/x.md", second);
             })
         });
-        let parent = state.gate.test_hold_key(crate::path_gate::ROOT_KEY).await;
+        let parent = state
+            .workspace
+            .gate
+            .test_hold_key(crate::path_gate::ROOT_KEY)
+            .await;
         let start = tokio::time::Instant::now();
         let mut moving = tokio::spawn({
             let state = Arc::clone(&state);
@@ -38229,7 +38503,7 @@ mod text_safety_tests {
         tokio::time::sleep(crate::path_gate::ADMISSION_WAIT * 3 / 5).await;
         drop(parent);
         let leaf = tokio::select! {
-            _ = at_second => state.gate.test_hold_key("a/b/x.md").await,
+            _ = at_second => state.workspace.gate.test_hold_key("a/b/x.md").await,
             answer = &mut moving => {
                 panic!("the move answered {answer:?} before a second admission")
             }
@@ -38247,7 +38521,7 @@ mod text_safety_tests {
             "(a/b made, the source left)"
         );
         drop(leaf);
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// Two moves into one new folder, each planned from a look taken before
@@ -38262,7 +38536,7 @@ mod text_safety_tests {
     async fn two_moves_into_one_new_folder_both_move_their_files() {
         use super::doc_divert_tests::{answered, entries_in};
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
@@ -38281,13 +38555,13 @@ mod text_safety_tests {
             let state = Arc::clone(&state);
             tokio::spawn(async move { answered(&state, "POST", "/api/move", body).await })
         };
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let (a, b) = (
             spawn_move(r#"{"from":"a.md","to":"new/a.md"}"#),
             spawn_move(r#"{"from":"b.md","to":"new/b.md"}"#),
         );
         let (a, b) = (a.await.unwrap(), b.await.unwrap());
-        let attempts = state.gate.test_attempts() - before;
+        let attempts = state.workspace.gate.test_attempts() - before;
         assert_eq!(
             (a.0, b.0, attempts >= 8),
             (StatusCode::OK, StatusCode::OK, true),
@@ -38325,7 +38599,7 @@ mod text_safety_tests {
     async fn a_link_that_leads_nowhere_on_a_moves_way_answers_as_each_route_does() {
         use super::doc_divert_tests::answered;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::os::unix::fs::symlink("nowhere", root.join("dl")).unwrap();
         let (page_a, _frames_a) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -38414,9 +38688,9 @@ mod text_safety_tests {
                 r#"{"op":"move","sources":["absent.md"],"dest_dir":"j"}"#,
             ),
         ] {
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let answer = answered(&state, "POST", uri, body).await;
-            answers.push((arm, answer, state.gate.test_attempts() - before));
+            answers.push((arm, answer, state.workspace.gate.test_attempts() - before));
         }
         let looked_under = answer_to(&workspace.missing_folders("n/x.md").unwrap_err()).await;
         let leads = |link: &str| std::fs::read_link(root.join(link)).ok();
@@ -38498,7 +38772,7 @@ mod text_safety_tests {
         use std::sync::atomic::Ordering;
         let refused = {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             let (conflicted, _frames) = confirmed_unwritten_edit(&state, "c.md").await;
             let stat = workspace.stat("c.md").unwrap();
@@ -38523,7 +38797,7 @@ mod text_safety_tests {
         };
         let taken = {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (_deeper, _) = asked_to_make(&workspace, "new/sub", {
@@ -38589,7 +38863,7 @@ mod text_safety_tests {
     async fn a_move_through_a_file_answers_as_its_preflight_does() {
         use super::doc_divert_tests::{answered, entries_in};
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::fs::write(root.join("f"), "file").unwrap();
         workspace.write_text("a.md", "hello").unwrap();
@@ -38604,13 +38878,13 @@ mod text_safety_tests {
         ] {
             let refused = answer_to(&workspace.preflight_rename(from, to).unwrap_err()).await;
             let body = json!({"from": from, "to": to}).to_string();
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let answer = answered(&state, "POST", "/api/move", &body).await;
             answers.push((
                 from,
                 to,
                 answer,
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 push_at_end(&page, &workspace, "Z").await,
                 entries_in(&root) == entries,
                 gate_held(&state),
@@ -38663,7 +38937,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (entered, at_write) = tokio::sync::oneshot::channel();
@@ -38742,7 +39016,8 @@ mod text_safety_tests {
     async fn an_equal_body_on_the_disk_path_writes_nothing() {
         let (_cfg, root, state) = divert_app();
         state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .write_text("n.md", "hello")
             .unwrap();
@@ -38782,7 +39057,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_draft_write_is_safe_to_repeat_and_can_create_only() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let id = workspace
             .create_draft("untitled", "draft.md", "seed")
             .unwrap();
@@ -38868,7 +39143,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_session_write_naming_an_equal_base_is_taken_across_objects() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (_page, _frames, _) = attach_page(&state, "n.md", "w-page").await;
         let base = hex(&crate::self_writes::normalized_text_sha256("hello"));
@@ -38906,7 +39181,8 @@ mod text_safety_tests {
         assert_eq!(unnamed, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("n.md")
                 .unwrap()
                 .http_read_view()
@@ -38921,17 +39197,18 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_read_of_a_removed_session_goes_to_the_disk() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "n.md", "w-page").await;
         std::fs::remove_file(root.path().join("n.md")).unwrap();
         let removed = WatchEvent::file(WatchKind::Removed, "n.md", WorkspaceGeneration::default());
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, removed)
             .await;
         page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert!(page.session().is_removed());
 
         let (gone, _) = http(&state, "GET", "/api/fs/n.md", "").await;
@@ -38979,7 +39256,8 @@ mod text_safety_tests {
 
     fn session_text(state: &Arc<AppState>, path: &str) -> String {
         state
-            .doc_sessions
+            .workspace
+            .docs
             .get(path)
             .unwrap()
             .http_read_view()
@@ -38993,7 +39271,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_write_that_arrived_before_an_attach_is_fenced_whatever_object_it_names() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         // The object at the path now, at version 0 with an id of its own.
@@ -39027,7 +39305,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_write_that_arrived_before_an_attach_is_fenced_at_a_version_the_text_returned_to() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (other, mut other_frames, opened) = attach_page(&state, "n.md", "w-other").await;
         let epoch = opened["epoch"].as_str().unwrap().to_string();
@@ -39108,7 +39386,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn every_spelling_of_a_path_meets_its_session() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("notes/n.md", "hello").unwrap();
         let token = workspace.stat("notes/n.md").unwrap().mtime_ns.unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "notes/n.md", "w-page").await;
@@ -39166,7 +39444,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn every_spelling_of_a_path_attaches_to_its_one_session() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("notes/n.md", "hello").unwrap();
         workspace
             .write_text(
@@ -39176,13 +39454,15 @@ mod text_safety_tests {
             .unwrap();
         let (page, _frames, _) = attach_page(&state, "notes/n.md", "w-page").await;
         let canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "notes/b.excalidraw", "w-page")
             .await
             .unwrap();
         for spelling in SPELLINGS {
             let other = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, spelling, "w-other", None)
                 .await
                 .unwrap();
@@ -39192,7 +39472,8 @@ mod text_safety_tests {
             );
             let drawing = spelling.replace("n.md", "b.excalidraw");
             let other = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, &drawing, "w-other")
                 .await
                 .unwrap();
@@ -39211,7 +39492,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn create_only_is_refused_by_a_live_document_session() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (_page, _frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
@@ -39239,11 +39520,12 @@ mod text_safety_tests {
     #[tokio::test]
     async fn create_only_is_refused_by_a_live_drawing_session() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("b.excalidraw", board).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "w-page")
             .await
             .unwrap();
@@ -39404,7 +39686,7 @@ mod text_safety_tests {
         state: &Arc<AppState>,
         root: &std::path::Path,
     ) -> (DocAttachHandle, UnboundedReceiver<String>, String) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         std::fs::OpenOptions::new()
             .write(true)
@@ -39527,14 +39809,14 @@ mod text_safety_tests {
     async fn a_version_only_write_looks_at_its_path_under_the_paths_lock() {
         let (_cfg, root, state) = divert_app();
         let (page, mut frames, epoch) = session_with_no_file_time(&state, root.path()).await;
-        let held = state.gate.test_hold_key("n.md").await;
+        let held = state.workspace.gate.test_hold_key("n.md").await;
         let write = tokio::spawn({
             let state = Arc::clone(&state);
             let uri = format!("/api/fs/n.md?authority_version=1&authority_epoch={epoch}");
             async move { http(&state, "PUT", &uri, "mine").await }
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.gate.test_users("n.md") < 2 {
+        while state.workspace.gate.test_users("n.md") < 2 {
             assert!(
                 !write.is_finished(),
                 "the write was answered without waiting for the path's lock"
@@ -39655,7 +39937,7 @@ mod text_safety_tests {
         use chan_workspace::workspace::empty_removal_hooks::{at, Step};
         use std::io::Write as _;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         for name in ["in-place.md", "replaced.md", "beside.md", "empty.md"] {
             workspace.write_text(name, "").unwrap();
         }
@@ -39760,7 +40042,7 @@ mod text_safety_tests {
         use chan_workspace::workspace::empty_removal_hooks::{at, Step};
         use std::io::Write as _;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         for name in ["kept.md", "beside.md", "empty.md"] {
             workspace.write_text(name, "").unwrap();
         }
@@ -39850,9 +40132,9 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_empty_file_discard_waits_for_frozen_editors() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("e.md", "").unwrap();
-        let frozen = state.doc_sessions.freeze();
+        let frozen = state.workspace.docs.freeze();
         let (status, body) = http(&state, "DELETE", "/api/fs/e.md?if_empty=1", "").await;
         assert_eq!(
             (status, root.path().join("e.md").exists()),
@@ -39875,7 +40157,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_empty_file_discard_writes_nothing_while_the_editors_are_frozen() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
@@ -39894,7 +40176,7 @@ mod text_safety_tests {
             "fixture: the session holds the emptied text, not yet written"
         );
 
-        let frozen = state.doc_sessions.freeze();
+        let frozen = state.workspace.docs.freeze();
         let (status, body) = http(&state, "DELETE", "/api/fs/n.md?if_empty=1", "").await;
         let file = std::fs::read_to_string(root.path().join("n.md")).ok();
         drop(frozen);
@@ -39916,7 +40198,7 @@ mod text_safety_tests {
     async fn a_push_racing_an_empty_file_discard_waits_for_the_removal() {
         use chan_workspace::workspace::empty_removal_hooks::{at, Step};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("e.md", "").unwrap();
         let (page, _frames, _) = attach_page(&state, "e.md", "w-page").await;
         let (other, _other_frames, _) = attach_page(&state, "e.md", "w-other").await;
@@ -39964,7 +40246,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_crlf_classic_write_enters_a_session_as_lf() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "a\nb\n").unwrap();
         workspace.write_text("m.md", "x\ny\n").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
@@ -40027,7 +40309,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_attach_to_a_removed_session_whose_file_is_back_gets_the_file() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let board = |id: &str| {
             json!({
                 "type": "excalidraw", "version": 2, "source": "t",
@@ -40043,7 +40325,8 @@ mod text_safety_tests {
         let (first, mut first_frames, _) = attach_page(&state, "n.md", "w-first").await;
         let (absent, _absent_frames, _) = attach_page(&state, "absent.md", "w-first").await;
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "w-first")
             .await
             .unwrap();
@@ -40053,19 +40336,21 @@ mod text_safety_tests {
             let removed =
                 WatchEvent::file(WatchKind::Removed, name, WorkspaceGeneration::default());
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .reconcile_event(&workspace, removed.clone())
                 .await;
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .reconcile_event(&workspace, removed)
                 .await;
         }
         first.session().test_backdate_pending_removal();
         absent.session().test_backdate_pending_removal();
         canvas.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        state.scene_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
+        state.workspace.scenes.reconcile_pending(&workspace).await;
         assert!(
             first.session().is_removed()
                 && absent.session().is_removed()
@@ -40080,19 +40365,22 @@ mod text_safety_tests {
         std::fs::write(root.path().join("b.excalidraw"), board("new")).unwrap();
 
         let mut second = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "w-second", None)
             .await
             .unwrap();
         let second_frames = drain(&mut second.take_frames());
         let mut still_absent = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "absent.md", "w-second", None)
             .await
             .unwrap();
         let absent_frames = drain(&mut still_absent.take_frames());
         let mut second_canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "w-second")
             .await
             .unwrap();
@@ -40141,13 +40429,14 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_empty_replacement_starts_a_fresh_document_and_discards_the_old_drawing() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (page, _frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("b.excalidraw", board).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "w-page")
             .await
             .unwrap();
@@ -40191,18 +40480,20 @@ mod text_safety_tests {
             let removed =
                 WatchEvent::file(WatchKind::Removed, name, WorkspaceGeneration::default());
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .reconcile_event(&workspace, removed.clone())
                 .await;
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .reconcile_event(&workspace, removed)
                 .await;
         }
         page.session().test_backdate_pending_removal();
         canvas.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        state.scene_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
+        state.workspace.scenes.reconcile_pending(&workspace).await;
         assert!(
             page.session().is_removed() && canvas.session().is_removed(),
             "fixture: both removals are held"
@@ -40242,7 +40533,7 @@ mod text_safety_tests {
     async fn a_file_back_that_cannot_be_read_leaves_a_removed_session_removed() {
         use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let board = json!({
             "type": "excalidraw", "version": 2, "source": "t",
             "elements": [{"id": "let-go", "type": "rectangle", "version": 1, "versionNonce": 1,
@@ -40266,7 +40557,8 @@ mod text_safety_tests {
         let mut canvases = Vec::new();
         for name in ["b.excalidraw", "c.excalidraw"] {
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, name, "w-first")
                 .await
                 .unwrap();
@@ -40278,11 +40570,13 @@ mod text_safety_tests {
             let removed =
                 WatchEvent::file(WatchKind::Removed, name, WorkspaceGeneration::default());
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .reconcile_event(&workspace, removed.clone())
                 .await;
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .reconcile_event(&workspace, removed)
                 .await;
         }
@@ -40290,8 +40584,8 @@ mod text_safety_tests {
         for (canvas, _) in &canvases {
             canvas.session().test_backdate_pending_removal();
         }
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        state.scene_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
+        state.workspace.scenes.reconcile_pending(&workspace).await;
         let all_removed =
             |canvases: &[(crate::path_gate::scene_sessions::SceneAttachHandle, _)]| {
                 page.session().is_removed()
@@ -40352,7 +40646,8 @@ mod text_safety_tests {
                 .collect::<Vec<_>>()
         };
         let second = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "n.md", "w-second", None)
             .await;
         assert!(matches!(
@@ -40360,11 +40655,12 @@ mod text_safety_tests {
             Err(crate::path_gate::doc_sessions::AttachError::Workspace(_))
         ));
         assert!(page.terminated());
-        assert!(state.doc_sessions.get("n.md").is_none());
+        assert!(state.workspace.docs.get("n.md").is_none());
         let mut heard = Vec::new();
         for name in ["b.excalidraw", "c.excalidraw"] {
             let mut canvas = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .attach(&workspace, name, "w-second")
                 .await
                 .unwrap();
@@ -40393,7 +40689,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_write_naming_a_session_that_is_gone_creates_only() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let object = "0123456789abcdef0123456789abcdef";
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         let theirs_board = json!({
@@ -40427,11 +40723,12 @@ mod text_safety_tests {
             WorkspaceGeneration::default(),
         );
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, removed)
             .await;
         page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert!(page.session().is_removed(), "fixture: the removal is held");
         std::fs::write(root.path().join("gone.md"), "theirs\n").unwrap();
 
@@ -40538,7 +40835,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_create_only_write_never_replaces_a_file_that_appears_before_its_rename() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let id = workspace.create_draft("d", "draft.md", "hello").unwrap();
         let object = "0123456789abcdef0123456789abcdef";
         let mut answers = Vec::new();
@@ -40620,7 +40917,7 @@ mod text_safety_tests {
     async fn a_session_write_naming_no_file_time_never_replaces_a_file_put_there_before_its_rename()
     {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames, _) = session_with_no_file_time(&state, root.path()).await;
         let hook = theirs_before_publish(&workspace, "n.md");
         let flushed = flush_session(page.session(), &workspace, &state.self_writes).await;
@@ -40632,7 +40929,7 @@ mod text_safety_tests {
         );
 
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("o.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "o.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
@@ -40647,11 +40944,12 @@ mod text_safety_tests {
         std::fs::remove_file(root.path().join("o.md")).unwrap();
         let removed = WatchEvent::file(WatchKind::Removed, "o.md", WorkspaceGeneration::default());
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, removed)
             .await;
         page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         drain(&mut frames);
         assert_eq!(
             page.session().http_write_view().conflict_mtime_ns,
@@ -40695,7 +40993,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_empty_file_discard_answers_by_the_text_its_session_will_write() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
@@ -40732,7 +41030,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_empty_file_discard_deletes_only_an_empty_file() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("empty.md", "").unwrap();
         workspace
             .write_text("filled.md", "an agent wrote this\n")
@@ -40917,7 +41215,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_draft_past_the_text_write_limit_is_judged_whole() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let id = workspace.create_draft("big", "draft.md", "seed").unwrap();
         judge_saves_of_a_file_past_the_limit(
             &state,
@@ -40967,7 +41265,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn judging_a_save_reads_the_file_a_chunk_at_a_time() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let limit = 4 * chan_workspace::TEXT_WRITE_LIMIT as usize;
         let text = format!("{}\r\nb", "a".repeat(limit));
         let other = format!("{}\r\nc", "a".repeat(limit));
@@ -41019,7 +41317,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_equal_disk_body_answers_the_token_of_the_file_it_read() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let id = workspace.create_draft("d", "draft.md", "hello").unwrap();
         let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
@@ -41061,7 +41359,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_retry_whose_first_attempt_lands_while_its_body_arrives_succeeds() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let stale = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         advance_mtime(root.path(), "n.md");
@@ -41083,7 +41381,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_early_refusal_names_the_file_as_it_is_when_the_body_differs() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let stale = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         advance_mtime(root.path(), "n.md");
@@ -41111,7 +41409,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_write_naming_its_base_that_arrived_before_a_first_attach_is_fenced() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let (_other, _other_frames, _) = attach_page(&state, "n.md", "w-other").await;
         let (_, read) = http(&state, "GET", "/api/fs/n.md", "").await;
@@ -41215,13 +41513,14 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_disk_write_waits_for_an_attach_between_its_read_and_its_insert() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
         let (entered, at_insert) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_hold_next_build(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
@@ -41230,7 +41529,8 @@ mod text_safety_tests {
             let (state, workspace) = (state.clone(), workspace.clone());
             tokio::spawn(async move {
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .attach(&workspace, "n.md", "w-page", None)
                     .await
                     .map(|mut handle| (handle.take_frames(), handle))
@@ -41303,7 +41603,7 @@ mod text_safety_tests {
     async fn a_staged_write_whose_folder_moved_commits_nothing() {
         for outside in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("notes/a.md", "base").unwrap();
             let away = tempfile::TempDir::new().unwrap();
             let notes = root.path().join("notes");
@@ -41378,7 +41678,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for (stale, replaced) in [(true, false), (true, true), (false, true)] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("notes/a.md", "base").unwrap();
             let token = workspace.stat("notes/a.md").unwrap().mtime_ns.unwrap();
             let named = if stale { token + 1 } else { token };
@@ -41446,11 +41746,12 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_read_of_a_removed_drawing_session_goes_to_the_disk() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         workspace.write_text("b.excalidraw", board).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "w-page")
             .await
             .unwrap();
@@ -41462,11 +41763,12 @@ mod text_safety_tests {
             WorkspaceGeneration::default(),
         );
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .reconcile_event(&workspace, removed)
             .await;
         canvas.session().test_backdate_pending_removal();
-        state.scene_sessions.reconcile_pending(&workspace).await;
+        state.workspace.scenes.reconcile_pending(&workspace).await;
         assert!(canvas.session().is_removed());
 
         let (gone, _) = http(&state, "GET", "/api/fs/b.excalidraw", "").await;
@@ -41487,7 +41789,7 @@ mod text_safety_tests {
     async fn a_reload_over_a_gone_file_answers_the_file_gone() {
         for drawing in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (path, seed) = if drawing {
                 ("b.excalidraw", BOARD)
             } else {
@@ -41498,7 +41800,8 @@ mod text_safety_tests {
                 WatchEvent::file(WatchKind::Removed, path, WorkspaceGeneration::default());
             let held: Box<dyn std::any::Any + Send> = if drawing {
                 let mut canvas = state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .attach(&workspace, path, "w1")
                     .await
                     .unwrap();
@@ -41506,11 +41809,12 @@ mod text_safety_tests {
                 canvas.push(vec![element("typed", 1)], None, None).unwrap();
                 std::fs::remove_file(root.path().join(path)).unwrap();
                 state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .reconcile_event(&workspace, removed)
                     .await;
                 canvas.session().test_backdate_pending_removal();
-                state.scene_sessions.reconcile_pending(&workspace).await;
+                state.workspace.scenes.reconcile_pending(&workspace).await;
                 assert!(
                     canvas
                         .session()
@@ -41522,7 +41826,8 @@ mod text_safety_tests {
                 Box::new((canvas, frames))
             } else {
                 let mut page = state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .attach(&workspace, path, "w1", None)
                     .await
                     .unwrap();
@@ -41537,11 +41842,12 @@ mod text_safety_tests {
                 .unwrap();
                 std::fs::remove_file(root.path().join(path)).unwrap();
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .reconcile_event(&workspace, removed)
                     .await;
                 page.session().test_backdate_pending_removal();
-                state.doc_sessions.reconcile_pending(&workspace).await;
+                state.workspace.docs.reconcile_pending(&workspace).await;
                 assert!(
                     page.session().http_write_view().conflict_mtime_ns.is_some(),
                     "fixture: the document holds its removal as a conflict"
@@ -41585,10 +41891,11 @@ mod text_safety_tests {
 
     async fn reload_non_regular(replace: impl FnOnce(&std::path::Path)) {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -41607,7 +41914,7 @@ mod text_safety_tests {
             &json!({ "path": "a.md", "action": "reload" }).to_string(),
         )
         .await;
-        let held = state.doc_sessions.get("a.md").map(|session| {
+        let held = state.workspace.docs.get("a.md").map(|session| {
             (
                 session.is_removed(),
                 session.http_read_view().disk_conflicted,
@@ -41681,16 +41988,18 @@ mod text_safety_tests {
             UnboundedReceiver<crate::path_gate::doc_sessions::OutItem>,
         ),
     ) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut unnamed = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
         let mut frames = unnamed.take_frames();
         let mut named = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach_wire(&workspace, "a.md", "w2", None, Some("page"), None, false)
             .await
             .unwrap();
@@ -41733,7 +42042,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reload_drafts_a_dirty_head_and_announces_it() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let ((unnamed, mut frames), (_named, mut items)) =
             conflicted_pages(&state, "mine\n", "theirs\n").await;
         let session = Arc::clone(unnamed.session());
@@ -41762,7 +42071,7 @@ mod text_safety_tests {
             (
                 status,
                 saved,
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 drafts_of(&workspace),
                 (after.content, after.authority_version),
                 heard(drain_wire(&mut items)),
@@ -41800,12 +42109,13 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for arm in ["clean", "equal", "passed"] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (status, body, held, _pages) = match arm {
                 "clean" | "equal" => {
                     workspace.write_text("a.md", "one\n").unwrap();
                     let mut page = state
-                        .doc_sessions
+                        .workspace
+                        .docs
                         .attach(&workspace, "a.md", "w1", None)
                         .await
                         .unwrap();
@@ -41856,7 +42166,7 @@ mod text_safety_tests {
                 body.get("saved_draft").is_some(),
                 held,
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
             ));
             let (answer, code, held) = match arm {
                 "clean" => (StatusCode::OK, None, "two\n"),
@@ -41890,16 +42200,18 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reload_over_a_proved_deletion_drafts_the_dirty_head() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
         let mut frames = page.take_frames();
         let mut named = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach_wire(&workspace, "a.md", "w2", None, Some("page"), None, false)
             .await
             .unwrap();
@@ -41915,11 +42227,12 @@ mod text_safety_tests {
         std::fs::remove_file(root.path().join("a.md")).unwrap();
         let removed = WatchEvent::file(WatchKind::Removed, "a.md", WorkspaceGeneration::default());
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, removed)
             .await;
         page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert!(
             page.session().http_write_view().conflict_mtime_ns.is_some(),
             "fixture: the document holds its removal as a conflict"
@@ -41928,7 +42241,7 @@ mod text_safety_tests {
         drain(&mut frames);
         drain_wire(&mut items);
         let (status, body) = reload_unnamed(&state).await;
-        let notices = state.doc_sessions.recovery_notices();
+        let notices = state.workspace.docs.recovery_notices();
         let told = notices.iter().find_map(|notice| match notice {
             RecoveryNotice::Draft {
                 path,
@@ -41973,7 +42286,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn draft_names_end_after_sixty_five() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .create_draft("recovered-a.md", "draft.md", "taken\n")
             .unwrap();
@@ -41995,7 +42308,7 @@ mod text_safety_tests {
                 (second, second_body["code"].clone()),
                 (view.disk_conflicted, view.content),
                 workspace.list_drafts().unwrap().len(),
-                state.doc_sessions.recovery_notices().len(),
+                state.workspace.docs.recovery_notices().len(),
             ),
             (
                 (StatusCode::OK, json!("recovered-a.md-65")),
@@ -42018,11 +42331,12 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn drawing_conflicts_draft_nothing() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "b.excalidraw";
         workspace.write_text(path, BOARD).unwrap();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, path, "w1")
             .await
             .unwrap();
@@ -42056,8 +42370,8 @@ mod text_safety_tests {
             (
                 answers,
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
-                state.scene_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
+                state.workspace.scenes.recovery_notices(),
             ),
             (
                 vec![
@@ -42083,10 +42397,11 @@ mod text_safety_tests {
         use std::os::unix::fs::PermissionsExt;
 
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -42130,7 +42445,7 @@ mod text_safety_tests {
                 (view.disk_conflicted, view.content),
                 (before.is_some(), record() == before),
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
             ),
             (
                 StatusCode::CONFLICT,
@@ -42154,7 +42469,7 @@ mod text_safety_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
         let failed = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&failed);
@@ -42173,7 +42488,7 @@ mod text_safety_tests {
                 status,
                 body["code"].clone(),
                 failed.load(Ordering::SeqCst),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 (view.disk_conflicted, view.content),
                 drafts_of(&workspace),
             ),
@@ -42205,7 +42520,8 @@ mod text_safety_tests {
         tokio::sync::oneshot::Sender<()>,
     ) {
         let session = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .expect("fixture: a.md has a live session");
         let (told, at_hold) = tokio::sync::oneshot::channel();
@@ -42239,7 +42555,8 @@ mod text_safety_tests {
     /// lifetime id.
     fn told_draft(state: &AppState) -> Option<(String, String)> {
         state
-            .doc_sessions
+            .workspace
+            .docs
             .recovery_notices()
             .into_iter()
             .find_map(|notice| match notice {
@@ -42285,7 +42602,7 @@ mod text_safety_tests {
     ) -> LeftAfter {
         let view = session.http_read_view();
         (
-            state.doc_sessions.recovery_notices().len(),
+            state.workspace.docs.recovery_notices().len(),
             told_draft(state).map(|(draft, _)| draft),
             drafts_of(workspace),
             (view.disk_conflicted, view.content),
@@ -42312,7 +42629,7 @@ mod text_safety_tests {
             ("unpinned within it", Duration::from_millis(300)),
         ] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
             draft_hold::on_step(workspace.drafts_dir(), draft_hold::ROOT_SYNCING, |_| {
                 std::thread::sleep(Duration::from_millis(500));
@@ -42400,7 +42717,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_discarded_draft_answers_draft_stale() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
         let (request, _told, release) = reload_held_at_draft(&state).await;
         let discarded =
@@ -42437,10 +42754,11 @@ mod text_safety_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -42513,13 +42831,13 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lifecycle_retry_the_gate_refuses_answers_path_busy() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
         let (request, told, release) = reload_held_at_draft(&state).await;
         let pin =
             told_draft(&state).map(|(draft, draft_id)| workspace.pin_draft(&draft, &draft_id));
         let pinned = pin.as_ref().map(Result::is_ok);
-        state.gate.test_close();
+        state.workspace.gate.test_close();
         release.send(()).unwrap();
         let response = request.await.unwrap();
         let elapsed = told.elapsed();
@@ -42562,7 +42880,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lifecycle_retry_the_gate_holds_past_its_deadline_answers_draft_busy() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
         let (request, told, release) = reload_held_at_draft(&state).await;
         let pin =
@@ -42572,9 +42890,11 @@ mod text_safety_tests {
             let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
             async move {
                 state
+                    .workspace
                     .admit_mutation(
                         &workspace,
                         crate::path_gate::Op::Write,
+                        state.workspace.gate.test_generation(),
                         &["a.md".to_string()],
                         &[],
                         None,
@@ -42648,7 +42968,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn overwrite_drafts_the_exact_disk_bytes() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let ((unnamed, mut frames), (_named, mut items)) =
             conflicted_pages(&state, "mine\n", "a\r\nb\r\n").await;
         let shown = unnamed.session().http_read_view();
@@ -42673,7 +42993,7 @@ mod text_safety_tests {
             (
                 status,
                 saved,
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 std::fs::read(primary).ok(),
                 std::fs::read(root.path().join("a.md")).ok(),
                 heard(drain_wire(&mut items)),
@@ -42704,10 +43024,11 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn overwrite_over_a_proved_absence_drafts_nothing() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -42723,11 +43044,12 @@ mod text_safety_tests {
         std::fs::remove_file(root.path().join("a.md")).unwrap();
         let removed = WatchEvent::file(WatchKind::Removed, "a.md", WorkspaceGeneration::default());
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, removed)
             .await;
         page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert!(
             page.session().http_write_view().conflict_mtime_ns.is_some(),
             "fixture: the document holds its removal as a conflict"
@@ -42742,7 +43064,7 @@ mod text_safety_tests {
             (
                 status,
                 body.get("saved_draft").is_some(),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 drafts_of(&workspace),
                 std::fs::read_to_string(root.path().join("a.md")).ok(),
             ),
@@ -42763,10 +43085,11 @@ mod text_safety_tests {
         use std::os::unix::fs::PermissionsExt;
 
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -42810,7 +43133,7 @@ mod text_safety_tests {
                 (view.disk_conflicted, view.content),
                 (before.is_some(), record() == before),
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 std::fs::read(&at).ok(),
             ),
             (
@@ -42859,10 +43182,11 @@ mod text_safety_tests {
         theirs: &[u8],
         len: Option<u64>,
     ) -> (DocAttachHandle, UnboundedReceiver<String>) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -42955,7 +43279,7 @@ mod text_safety_tests {
             ("past the look's bound", &b"x"[..], Some(LARGE)),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) = conflicted_over_bytes(&state, "mine\n", theirs, len).await;
             let side = len_and_sha(&root.path().join("a.md")).expect("fixture: the side");
             let shown = page.session().http_read_view();
@@ -42977,7 +43301,7 @@ mod text_safety_tests {
                 arm,
                 status,
                 saved,
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 len_and_sha(&draft.join("original.bin")),
                 note.contains(&format!("- Size: {} bytes", side.0)),
                 note.contains(&format!("- SHA-256: `{}`", hex(&side.1))),
@@ -43004,7 +43328,7 @@ mod text_safety_tests {
                 crate::state::test_support::make_test_bulk_transfer_tenant(),
                 Some(CAP),
             );
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) =
                 conflicted_over_bytes(&state, "mine\n", &[0xff], Some(CAP + 1)).await;
             let before = std::fs::read(root.path().join("a.md")).ok();
@@ -43024,7 +43348,7 @@ mod text_safety_tests {
                 status,
                 body.get("saved_draft").is_some(),
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 original_staged(&workspace),
                 (view.disk_conflicted, view.content),
                 std::fs::read(root.path().join("a.md")).ok() == before,
@@ -43086,7 +43410,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for taken in [1, 65] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace
                 .create_draft("recovered-a.md", "draft.md", "taken\n")
                 .unwrap();
@@ -43124,7 +43448,7 @@ mod text_safety_tests {
                 status,
                 body["code"].clone(),
                 saved,
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 len_and_sha(&next.join("original.bin")),
                 workspace.list_drafts().unwrap().len(),
                 earlier == before,
@@ -43185,7 +43509,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_companion_needs_the_native_no_replace_rename() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let _no_native = chan_workspace::recovered_original_hooks::force_no_native(&workspace);
         let theirs = [0xff, 0xfe, 0x00, 0x41];
         let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
@@ -43205,7 +43529,7 @@ mod text_safety_tests {
                 status,
                 workspace.drafts_dir().join("recovered-a.md").exists(),
                 original_staged(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 (view.disk_conflicted, view.content),
                 std::fs::read(root.path().join("a.md")).ok(),
             ),
@@ -43231,10 +43555,11 @@ mod text_safety_tests {
         mine: &str,
         theirs: &str,
     ) -> (DocAttachHandle, UnboundedReceiver<String>) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text(path, "one\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, path, "w1", None)
             .await
             .unwrap();
@@ -43303,9 +43628,10 @@ mod text_safety_tests {
         state: &Arc<AppState>,
         workspace: &Arc<chan_workspace::Workspace>,
     ) -> Option<bool> {
-        let admitted = crate::path_gate::top_level(state.admit_mutation(
+        let admitted = crate::path_gate::top_level(state.workspace.admit_mutation(
             workspace,
             crate::path_gate::Op::Resolve,
+            state.workspace.gate.test_generation(),
             &["a.md".to_string()],
             &[],
             Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
@@ -43337,7 +43663,7 @@ mod text_safety_tests {
         const CAP: u64 = 4096;
         let fenced = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) =
                 conflicted_over_bytes(&state, "mine\n", &[0xff], Some(LARGE)).await;
             let side = len_and_sha(&root.path().join("a.md")).expect("fixture: the side");
@@ -43430,7 +43756,7 @@ mod text_safety_tests {
                 crate::state::test_support::make_test_bulk_transfer_tenant(),
                 Some(CAP),
             );
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let theirs = [0xff, 0xfe, 0x00, 0x41];
             let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
             let (_hook, request, paused, release) =
@@ -43456,7 +43782,7 @@ mod text_safety_tests {
                 paused,
                 status,
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 original_staged(&workspace),
                 (view.disk_conflicted, view.content),
                 std::fs::read(root.path().join("a.md")).ok() == Some(grown),
@@ -43508,7 +43834,7 @@ mod text_safety_tests {
         let (lane, saturator) = crate::bulk_transfer::test_support::isolated_tenant();
         let (_cfg, root, state) =
             super::doc_divert_tests::divert_app_with_tenant(lane.tenant(), None);
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let theirs = [0xff, 0xfe, 0x00, 0x41];
         let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
         let (other, _other_frames) = conflicted_at(&state, "b.md", "mine\n", "theirs\n").await;
@@ -43523,7 +43849,7 @@ mod text_safety_tests {
                 body["code"].clone(),
                 original_staged(&workspace),
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 (view.disk_conflicted, view.content),
                 std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
             )
@@ -43574,7 +43900,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_companion_whose_reentry_never_comes_publishes_nothing() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let theirs = [0xff, 0xfe, 0x00, 0x41];
         let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
         let (entered, at_hold) = tokio::sync::oneshot::channel();
@@ -43591,7 +43917,7 @@ mod text_safety_tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), at_hold).await,
             Ok(Ok(()))
         );
-        state.gate.test_advance_generation();
+        state.workspace.gate.test_advance_generation();
         let _ = release.send(());
         let answered = match tokio::time::timeout(std::time::Duration::from_secs(30), request).await
         {
@@ -43609,7 +43935,7 @@ mod text_safety_tests {
                 answered,
                 original_staged(&workspace),
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 a_md_refused_busy(&state, &workspace).await,
                 (view.disk_conflicted, view.content),
                 std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
@@ -43723,7 +44049,8 @@ mod text_safety_tests {
         tokio::sync::oneshot::Sender<()>,
     ) {
         let session = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .expect("fixture: a.md has a live session");
         let (told, at_hold) = tokio::sync::oneshot::channel();
@@ -43851,7 +44178,7 @@ mod text_safety_tests {
         let attached = matches!(
             tokio::time::timeout(
                 five,
-                state.doc_sessions.attach(workspace, attached, "w3", None)
+                state.workspace.docs.attach(workspace, attached, "w3", None)
             )
             .await,
             Ok(Ok(_))
@@ -43871,17 +44198,19 @@ mod text_safety_tests {
                 crate::path_gate::top_level(async {
                     let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
                     let lease = state
+                        .workspace
                         .gate
                         .admit(
                             crate::path_gate::Op::Flush,
-                            state.gate.test_generation(),
+                            state.workspace.gate.test_generation(),
                             vec!["b.md".to_string()],
                             Some(cutoff),
                         )
                         .await
                         .ok()?;
                     state
-                        .doc_sessions
+                        .workspace
+                        .docs
                         .flush_path("b.md", workspace, &state.self_writes, &lease)
                         .await
                         .ok()
@@ -43927,11 +44256,12 @@ mod text_safety_tests {
         let theirs = [0xff, 0xfe, 0x00, 0x41];
         let fenced = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
             workspace.write_text("b.md", "b\n").unwrap();
             let mut other = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "b.md", "w2", None)
                 .await
                 .unwrap();
@@ -43996,11 +44326,11 @@ mod text_safety_tests {
         };
         let reentry = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
             let (_hook, request, paused, release) =
                 held_mid_stream(&workspace, || overwrite_task(&state, "a.md", &page)).await;
-            state.gate.test_advance_generation();
+            state.workspace.gate.test_advance_generation();
             let _ = release.send(());
             let answered = status_and_code(request).await;
             let view = page.session().http_read_view();
@@ -44009,7 +44339,7 @@ mod text_safety_tests {
                 answered,
                 original_staged(&workspace),
                 drafts_of(&workspace),
-                state.doc_sessions.recovery_notices(),
+                state.workspace.docs.recovery_notices(),
                 a_md_refused_busy(&state, &workspace).await,
                 (view.disk_conflicted, view.content),
                 std::fs::read(root.path().join("a.md")).ok() == Some(theirs.to_vec()),
@@ -44072,10 +44402,11 @@ mod text_safety_tests {
         use crate::path_gate::doc_sessions::recovery::{self, RecoveryKind, Stored};
         let removed = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             let mut page = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "a.md", "w1", None)
                 .await
                 .unwrap();
@@ -44122,7 +44453,7 @@ mod text_safety_tests {
         let theirs = [0xff, 0xfe, 0x00, 0x41];
         let rewritten = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
             let (request, reached, release) =
                 overwrite_held_at(&state, &page, DocSession::test_hold_once_lifecycle_held).await;
@@ -44134,7 +44465,7 @@ mod text_safety_tests {
             // A proof that went on to re-enter the path would meet another
             // generation and answer 503 `path_busy`: an unproven draft is
             // refused at once.
-            state.gate.test_advance_generation();
+            state.workspace.gate.test_advance_generation();
             let _ = release.send(());
             let answered = status_and_code(request).await;
             let view = page.session().http_read_view();
@@ -44208,7 +44539,7 @@ mod text_safety_tests {
         ] {
             let within = arm == "pinned within the budget";
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
             let (request, told, release) = overwrite_told_and_held(&state).await;
             let since = told.unwrap_or_else(tokio::time::Instant::now);
@@ -44218,7 +44549,7 @@ mod text_safety_tests {
                 .map(|(draft, draft_id)| workspace.pin_draft(draft, draft_id));
             let pinned = pin.as_ref().map(Result::is_ok);
             if within {
-                state.gate.test_advance_generation();
+                state.workspace.gate.test_advance_generation();
             }
             let _ = release.send(());
             let refused = if within {
@@ -44306,7 +44637,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_companion_whose_second_reentry_never_comes_keeps_its_draft() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let theirs = [0xff, 0xfe, 0x00, 0x41];
         let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
         let (_hook, in_rehash, release) = held_in_rehash(&workspace);
@@ -44315,7 +44646,7 @@ mod text_safety_tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), in_rehash).await,
             Ok(Ok(()))
         );
-        state.gate.test_advance_generation();
+        state.workspace.gate.test_advance_generation();
         let _ = release.send(());
         let answered = status_and_code(request).await;
         let view = page.session().http_read_view();
@@ -44367,7 +44698,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_companion_draft_written_after_its_proof_keeps_the_conflict() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let theirs = [0xff, 0xfe, 0x00, 0x41];
         let (page, _frames) = conflicted_over_bytes(&state, "mine\n", &theirs, None).await;
         let (request, reached, release) =
@@ -44425,7 +44756,8 @@ mod text_safety_tests {
         tokio::sync::oneshot::Sender<()>,
     ) {
         let session = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .expect("fixture: a.md has a live session");
         let (told, at_hold) = tokio::sync::oneshot::channel();
@@ -44471,7 +44803,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for arm in ["discarded", "unproven"] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let ((page, _frames), _named) = conflicted_pages(&state, "mine\n", "theirs\n").await;
             let (request, reached, release) = overwrite_held_at_draft(&state).await;
             let failed = Arc::new(AtomicUsize::new(0));
@@ -44613,7 +44945,7 @@ mod text_safety_tests {
     async fn a_classic_write_across_a_frozen_close_takes_nothing() {
         for drawing in [false, true] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (path, body, kept) = if drawing {
                 workspace.write_text("b.excalidraw", BOARD).unwrap();
                 ("b.excalidraw", board_with("clobber"), "\"live\"")
@@ -44623,7 +44955,8 @@ mod text_safety_tests {
             };
             let page: Box<dyn std::any::Any + Send> = if drawing {
                 let mut canvas = state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .attach(&workspace, path, "w1")
                     .await
                     .unwrap();
@@ -44638,7 +44971,8 @@ mod text_safety_tests {
                 Box::new((canvas, frames))
             } else {
                 let mut page = state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .attach(&workspace, path, "w1", None)
                     .await
                     .unwrap();
@@ -44666,7 +45000,8 @@ mod text_safety_tests {
             let frozen = crate::routes::EditorFreeze::new(&state);
             drop(page);
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .close_all_at_shutdown(
                     Some(&workspace),
                     &state.self_writes,
@@ -44674,14 +45009,15 @@ mod text_safety_tests {
                 )
                 .await;
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .close_all_at_shutdown(
                     Some(&workspace),
                     &state.self_writes,
                     chan_library::StopKind::Close,
                 )
                 .await;
-            let cell = state.workspace_cell.try_write().unwrap().take();
+            let cell = state.workspace.cell.try_write().unwrap().take();
             tx.send(Ok(Bytes::from(body))).unwrap();
             drop(tx);
             let status = put_answered(put).await;
@@ -44716,10 +45052,11 @@ mod text_safety_tests {
                 opened,
             )
         });
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "base").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -44739,7 +45076,8 @@ mod text_safety_tests {
         drop(page);
         drop(frames);
         state
-            .doc_sessions
+            .workspace
+            .docs
             .close_all_at_shutdown(
                 Some(&workspace),
                 &state.self_writes,
@@ -44773,10 +45111,11 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_classic_write_judged_again_takes_the_workspace_again() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "base").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -44786,10 +45125,11 @@ mod text_safety_tests {
         drop(page);
         drop(frames);
         state
-            .doc_sessions
+            .workspace
+            .docs
             .close_all("reset", Some(&workspace), &state.self_writes)
             .await;
-        let held = crate::path_gate::doc_sessions::held_cell::hold(&state.workspace_cell);
+        let held = crate::path_gate::doc_sessions::held_cell::hold(&state.workspace.cell);
         tx.send(Ok(Bytes::from_static(b"zombie"))).unwrap();
         drop(tx);
         let status = put_answered(put).await;
@@ -44810,7 +45150,7 @@ mod text_safety_tests {
     async fn a_removed_session_takes_no_edit_while_a_classic_write_publishes_its_file() {
         for drawing in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (path, seed, body) = if drawing {
                 ("b.excalidraw", BOARD.to_string(), board_with("classic"))
             } else {
@@ -44822,18 +45162,20 @@ mod text_safety_tests {
             let pushed = Arc::new(std::sync::Mutex::new(None));
             let typed: Box<dyn FnOnce() + Send> = if drawing {
                 let mut canvas = state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .attach(&workspace, path, "w1")
                     .await
                     .unwrap();
                 let frames = canvas.take_frames();
                 std::fs::remove_file(root.path().join(path)).unwrap();
                 state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .reconcile_event(&workspace, removed)
                     .await;
                 canvas.session().test_backdate_pending_removal();
-                state.scene_sessions.reconcile_pending(&workspace).await;
+                state.workspace.scenes.reconcile_pending(&workspace).await;
                 assert!(canvas.session().is_removed(), "fixture: removed");
                 let pushed = Arc::clone(&pushed);
                 Box::new(move || {
@@ -44843,18 +45185,20 @@ mod text_safety_tests {
                 })
             } else {
                 let mut page = state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .attach(&workspace, path, "w1", None)
                     .await
                     .unwrap();
                 let frames = page.take_frames();
                 std::fs::remove_file(root.path().join(path)).unwrap();
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .reconcile_event(&workspace, removed)
                     .await;
                 page.session().test_backdate_pending_removal();
-                state.doc_sessions.reconcile_pending(&workspace).await;
+                state.workspace.docs.reconcile_pending(&workspace).await;
                 assert!(page.session().is_removed(), "fixture: removed");
                 let pushed = Arc::clone(&pushed);
                 let workspace = Arc::clone(&workspace);
@@ -44882,12 +45226,14 @@ mod text_safety_tests {
             .await;
             let taken = if drawing {
                 state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .get(path)
                     .is_some_and(|session| !session.is_removed())
             } else {
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get(path)
                     .is_some_and(|session| !session.is_removed())
             };
@@ -44934,7 +45280,7 @@ mod text_safety_tests {
                 .count()
         };
         let outcome = runtime.block_on(async {
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "seed").unwrap();
             // The write's stage opens before the attach holds the path, its
             // body still arriving.
@@ -44949,7 +45295,8 @@ mod text_safety_tests {
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release_attach, release_rx) = tokio::sync::oneshot::channel();
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .test_hold_next_build(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
@@ -44959,7 +45306,8 @@ mod text_safety_tests {
                 let workspace = workspace.clone();
                 tokio::spawn(async move {
                     state
-                        .doc_sessions
+                        .workspace
+                        .docs
                         .attach(&workspace, "a.md", "w1", None)
                         .await
                         .map(drop)
@@ -45073,7 +45421,7 @@ mod text_safety_tests {
             .build()
             .unwrap();
         let (_cfg, _root, state) = runtime.block_on(async { divert_app() });
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let staged_temporaries = |root: &std::path::Path| {
             std::fs::read_dir(root)
                 .unwrap()
@@ -45118,7 +45466,7 @@ mod text_safety_tests {
                     crate::self_writes::WritePreconditions::default(),
                     Body::from("text"),
                     request_gone,
-                    state.gate.test_generation(),
+                    state.workspace.gate.test_generation(),
                 )
                 .await;
                 written_as(&written)
@@ -45145,8 +45493,8 @@ mod text_safety_tests {
         let left = (
             staged_temporaries(workspace.root()),
             workspace.root().join("a.md").exists(),
-            state.gate.test_users("a.md"),
-            state.gate.test_users(crate::path_gate::ROOT_KEY),
+            state.workspace.gate.test_users("a.md"),
+            state.workspace.gate.test_users(crate::path_gate::ROOT_KEY),
         );
         drop(request);
         RefusedWrite {
@@ -45246,7 +45594,7 @@ mod text_safety_tests {
     async fn a_write_whose_commit_panics_answers_its_task_and_leaves_nothing() {
         const UNWINDS: &str = "the write's commit unwinds";
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         super::after_preflight_hold::set(
             workspace.root(),
             "a.md",
@@ -45281,8 +45629,8 @@ mod text_safety_tests {
             (
                 staged_temporaries,
                 workspace.root().join("a.md").exists(),
-                state.gate.test_users("a.md"),
-                state.gate.test_users(crate::path_gate::ROOT_KEY),
+                state.workspace.gate.test_users("a.md"),
+                state.workspace.gate.test_users(crate::path_gate::ROOT_KEY),
             ),
             (0, false, 0, 0),
             "(the staged temporaries left, a.md exists, the users of its key, the users of the \
@@ -45312,7 +45660,7 @@ mod text_safety_tests {
                     .unwrap();
                 let (_cfg, _root, state) = runtime.block_on(async { divert_app() });
                 let outcome = runtime.block_on(async {
-                    let workspace = state.try_workspace().unwrap();
+                    let workspace = state.workspace.test_workspace().unwrap();
                     workspace.write_text(path, &content).unwrap();
                     let (entered_tx, entered) = tokio::sync::oneshot::channel();
                     let (release, release_rx) = tokio::sync::oneshot::channel();
@@ -45322,9 +45670,9 @@ mod text_safety_tests {
                     };
                     let drawing = path.ends_with(".excalidraw");
                     if drawing {
-                        state.scene_sessions.test_hold_next_read(gate);
+                        state.workspace.scenes.test_hold_next_read(gate);
                     } else {
-                        state.doc_sessions.test_hold_next_read(gate);
+                        state.workspace.docs.test_hold_next_read(gate);
                     }
                     let attach = {
                         let state = state.clone();
@@ -45332,14 +45680,16 @@ mod text_safety_tests {
                         tokio::spawn(crate::path_gate::top_level(async move {
                             if drawing {
                                 state
-                                    .scene_sessions
+                                    .workspace
+                                    .scenes
                                     .attach(&workspace, path, "w1")
                                     .await
                                     .map(drop)
                                     .map_err(|error| error.to_string())
                             } else {
                                 state
-                                    .doc_sessions
+                                    .workspace
+                                    .docs
                                     .attach(&workspace, path, "w1", None)
                                     .await
                                     .map(drop)
@@ -45412,10 +45762,11 @@ mod text_safety_tests {
     async fn a_drawings_classic_write_whose_session_closed_meanwhile_is_judged_by_its_replacement()
     {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("b.excalidraw", BOARD).unwrap();
         let mut first = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "w1")
             .await
             .unwrap();
@@ -45435,11 +45786,13 @@ mod text_safety_tests {
         drop(first);
         drop(first_frames);
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .close_all("reset", Some(&workspace), &state.self_writes)
             .await;
         let mut second = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "w2")
             .await
             .unwrap();
@@ -45469,11 +45822,12 @@ mod text_safety_tests {
     async fn a_drawings_build_and_a_classic_writes_parse_run_on_the_blocking_pool() {
         let path = "parsed-on-the-pool.excalidraw";
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text(path, BOARD).unwrap();
         let worked = crate::path_gate::collab_sessions::worked_on::watch(path);
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, path, "w1")
             .await
             .unwrap();
@@ -45544,7 +45898,7 @@ mod text_safety_tests {
         }
         for lands in [Lands::BothFrozen, Lands::DrawingsFrozen, Lands::Stop] {
             let (_cfg, _root, state, stop) = stoppable_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "base").unwrap();
             let frozen: Arc<std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>> =
                 Arc::new(std::sync::Mutex::new(None));
@@ -45560,7 +45914,8 @@ mod text_safety_tests {
                                 Some(Box::new(crate::routes::EditorFreeze::new(&state)));
                         }
                         Lands::DrawingsFrozen => {
-                            *frozen.lock().unwrap() = Some(Box::new(state.scene_sessions.freeze()));
+                            *frozen.lock().unwrap() =
+                                Some(Box::new(state.workspace.scenes.freeze()));
                         }
                     }),
                 );
@@ -45599,7 +45954,7 @@ mod text_safety_tests {
     async fn a_dropped_write_or_resolve_runs_its_session_change_to_its_end() {
         use crate::path_gate::doc_sessions::{io_free, settle, HeldWrite, RecordGate};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let advance = |path: &str| {
             let file = std::fs::OpenOptions::new()
                 .write(true)
@@ -45614,7 +45969,8 @@ mod text_safety_tests {
         // A classic write dropped while its flush writes the file.
         workspace.write_text("a.md", "alpha\nbeta\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -45662,7 +46018,8 @@ mod text_safety_tests {
         // A "keep mine" resolve dropped before its flush writes.
         workspace.write_text("b.md", "alpha\nbeta\n").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "b.md", "w1", None)
             .await
             .unwrap();
@@ -45755,7 +46112,7 @@ mod text_safety_tests {
             "overwrite in its write",
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let reload = arm == "reload at the slot";
             let theirs = if reload { "theirs\n" } else { "a\r\nb\r\n" };
             let ((page, mut frames), (_named, mut items)) =
@@ -45879,7 +46236,7 @@ mod text_safety_tests {
         use crate::path_gate::doc_sessions::RecordGate;
         for drawing in [false, true] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (path, seed, body) = if drawing {
                 ("b.excalidraw", BOARD.to_string(), board_with("put"))
             } else {
@@ -45898,7 +46255,8 @@ mod text_safety_tests {
             let (page, io): (Box<dyn std::any::Any + Send>, Box<dyn Fn() -> bool + Send>) =
                 if drawing {
                     let mut canvas = state
-                        .scene_sessions
+                        .workspace
+                        .scenes
                         .attach(&workspace, path, "w1")
                         .await
                         .unwrap();
@@ -45913,7 +46271,8 @@ mod text_safety_tests {
                     )
                 } else {
                     let mut page = state
-                        .doc_sessions
+                        .workspace
+                        .docs
                         .attach(&workspace, path, "w1", None)
                         .await
                         .unwrap();
@@ -45978,7 +46337,7 @@ mod text_safety_tests {
         use std::os::unix::fs::PermissionsExt;
         for drawing in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (path, seed, sent, next) = if drawing {
                 (
                     "b.excalidraw",
@@ -45993,7 +46352,8 @@ mod text_safety_tests {
             let (held, token, epoch): (Box<dyn std::any::Any + Send>, i64, Option<String>) =
                 if drawing {
                     let mut canvas = state
-                        .scene_sessions
+                        .workspace
+                        .scenes
                         .attach(&workspace, path, "w1")
                         .await
                         .unwrap();
@@ -46098,7 +46458,7 @@ mod text_safety_tests {
     async fn a_classic_write_to_a_session_that_turned_removed_is_judged_on_the_disk_path() {
         for (drawing, changed) in [(false, true), (false, false), (true, false)] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (path, seed) = if drawing {
                 ("b.excalidraw", BOARD.to_string())
             } else {
@@ -46110,7 +46470,8 @@ mod text_safety_tests {
             let (page, is_removed): (Box<dyn std::any::Any + Send>, Box<dyn Fn() -> bool + Send>) =
                 if drawing {
                     let mut canvas = state
-                        .scene_sessions
+                        .workspace
+                        .scenes
                         .attach(&workspace, path, "w1")
                         .await
                         .unwrap();
@@ -46122,7 +46483,8 @@ mod text_safety_tests {
                     )
                 } else {
                     let mut page = state
-                        .doc_sessions
+                        .workspace
+                        .docs
                         .attach(&workspace, path, "w1", None)
                         .await
                         .unwrap();
@@ -46134,7 +46496,7 @@ mod text_safety_tests {
                     )
                 };
             let uri = if changed {
-                let view = state.doc_sessions.get(path).unwrap().http_write_view();
+                let view = state.workspace.docs.get(path).unwrap().http_write_view();
                 let base = hex(&crate::self_writes::normalized_text_sha256(&seed));
                 format!(
                     "/api/fs/{path}?authority_version={}&base_sha256={base}",
@@ -46149,21 +46511,23 @@ mod text_safety_tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             std::fs::remove_file(root.path().join(path)).unwrap();
             if drawing {
-                let session = state.scene_sessions.get(path).unwrap();
+                let session = state.workspace.scenes.get(path).unwrap();
                 state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .reconcile_event(&workspace, removed)
                     .await;
                 session.test_backdate_pending_removal();
-                state.scene_sessions.reconcile_pending(&workspace).await;
+                state.workspace.scenes.reconcile_pending(&workspace).await;
             } else {
-                let session = state.doc_sessions.get(path).unwrap();
+                let session = state.workspace.docs.get(path).unwrap();
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .reconcile_event(&workspace, removed)
                     .await;
                 session.test_backdate_pending_removal();
-                state.doc_sessions.reconcile_pending(&workspace).await;
+                state.workspace.docs.reconcile_pending(&workspace).await;
             }
             assert!(is_removed(), "fixture: removed");
             if changed {
@@ -46177,7 +46541,7 @@ mod text_safety_tests {
                     // The first write names no file token, so it waits for
                     // the path's lock, which this write holds, before a
                     // session judges it.
-                    let locks = Arc::clone(&state.gate);
+                    let locks = Arc::clone(&state.workspace.gate);
                     super::after_preflight_hold::set(
                         workspace.root(),
                         path,
@@ -46203,7 +46567,7 @@ mod text_safety_tests {
                 )
                 .await;
                 let first = put_answered(put).await;
-                assert!(state.doc_sessions.get(path).is_none());
+                assert!(state.workspace.docs.get(path).is_none());
                 drop(page);
                 assert_eq!(
                     (
@@ -46243,10 +46607,11 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_classic_write_judged_again_once_a_freeze_began_is_refused() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "base").unwrap();
         let mut page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w1", None)
             .await
             .unwrap();
@@ -46256,7 +46621,8 @@ mod text_safety_tests {
         drop(page);
         drop(frames);
         state
-            .doc_sessions
+            .workspace
+            .docs
             .close_all("reset", Some(&workspace), &state.self_writes)
             .await;
         let frozen = Arc::new(std::sync::Mutex::new(None));
@@ -46303,7 +46669,7 @@ mod text_safety_tests {
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.editor_sessions().unwrap().root().to_path_buf();
         let fired = Arc::new(AtomicUsize::new(0));
         let counting = Arc::clone(&fired);
@@ -46337,7 +46703,7 @@ mod text_safety_tests {
     async fn a_whole_text_write_whose_step_is_not_done_is_unrecorded_and_applies_nothing() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "a.md", "w1").await;
         let token = page.session().token().expect("a token");
@@ -46410,7 +46776,7 @@ mod text_safety_tests {
             rel: &'static str,
         ) -> Self {
             use std::sync::atomic::{AtomicBool, Ordering};
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.editor_sessions().unwrap().root().to_path_buf();
             let (entered_tx, entered) = std::sync::mpsc::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
@@ -46490,7 +46856,7 @@ mod text_safety_tests {
     ) -> Arc<std::sync::atomic::AtomicBool> {
         use std::sync::atomic::{AtomicBool, Ordering};
         let ran = Arc::new(AtomicBool::new(false));
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (state, noted) = (Arc::clone(state), Arc::clone(&ran));
         super::judged_again_hold::set(
             workspace.root(),
@@ -46498,9 +46864,9 @@ mod text_safety_tests {
             Box::new(move || {
                 noted.store(true, Ordering::SeqCst);
                 if close {
-                    let workspace = state.try_workspace().unwrap();
+                    let workspace = state.workspace.test_workspace().unwrap();
                     tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(state.doc_sessions.close_all(
+                        tokio::runtime::Handle::current().block_on(state.workspace.docs.close_all(
                             "reset",
                             Some(&workspace),
                             &state.self_writes,
@@ -46557,13 +46923,14 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_whole_text_write_whose_body_takes_longer_than_its_deadline_is_applied() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, _frames, snapshot) = attach_page(&state, "a.md", "w1").await;
         let token = page.session().token().expect("a token");
         let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_set_push_deadline(std::time::Duration::from_millis(500));
         let (tx, put) = put_arriving(
             &state,
@@ -46603,7 +46970,7 @@ mod text_safety_tests {
         use std::sync::atomic::Ordering;
         const RECORD: &str = "v1/documents/a.md.json";
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, _frames, snapshot) = attach_page(&state, "a.md", "w1").await;
         let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
@@ -46651,7 +47018,8 @@ mod text_safety_tests {
         bounded(
             "the close",
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .close_all("reset", Some(&workspace), &state.self_writes),
         )
         .await;
@@ -46695,13 +47063,14 @@ mod text_safety_tests {
     async fn a_whole_text_write_whose_slot_is_not_free_by_its_deadline_is_not_judged_again() {
         use std::sync::atomic::Ordering;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, _frames, snapshot) = attach_page(&state, "a.md", "w1").await;
         let token = page.session().token().expect("a token");
         let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_set_push_deadline(std::time::Duration::from_millis(500));
         let session = Arc::clone(page.session());
         let (entered, at_gate) = tokio::sync::oneshot::channel();
@@ -46762,9 +47131,10 @@ mod text_safety_tests {
         const BIG: usize = 2 * 1024 * 1024 + 64 * 1024;
         const SMALL: usize = 2 * 1024 * 1024 + 16 * 1024;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_set_push_deadline(std::time::Duration::from_secs(60));
         std::fs::write(root.path().join("big.md"), "a".repeat(BIG)).unwrap();
         let (page, _frames, snapshot) = attach_page(&state, "big.md", "w1").await;
@@ -46968,7 +47338,9 @@ mod text_safety_tests {
         let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
         let mut chunks: std::collections::VecDeque<&'static str> = chunks.iter().copied().collect();
         let stream = futures::stream::poll_fn(move |_| {
-            let held = keys.iter().any(|key| state.gate.test_users(key) > 0);
+            let held = keys
+                .iter()
+                .any(|key| state.workspace.gate.test_users(key) > 0);
             noted.lock().unwrap().push(held);
             std::task::Poll::Ready(
                 chunks
@@ -47027,7 +47399,7 @@ mod text_safety_tests {
                                     && node(&entry.path()).is_ok_and(|found| found == *synced)
                             });
                     if temporary {
-                        let users = state.gate.test_users(&rel);
+                        let users = state.workspace.gate.test_users(&rel);
                         noted.lock().unwrap().push(Met::Sync { users });
                         at_sync();
                     }
@@ -47053,7 +47425,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_write_whose_body_stalls_holds_nothing_of_the_gate() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a/other.md", "other\n").unwrap();
         workspace.write_text("a/two.md", "two\n").unwrap();
         let folder = root.path().join("a/b/c");
@@ -47064,9 +47436,9 @@ mod text_safety_tests {
         .await;
         assert_eq!(
             (
-                state.gate.test_keys_in_use(),
-                state.gate.test_tree_free(),
-                state.gate.fences().is_empty()
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.test_tree_free(),
+                state.workspace.gate.fences().is_empty()
             ),
             (0, true, true),
             "(the keys in use, the tree free, no fence) while the write's body stalls"
@@ -47095,7 +47467,7 @@ mod text_safety_tests {
             std::fs::read_to_string(folder.join("x.md")).unwrap(),
             "one two"
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
     }
 
     /// No byte of a write's body is read under a lease: a body that notes,
@@ -47122,12 +47494,15 @@ mod text_safety_tests {
             "(a key of the write held or waited for) at each poll of its body: {polls:?}"
         );
 
-        let held = state.gate.test_hold_key("y.md").await;
+        let held = state.workspace.gate.test_hold_key("y.md").await;
         let (body, polls) = noting_body(&state, &["y.md"], &["one"]);
-        let (before, start) = (state.gate.test_attempts(), tokio::time::Instant::now());
+        let (before, start) = (
+            state.workspace.gate.test_attempts(),
+            tokio::time::Instant::now(),
+        );
         let put = put_sent(&state, "/api/fs/y.md", body);
         until("the write asked the gate", || {
-            put.is_finished() || state.gate.test_attempts() > before
+            put.is_finished() || state.workspace.gate.test_attempts() > before
         })
         .await;
         let answer = answer_of(put).await;
@@ -47153,7 +47528,7 @@ mod text_safety_tests {
     async fn a_write_whose_folders_changed_plans_again_once() {
         use std::sync::atomic::Ordering;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         let made_by_another = |rel: &str| -> Box<dyn FnOnce() + Send> {
             let at = root.join(rel);
@@ -47163,7 +47538,7 @@ mod text_safety_tests {
         let (_a, asked_a) = super::doc_divert_tests::asked_to_make(&workspace, "a", || {});
         let (_b, asked_b) = super::doc_divert_tests::asked_to_make(&workspace, "a/b", || {});
         super::create_plan_hold::set(&root, "a/b/x.md", made_by_another("a"));
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let put = put_sent(&state, "/api/fs/a/b/x.md", Body::from("x"));
         until("the write answered", || put.is_finished()).await;
         let (status, _, answer) = answer_of(put).await;
@@ -47172,7 +47547,7 @@ mod text_safety_tests {
                 status,
                 asked_a.load(Ordering::SeqCst),
                 asked_b.load(Ordering::SeqCst),
-                state.gate.test_attempts() - before
+                state.workspace.gate.test_attempts() - before
             ),
             (StatusCode::OK, false, true, 3),
             "(the status, asked to make a, asked to make a/b, admission attempts): {answer}"
@@ -47198,8 +47573,8 @@ mod text_safety_tests {
                 asked_c.load(Ordering::SeqCst),
                 asked_d.load(Ordering::SeqCst),
                 root.join("c/d/x.md").exists(),
-                state.gate.test_keys_in_use(),
-                state.gate.test_tree_free(),
+                state.workspace.gate.test_keys_in_use(),
+                state.workspace.gate.test_tree_free(),
                 polls.lock().unwrap().len()
             ),
             (false, false, false, 0, true, 0),
@@ -47244,7 +47619,7 @@ mod text_safety_tests {
                 .await;
             }
             until("the write holding nothing", || {
-                state.gate.test_keys_in_use() == 0
+                state.workspace.gate.test_keys_in_use() == 0
             })
             .await;
             assert_eq!(
@@ -47298,8 +47673,8 @@ mod text_safety_tests {
         use crate::path_gate::ADMISSION_WAIT;
         let attach = tokio::spawn(crate::path_gate::top_level({
             let (workspace, scenes) = (
-                state.try_workspace().unwrap(),
-                Arc::clone(&state.scene_sessions),
+                state.workspace.test_workspace().unwrap(),
+                Arc::clone(&state.workspace.scenes),
             );
             let board = board.to_owned();
             async move { scenes.attach(&workspace, &board, "w-probe").await.map(drop) }
@@ -47381,20 +47756,21 @@ mod text_safety_tests {
                 let (_lane, tenant) = crate::bulk_transfer::test_support::isolated_tenant();
                 let (_cfg, root, state) =
                     super::doc_divert_tests::divert_app_with_tenant(tenant.clone(), None);
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("b.excalidraw", BOARD).unwrap();
                 let (tx, put) = put_arriving(&state, "/api/fs/a.md".into(), "one".into());
                 until(
                     "the write's stage holding its first chunk, nothing of the gate held",
                     || {
                         holds_a_staged_body(root.path())
-                            && state.gate.test_tree_free()
-                            && state.gate.test_keys_in_use() == 0
+                            && state.workspace.gate.test_tree_free()
+                            && state.workspace.gate.test_keys_in_use() == 0
                     },
                 )
                 .await;
                 let (pinged, attached) = pool_probes(&state, "b.excalidraw").await;
-                let fence = crate::path_gate::top_level(state.gate.fence(None, None)).await;
+                let fence =
+                    crate::path_gate::top_level(state.workspace.gate.fence(None, None)).await;
                 assert_eq!(
                     (
                         pinged,
@@ -47443,13 +47819,14 @@ mod text_safety_tests {
                 let (_lane, tenant) = crate::bulk_transfer::test_support::isolated_tenant();
                 let (_cfg, root, state) =
                     super::doc_divert_tests::divert_app_with_tenant(tenant.clone(), None);
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("b.excalidraw", BOARD).unwrap();
                 let (tx, put) = put_arriving(&state, "/api/fs/a.md".into(), "one".into());
                 drop(tx);
                 let status = put_answered(put).await;
                 let (pinged, attached) = pool_probes(&state, "b.excalidraw").await;
-                let fence = crate::path_gate::top_level(state.gate.fence(None, None)).await;
+                let fence =
+                    crate::path_gate::top_level(state.workspace.gate.fence(None, None)).await;
                 assert_eq!(
                     (
                         status,
@@ -47486,11 +47863,11 @@ mod text_safety_tests {
         let (_cfg, root, state) =
             super::doc_divert_tests::divert_app_with_tenant(tenant.clone(), None);
         let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&tenant);
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let (body, polls) = noting_body(&state, &[], &["x"]);
         let refused = put_body(&state, "/api/fs/c/d/x.md", body).await;
         let after = (
-            state.gate.test_attempts() - before,
+            state.workspace.gate.test_attempts() - before,
             root.path().join("c").exists(),
             polls.lock().unwrap().len(),
         );
@@ -47635,7 +48012,7 @@ mod text_safety_tests {
                      probes prove nothing"
                 );
                 let (_cfg, _root, state) = divert_app();
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("a.md", "old\n").unwrap();
                 workspace.write_text("b.excalidraw", BOARD).unwrap();
                 let (page, _frames, snapshot) = attach_page(&state, "a.md", "w-page").await;
@@ -47678,7 +48055,7 @@ mod text_safety_tests {
             crate::state::test_support::make_test_bulk_transfer_tenant().with_stall_timeout(bound),
             None,
         );
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "old\n").unwrap();
         let (page, _frames, snapshot) = attach_page(&state, "a.md", "w-page").await;
         let (tx, put) = put_arriving(&state, versioned_put_uri("a.md", &snapshot), "one".into());
@@ -47736,16 +48113,16 @@ mod text_safety_tests {
             })
             .await;
             let key = if held {
-                Some(state.gate.test_hold_key("a/b").await)
+                Some(state.workspace.gate.test_hold_key("a/b").await)
             } else {
                 std::fs::write(folder.join("theirs.md"), "theirs").unwrap();
                 None
             };
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let cut = tokio::time::Instant::now();
             tx.send(Err(std::io::Error::other("cut"))).unwrap();
             until("the write's take-back asked the gate", || {
-                put.is_finished() || state.gate.test_attempts() > before
+                put.is_finished() || state.workspace.gate.test_attempts() > before
             })
             .await;
             let (status, _, _) = answer_of(put).await;
@@ -47753,10 +48130,10 @@ mod text_safety_tests {
                 held,
                 status,
                 cut.elapsed(),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 entries_in(&root.path().join("a")),
                 entries_in(&folder),
-                state.gate.test_keys_in_use(),
+                state.workspace.gate.test_keys_in_use(),
             ));
             expected.push((
                 held,
@@ -47792,7 +48169,7 @@ mod text_safety_tests {
     async fn a_write_of_a_name_that_is_not_text_makes_no_folder() {
         use std::sync::atomic::Ordering;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let entries = super::doc_divert_tests::entries_in(root.path());
         let (_a, asked_a) = super::doc_divert_tests::asked_to_make(&workspace, "a", || {});
         let (_b, asked_b) = super::doc_divert_tests::asked_to_make(&workspace, "a/b", || {});
@@ -47809,7 +48186,7 @@ mod text_safety_tests {
                 asked_b.load(Ordering::SeqCst),
                 super::doc_divert_tests::entries_in(root.path()) == entries,
                 polls.lock().unwrap().len(),
-                state.gate.test_keys_in_use()
+                state.workspace.gate.test_keys_in_use()
             ),
             (
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -47836,7 +48213,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{asked_to_make, entries_in};
         use std::sync::atomic::Ordering;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let folder = root.path().join("a/b");
         let (first_tx, first) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "first".into());
         until("the first write's stage holding its first chunk", || {
@@ -47863,12 +48240,12 @@ mod text_safety_tests {
         first.abort();
         until(
             "the first write's take-back waiting for the second's lease",
-            || state.gate.test_users("a/b") == 2,
+            || state.workspace.gate.test_users("a/b") == 2,
         )
         .await;
         release.send(()).unwrap();
         until("the first write's take-back done", || {
-            state.gate.test_keys_in_use() == 0
+            state.workspace.gate.test_keys_in_use() == 0
         })
         .await;
         second_tx.send(Ok(Bytes::from_static(b" lands"))).unwrap();
@@ -47917,16 +48294,16 @@ mod text_safety_tests {
         let (_cfg, root, state) = divert_app();
         std::fs::create_dir(root.path().join("t")).unwrap();
         let folder = root.path().join("t/tasks");
-        let folders = Arc::clone(&state.provisional_folders);
+        let folders = Arc::clone(&state.workspace.provisional);
         let (cut_body, cut) = put_arriving(&state, "/api/fs/t/tasks/x.md".into(), "first".into());
         until("the cut write's stage holding its first chunk", || {
             holds_a_staged_body(&folder)
         })
         .await;
         let streaming = folders.settled_since(folders.mark(), &tasks);
-        let key = crate::path_gate::top_level(state.gate.admit(
+        let key = crate::path_gate::top_level(state.workspace.gate.admit(
             crate::path_gate::Op::Write,
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
             tasks.clone(),
             None,
         ))
@@ -47935,7 +48312,7 @@ mod text_safety_tests {
         cut.abort();
         until(
             "the cut write's take-back waiting for the folder's key",
-            || state.gate.test_users("t/tasks") == 2,
+            || state.workspace.gate.test_users("t/tasks") == 2,
         )
         .await;
         let at_wait = folders.mark();
@@ -47953,10 +48330,10 @@ mod text_safety_tests {
         drop(cut_body);
 
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         std::fs::create_dir(root.path().join("t")).unwrap();
         let folder = root.path().join("t/tasks");
-        let folders = Arc::clone(&state.provisional_folders);
+        let folders = Arc::clone(&state.workspace.provisional);
         let (seen_tx, seen) = std::sync::mpsc::channel();
         super::commit_handover_hold::set(
             workspace.root(),
@@ -48013,9 +48390,9 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_streamed_writes_folder_is_provisional_once_it_is_there() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         std::fs::create_dir(root.path().join("t")).unwrap();
-        let folders = Arc::clone(&state.provisional_folders);
+        let folders = Arc::clone(&state.workspace.provisional);
         let before = folders.mark();
         let (seen_tx, seen) = std::sync::mpsc::channel();
         super::stage_open_hold::set(
@@ -48057,14 +48434,14 @@ mod text_safety_tests {
     async fn a_create_whose_preparation_meets_a_freeze_answers_frozen_and_evicts_nothing() {
         use chan_workspace::sidecar_store::stages::{self, Stage};
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let _cold = cold_history(&workspace, "n.md");
         let (page, mut frames, _) = attach_page(&state, "n.md", "reader").await;
         std::fs::remove_file(root.path().join("n.md")).unwrap();
         let store = workspace.editor_sessions().unwrap().root().to_path_buf();
         let frozen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let _observing = stages::observe({
-            let (docs, frozen) = (Arc::clone(&state.doc_sessions), Arc::clone(&frozen));
+            let (docs, frozen) = (Arc::clone(&state.workspace.docs), Arc::clone(&frozen));
             move |at, named, reached| {
                 if at == store.as_path()
                     && named == "lineage/f/n.md/record"
@@ -48083,7 +48460,8 @@ mod text_safety_tests {
         )
         .await;
         let registered = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("n.md")
             .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
         assert_eq!(
@@ -48123,10 +48501,10 @@ mod text_safety_tests {
     async fn a_streamed_write_whose_stage_failed_to_open_keeps_its_folder_provisional() {
         let tasks = vec!["t/tasks".to_string()];
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         std::fs::create_dir(root.path().join("t")).unwrap();
         let folder = root.path().join("t/tasks");
-        let folders = Arc::clone(&state.provisional_folders);
+        let folders = Arc::clone(&state.workspace.provisional);
         let (reached_tx, reached) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         super::stage_open_hold::set(
@@ -48151,10 +48529,11 @@ mod text_safety_tests {
             let state = Arc::clone(&state);
             crate::path_gate::top_level(async move {
                 state
+                    .workspace
                     .gate
                     .admit(
                         crate::path_gate::Op::Write,
-                        state.gate.test_generation(),
+                        state.workspace.gate.test_generation(),
                         vec!["t/tasks".to_string()],
                         None,
                     )
@@ -48162,7 +48541,7 @@ mod text_safety_tests {
             })
         });
         until("the test's admission waiting behind the write's", || {
-            state.gate.test_users("t/tasks") == 2
+            state.workspace.gate.test_users("t/tasks") == 2
         })
         .await;
         release.send(()).unwrap();
@@ -48172,7 +48551,7 @@ mod text_safety_tests {
             .unwrap()
             .expect("the test's admission of the folder's key");
         until("the write's take-back waiting for the folder's key", || {
-            state.gate.test_users("t/tasks") == 2
+            state.workspace.gate.test_users("t/tasks") == 2
         })
         .await;
         let at_wait = folders.mark();
@@ -48203,7 +48582,7 @@ mod text_safety_tests {
         let (_cfg, root, state) = divert_app();
         std::fs::create_dir_all(root.path().join("t/tasks")).unwrap();
         let folder = root.path().join("t/tasks");
-        let folders = Arc::clone(&state.provisional_folders);
+        let folders = Arc::clone(&state.workspace.provisional);
         let before = folders.mark();
         let (body, put) = put_arriving(&state, "/api/fs/t/tasks/x.md".into(), "body".into());
         until("the write's stage holding its first chunk", || {
@@ -48251,7 +48630,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let _cold = cold_history(&workspace, "to/n.md");
             let (page, mut frames, _) = attach_page(&state, "to/n.md", "reader").await;
             std::fs::remove_file(root.path().join("to/n.md")).unwrap();
@@ -48259,7 +48638,7 @@ mod text_safety_tests {
             let store = workspace.editor_sessions().unwrap().root().to_path_buf();
             let frozen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let _observing = stages::observe({
-                let (docs, frozen) = (Arc::clone(&state.doc_sessions), Arc::clone(&frozen));
+                let (docs, frozen) = (Arc::clone(&state.workspace.docs), Arc::clone(&frozen));
                 move |at, named, reached| {
                     if at == store.as_path()
                         && named == "lineage/d/to/f/n.md/record"
@@ -48273,7 +48652,8 @@ mod text_safety_tests {
             let (status, retry, answer) =
                 super::doc_divert_tests::answered(&state, "POST", uri, request).await;
             let registered = state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("to/n.md")
                 .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
             readings.push((
@@ -48429,7 +48809,7 @@ mod text_safety_tests {
     async fn a_write_is_synced_ahead_and_again_only_for_a_changed_mode() {
         use std::os::unix::fs::PermissionsExt;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let mut seen = Vec::new();
         for (rel, drift) in [("same.md", false), ("drift.md", true)] {
             let file = root.path().join(rel);
@@ -48505,7 +48885,10 @@ mod text_safety_tests {
             .await
             .expect("the write's sync met the seam")
             .unwrap();
-        let during = (state.gate.test_keys_in_use(), state.gate.test_tree_free());
+        let during = (
+            state.workspace.gate.test_keys_in_use(),
+            state.workspace.gate.test_tree_free(),
+        );
         release.send(()).unwrap();
         let (status, _, answer) = put.await.unwrap();
         assert_eq!(
@@ -48527,7 +48910,7 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_writes_publication_is_admitted_again_with_its_stage_kept() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let folder = root.path().join("a/b");
         let (tx, put) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "one".into());
         until("the write's stage holding its first chunk", || {
@@ -48535,23 +48918,26 @@ mod text_safety_tests {
         })
         .await;
         let (_observing, met) = meetings(&state, &folder, "a/b/x.md", || {});
-        let leaf = state.gate.test_hold_key("a/b/x.md").await;
-        let before = state.gate.test_attempts();
+        let leaf = state.workspace.gate.test_hold_key("a/b/x.md").await;
+        let before = state.workspace.gate.test_attempts();
         tx.send(Ok(Bytes::from_static(b" two"))).unwrap();
         drop(tx);
         until("the write's publication asked the gate", || {
-            put.is_finished() || state.gate.test_attempts() > before
+            put.is_finished() || state.workspace.gate.test_attempts() > before
         })
         .await;
         tokio::time::sleep(crate::path_gate::ADMISSION_WAIT * 3 / 2).await;
-        let waited = (put.is_finished(), state.gate.test_attempts() - before);
+        let waited = (
+            put.is_finished(),
+            state.workspace.gate.test_attempts() - before,
+        );
         drop(leaf);
         let (status, _, answer) = answer_of(put).await;
         assert_eq!(
             (
                 waited,
                 status,
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 met.lock().unwrap().clone(),
                 std::fs::read_to_string(folder.join("x.md")).ok()
             ),
@@ -48572,7 +48958,7 @@ mod text_safety_tests {
             holds_a_staged_body(&root.path().join("c/d"))
         })
         .await;
-        let leaf = state.gate.test_hold_key("c/d/y.md").await;
+        let leaf = state.workspace.gate.test_hold_key("c/d/y.md").await;
         // The removal of its staged body is held at the seam for a
         // moment: a take-back that did not wait for that removal would
         // come for c/d meanwhile, find the temporary there and keep it.
@@ -48581,12 +48967,12 @@ mod text_safety_tests {
             "c/d/y.md",
             Box::new(|| std::thread::sleep(std::time::Duration::from_millis(300))),
         );
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         tx.send(Ok(Bytes::from_static(b" two"))).unwrap();
         drop(tx);
         let start = tokio::time::Instant::now();
         until("the second write's publication asked the gate", || {
-            put.is_finished() || state.gate.test_attempts() > before
+            put.is_finished() || state.workspace.gate.test_attempts() > before
         })
         .await;
         let answer = answer_of(put).await;
@@ -48594,9 +48980,9 @@ mod text_safety_tests {
             (
                 answer,
                 start.elapsed(),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 root.path().join("c").exists(),
-                state.gate.test_keys_in_use()
+                state.workspace.gate.test_keys_in_use()
             ),
             (
                 super::doc_divert_tests::path_busy(),
@@ -48625,7 +49011,7 @@ mod text_safety_tests {
             holds_a_staged_body(&notes)
         })
         .await;
-        let folder = state.gate.test_hold_key("notes").await;
+        let folder = state.workspace.gate.test_hold_key("notes").await;
         drop(tx);
         super::doc_divert_tests::until_queued(&state, "notes", 2, &[&put]).await;
         tokio::time::sleep(crate::path_gate::ADMISSION_WAIT / 2).await;
@@ -48670,20 +49056,20 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_disk_write_holds_one_lease_at_a_time() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let keys = [crate::path_gate::ROOT_KEY, "a", "a/b", "a/b/x.md"];
         let seen = Arc::new(std::sync::Mutex::new(None));
         let (_hook, _) = super::doc_divert_tests::asked_to_make(&workspace, "a/b", {
             let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
             move || {
-                let gate = &state.gate;
+                let gate = &state.workspace.gate;
                 *seen.lock().unwrap() = Some((
                     keys.map(|key| gate.test_users(key)),
                     gate.test_keys_in_use(),
                 ));
             }
         });
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let put = put_sent(&state, "/api/fs/a/b/x.md", Body::from("x"));
         until("the write answered", || put.is_finished()).await;
         let (status, _, answer) = answer_of(put).await;
@@ -48691,14 +49077,14 @@ mod text_safety_tests {
             (
                 status,
                 seen.lock().unwrap().take(),
-                state.gate.test_attempts() - before
+                state.workspace.gate.test_attempts() - before
             ),
             (StatusCode::OK, Some(([1; 4], 4)), 2),
             "(the answer, the holders and waiters of each of {keys:?} and the keys in use at the \
              deepest mkdir, the admissions): {answer}"
         );
 
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let (tx, put) = put_arriving(&state, "/api/fs/c/d/y.md".into(), "y".into());
         until("the write's stage holding its first chunk", || {
             holds_a_staged_body(&root.path().join("c/d"))
@@ -48710,28 +49096,32 @@ mod text_safety_tests {
         })
         .await;
         until("the write holding nothing", || {
-            state.gate.test_keys_in_use() == 0
+            state.workspace.gate.test_keys_in_use() == 0
         })
         .await;
         assert_eq!(
-            state.gate.test_attempts() - before,
+            state.workspace.gate.test_attempts() - before,
             3,
             "the admissions of a dropped write"
         );
         drop(tx);
 
-        let folder = state.gate.test_hold_key(crate::path_gate::ROOT_KEY).await;
-        let before = state.gate.test_attempts();
+        let folder = state
+            .workspace
+            .gate
+            .test_hold_key(crate::path_gate::ROOT_KEY)
+            .await;
+        let before = state.workspace.gate.test_attempts();
         let put = put_sent(&state, "/api/fs/e/z.md", Body::from("z"));
         until("the write asked the gate", || {
-            put.is_finished() || state.gate.test_attempts() > before
+            put.is_finished() || state.workspace.gate.test_attempts() > before
         })
         .await;
         let answer = answer_of(put).await;
         assert_eq!(
             (
                 answer,
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 root.path().join("e").exists()
             ),
             (super::doc_divert_tests::path_busy(), 1, false),
@@ -48776,7 +49166,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_writes_look_before_its_commit_makes_nothing_in_its_folder() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let notes = root.path().join("notes");
         std::fs::create_dir(&notes).unwrap();
         std::fs::write(notes.join("n.md"), "old").unwrap();
@@ -48898,15 +49288,18 @@ mod text_safety_tests {
                 || holds_a_staged_body(&folder),
             )
             .await;
-            let leaf = state.gate.test_hold_key(rel).await;
+            let leaf = state.workspace.gate.test_hold_key(rel).await;
             drop(tx);
             until_driving(
                 &mut put,
                 "the write's publication waiting for its path",
-                || state.gate.test_users(rel) == 2,
+                || state.workspace.gate.test_users(rel) == 2,
             )
             .await;
-            let (before, dropped) = (state.gate.test_attempts(), tokio::time::Instant::now());
+            let (before, dropped) = (
+                state.workspace.gate.test_attempts(),
+                tokio::time::Instant::now(),
+            );
             drop(put);
             let leaf = if freed {
                 drop(leaf);
@@ -48915,7 +49308,7 @@ mod text_safety_tests {
                 Some(leaf)
             };
             until_advancing("the write's task ended", || {
-                state.gate.test_keys_in_use() == usize::from(leaf.is_some())
+                state.workspace.gate.test_keys_in_use() == usize::from(leaf.is_some())
                     && write_temporaries(&folder).is_empty()
                     && (file.exists() || entries_in(root.path()) == entries)
             })
@@ -48925,7 +49318,7 @@ mod text_safety_tests {
                 freed,
                 std::fs::read_to_string(&file).ok(),
                 entries_in(root.path()) == entries,
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 dropped.elapsed() < crate::path_gate::ADMISSION_WAIT,
             ));
             expected.push((
@@ -48954,7 +49347,7 @@ mod text_safety_tests {
     async fn a_write_dropped_before_its_commit_begins_publishes_nothing() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let entries = entries_in(root.path());
         let file = root.path().join("a/b/x.md");
         let folder = root.path().join("a/b");
@@ -48983,13 +49376,13 @@ mod text_safety_tests {
         )
         .await;
         let held = (
-            state.gate.test_users("a/b/x.md"),
-            state.gate.test_users("a/b"),
+            state.workspace.gate.test_users("a/b/x.md"),
+            state.workspace.gate.test_users("a/b"),
         );
         drop(put);
         release.send(()).unwrap();
         until("the write's task ended", || {
-            state.gate.test_keys_in_use() == 0
+            state.workspace.gate.test_keys_in_use() == 0
                 && (file.exists() || entries_in(root.path()) == entries)
         })
         .await;
@@ -48998,8 +49391,8 @@ mod text_safety_tests {
                 held,
                 file.exists(),
                 entries_in(root.path()) == entries,
-                state.gate.test_users("a/b/x.md"),
-                state.gate.test_users("a/b")
+                state.workspace.gate.test_users("a/b/x.md"),
+                state.workspace.gate.test_users("a/b")
             ),
             ((1, 1), false, true, 0, 0),
             "((the path's and the folder's users at the step), the file there, the root as it \
@@ -49014,7 +49407,7 @@ mod text_safety_tests {
     async fn a_write_dropped_once_its_commit_began_lands() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let file = root.path().join("a/b/x.md");
         let folder = root.path().join("a/b");
         let (tx, mut put) = put_held(&state, "/api/fs/a/b/x.md", "new");
@@ -49042,7 +49435,7 @@ mod text_safety_tests {
         drop(put);
         release.send(()).unwrap();
         until("the write's task ended", || {
-            state.gate.test_keys_in_use() == 0 && file.exists()
+            state.workspace.gate.test_keys_in_use() == 0 && file.exists()
         })
         .await;
         assert_eq!(
@@ -49090,19 +49483,21 @@ mod text_safety_tests {
         work: impl AsyncFnOnce(&crate::path_gate::Lease) -> T,
     ) -> Batch<T> {
         crate::path_gate::top_level(async {
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let mut lookups = Vec::new();
             for path in looked_up {
-                let expected = state.gate.test_generation();
+                let expected = state.workspace.gate.test_generation();
                 let looked = super::document_writer(state, &workspace, path, true, expected);
                 lookups.push(looked.await);
             }
             let prefixes: Vec<String> = prefixes.iter().map(|path| path.to_string()).collect();
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let paths = state
+                .workspace
                 .admit_mutation(
                     &workspace,
                     crate::path_gate::Op::Write,
+                    state.workspace.gate.test_generation(),
                     &prefixes,
                     &[],
                     None,
@@ -49112,7 +49507,7 @@ mod text_safety_tests {
             let answer = work(&paths.lease).await;
             Batch {
                 answer,
-                attempts: state.gate.test_attempts() - before,
+                attempts: state.workspace.gate.test_attempts() - before,
                 looked_up: lookups,
                 paths,
             }
@@ -49178,9 +49573,9 @@ mod text_safety_tests {
     /// whether no fence is raised.
     fn held_by_gate(state: &AppState) -> (usize, bool, bool) {
         (
-            state.gate.test_keys_in_use(),
-            state.gate.test_tree_free(),
-            state.gate.fences().is_empty(),
+            state.workspace.gate.test_keys_in_use(),
+            state.workspace.gate.test_tree_free(),
+            state.workspace.gate.fences().is_empty(),
         )
     }
 
@@ -49204,7 +49599,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_held_replacement_through_a_clean_session_is_written() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
         let epoch = page.session().epoch();
@@ -49241,7 +49636,7 @@ mod text_safety_tests {
         );
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let cold = cold_history(&workspace, "n.md");
         let id = cold().unwrap().0;
         let _page = attach_page(&state, "n.md", "reader").await;
@@ -49288,7 +49683,7 @@ mod text_safety_tests {
         let base = "one\ntwo\nthree\n";
         for (text, merges) in [("one\ntwo\nTHREE\n", true), ("uno\ntwo\nthree\n", false)] {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", base).unwrap();
             let stat = workspace.stat("a.md").unwrap();
             crate::path_gate::doc_sessions::seed_cold_checkpoint(
@@ -49403,7 +49798,7 @@ mod text_safety_tests {
         UnboundedReceiver<String>,
     ) {
         let (cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let base = "one\ntwo\nthree\n";
         workspace.write_text("a.md", base).unwrap();
         let stat = workspace.stat("a.md").unwrap();
@@ -49547,7 +49942,7 @@ mod text_safety_tests {
         drop(batch);
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
         let epoch = page.session().epoch();
@@ -49665,7 +50060,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_held_replacement_to_a_conflicted_session_is_refused_as_a_classic_write_is() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "base\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "n.md", "reader").await;
         let session = Arc::clone(page.session());
@@ -49724,7 +50119,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_held_replacement_of_a_path_nothing_holds_is_left_to_its_caller() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let batch = under_admission(
             &state,
@@ -49743,7 +50138,7 @@ mod text_safety_tests {
                 answer,
                 refusal.is_none(),
                 workspace.read_text("a.md").unwrap(),
-                state.doc_sessions.get("a.md").is_none(),
+                state.workspace.docs.get("a.md").is_none(),
                 attempts
             ),
             ("no session".to_string(), true, "one\n".to_string(), true, 1),
@@ -49769,7 +50164,7 @@ mod text_safety_tests {
         ));
         for gone in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let cold = cold_history(&workspace, "n.md");
             let history = cold();
             if gone {
@@ -49797,7 +50192,7 @@ mod text_safety_tests {
                     answer,
                     refusal,
                     file,
-                    state.doc_sessions.get("n.md").is_none(),
+                    state.workspace.docs.get("n.md").is_none(),
                     cold(),
                     attempts,
                     held_by_gate(&state)
@@ -49817,20 +50212,21 @@ mod text_safety_tests {
         }
 
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "one\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "n.md", "reader").await;
         let session = Arc::clone(page.session());
         std::fs::remove_file(root.path().join("n.md")).unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(
                 &workspace,
                 WatchEvent::file(WatchKind::Removed, "n.md", WorkspaceGeneration::default()),
             )
             .await;
         session.test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         assert!(session.is_removed(), "fixture: the session is removed");
         let before = session.http_read_view();
         let batch = under_admission(
@@ -49854,7 +50250,8 @@ mod text_safety_tests {
                 refusal,
                 root.path().join("n.md").exists(),
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("n.md")
                     .is_some_and(|live| Arc::ptr_eq(&live, &session)),
                 session.is_removed(),
@@ -49877,7 +50274,7 @@ mod text_safety_tests {
         );
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let cold = cold_history(&workspace, "n.md");
         let id = cold().unwrap().0;
         let batch = under_admission(
@@ -49923,7 +50320,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_held_replacement_outside_its_lease_changes_nothing() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("b.md", "bee\n").unwrap();
         let _a = attach_page(&state, "a.md", "reader").await;
@@ -49976,7 +50373,7 @@ mod text_safety_tests {
         use crate::path_gate::doc_sessions::RecordGate;
         let bound = std::time::Duration::from_secs(10);
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (a, _a_frames, _) = attach_page(&state, "a.md", "reader").await;
         let cold = cold_history(&workspace, "n.md");
@@ -50016,7 +50413,10 @@ mod text_safety_tests {
         // a lease's shares. That the writes work under the caller's lease is
         // shown by the one attempt, with the tests' nesting check, which fails
         // an admission made under it.
-        let users = (state.gate.test_users("a.md"), state.gate.test_users("n.md"));
+        let users = (
+            state.workspace.gate.test_users("a.md"),
+            state.workspace.gate.test_users("n.md"),
+        );
         release.send(()).unwrap();
         let batch = tokio::time::timeout(bound, batch)
             .await
@@ -50057,7 +50457,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_held_replacement_under_frozen_editors_is_refused_first() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("c.md", "sea\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
@@ -50144,7 +50544,7 @@ mod text_safety_tests {
         let bound = std::time::Duration::from_secs(10);
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
         let epoch = page.session().epoch();
@@ -50160,7 +50560,7 @@ mod text_safety_tests {
             entered: write_entered,
             release: write_released,
         });
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let mut batch = Box::pin(under_admission(
             &state,
             &[],
@@ -50195,8 +50595,8 @@ mod text_safety_tests {
             // task's own share.
             paused.push((
                 pause,
-                state.gate.test_users("a.md"),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_users("a.md"),
+                state.workspace.gate.test_attempts() - before,
             ));
             release.send(()).unwrap();
         }
@@ -50222,7 +50622,7 @@ mod text_safety_tests {
         );
 
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
         let (entered, at_commit) = tokio::sync::oneshot::channel();
@@ -50255,7 +50655,7 @@ mod text_safety_tests {
         // With the caller's lease gone, the one user of the key is the
         // share the replacement's task holds.
         assert_eq!(
-            state.gate.test_users("a.md"),
+            state.workspace.gate.test_users("a.md"),
             1,
             "the key's users once the caller and its admission are dropped"
         );
@@ -50282,7 +50682,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_held_replacement_whose_forced_flush_fails_is_refused_as_unflushed() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
         let epoch = page.session().epoch();
@@ -50344,7 +50744,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_held_replacement_past_the_sessions_limit_is_too_large_and_changes_nothing() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
         let before = page.session().http_read_view();
@@ -50405,7 +50805,7 @@ mod text_safety_tests {
         state: &Arc<AppState>,
         root: &std::path::Path,
     ) -> (DocAttachHandle, UnboundedReceiver<String>, String) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
         std::fs::OpenOptions::new()
             .write(true)
@@ -50465,7 +50865,7 @@ mod text_safety_tests {
             );
 
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames, epoch) =
                 session_with_no_file_time_or_history(&state, root.path()).await;
             if gone {
@@ -50631,7 +51031,7 @@ mod text_safety_tests {
             ("no final newline, its time kept", false),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
             let epoch = page.session().epoch();
@@ -50777,7 +51177,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for held in [false, true] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             std::fs::write(root.path().join("a.md"), "a\r\nb\r\n").unwrap();
             let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
             let epoch = page.session().epoch();
@@ -50868,7 +51268,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_equal_write_whose_file_is_proved_flushes_what_the_session_then_holds() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
         let epoch = page.session().epoch();
@@ -50933,7 +51333,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_equal_write_refused_over_a_removed_file_ends_once_its_removal_is_taken() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
         let epoch = page.session().epoch();
@@ -50952,9 +51352,9 @@ mod text_safety_tests {
             "the equal write over the removed file: (status, Retry-After, code, version, history)"
         );
 
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         let removed = page.session().is_removed();
         let (again, body) = http(&state, "PUT", "/api/fs/a.md", "one\n").await;
         assert_eq!(
@@ -50982,7 +51382,7 @@ mod text_safety_tests {
     async fn an_equal_write_refused_over_a_rewrite_that_kept_its_time_ends_once_the_tick_folds_it()
     {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
         let epoch = page.session().epoch();
@@ -51020,7 +51420,7 @@ mod text_safety_tests {
              history), the session's text, version and file time, the frames the page heard)"
         );
 
-        state.doc_sessions.reconcile_pending(&workspace).await;
+        state.workspace.docs.reconcile_pending(&workspace).await;
         let folded = (
             held_by_session(&page),
             page.session().epoch(),
@@ -51129,7 +51529,7 @@ mod text_safety_tests {
     async fn a_move_renames_what_it_planned_records_it_and_then_rewrites_its_links() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
             .write_text("a.md", "see [keep](keep.md)\n")
@@ -51219,7 +51619,7 @@ mod text_safety_tests {
     async fn a_move_held_on_its_task_is_unrenamed_at_its_gap_and_renamed_untold_at_its_settle() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
@@ -51332,7 +51732,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, path_busy};
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("other.md", "other\n").unwrap();
         workspace.write_text("u.md", "u\n").unwrap();
@@ -51367,7 +51767,8 @@ mod text_safety_tests {
         }
         let start = tokio::time::Instant::now();
         let attach = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "w-again", None)
             .await;
         let attach = (
@@ -51417,12 +51818,13 @@ mod text_safety_tests {
     async fn a_tick_a_reap_and_a_report_in_a_moves_gap_leave_its_session_held() {
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
         let (_page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "d.excalidraw", "w-canvas")
             .await
             .unwrap();
@@ -51433,11 +51835,13 @@ mod text_safety_tests {
         drain(&mut frames);
         drain(&mut canvas_frames);
         let document = state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .expect("the document's session");
         let drawing = state
-            .scene_sessions
+            .workspace
+            .scenes
             .get("d.excalidraw")
             .expect("the drawing's session");
         let modified = |path: &str| {
@@ -51445,36 +51849,41 @@ mod text_safety_tests {
         };
 
         state
-            .doc_sessions
+            .workspace
+            .docs
             .flush_pass(&workspace, &state.self_writes)
             .await;
-        state.doc_sessions.reap_pass();
+        state.workspace.docs.reap_pass();
         let start = tokio::time::Instant::now();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .reconcile_event(&workspace, modified("a.md"))
             .await;
         let document_report = start.elapsed();
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .flush_pass(&workspace, &state.self_writes)
             .await;
-        state.scene_sessions.reap_pass();
+        state.workspace.scenes.reap_pass();
         let start = tokio::time::Instant::now();
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .reconcile_event(&workspace, modified("d.excalidraw"))
             .await;
         let drawing_report = start.elapsed();
         let start = tokio::time::Instant::now();
-        let fenced = crate::path_gate::top_level(state.gate.fence(None, None)).await;
+        let fenced = crate::path_gate::top_level(state.workspace.gate.fence(None, None)).await;
         let root_fence = (fenced.is_err(), start.elapsed());
         drop(fenced);
         let in_gap = (
             (
                 document_report,
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("a.md")
                     .is_some_and(|session| Arc::ptr_eq(&session, &document)),
                 document.is_removed(),
@@ -51483,7 +51892,8 @@ mod text_safety_tests {
             (
                 drawing_report,
                 state
-                    .scene_sessions
+                    .workspace
+                    .scenes
                     .get("d.excalidraw")
                     .is_some_and(|session| Arc::ptr_eq(&session, &drawing)),
                 drawing.is_removed(),
@@ -51532,7 +51942,7 @@ mod text_safety_tests {
         tokio::task::JoinHandle<(StatusCode, Option<String>, Value)>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (at, release) = super::move_gap_hold::hold(workspace.root(), from);
         let body = json!({ "from": from, "to": to }).to_string();
         let mut moving = tokio::spawn({
@@ -51571,8 +51981,11 @@ mod text_safety_tests {
         let ten = std::time::Duration::from_secs(10);
         {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
-            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            let workspace = state.workspace.test_workspace().unwrap();
+            state
+                .workspace
+                .docs
+                .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (at, release) = super::move_gap_hold::hold(workspace.root(), "a.md");
             let mut moving = tokio::spawn({
@@ -51581,22 +51994,25 @@ mod text_safety_tests {
                 async move { answered(&state, "POST", "/api/move?w=win-1", body).await }
             });
             at_move_seam("gap", "a.md", at, &mut moving).await;
-            let other = crate::path_gate::top_level(state.gate.admit(
+            let other = crate::path_gate::top_level(state.workspace.gate.admit(
                 Op::Write,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
             .await
             .expect("the test's own lease");
-            let (start, before) = (tokio::time::Instant::now(), state.gate.test_attempts());
+            let (start, before) = (
+                tokio::time::Instant::now(),
+                state.workspace.gate.test_attempts(),
+            );
             assert!(release.send(()).is_ok(), "the move waits at its gap");
             let answer = tokio::time::timeout(ten, moving)
                 .await
                 .expect("the move is answered")
                 .unwrap();
             let waited = start.elapsed();
-            let attempts = state.gate.test_attempts() - before;
+            let attempts = state.workspace.gate.test_attempts() - before;
             assert_eq!(
                 (
                     answer,
@@ -51611,9 +52027,9 @@ mod text_safety_tests {
                         state.self_writes.origin("new/sub/a.md"),
                     ],
                     (
-                        state.gate.fences().is_empty(),
-                        state.gate.test_keys_in_use(),
-                        state.gate.test_users("other.md"),
+                        state.workspace.gate.fences().is_empty(),
+                        state.workspace.gate.test_keys_in_use(),
+                        state.workspace.gate.test_users("other.md"),
                     ),
                 ),
                 (
@@ -51635,12 +52051,15 @@ mod text_safety_tests {
         }
         {
             let (_cfg, root, state) = noting_app();
-            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            state
+                .workspace
+                .docs
+                .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, release) = held_move_answered(&state, "a.md", "new/sub/a.md").await;
-            let other = crate::path_gate::top_level(state.gate.admit(
+            let other = crate::path_gate::top_level(state.workspace.gate.admit(
                 Op::Write,
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -51668,11 +52087,14 @@ mod text_safety_tests {
         }
         {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
-            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            let workspace = state.workspace.test_workspace().unwrap();
+            state
+                .workspace
+                .docs
+                .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, release) = held_move_answered(&state, "a.md", "new/sub/a.md").await;
-            let folder = tokio::time::timeout(ten, state.gate.test_hold_key("new"))
+            let folder = tokio::time::timeout(ten, state.workspace.gate.test_hold_key("new"))
                 .await
                 .expect("the test takes new's key while the move waits at its gap");
             let start = tokio::time::Instant::now();
@@ -51680,7 +52102,7 @@ mod text_safety_tests {
             tokio::time::sleep_until(start + ADMISSION_WAIT * 7 / 2).await;
             let inside = (
                 push_at_end(&page, &workspace, "Z").await,
-                state.gate.fences().is_empty(),
+                state.workspace.gate.fences().is_empty(),
             );
             let answer = tokio::time::timeout(ten, moving)
                 .await
@@ -51689,7 +52111,7 @@ mod text_safety_tests {
             let waited = start.elapsed();
             let after = (
                 root.path().join("new/sub").is_dir(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.fences().is_empty(),
             );
             drop(folder);
             assert_eq!(
@@ -51717,20 +52139,27 @@ mod text_safety_tests {
     async fn a_move_whose_cutoff_passes_in_its_gap_answers_path_busy_with_no_try() {
         use super::doc_divert_tests::path_busy;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_set_push_deadline(std::time::Duration::from_secs(3600));
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let (moving, release) = held_move_answered(&state, "a.md", "b.md").await;
         tokio::time::advance(super::MOVE_CUTOFF).await;
-        let (start, before) = (tokio::time::Instant::now(), state.gate.test_attempts());
+        let (start, before) = (
+            tokio::time::Instant::now(),
+            state.workspace.gate.test_attempts(),
+        );
         assert!(release.send(()).is_ok(), "the move waits at its gap");
         let answer = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
             .expect("the move is answered")
             .unwrap();
-        let (waited, attempts) = (start.elapsed(), state.gate.test_attempts() - before);
+        let (waited, attempts) = (
+            start.elapsed(),
+            state.workspace.gate.test_attempts() - before,
+        );
         assert_eq!(
             (
                 answer,
@@ -51774,13 +52203,14 @@ mod text_safety_tests {
         for held in [false, true] {
             let (_cfg, root, state) = noting_app();
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .test_set_push_deadline(std::time::Duration::from_secs(3600));
             let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, release) = held_move_answered(&state, "a.md", "new/sub/a.md").await;
             let folder = if held {
                 Some(
-                    tokio::time::timeout(ten, state.gate.test_hold_key("new"))
+                    tokio::time::timeout(ten, state.workspace.gate.test_hold_key("new"))
                         .await
                         .expect("the test takes new's key while the move waits at its gap"),
                 )
@@ -51799,7 +52229,7 @@ mod text_safety_tests {
                 root.path().join("new").exists(),
                 root.path().join("new/sub").is_dir(),
                 std::fs::read_to_string(root.path().join("a.md")).ok(),
-                state.gate.fences().is_empty(),
+                state.workspace.gate.fences().is_empty(),
             );
             drop(folder);
             answers.push((held, answer, waited, after));
@@ -51836,15 +52266,15 @@ mod text_safety_tests {
         use super::doc_divert_tests::path_busy;
         use crate::path_gate::{Op, ADMISSION_WAIT};
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let cutoff = ADMISSION_WAIT * 5 / 2;
         super::move_cutoff_length::set(workspace.root(), cutoff);
         workspace.write_text("a.md", "a\n").unwrap();
         let asked = tokio::time::Instant::now();
         let (moving, release) = held_move_answered(&state, "a.md", "b.md").await;
-        let other = crate::path_gate::top_level(state.gate.admit(
+        let other = crate::path_gate::top_level(state.workspace.gate.admit(
             Op::Write,
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
             vec!["other.md".to_owned()],
             None,
         ))
@@ -51859,8 +52289,8 @@ mod text_safety_tests {
         let after = (
             std::fs::read_to_string(root.path().join("a.md")).ok(),
             root.path().join("b.md").exists(),
-            state.gate.fences().is_empty(),
-            state.gate.test_keys_in_use(),
+            state.workspace.gate.fences().is_empty(),
+            state.workspace.gate.test_keys_in_use(),
         );
         drop(other);
         assert_eq!(
@@ -51891,22 +52321,23 @@ mod text_safety_tests {
         let ten = std::time::Duration::from_secs(10);
         let raced = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/b.excalidraw", BOARD).unwrap();
             let (entered, at_read) = tokio::sync::oneshot::channel();
             let (release_read, read_released) = tokio::sync::oneshot::channel();
-            state
-                .scene_sessions
-                .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
+            state.workspace.scenes.test_hold_next_read(
+                crate::path_gate::doc_sessions::RecordGate {
                     entered,
                     release: read_released,
-                });
+                },
+            );
             let attach = tokio::spawn({
                 let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
                 crate::path_gate::top_level(async move {
                     state
-                        .scene_sessions
+                        .workspace
+                        .scenes
                         .attach(&workspace, "d/b.excalidraw", "w-canvas")
                         .await
                 })
@@ -51938,22 +52369,23 @@ mod text_safety_tests {
         };
         let tried = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/b.excalidraw", BOARD).unwrap();
             let (entered, at_read) = tokio::sync::oneshot::channel();
             let (release_read, read_released) = tokio::sync::oneshot::channel();
-            state
-                .scene_sessions
-                .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
+            state.workspace.scenes.test_hold_next_read(
+                crate::path_gate::doc_sessions::RecordGate {
                     entered,
                     release: read_released,
-                });
+                },
+            );
             let attach = tokio::spawn({
                 let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
                 crate::path_gate::top_level(async move {
                     state
-                        .scene_sessions
+                        .workspace
+                        .scenes
                         .attach(&workspace, "d/b.excalidraw", "w-canvas")
                         .await
                 })
@@ -51963,10 +52395,10 @@ mod text_safety_tests {
                 .expect("fixture: the canvas's attach is admitted before its read")
                 .unwrap();
             let (moving, release) = held_move(&state, "d", "e").await;
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             assert!(release.send(()).is_ok(), "the move waits at its gap");
             until("the move tries its exclusive re-entry", || {
-                state.gate.test_attempts() > before
+                state.workspace.gate.test_attempts() > before
             })
             .await;
             assert!(release_read.send(()).is_ok(), "fixture: the attach waits");
@@ -51994,11 +52426,15 @@ mod text_safety_tests {
         };
         let lowered = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (_page, _frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/new.md", "new\n").unwrap();
             let (moving, release) = held_move(&state, "d", "e").await;
-            state.gate.fences().lower(&["d".to_owned(), "e".to_owned()]);
+            state
+                .workspace
+                .gate
+                .fences()
+                .lower(&["d".to_owned(), "e".to_owned()]);
             let (late, _late_frames, _) = attach_page(&state, "d/new.md", "w-late").await;
             let (status, answer) = release_move(moving, release).await;
             (
@@ -52060,7 +52496,7 @@ mod text_safety_tests {
     async fn a_transfer_renames_with_the_tree_exclusive_and_settles_with_it_shared() {
         use crate::path_gate::Op;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
         let (_page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -52078,14 +52514,19 @@ mod text_safety_tests {
                     let exclusive = tokio::runtime::Handle::current().block_on(
                         crate::path_gate::top_level(async {
                             state
+                                .workspace
                                 .gate
-                                .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                                .try_admit(
+                                    Op::Flush,
+                                    state.workspace.gate.test_generation(),
+                                    "other.md",
+                                )
                                 .is_none()
                         }),
                     );
                     *at_rename.lock().unwrap() = Some((
                         exclusive,
-                        state.gate.test_users("a.md"),
+                        state.workspace.gate.test_users("a.md"),
                         recorded_renames(&workspace),
                     ));
                 }
@@ -52111,8 +52552,13 @@ mod text_safety_tests {
             at_move_seam("settle", from, at, &mut moving).await;
             let shared = crate::path_gate::top_level(async {
                 state
+                    .workspace
                     .gate
-                    .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                    .try_admit(
+                        Op::Flush,
+                        state.workspace.gate.test_generation(),
+                        "other.md",
+                    )
                     .is_some()
             })
             .await;
@@ -52120,9 +52566,9 @@ mod text_safety_tests {
                 sealed.map(|path| root.path().join(path).exists()),
                 recorded_renames(&workspace),
                 shared,
-                sealed.map(|path| state.gate.test_users(path)),
-                state.gate.test_tree_free(),
-                state.gate.fences().is_empty(),
+                sealed.map(|path| state.workspace.gate.test_users(path)),
+                state.workspace.gate.test_tree_free(),
+                state.workspace.gate.fences().is_empty(),
                 heard_removed(&mut frames),
             ));
             if let Some(release) = release {
@@ -52174,9 +52620,9 @@ mod text_safety_tests {
         let sub = ["new/sub".to_owned()];
         let renamed = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
-            let folders = &state.provisional_folders;
+            let folders = &state.workspace.provisional;
             let before = folders.mark();
             let (at_gap, gap) = super::move_gap_hold::hold(workspace.root(), "a.md");
             let (at_settle, settle) = super::move_settle_hold::hold(workspace.root(), "a.md");
@@ -52224,13 +52670,13 @@ mod text_safety_tests {
         );
         let refused = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let (moving, release) = held_move(&state, "a.md", "new/sub/a.md").await;
             std::fs::write(root.path().join("a.md"), "theirs\n").unwrap();
             advance_mtime(root.path(), "a.md");
             let (status, answer) = release_move(moving, release).await;
-            let folders = &state.provisional_folders;
+            let folders = &state.workspace.provisional;
             (
                 status,
                 answer["code"].clone(),
@@ -52240,9 +52686,9 @@ mod text_safety_tests {
         };
         let unmade = {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
-            let before = state.provisional_folders.mark();
+            let before = state.workspace.provisional.mark();
             let (status, _) = http(
                 &state,
                 "POST",
@@ -52250,7 +52696,7 @@ mod text_safety_tests {
                 r#"{"from":"a.md","to":"b.md"}"#,
             )
             .await;
-            (status, state.provisional_folders.mark() - before)
+            (status, state.workspace.provisional.mark() - before)
         };
         assert_eq!(
             (refused, unmade),
@@ -52311,7 +52757,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, page_at).await;
             let held = [
@@ -52343,12 +52789,17 @@ mod text_safety_tests {
                 let waited = start.elapsed();
                 let exclusive = crate::path_gate::top_level(async {
                     state
+                        .workspace
                         .gate
-                        .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                        .try_admit(
+                            Op::Flush,
+                            state.workspace.gate.test_generation(),
+                            "other.md",
+                        )
                         .is_none()
                 })
                 .await
-                    && state.gate.test_users(from) == 1;
+                    && state.workspace.gate.test_users(from) == 1;
                 let at_gap = (seam == "gap").then(|| {
                     (
                         page.session().is_removed(),
@@ -52433,7 +52884,7 @@ mod text_safety_tests {
             .build()
             .unwrap();
         let (_cfg, root, state) = runtime.block_on(async { divert_app() });
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (at, release) = super::move_exclusive_hold::hold(workspace.root(), "a.md");
         let reached = runtime.block_on(async {
@@ -52459,7 +52910,8 @@ mod text_safety_tests {
             reached,
             held_by_gate(&state),
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("a.md")
                 .map(|session| session.is_removed()),
             std::fs::read_to_string(root.path().join("a.md")).ok(),
@@ -52490,7 +52942,7 @@ mod text_safety_tests {
     async fn a_folders_move_walks_its_source_in_its_seal_alone() {
         use chan_workspace::workspace::listing_limit_test_hooks::walks_built;
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d/sub/b.md", "b\n").unwrap();
         let at_seam = Arc::new(std::sync::Mutex::new(None));
@@ -52551,7 +53003,7 @@ mod text_safety_tests {
     async fn a_transfer_stops_at_its_first_refused_rename_and_keeps_what_it_moved() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page_a, mut frames_a) = confirmed_unwritten_edit(&state, "a.md").await;
         let (page_b, mut frames_b) = confirmed_unwritten_edit(&state, "b.md").await;
@@ -52708,12 +53160,12 @@ mod text_safety_tests {
     async fn a_move_whose_settle_fails_has_recorded_its_rename_and_rewritten_its_links() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
         workspace.create_dir("shelf").unwrap();
         let _history = cold_history(&workspace, "a.md");
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        state.workspace.docs.ensure_inventory(&workspace).await;
         let (fault, count) = fail_in_store(&state, Stage::Unlink, "lineage/f/a.md/record");
         let (status, answer) = http(
             &state,
@@ -52734,8 +53186,8 @@ mod text_safety_tests {
                 recorded_renames(&workspace),
                 held_by_gate(&state),
                 (
-                    state.doc_sessions.get("a.md").is_none(),
-                    state.doc_sessions.get("shelf/a.md").is_none(),
+                    state.workspace.docs.get("a.md").is_none(),
+                    state.workspace.docs.get("shelf/a.md").is_none(),
                 ),
             ),
             (
@@ -52797,7 +53249,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for (arm, to, step) in arms {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let at = root.path().to_path_buf();
@@ -52891,7 +53343,7 @@ mod text_safety_tests {
         use crate::self_writes::SelfWriteOrigin;
         use std::os::unix::fs::MetadataExt as _;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("source.md", "same\n").unwrap();
         std::fs::hard_link(root.path().join("source.md"), root.path().join("alias.md")).unwrap();
         let (status, answer) = http(
@@ -52939,7 +53391,7 @@ mod text_safety_tests {
     async fn a_path_moved_onto_itself_is_answered_before_its_sessions_are_written() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let (status, answer) = http(
             &state,
@@ -53015,7 +53467,7 @@ mod text_safety_tests {
     async fn a_transfer_that_names_a_source_twice_or_inside_another_is_refused_first() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d2/a.md", "a2\n").unwrap();
         workspace.write_text("c.md", "c\n").unwrap();
@@ -53028,14 +53480,14 @@ mod text_safety_tests {
         };
         let mut answers = Vec::new();
         for sources in [["d", "d/a.md"], ["d/a.md", "d"], ["c.md", "c.md"]] {
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let body = json!({ "op": "move", "sources": sources, "dest_dir": "shelf" });
             let (status, answer) =
                 http(&state, "POST", "/api/fs/transfer", &body.to_string()).await;
             answers.push((
                 status,
                 answer,
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 in_place(),
             ));
         }
@@ -53104,10 +53556,10 @@ mod text_safety_tests {
         use super::doc_divert_tests::entries_in;
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let (status, answer) = http(
             &state,
             "POST",
@@ -53115,7 +53567,7 @@ mod text_safety_tests {
             r#"{"op":"move","sources":["a.md","absent.md"],"dest_dir":"shelf"}"#,
         )
         .await;
-        let attempts = state.gate.test_attempts() - before;
+        let attempts = state.workspace.gate.test_attempts() - before;
         workspace.write_text("d/a.md", "a\n").unwrap();
         let (inside, inside_answer) = http(
             &state,
@@ -53170,9 +53622,10 @@ mod text_safety_tests {
     async fn a_move_whose_cutoff_passed_before_its_seal_makes_no_folder() {
         use super::doc_divert_tests::{answered, path_busy};
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         state
-            .doc_sessions
+            .workspace
+            .docs
             .test_set_push_deadline(std::time::Duration::from_secs(3600));
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let (entered, at_write) = tokio::sync::oneshot::channel();
@@ -53233,7 +53686,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, asked_to_make, path_busy};
         use std::sync::atomic::Ordering;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d/sub/b.md", "b\n").unwrap();
         let (at_mkdir, reached) = tokio::sync::oneshot::channel();
@@ -53300,7 +53753,7 @@ mod text_safety_tests {
             }
         }
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
         workspace.write_text("d/locked/c.md", "c\n").unwrap();
         let locked = root.path().join("d/locked");
@@ -53349,7 +53802,7 @@ mod text_safety_tests {
     async fn a_moves_link_rewrite_counts_each_note_by_what_it_found() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, _root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("keep.md", "kept\n").unwrap();
         for name in ["rw", "ro", "gone", "theirs"] {
@@ -53450,7 +53903,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_moves_rewrite_whose_folder_sync_fails_is_a_conflict() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
             .write_text("a.md", "see [keep](keep.md)\n")
@@ -53494,7 +53947,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_live_note_the_graph_does_not_know_is_rewritten_as_links_by_a_move() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("other.md", "see [a](a.md)\n").unwrap();
         workspace.create_dir("shelf").unwrap();
@@ -53539,7 +53992,7 @@ mod text_safety_tests {
     async fn a_transfer_notes_the_files_a_moved_folder_held_for_its_window() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, _root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.create_dir("shelf").unwrap();
         let at_rename = Arc::new(std::sync::Mutex::new(None));
@@ -53606,7 +54059,7 @@ mod text_safety_tests {
 
         let linked = {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             workspace.write_text("keep.md", "kept\n").unwrap();
             let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -53640,7 +54093,7 @@ mod text_safety_tests {
 
         let inside = {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             std::fs::create_dir_all(root.path().join("d/sub")).unwrap();
             let at = root.path().to_path_buf();
@@ -53673,7 +54126,7 @@ mod text_safety_tests {
 
         let failed = {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("d/a.md", "a\n").unwrap();
             let at = root.path().to_path_buf();
             let (status, answer) = answered_with_steps(
@@ -53744,7 +54197,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_moves_link_rewrite_runs_after_its_settle_with_each_note_under_its_own_key() {
         let (_cfg, _root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
             .write_text("a.md", "see [keep](keep.md)\n")
@@ -53813,7 +54266,7 @@ mod text_safety_tests {
     async fn a_move_whose_rename_job_does_not_return_records_nothing_and_withdraws_its_notes() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
@@ -53842,7 +54295,8 @@ mod text_safety_tests {
                 recorded_renames(&workspace),
                 heard_removed(&mut frames),
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .get("a.md")
                     .map(|session| session.is_removed()),
                 (
@@ -53885,7 +54339,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::entries_in;
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
             .write_text("a.md", "see [keep](keep.md)\n")
@@ -53959,7 +54413,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfers_move_answers_its_link_rewrites_conflicts() {
         let (_cfg, _root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("keep.md", "kept\n").unwrap();
         for name in ["rw", "ro", "gone", "theirs"] {
@@ -54021,7 +54475,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfer_of_two_notes_records_both_renames_and_rewrites_each_link() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
             .write_text("x.md", "see [keep](keep.md)\n")
@@ -54080,7 +54534,7 @@ mod text_safety_tests {
     async fn a_destination_folder_turned_link_out_of_the_root_is_answered_as_itself() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.create_dir("shelf").unwrap();
         let outside = tempfile::TempDir::new().unwrap();
@@ -54139,7 +54593,7 @@ mod text_safety_tests {
     async fn a_transfers_overlap_check_looks_at_the_items_a_move_moves_in_order() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("c.md", "c\n").unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("shelf/x.md", "x\n").unwrap();
@@ -54150,7 +54604,7 @@ mod text_safety_tests {
             r#"{"op":"move","sources":["c.md","shelf/x.md","shelf/x.md"],"dest_dir":"shelf"}"#,
         )
         .await;
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let pairs = http(
             &state,
             "POST",
@@ -54158,7 +54612,7 @@ mod text_safety_tests {
             r#"{"op":"move","sources":["d/a.md","d","d/a.md"],"dest_dir":"shelf"}"#,
         )
         .await;
-        let attempts = state.gate.test_attempts() - before;
+        let attempts = state.workspace.gate.test_attempts() - before;
         let copied = http(
             &state,
             "POST",
@@ -54226,7 +54680,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_that_renames_nothing_leaves_the_links_its_rename_log_maps() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
         workspace.create_dir("shelf").unwrap();
@@ -54293,7 +54747,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_destination_folder_gone_before_a_moves_seal_with_none_to_make_is_not_found() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -54411,7 +54865,7 @@ mod text_safety_tests {
                 .unwrap();
             let answer = runtime.block_on(async {
                 let (_cfg, root, state) = divert_app();
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("keep.md", "kept\n").unwrap();
                 workspace
                     .write_text("a.md", "see [keep](keep.md)\n")
@@ -54511,7 +54965,7 @@ mod text_safety_tests {
     async fn a_note_whose_key_is_held_past_its_wait_is_a_conflict_and_the_rewrite_goes_on() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
             .write_text("a.md", "see [keep](keep.md)\n")
@@ -54519,7 +54973,7 @@ mod text_safety_tests {
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
         workspace.create_dir("shelf").unwrap();
-        let held = state.gate.test_hold_key("index.md").await;
+        let held = state.workspace.gate.test_hold_key("index.md").await;
         let start = tokio::time::Instant::now();
         let (status, answer) = http(
             &state,
@@ -54537,7 +54991,7 @@ mod text_safety_tests {
             read("index.md"),
             read("shelf/a.md"),
             state.self_writes.origin("index.md"),
-            state.gate.test_users("index.md"),
+            state.workspace.gate.test_users("index.md"),
         );
         drop(held);
         assert_eq!(
@@ -54576,7 +55030,7 @@ mod text_safety_tests {
     async fn a_busy_note_with_less_than_a_wait_left_is_a_conflict_at_the_cutoff() {
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let cutoff = ADMISSION_WAIT * 3 / 10;
         super::move_cutoff_length::set(workspace.root(), cutoff);
         workspace.write_text("keep.md", "kept\n").unwrap();
@@ -54586,7 +55040,7 @@ mod text_safety_tests {
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
         workspace.create_dir("shelf").unwrap();
-        let held = state.gate.test_hold_key("index.md").await;
+        let held = state.workspace.gate.test_hold_key("index.md").await;
         let start = tokio::time::Instant::now();
         let (status, answer) = http(
             &state,
@@ -54603,7 +55057,7 @@ mod text_safety_tests {
             elapsed,
             read("index.md"),
             read("shelf/a.md"),
-            state.gate.test_users("index.md"),
+            state.workspace.gate.test_users("index.md"),
         );
         drop(held);
         assert_eq!(
@@ -54635,7 +55089,7 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_cutoff_that_passes_at_a_note_leaves_it_and_every_later_note_in_conflicts() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["n1.md", "n2.md", "n3.md"] {
             workspace.write_text(note, "see [a](a.md)\n").unwrap();
@@ -54704,7 +55158,7 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_notes_job_still_running_at_the_cutoff_is_a_conflict_and_ends_by_itself() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
@@ -54734,14 +55188,14 @@ mod text_safety_tests {
         at_rewrite_of("index.md", at_job).await;
         tokio::time::advance(super::MOVE_CUTOFF).await;
         let answered_first = within_ten_seconds(|| moving.is_finished()).await;
-        let held_meanwhile = state.gate.test_users("index.md");
+        let held_meanwhile = state.workspace.gate.test_users("index.md");
         let _ = go.send(());
         let answer = moving.await.unwrap();
         // The job lets its lease go on its thread of the blocking pool, the
         // key first and then the tree, so a look between the two finds the
         // key gone and the tree still held: both are waited for.
         until("the note's job lets its key and the tree go", || {
-            state.gate.test_keys_in_use() == 0 && state.gate.test_tree_free()
+            state.workspace.gate.test_keys_in_use() == 0 && state.workspace.gate.test_tree_free()
         })
         .await;
         let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
@@ -54790,7 +55244,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for arm in ["passed at the settle", "unanswered"] {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
             workspace.index_file("index.md").unwrap();
@@ -54892,7 +55346,7 @@ mod text_safety_tests {
     async fn an_incomplete_plan_refuses_the_move_before_any_rename() {
         use super::doc_divert_tests::{answered, path_busy};
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
         workspace.index_file("n.md").unwrap();
@@ -54960,7 +55414,7 @@ mod text_safety_tests {
             ("an unrelated file renamed", "z.md", "z2.md"),
         ] {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
             workspace.write_text("z.md", "z\n").unwrap();
@@ -55016,7 +55470,7 @@ mod text_safety_tests {
 
         let ten = std::time::Duration::from_secs(10);
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
         workspace.index_file("n.md").unwrap();
@@ -55164,7 +55618,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_plan_sees_a_rename_recorded_after_its_downgrade() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
         workspace.index_file("t.md").unwrap();
@@ -55249,7 +55703,7 @@ mod text_safety_tests {
     async fn links_plan_reads_one_graph_snapshot() {
         use chan_workspace::{EdgeKind, NodeKind};
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
         workspace.index_file("t.md").unwrap();
@@ -55378,7 +55832,7 @@ mod text_safety_tests {
             Arc::new(chan_workspace::NoProgress),
             state.events_tx.clone(),
         ));
-        *state.workspace_cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
+        *state.workspace.cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
             workspace,
             watch_handle: None,
             indexer,
@@ -55413,7 +55867,7 @@ mod text_safety_tests {
             ("a new b.md indexed", true),
         ] {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
             workspace.index_file("t.md").unwrap();
@@ -55459,7 +55913,7 @@ mod text_safety_tests {
         }
 
         let (_cfg, root, state) = noting_app_with_wide_index_channel();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
         workspace.write_text("y.md", "y\n").unwrap();
@@ -55601,7 +56055,7 @@ mod text_safety_tests {
     /// and whether that read answered within one admission wait
     /// (`crate::path_gate::ADMISSION_WAIT`).
     async fn tree_free_and_other_read(state: &Arc<AppState>) -> (bool, StatusCode, bool) {
-        let free = state.gate.test_tree_free();
+        let free = state.workspace.gate.test_tree_free();
         let start = std::time::Instant::now();
         let (status, _) = http(state, "GET", "/api/fs/other.md", "").await;
         (
@@ -55622,7 +56076,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_plan_and_replan_hold_a_shared_lease() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
         workspace.write_text("other.md", "o\n").unwrap();
@@ -55726,7 +56180,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unrelated_rename_completes_between_candidates() {
         let (_cfg, _root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         for note in ["n1.md", "n2.md"] {
             workspace.write_text(note, "see [t](t.md)\n").unwrap();
@@ -55802,7 +56256,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for dropped_at in ["gap", "rewrite"] {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
             workspace.index_file("n.md").unwrap();
@@ -55860,7 +56314,7 @@ mod text_safety_tests {
     async fn a_name_replaced_after_its_identity_check_is_kept() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
         workspace.index_file("n.md").unwrap();
@@ -55922,7 +56376,7 @@ mod text_safety_tests {
             at_hold: impl FnOnce(&std::path::Path) -> R,
         ) -> ((StatusCode, Value), Option<String>, R) {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
             workspace.index_file("n.md").unwrap();
@@ -56098,7 +56552,7 @@ mod text_safety_tests {
         // where `select`, while the selection lives.
         fn app(select: bool, notes: &[(&str, &str)]) -> App {
             let (cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("x.md", "x\n").unwrap();
             workspace.create_dir("e").unwrap();
             for (path, text) in notes {
@@ -56441,8 +56895,8 @@ mod text_safety_tests {
         /// A page of `path`, named `client` on the wire stream where one is
         /// given, its first frames taken.
         async fn attach(state: &Arc<AppState>, path: &str, named: Option<&'static str>) -> Self {
-            let workspace = state.try_workspace().unwrap();
-            let docs = &state.doc_sessions;
+            let workspace = state.workspace.test_workspace().unwrap();
+            let docs = &state.workspace.docs;
             let mut page = match named {
                 Some(client) => {
                     let mut handle = docs
@@ -56679,13 +57133,14 @@ mod text_safety_tests {
         version: u64,
         epoch: &str,
     ) -> Vec<Value> {
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let resume = crate::path_gate::doc_sessions::Resume {
             version,
             epoch: Some(epoch),
         };
         let mut resumed = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, path, "w-resumed", Some(resume))
             .await
             .expect("a resume");
@@ -56713,7 +57168,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_rewrite_a_live_head_as_links() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let old = "alpha\nsee [t](t.md) here\ngamma\n";
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", old).unwrap();
@@ -56937,7 +57392,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unconfirmed_links_write_is_a_conflict() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
         workspace.index_file("n.md").unwrap();
@@ -57010,7 +57465,7 @@ mod text_safety_tests {
         /// `t.md` links to nothing.
         fn noted() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
             let (cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", NOTE).unwrap();
             workspace.index_file("n.md").unwrap();
@@ -57073,7 +57528,7 @@ mod text_safety_tests {
         // One push while the write is held.
         let one_push = {
             let (_cfg, root, state) = noted();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = hold_before_slot(&page);
             let moving = start_move(&state);
@@ -57098,7 +57553,7 @@ mod text_safety_tests {
         // A push at every hold until the move answers.
         let a_push_each_time = {
             let (_cfg, root, state) = noted();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), std::time::Duration::from_secs(3));
             let (page, _frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, mut release) = hold_before_slot(&page);
@@ -57135,7 +57590,7 @@ mod text_safety_tests {
         // A push that makes the link's change while the write is held.
         let a_push_that_rewrites = {
             let (_cfg, _root, state) = noted();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = hold_before_slot(&page);
             let moving = start_move(&state);
@@ -57170,7 +57625,7 @@ mod text_safety_tests {
         // The session closed and attached again before the note's admission.
         let another_object = {
             let (_cfg, root, state) = noted();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "n.md");
             let moving = start_move(&state);
@@ -57333,7 +57788,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_reach_dirty_and_unindexed_backlinks() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("d.md", "d\n").unwrap();
         workspace.write_text("c.md", "see [t](t.md)\n").unwrap();
@@ -57422,7 +57877,7 @@ mod text_safety_tests {
         /// A fresh app whose `t.md` links to `x.md`, with a page on it.
         async fn opened() -> Opened {
             let (cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", LINKED).unwrap();
             workspace.write_text("x.md", "x\n").unwrap();
             workspace.create_dir("u").unwrap();
@@ -57444,7 +57899,7 @@ mod text_safety_tests {
         // A page attached at the new path while the rewrite is held there.
         let attached = {
             let (_cfg, root, state, _page, _frames) = opened().await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "u/t.md");
             let moving = move_t(&state);
             let held = held_before_moved(&mut at, &moving).await;
@@ -57471,7 +57926,7 @@ mod text_safety_tests {
         // there.
         let renamed_over = {
             let (_cfg, root, state, _page, _frames) = opened().await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "u/t.md");
             let moving = move_t(&state);
             let held = held_before_moved(&mut at, &moving).await;
@@ -57527,7 +57982,7 @@ mod text_safety_tests {
         /// A fresh app whose `a.md` and `b.md` link to `t.md`, indexed.
         fn noted() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
             let (cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             for note in ["a.md", "b.md"] {
                 workspace.write_text(note, NOTE).unwrap();
@@ -57540,7 +57995,7 @@ mod text_safety_tests {
         // One pin, given to `a.md`.
         let unpinned = {
             let (_cfg, root, state) = noted();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let _budget = budget(&workspace, 1);
             let moved = move_answer(move_t(&state)).await;
             let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
@@ -57550,7 +58005,7 @@ mod text_safety_tests {
         // A page attached to `b.md` at the move's gap.
         let attached = {
             let (_cfg, root, state) = noted();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let _budget = budget(&workspace, 1);
             let (mut at, release) = super::move_gap_hold::hold(workspace.root(), "t.md");
             let moving = move_t(&state);
@@ -57630,7 +58085,7 @@ mod text_safety_tests {
         /// `t.md`, indexed where `indexed` says so, with a page on `n.md`.
         async fn opened(indexed: bool) -> Opened {
             let (cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", NOTE).unwrap();
             if indexed {
@@ -57657,7 +58112,7 @@ mod text_safety_tests {
         let mut at_gap = Vec::new();
         for indexed in [true, false] {
             let (_cfg, root, state, first, _first_frames) = opened(indexed).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_gap_hold::hold(workspace.root(), "t.md");
             let moving = move_t(&state);
             let held = held_before_moved(&mut at, &moving).await;
@@ -57688,7 +58143,7 @@ mod text_safety_tests {
         // the session closed and attached again at the settle.
         let replanned = {
             let (_cfg, root, state, first, _first_frames) = opened(false).await;
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("z.md", "z\n").unwrap();
             let (mut at_gap, gap) = super::move_gap_hold::hold(workspace.root(), "t.md");
             let (mut at_settle, settle) = super::move_settle_hold::hold(workspace.root(), "t.md");
@@ -57803,7 +58258,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for (text, reaped) in [(NOTE, true), (PLAIN, false)] {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", text).unwrap();
             workspace.create_dir("u").unwrap();
@@ -57813,7 +58268,7 @@ mod text_safety_tests {
             let held = held_before_moved(&mut at, &moving).await;
             let page = if held && reaped {
                 drop(page);
-                state.doc_sessions.test_reap_detached("n.md");
+                state.workspace.docs.test_reap_detached("n.md");
                 None
             } else {
                 Some(page)
@@ -57865,7 +58320,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_destination_with_no_file_and_a_removed_session_is_in_neither_list() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("y.md", "y\n").unwrap();
         workspace.create_dir("u").unwrap();
@@ -57882,7 +58337,8 @@ mod text_safety_tests {
             to_d,
             deleted,
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .get("d.md")
                 .is_some_and(|session| session.is_removed()),
             root.path().join("d.md").exists(),
@@ -57958,7 +58414,7 @@ mod text_safety_tests {
         for indexed in [true, false] {
             for at_visit in [AtVisit::Nothing, AtVisit::AttachedAgain, AtVisit::Reaped] {
                 let (_cfg, root, state) = noting_app();
-                let workspace = state.try_workspace().unwrap();
+                let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("t.md", "t\n").unwrap();
                 workspace.write_text("n.md", NOTE).unwrap();
                 if indexed {
@@ -57998,10 +58454,11 @@ mod text_safety_tests {
                             // which no flusher runs in this app, before the
                             // reap.
                             state
-                                .doc_sessions
+                                .workspace
+                                .docs
                                 .flush_pass(&workspace, &state.self_writes)
                                 .await;
-                            state.doc_sessions.test_reap_detached("n.md");
+                            state.workspace.docs.test_reap_detached("n.md");
                         }
                         let _ = release.send(());
                         Some(held)
@@ -58093,7 +58550,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_live_note_attached_after_planning_is_rewritten() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("c.md", "see [t](t.md)\n").unwrap();
         workspace.create_dir("u").unwrap();
@@ -58162,7 +58619,7 @@ mod text_safety_tests {
         /// three seconds after their request.
         fn noted() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
             let (cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("c.md", NOTE).unwrap();
             workspace.index_file("c.md").unwrap();
@@ -58200,7 +58657,7 @@ mod text_safety_tests {
             (reached, release): (Arc<AtomicBool>, mpsc::Sender<()>),
         ) -> Readings {
             let moved = move_answer(moving).await;
-            let let_go = within_ten_seconds(|| state.gate.test_users("c.md") == 0).await;
+            let let_go = within_ten_seconds(|| state.workspace.gate.test_users("c.md") == 0).await;
             let reached = reached.load(Ordering::SeqCst);
             drop(release);
             let settled = within_ten_seconds(|| held_by_gate(state) == (0, true, true)).await;
@@ -58216,7 +58673,7 @@ mod text_safety_tests {
         // No session at `c.md`: its visit compares its pin.
         let pinned = {
             let (_cfg, root, state) = noted();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let parked = park_history_look(&workspace);
             readings(&state, root.path(), move_t(&state), parked).await
         };
@@ -58224,7 +58681,7 @@ mod text_safety_tests {
         // The session planning met at `c.md` closed before its visit.
         let live = {
             let (_cfg, root, state) = noted();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames, _) = attach_page(&state, "c.md", "w-page").await;
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "c.md");
             let moving = move_t(&state);
@@ -58318,7 +58775,7 @@ mod text_safety_tests {
         const NOTE: &str = "see [t](d/t.md)\n";
         const NOT_UTF8: &[u8] = b"see \xff\xfe\n";
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("x.md", "x\n").unwrap();
         workspace.create_dir("d").unwrap();
         workspace.create_dir("e").unwrap();
@@ -58407,7 +58864,7 @@ mod text_safety_tests {
         /// indexed, its moves cut three seconds after their request.
         fn noted(notes: &[&str]) -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
             let (cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             for note in notes {
                 workspace.write_text(note, NOTE).unwrap();
@@ -58441,7 +58898,7 @@ mod text_safety_tests {
         // A load parked in its job before it reads its deadline.
         let loading = {
             let (_cfg, root, state) = noted(&["d.md", "e.md", "l.md"]);
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             store_history(&workspace, "d.md");
             let (_page, _frames, _) = attach_page(&state, "l.md", "w-page").await;
             let (reached, release, step) = parked();
@@ -58449,14 +58906,14 @@ mod text_safety_tests {
             let moved = move_answer(move_t(&state)).await;
             let reached = reached.load(Ordering::SeqCst);
             drop(release);
-            let ended = within_ten_seconds(|| state.gate.test_users("d.md") == 0).await;
+            let ended = within_ten_seconds(|| state.workspace.gate.test_users("d.md") == 0).await;
             let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
             (
                 reached,
                 moved,
                 ended,
                 crate::path_gate::doc_sessions::attach_loads::begun(workspace.root(), "d.md"),
-                state.doc_sessions.get("d.md").is_none(),
+                state.workspace.docs.get("d.md").is_none(),
                 read("d.md"),
                 read("e.md"),
             )
@@ -58465,7 +58922,7 @@ mod text_safety_tests {
         // An issued job held in its step past the cutoff.
         let issued = {
             let (_cfg, root, state) = noted(&["c.md"]);
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (reached, release, step) = parked();
             super::move_rewrite_step::set(workspace.root(), "c.md", Box::new(step));
             let moved = move_answer(move_t(&state)).await;
@@ -58516,7 +58973,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_pinned_note_a_page_attached_to_after_planning_is_visited_among_the_live_notes() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("a.md", "[t](t.md)\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -58576,7 +59033,7 @@ mod text_safety_tests {
         type Counts = Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, usize>>>;
         const NOTE: &str = "see [t](t.md)\n";
         let (_cfg, _root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         for note in ["a.md", "b.md", "c.md"] {
             workspace.write_text(note, NOTE).unwrap();
@@ -58594,7 +59051,7 @@ mod text_safety_tests {
                 note,
                 Box::new(move || {
                     if let Some(state) = state.upgrade() {
-                        let count = state.doc_sessions.read_pin_count(note);
+                        let count = state.workspace.docs.read_pin_count(note);
                         at_steps.lock().unwrap().insert(note, count);
                     }
                 }),
@@ -58603,8 +59060,8 @@ mod text_safety_tests {
         let holds = ["a.md", "b.md", "c.md"]
             .map(|note| super::move_rewrite_hold::hold(workspace.root(), note));
         let moving = move_t(&state);
-        let pins = |path: &str| state.doc_sessions.read_pin_count(path);
-        let users = |path: &str| state.gate.test_users(path);
+        let pins = |path: &str| state.workspace.docs.read_pin_count(path);
+        let users = |path: &str| state.workspace.gate.test_users(path);
         // At each hold: whether it was reached, then `a.md`'s count and
         // users, `b.md`'s count and users, and whether a session is at
         // `b.md`.
@@ -58617,7 +59074,7 @@ mod text_safety_tests {
                 users("a.md"),
                 pins("b.md"),
                 users("b.md"),
-                state.doc_sessions.get("b.md").is_some(),
+                state.workspace.docs.get("b.md").is_some(),
             ));
             let _ = release.send(());
         }
@@ -58695,7 +59152,7 @@ mod text_safety_tests {
         /// the folder `d`.
         fn transferring() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
             let (cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", NOTE).unwrap();
             workspace.index_file("n.md").unwrap();
@@ -58713,7 +59170,7 @@ mod text_safety_tests {
         // The rename of `n.md` refused.
         let (left_at, refused) = {
             let (_cfg, root, state) = transferring();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("l.md", NOTE).unwrap();
             workspace.index_file("l.md").unwrap();
             let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
@@ -58856,7 +59313,7 @@ mod text_safety_tests {
         // first note it visits.
         let cut = {
             let (_cfg, _root, state) = transferring();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), std::time::Duration::from_secs(3));
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "d/n.md");
             let moving = transfer(&state);
@@ -58978,7 +59435,7 @@ mod text_safety_tests {
     async fn a_note_another_move_renames_meanwhile_is_a_conflict_and_that_moves_rewrite_takes_it() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
@@ -59080,7 +59537,7 @@ mod text_safety_tests {
 
         let clean = {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
             workspace.index_file("index.md").unwrap();
@@ -59092,7 +59549,7 @@ mod text_safety_tests {
                 {
                     let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
                     move || {
-                        let gate = &state.gate;
+                        let gate = &state.workspace.gate;
                         *seen.lock().unwrap() = Some((
                             gate.test_users("index.md"),
                             gate.test_keys_in_use(),
@@ -59112,7 +59569,8 @@ mod text_safety_tests {
             );
             advance_mtime(root.path(), "index.md");
             state
-                .doc_sessions
+                .workspace
+                .docs
                 .reconcile_event(&workspace, modified("index.md"))
                 .await;
             let view = page.session().http_read_view();
@@ -59129,7 +59587,7 @@ mod text_safety_tests {
 
         let typed = {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace
                 .write_text("index.md", "see [a](a.md)\ntwo\nthree\n")
@@ -59201,7 +59659,7 @@ mod text_safety_tests {
     async fn a_moves_rewrite_whose_request_left_goes_on_to_its_end() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
             .write_text("a.md", "see [keep](keep.md)\n")
@@ -59267,7 +59725,7 @@ mod text_safety_tests {
     async fn a_close_of_the_editors_found_at_a_note_ends_the_moves_rewrite() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["index.md", "second.md"] {
             workspace.write_text(note, "see [a](a.md)\n").unwrap();
@@ -59288,7 +59746,7 @@ mod text_safety_tests {
             }
         });
         at_rewrite_of("second.md", at).await;
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let freeze = crate::routes::EditorFreeze::new(&state);
         release.send(()).unwrap();
         let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
@@ -59301,7 +59759,7 @@ mod text_safety_tests {
                 answer,
                 std::fs::read_to_string(root.path().join("second.md")).ok(),
                 state.self_writes.origin("second.md"),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 gate_held(&state),
             ),
             (
@@ -59332,7 +59790,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_close_of_the_editors_found_at_the_first_note_lists_every_note_in_order() {
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["index.md", "second.md"] {
             workspace.write_text(note, "see [a](a.md)\n").unwrap();
@@ -59353,7 +59811,7 @@ mod text_safety_tests {
             }
         });
         at_rewrite_of("index.md", at).await;
-        let before = state.gate.test_attempts();
+        let before = state.workspace.gate.test_attempts();
         let freeze = crate::routes::EditorFreeze::new(&state);
         release.send(()).unwrap();
         let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
@@ -59366,7 +59824,7 @@ mod text_safety_tests {
                 status,
                 answer,
                 [read("index.md"), read("second.md")],
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 gate_held(&state),
             ),
             (
@@ -59416,7 +59874,7 @@ mod text_safety_tests {
         // A live note the rewrite leaves as it is, visited first.
         let live = {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", PLAIN).unwrap();
             workspace.create_dir("u").unwrap();
@@ -59424,14 +59882,14 @@ mod text_safety_tests {
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "n.md");
             let moving = move_t(&state);
             let held = held_before_moved(&mut at, &moving).await;
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let freeze = held.then(|| crate::routes::EditorFreeze::new(&state));
             let _ = release.send(());
             let moved = move_answer(moving).await;
             let reading = (
                 held,
                 moved,
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 gate_held(&state),
                 std::fs::read_to_string(root.path().join("n.md")).ok(),
             );
@@ -59444,7 +59902,7 @@ mod text_safety_tests {
         // its text as it is, the first of the pinned notes.
         let pinned = {
             let (_cfg, root, state) = noting_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("v.md", LINKED).unwrap();
             workspace.index_file("v.md").unwrap();
@@ -59457,14 +59915,14 @@ mod text_safety_tests {
             } else {
                 None
             };
-            let before = state.gate.test_attempts();
+            let before = state.workspace.gate.test_attempts();
             let freeze = held.then(|| crate::routes::EditorFreeze::new(&state));
             let _ = release.send(());
             let moved = move_answer(moving).await;
             let reading = (
                 held,
                 moved,
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 gate_held(&state),
                 std::fs::read_to_string(root.path().join("v.md")).ok(),
                 page.as_mut().map(|(_, frames, _)| update_clients(frames)),
@@ -59511,7 +59969,7 @@ mod text_safety_tests {
     async fn a_closed_gate_admits_no_note_of_a_moves_rewrite() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
             .write_text("a.md", "see [keep](keep.md)\n")
@@ -59533,8 +59991,8 @@ mod text_safety_tests {
             }
         });
         at_rewrite_of("index.md", at).await;
-        let before = state.gate.test_attempts();
-        state.gate.test_close();
+        let before = state.workspace.gate.test_attempts();
+        state.workspace.gate.test_close();
         release.send(()).unwrap();
         let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
@@ -59547,7 +60005,7 @@ mod text_safety_tests {
                 answer,
                 [read("index.md"), read("shelf/a.md")],
                 state.self_writes.origin("index.md"),
-                state.gate.test_attempts() - before,
+                state.workspace.gate.test_attempts() - before,
                 gate_held(&state),
             ),
             (
@@ -59582,7 +60040,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfers_refused_rename_outranks_a_lost_job_of_its_link_rewrite() {
         let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -59654,7 +60112,7 @@ mod text_safety_tests {
     async fn a_rewrite_that_may_have_landed_keeps_its_note() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace
             .write_text("notes/index.md", "see [a](../a.md)\n")
@@ -59758,11 +60216,16 @@ mod workspace_upload_ordering_tests {
 
         /// The path the workspace writes `rel` at: the key of its hooks.
         pub(super) fn target(&self, rel: &str) -> PathBuf {
-            self.state.try_workspace().unwrap().root().join(rel)
+            self.state
+                .workspace
+                .test_workspace()
+                .unwrap()
+                .root()
+                .join(rel)
         }
 
         pub(super) fn users(&self, key: &str) -> usize {
-            self.state.gate.test_users(key)
+            self.state.workspace.gate.test_users(key)
         }
 
         fn export(&self, out: &str) -> (String, Arc<ExportJob>) {
@@ -59875,7 +60338,7 @@ mod workspace_upload_ordering_tests {
                 .map(|_| Bytes::from(vec![b'x'; 1024]))
                 .chain(std::iter::once(Bytes::from(tail)))
                 .collect();
-            let asked_from = state.gate.test_attempts();
+            let asked_from = state.workspace.gate.test_attempts();
             let mut ready = false;
             let stream = futures::stream::poll_fn(move |cx| {
                 let held = keys.iter().any(|key| tenant.gate.test_users(key) > 0);
@@ -60376,7 +60839,7 @@ mod workspace_upload_ordering_tests {
     async fn a_replace_upload_waits_behind_a_classic_write_and_keeps_its_text() {
         let fx = Fixture::new();
         std::fs::write(fx.path("n.md"), "original\n").unwrap();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let mut upload = Upload::start(&fx.state, Target::Replace("n.md"), HeaderMap::new());
         upload.send(b"upload");
         streaming(fx.root.path()).await;
@@ -60450,7 +60913,7 @@ mod workspace_upload_ordering_tests {
             ("notes//a.md", "two\n"),
             ("./notes/a.md", "three\n"),
         ] {
-            let held = fx.state.gate.test_hold_key("notes/a.md").await;
+            let held = fx.state.workspace.gate.test_hold_key("notes/a.md").await;
             let mut upload = Upload::start(&fx.state, Target::Replace(spelling), HeaderMap::new());
             upload.finish(text.as_bytes());
             until(
@@ -60492,11 +60955,12 @@ mod workspace_upload_ordering_tests {
     async fn a_replace_upload_waits_for_a_first_attach_and_goes_through_its_session() {
         let fx = Fixture::new();
         std::fs::write(fx.path("a.md"), "original\n").unwrap();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         fx.state
-            .doc_sessions
+            .workspace
+            .docs
             .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
@@ -60505,7 +60969,8 @@ mod workspace_upload_ordering_tests {
             let state = Arc::clone(&fx.state);
             async move {
                 state
-                    .doc_sessions
+                    .workspace
+                    .docs
                     .attach(&workspace, "a.md", "w1", None)
                     .await
                     .map(|handle| handle.session().authority_view().0)
@@ -60537,7 +61002,7 @@ mod workspace_upload_ordering_tests {
             .expect("the attach ends once released")
             .unwrap();
         let (status, body) = upload.answer().await;
-        let session = fx.state.doc_sessions.get("a.md").expect("the session");
+        let session = fx.state.workspace.docs.get("a.md").expect("the session");
         let held = session.http_read_view();
         assert_eq!(
             (
@@ -60564,7 +61029,7 @@ mod workspace_upload_ordering_tests {
     async fn a_creating_upload_retries_unloaded_retirement() {
         use chan_workspace::sidecar_store::stages::Stage;
         let fx = Fixture::new();
-        let ws = fx.state.try_workspace().unwrap();
+        let ws = fx.state.workspace.test_workspace().unwrap();
         ws.write_text("a.md", "same").unwrap();
         let stat = ws.stat("a.md").unwrap();
         crate::path_gate::doc_sessions::seed_cold_checkpoint(
@@ -60574,7 +61039,7 @@ mod workspace_upload_ordering_tests {
             stat.mtime_ns,
             7,
         );
-        fx.state.doc_sessions.ensure_inventory(&ws).await;
+        fx.state.workspace.docs.ensure_inventory(&ws).await;
         let (fault, count) = super::text_safety_tests::fail_in_store(
             &fx.state,
             Stage::Unlink,
@@ -60609,7 +61074,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replace_upload_keeps_an_unloaded_history_even_if_it_appears_during_staging() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "same").unwrap();
         let stat = workspace.stat("a.md").unwrap();
         let mut upload = Upload::start(&fx.state, Target::Replace("./a.md"), HeaderMap::new());
@@ -60627,7 +61092,8 @@ mod workspace_upload_ordering_tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let held = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .expect("the history's session is loaded")
             .http_read_view();
@@ -60667,7 +61133,7 @@ mod workspace_upload_ordering_tests {
                 == 2
         })
         .await;
-        let held = fx.state.gate.test_hold_key("notes/a.md").await;
+        let held = fx.state.workspace.gate.test_hold_key("notes/a.md").await;
         one.finish(b"\n");
         two.finish(b"\n");
         // In the gate's order the folder's key comes first: one upload holds
@@ -60769,10 +61235,11 @@ mod workspace_upload_ordering_tests {
         crate::path_gate::doc_sessions::DocAttachHandle,
         tokio::sync::mpsc::UnboundedReceiver<String>,
     ) {
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let mut handle = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, rel, WINDOW, None)
             .await
             .unwrap();
@@ -60831,7 +61298,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test]
     async fn a_replace_upload_of_a_document_is_its_sessions_next_version() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         std::fs::write(fx.path("live.md"), "one\n").unwrap();
         let (handle, mut frames) = page(&fx, "live.md").await;
         let (status, body) = json(replace(&fx, "live.md", b"one\r\ntwo\r\n").await).await;
@@ -60867,11 +61334,12 @@ mod workspace_upload_ordering_tests {
             stat.mtime_ns,
             7,
         );
-        assert!(fx.state.doc_sessions.get("stored.md").is_none());
+        assert!(fx.state.workspace.docs.get("stored.md").is_none());
         let (status, body) = json(replace(&fx, "stored.md", b"same\nmore\n").await).await;
         let held = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .get("stored.md")
             .expect("the history's session is loaded")
             .http_read_view();
@@ -60906,7 +61374,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test]
     async fn a_replace_upload_its_document_refuses_answers_as_every_upload_does() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         std::fs::write(fx.path("a.md"), "hello\n").unwrap();
         let (handle, mut frames) = page(&fx, "a.md").await;
         let session = Arc::clone(handle.session());
@@ -60947,7 +61415,7 @@ mod workspace_upload_ordering_tests {
         let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
         upload.send(b"mine");
         streaming(fx.root.path()).await;
-        let held = fx.state.gate.test_hold_key("a.md").await;
+        let held = fx.state.workspace.gate.test_hold_key("a.md").await;
         upload.finish(b"\n");
         until("the upload never waited for the path's lock", || {
             fx.users("a.md") == 2
@@ -61090,7 +61558,7 @@ mod workspace_upload_ordering_tests {
                 let (handle, _frames) = page(&fx, REL).await;
                 let session = Arc::clone(handle.session());
                 let path_held = match claimed {
-                    false => Some(fx.state.gate.test_hold_key(REL).await),
+                    false => Some(fx.state.workspace.gate.test_hold_key(REL).await),
                     true => None,
                 };
                 let io_held = match claimed {
@@ -61206,7 +61674,7 @@ mod workspace_upload_ordering_tests {
         rel: &str,
         text: &str,
     ) -> (crate::path_gate::doc_sessions::DocAttachHandle, String) {
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text(rel, text).unwrap();
         let stat = workspace.stat(rel).unwrap();
         let epoch = crate::path_gate::doc_sessions::seed_cold_checkpoint(
@@ -61262,7 +61730,8 @@ mod workspace_upload_ordering_tests {
         let (status, body) = json(response).await;
         let found = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .get("a.md")
             .expect("a session holds the path");
         let (held, left) = (found.http_read_view(), first.http_read_view());
@@ -61420,7 +61889,7 @@ mod workspace_upload_ordering_tests {
         let mut rows = Vec::new();
         for close in ["the tenant stopping", "the freeze of both registries"] {
             let (fx, stop) = stoppable();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("stored.md", "same\n").unwrap();
             let stat = workspace.stat("stored.md").unwrap();
             crate::path_gate::doc_sessions::seed_cold_checkpoint(
@@ -61450,7 +61919,7 @@ mod workspace_upload_ordering_tests {
             rows.push((
                 close,
                 answers,
-                fx.state.doc_sessions.get("stored.md").is_none(),
+                fx.state.workspace.docs.get("stored.md").is_none(),
                 std::fs::read_to_string(fx.path("stored.md")).unwrap(),
                 handle.session().http_read_view().authority_version,
                 std::fs::read_to_string(fx.path("live.md")).unwrap(),
@@ -61506,13 +61975,13 @@ mod workspace_upload_ordering_tests {
             tenant: std::sync::Weak<AppState>,
         ) -> super::WorkspaceUploadCommit {
             super::WorkspaceUploadCommit {
-                workspace: workspace.state.try_workspace().unwrap(),
+                workspace: workspace.state.workspace.test_workspace().unwrap(),
                 self_writes: Arc::clone(&workspace.state.self_writes),
                 export_job: None,
                 source_w: None,
                 tenant: Some(tenant),
                 op: crate::path_gate::Op::Upload,
-                expected: workspace.state.gate.test_generation(),
+                expected: workspace.state.workspace.gate.test_generation(),
                 held: None,
             }
         }
@@ -61545,19 +62014,19 @@ mod workspace_upload_ordering_tests {
         }
 
         let fx = Fixture::new();
-        let documents = Arc::clone(&fx.state.doc_sessions);
+        let documents = Arc::clone(&fx.state.workspace.docs);
         let ours = commit(&fx, Arc::downgrade(&fx.state));
         let mut rows = vec![("serving", ask(&documents, &ours).await)];
         {
-            let _frozen = fx.state.doc_sessions.freeze();
+            let _frozen = fx.state.workspace.docs.freeze();
             rows.push(("the documents frozen", ask(&documents, &ours).await));
         }
         {
-            let _frozen = fx.state.scene_sessions.freeze();
+            let _frozen = fx.state.workspace.scenes.freeze();
             rows.push(("the drawings frozen", ask(&documents, &ours).await));
         }
         {
-            let _held = Arc::clone(&fx.state.workspace_cell).write_owned().await;
+            let _held = Arc::clone(&fx.state.workspace.cell).write_owned().await;
             rows.push(("the cell held by a writer", ask(&documents, &ours).await));
         }
         let other = Fixture::new();
@@ -61571,7 +62040,7 @@ mod workspace_upload_ordering_tests {
         let stopped = commit(&stopping, Arc::downgrade(&stopping.state));
         rows.push((
             "stopping",
-            ask(&stopping.state.doc_sessions, &stopped).await,
+            ask(&stopping.state.workspace.docs, &stopped).await,
         ));
         let gone = {
             let (gone, _stop) = stoppable();
@@ -61620,7 +62089,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test]
     async fn a_replace_whose_stored_history_cannot_be_loaded_answers_503() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "same\n").unwrap();
         let stat = workspace.stat("a.md").unwrap();
         crate::path_gate::doc_sessions::seed_cold_checkpoint(
@@ -61633,7 +62102,7 @@ mod workspace_upload_ordering_tests {
         let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
         upload.send(b"mine");
         streaming(fx.root.path()).await;
-        let held = fx.state.gate.test_hold_key("a.md").await;
+        let held = fx.state.workspace.gate.test_hold_key("a.md").await;
         upload.finish(b"\n");
         until("the upload never waited for the path's lock", || {
             fx.users("a.md") == 2
@@ -61648,7 +62117,7 @@ mod workspace_upload_ordering_tests {
                 status,
                 body["error"].as_str(),
                 fx.path("a.md").is_dir(),
-                fx.state.doc_sessions.get("a.md").is_none(),
+                fx.state.workspace.docs.get("a.md").is_none(),
             ),
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -61674,7 +62143,8 @@ mod workspace_upload_ordering_tests {
         let (handle, mut frames) = page(&fx, "a.md").await;
         let record = fx
             .state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .paths()
             .editor_sessions
@@ -61734,7 +62204,11 @@ mod workspace_upload_ordering_tests {
         let fx = Fixture::new();
         std::fs::write(fx.path("a.md"), "hello\n").unwrap();
         let (handle, _frames) = page(&fx, "a.md").await;
-        panic_next(&fx.state.try_workspace().unwrap(), "a.md", UploadJob::Read);
+        panic_next(
+            &fx.state.workspace.test_workspace().unwrap(),
+            "a.md",
+            UploadJob::Read,
+        );
         let (status, _) = json(replace(&fx, "a.md", b"mine\n").await).await;
         assert_clean(&fx, &[""], "a.md", Some(false)).await;
         let left = temps(fx.root.path());
@@ -61933,7 +62407,7 @@ mod workspace_upload_ordering_tests {
         let mut fx = Fixture::new();
         let (id, job) = fx.export(REL);
         let held = match point {
-            Point::Parked => Some(fx.state.gate.test_hold_key(REL).await),
+            Point::Parked => Some(fx.state.workspace.gate.test_hold_key(REL).await),
             _ => None,
         };
         let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -61943,7 +62417,7 @@ mod workspace_upload_ordering_tests {
             let _ = wait.recv_timeout(HANG_GUARD);
         }));
         let mut step = || holding.take().expect("one point holds the upload");
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let root = workspace.root();
         let _publish_hook = match point {
             Point::Opened | Point::Resumed => {
@@ -62526,7 +63000,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test]
     async fn an_upload_whose_body_stalls_holds_nothing_of_the_gate() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("notes/other.md", "other\n").unwrap();
         workspace.write_text("notes/two.md", "two\n").unwrap();
         let mut upload = Upload::start(
@@ -62539,7 +63013,7 @@ mod workspace_upload_ordering_tests {
         );
         upload.send(b"one ");
         streaming(&fx.path("notes")).await;
-        let gate = &fx.state.gate;
+        let gate = &fx.state.workspace.gate;
         let held = (
             gate.test_keys_in_use(),
             gate.test_tree_free(),
@@ -62583,7 +63057,7 @@ mod workspace_upload_ordering_tests {
     async fn a_full_lane_refuses_an_upload_before_its_first_admission() {
         let fx = Fixture::new();
         let (releases, held) = test_support::saturate_admission(&fx.tenant);
-        let before = fx.state.gate.test_attempts();
+        let before = fx.state.workspace.gate.test_attempts();
         let mut answers = Vec::new();
         for name in ["a.bin", ".."] {
             let mut upload = Upload::start(
@@ -62602,7 +63076,7 @@ mod workspace_upload_ordering_tests {
                 body["error"].as_str().map(str::to_owned),
             ));
         }
-        let attempts = fx.state.gate.test_attempts() - before;
+        let attempts = fx.state.workspace.gate.test_attempts() - before;
         drop(releases);
         for job in held {
             let _ = job.outcome().await;
@@ -62649,7 +63123,7 @@ mod workspace_upload_ordering_tests {
         ] {
             let fx = Fixture::new();
             std::fs::create_dir(fx.path("notes")).unwrap();
-            let gate = Arc::clone(&fx.state.gate);
+            let gate = Arc::clone(&fx.state.workspace.gate);
             let key = if arm == "the path's key held" {
                 Some(gate.test_hold_key("notes/a.bin").await)
             } else {
@@ -62763,10 +63237,10 @@ mod workspace_upload_ordering_tests {
             op: Op::Upload,
             // The root's key, then the path's.
             keys: vec![String::new(), "a.bin".to_owned()],
-            generation: fx.state.gate.test_generation(),
+            generation: fx.state.workspace.gate.test_generation(),
         };
         assert_eq!(
-            fx.state.gate.test_witness().admissions(),
+            fx.state.workspace.gate.test_witness().admissions(),
             [upload.clone(), upload],
             "the first admission, then the publication's"
         );
@@ -62785,7 +63259,7 @@ mod workspace_upload_ordering_tests {
         for cancelled in ["the first", "the second"] {
             let fx = Fixture::new();
             std::fs::create_dir(fx.path("notes")).unwrap();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
             let (release, released) = std::sync::mpsc::channel::<()>();
             super::stage_open_hold::set(
@@ -62809,7 +63283,7 @@ mod workspace_upload_ordering_tests {
             let held = (
                 fx.users("notes"),
                 fx.users("notes/a.bin"),
-                fx.state.gate.test_keys_in_use(),
+                fx.state.workspace.gate.test_keys_in_use(),
             );
             let mut second = Upload::start(&fx.state, target(), headers(None, Some("t-second")));
             second.finish(b"second");
@@ -62890,8 +63364,8 @@ mod workspace_upload_ordering_tests {
                         .name()
                         .is_some_and(|name| name.starts_with("chan-bulk-transfer-"));
                     at.lock().unwrap().push((
-                        state.gate.test_keys_in_use(),
-                        state.gate.test_tree_free(),
+                        state.workspace.gate.test_keys_in_use(),
+                        state.workspace.gate.test_tree_free(),
                         worker,
                     ));
                 }
@@ -62935,7 +63409,7 @@ mod workspace_upload_ordering_tests {
         use super::text_safety_tests::{meetings, Met};
         use std::os::unix::fs::PermissionsExt;
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let mut seen = Vec::new();
         for (rel, drift) in [("same.bin", false), ("drift.bin", true)] {
             let file = fx.path(rel);
@@ -63012,13 +63486,16 @@ mod workspace_upload_ordering_tests {
                 temps(&fx.path("notes")).iter().any(|(_, len)| *len > 0)
             })
             .await;
-            let held = fx.state.gate.test_hold_key(key).await;
+            let held = fx.state.workspace.gate.test_hold_key(key).await;
             upload.finish(b"two");
             until_yielding("the upload's publication waiting for the held key", || {
                 fx.users(key) == 2
             })
             .await;
-            let (before, start) = (fx.state.gate.test_attempts(), tokio::time::Instant::now());
+            let (before, start) = (
+                fx.state.workspace.gate.test_attempts(),
+                tokio::time::Instant::now(),
+            );
             let response = if lands {
                 tokio::time::sleep(crate::path_gate::ADMISSION_WAIT * 3 / 2).await;
                 drop(held);
@@ -63045,7 +63522,7 @@ mod workspace_upload_ordering_tests {
                 status,
                 body["code"].as_str().map(str::to_owned),
                 (!lands).then_some(waited),
-                fx.state.gate.test_attempts() - before,
+                fx.state.workspace.gate.test_attempts() - before,
                 met.lock().unwrap().clone(),
                 std::fs::read(fx.path("notes/a.bin")).ok(),
             ));
@@ -63121,16 +63598,16 @@ mod workspace_upload_ordering_tests {
                 temps(fx.root.path()).iter().any(|(_, len)| *len > 0)
             })
             .await;
-            let held = fx.state.gate.test_hold_key(REL).await;
+            let held = fx.state.workspace.gate.test_hold_key(REL).await;
             upload.finish(b"body");
             until_yielding("the upload's publication waiting for its path", || {
                 fx.users(REL) == 2
             })
             .await;
-            let before = fx.state.gate.test_attempts();
+            let before = fx.state.workspace.gate.test_attempts();
             tokio::time::sleep(crate::path_gate::ADMISSION_WAIT * 3 / 2).await;
             let between = (
-                fx.state.gate.test_attempts() - before,
+                fx.state.workspace.gate.test_attempts() - before,
                 upload.answer.is_finished(),
             );
             let mut dropping = None;
@@ -63209,7 +63686,7 @@ mod workspace_upload_ordering_tests {
             ("removed before the stage opens", false),
         ] {
             let fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             let (notes, moved) = (fx.path("notes"), fx.path("moved"));
             std::fs::create_dir(&notes).unwrap();
             let target = if replaces {
@@ -63301,7 +63778,7 @@ mod workspace_upload_ordering_tests {
             temps(fx.root.path()).iter().any(|(_, len)| *len > 0)
         })
         .await;
-        let key = fx.state.gate.test_hold_key("a.bin").await;
+        let key = fx.state.workspace.gate.test_hold_key("a.bin").await;
         upload.finish(b"two");
         until_yielding("the upload's publication waiting for its path", || {
             fx.users("a.bin") == 2
@@ -63340,7 +63817,7 @@ mod workspace_upload_ordering_tests {
         for close in ["the drawings frozen", "the tenant stopping"] {
             let (fx, stop) = stoppable();
             let frozen = if close == "the drawings frozen" {
-                Some(fx.state.scene_sessions.freeze())
+                Some(fx.state.workspace.scenes.freeze())
             } else {
                 stop.send(true).unwrap();
                 None
@@ -63385,7 +63862,7 @@ mod workspace_upload_ordering_tests {
     async fn a_request_dropped_after_its_claim_ends_with_its_commit() {
         const TRANSFER: &str = "t-claimed";
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel::<()>();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         super::upload_commit_hold::set(
@@ -63456,7 +63933,7 @@ mod workspace_upload_ordering_tests {
             .unwrap();
         let fx = runtime.block_on(async { Fixture::new() });
         let state = Arc::clone(&fx.state);
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let entries = || {
             let mut names: Vec<String> = std::fs::read_dir(workspace.root())
                 .unwrap()
@@ -63500,11 +63977,11 @@ mod workspace_upload_ordering_tests {
             source_w: None,
             tenant: None,
             op: crate::path_gate::Op::Upload,
-            expected: state.gate.test_generation(),
+            expected: state.workspace.gate.test_generation(),
             held: None,
         };
         let task = runtime.block_on(crate::path_gate::top_level({
-            let documents = Arc::clone(&state.doc_sessions);
+            let documents = Arc::clone(&state.workspace.docs);
             async move {
                 let BulkOutcome::Done(Staged::Parked(parked)) = job.outcome().await else {
                     panic!("fixture: the upload's body was not staged");
@@ -63579,7 +64056,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test]
     async fn an_upload_whose_commit_panics_answers_503_and_leaves_nothing() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let entries = || {
             let mut names: Vec<String> = std::fs::read_dir(workspace.root())
                 .unwrap()
@@ -63648,8 +64125,8 @@ mod workspace_upload_ordering_tests {
     async fn an_upload_holds_one_lease_at_a_time() {
         let fx = Fixture::new();
         std::fs::create_dir(fx.path("notes")).unwrap();
-        let workspace = fx.state.try_workspace().unwrap();
-        let gate = Arc::clone(&fx.state.gate);
+        let workspace = fx.state.workspace.test_workspace().unwrap();
+        let gate = Arc::clone(&fx.state.workspace.gate);
         let seen = Arc::new(std::sync::Mutex::new(None));
         super::stage_open_hold::set(workspace.root(), "notes/a.bin", {
             let (gate, seen) = (Arc::clone(&gate), Arc::clone(&seen));
@@ -63756,7 +64233,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test(start_paused = true)]
     async fn an_uploads_admission_looks_at_its_path_a_bounded_number_of_times() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "same\n").unwrap();
         let stat = workspace.stat("a.md").unwrap();
         crate::path_gate::doc_sessions::seed_cold_checkpoint(
@@ -63804,7 +64281,7 @@ mod workspace_upload_ordering_tests {
     async fn a_replace_upload_judges_its_file_under_its_first_admission() {
         let fx = Fixture::new();
         std::fs::write(fx.path("a.bin"), b"original").unwrap();
-        let key = fx.state.gate.test_hold_key("a.bin").await;
+        let key = fx.state.workspace.gate.test_hold_key("a.bin").await;
         let mut upload = Upload::start(&fx.state, Target::Replace("a.bin"), HeaderMap::new());
         upload.finish(b"mine");
         until_yielding("the upload waiting at its first admission", || {
@@ -63836,10 +64313,11 @@ mod workspace_upload_ordering_tests {
         crate::path_gate::scene_sessions::SceneAttachHandle,
         tokio::sync::mpsc::UnboundedReceiver<String>,
     ) {
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let mut handle = fx
             .state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, rel, WINDOW)
             .await
             .unwrap();
@@ -63918,7 +64396,7 @@ mod workspace_upload_ordering_tests {
     async fn a_replace_upload_of_a_clean_drawing_becomes_its_sessions_scene() {
         const REL: &str = "b.excalidraw";
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace
             .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
@@ -63927,7 +64405,7 @@ mod workspace_upload_ordering_tests {
         heard(&mut first_frames);
         let session = Arc::clone(first.session());
         let (mut at_flush, release) = hold_next_flush(&session);
-        let before = fx.state.gate.test_attempts();
+        let before = fx.state.workspace.gate.test_attempts();
         let body = scene_body(json!([elem("x", 1, 1, "a1"), elem("y", 1, 2, "a2")]));
         let mut upload = Upload::start(&fx.state, Target::Replace(REL), HeaderMap::new());
         upload.finish_text(body.clone());
@@ -63938,7 +64416,7 @@ mod workspace_upload_ordering_tests {
         let during = fx.users(REL);
         release.send(()).unwrap();
         let (status, answer) = upload.answer().await;
-        let admissions = fx.state.gate.test_attempts() - before;
+        let admissions = fx.state.workspace.gate.test_attempts() - before;
         let held = session.http_read_view();
         let file = std::fs::read_to_string(fx.path(REL)).unwrap();
         let heard_by = (heard(&mut first_frames), heard(&mut second_frames));
@@ -63982,7 +64460,7 @@ mod workspace_upload_ordering_tests {
     async fn a_replace_upload_waits_for_a_drawings_first_attach_and_goes_through_its_session() {
         const REL: &str = "b.excalidraw";
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace
             .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
@@ -63995,14 +64473,17 @@ mod workspace_upload_ordering_tests {
         let (entered, mut at_read) = tokio::sync::oneshot::channel();
         let (release, resume) = tokio::sync::oneshot::channel();
         fx.state
-            .scene_sessions
+            .workspace
+            .scenes
             .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: resume,
             });
         let attach = tokio::spawn(crate::path_gate::top_level({
-            let (drawings, workspace) =
-                (Arc::clone(&fx.state.scene_sessions), Arc::clone(&workspace));
+            let (drawings, workspace) = (
+                Arc::clone(&fx.state.workspace.scenes),
+                Arc::clone(&workspace),
+            );
             async move {
                 let mut handle = drawings.attach(&workspace, REL, WINDOW).await.unwrap();
                 let frames = handle.take_frames();
@@ -64056,7 +64537,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test]
     async fn a_replace_upload_of_a_dirty_drawing_is_merged_with_its_edits() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let angled = |mut element: Value, angle: u64| {
             element["angle"] = json!(angle);
             element
@@ -64145,7 +64626,7 @@ mod workspace_upload_ordering_tests {
     async fn a_replace_upload_that_is_no_scene_leaves_its_drawing_as_it_was() {
         const REL: &str = "b.excalidraw";
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace
             .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
@@ -64190,7 +64671,7 @@ mod workspace_upload_ordering_tests {
     async fn a_replace_upload_over_its_drawings_budget_answers_413() {
         use tower::ServiceExt as _;
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let mut rows = Vec::new();
 
         let rel = "long.excalidraw";
@@ -64312,7 +64793,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test]
     async fn a_replace_upload_of_a_drawing_whose_file_changed_answers_409() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let other = scene_body(json!([elem("q", 1, 9, "a1"), elem("r", 1, 8, "a2")]));
         let mut rows = Vec::new();
         for (rel, judged_first) in [("after.excalidraw", true), ("before.excalidraw", false)] {
@@ -64384,7 +64865,7 @@ mod workspace_upload_ordering_tests {
             "the tenant stopping",
         ] {
             let (fx, stop) = stoppable();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             let seed = scene_body(json!([elem("x", 1, 1, "a1")]));
             workspace.write_text(REL, &seed).unwrap();
             let (handle, mut frames) = canvas(&fx, REL).await;
@@ -64397,11 +64878,11 @@ mod workspace_upload_ordering_tests {
                     heard(&mut frames);
                 }
                 "frozen before the claim" => {
-                    *frozen.lock().unwrap() = Some(fx.state.scene_sessions.freeze());
+                    *frozen.lock().unwrap() = Some(fx.state.workspace.scenes.freeze());
                 }
                 "frozen after the claim" => {
                     let (drawings, frozen) =
-                        (Arc::clone(&fx.state.scene_sessions), Arc::clone(&frozen));
+                        (Arc::clone(&fx.state.workspace.scenes), Arc::clone(&frozen));
                     super::upload_commit_hold::set(
                         workspace.root(),
                         REL,
@@ -64478,7 +64959,7 @@ mod workspace_upload_ordering_tests {
     async fn a_replace_upload_a_drawing_took_and_did_not_write_answers_write_unflushed() {
         const REL: &str = "b.excalidraw";
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace
             .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
@@ -64525,7 +65006,7 @@ mod workspace_upload_ordering_tests {
         const REL: &str = "b.excalidraw";
         const TRANSFER: &str = "t-drawing";
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace
             .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
@@ -64586,7 +65067,7 @@ mod workspace_upload_ordering_tests {
         const REL: &str = "b.excalidraw";
         const TRANSFER: &str = "t-before-claim";
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace
             .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
@@ -64603,7 +65084,7 @@ mod workspace_upload_ordering_tests {
             temps(fx.root.path()).iter().any(|(_, len)| *len > 0)
         })
         .await;
-        let key = fx.state.gate.test_hold_key(REL).await;
+        let key = fx.state.workspace.gate.test_hold_key(REL).await;
         upload.finish_text(scene_body(json!([
             elem("x", 1, 1, "a1"),
             elem("y", 1, 2, "a2")
@@ -64651,7 +65132,7 @@ mod workspace_upload_ordering_tests {
     #[tokio::test]
     async fn a_replace_upload_no_live_drawing_takes_publishes_on_the_disk() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         let seed = scene_body(json!([elem("x", 1, 1, "a1")]));
         let upload = scene_body(json!([elem("x", 1, 1, "a1"), elem("y", 1, 2, "a2")]));
         let mut rows = Vec::new();
@@ -64699,7 +65180,8 @@ mod workspace_upload_ordering_tests {
         let (removed, _removed_frames) = canvas(&fx, "removed.excalidraw").await;
         std::fs::remove_file(fx.path("removed.excalidraw")).unwrap();
         fx.state
-            .scene_sessions
+            .workspace
+            .scenes
             .reconcile_event(
                 &workspace,
                 chan_workspace::WatchEvent::file(
@@ -64710,7 +65192,11 @@ mod workspace_upload_ordering_tests {
             )
             .await;
         removed.session().test_backdate_pending_removal();
-        fx.state.scene_sessions.reconcile_pending(&workspace).await;
+        fx.state
+            .workspace
+            .scenes
+            .reconcile_pending(&workspace)
+            .await;
         assert_eq!(
             removed.session().token(),
             None,
@@ -64759,13 +65245,13 @@ mod workspace_upload_ordering_tests {
         const REL: &str = "d/b.excalidraw";
         let fx = Fixture::new();
         std::fs::create_dir(fx.path("d")).unwrap();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace
             .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
         let (handle, _frames) = canvas(&fx, REL).await;
         let session = Arc::clone(handle.session());
-        let gate = Arc::clone(&fx.state.gate);
+        let gate = Arc::clone(&fx.state.workspace.gate);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let noting = |at: &'static str| -> Box<dyn FnOnce() + Send> {
             let (gate, seen) = (Arc::clone(&gate), Arc::clone(&seen));
@@ -64853,7 +65339,7 @@ mod workspace_upload_ordering_tests {
 
         const REL: &str = "b.excalidraw";
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace
             .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
             .unwrap();
@@ -64871,7 +65357,7 @@ mod workspace_upload_ordering_tests {
             temps(fx.root.path()).iter().any(|(_, len)| *len > 0)
         })
         .await;
-        let key = fx.state.gate.test_hold_key(REL).await;
+        let key = fx.state.workspace.gate.test_hold_key(REL).await;
         upload.finish_text(scene_body(json!([
             elem("x", 1, 1, "a1"),
             elem("z", 1, 3, "a3")
@@ -65036,8 +65522,8 @@ mod workspace_copy_tests {
         })
         .await;
         (
-            fx.state.gate.test_keys_in_use(),
-            fx.state.gate.fences().is_empty(),
+            fx.state.workspace.gate.test_keys_in_use(),
+            fx.state.workspace.gate.fences().is_empty(),
         )
     }
 
@@ -65211,7 +65697,7 @@ mod workspace_copy_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_copy_holds_only_its_fences_through_its_byte_copy() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         for (path, text) in [
             ("a.md", "copied\n"),
             ("other.md", "moved\n"),
@@ -65224,7 +65710,8 @@ mod workspace_copy_tests {
         workspace.create_dir("to").unwrap();
         let mut live = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "live.md", "win-1", None)
             .await
             .unwrap();
@@ -65236,7 +65723,7 @@ mod workspace_copy_tests {
             .await
             .expect("the copy reaches its byte copy")
             .unwrap();
-        let gate = &fx.state.gate;
+        let gate = &fx.state.workspace.gate;
         let inside = (
             gate.test_tree_free(),
             gate.test_keys_in_use(),
@@ -65252,7 +65739,8 @@ mod workspace_copy_tests {
         .await;
         let attached = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "attached.md", "win-2", None)
             .await
             .map(drop)
@@ -65263,7 +65751,8 @@ mod workspace_copy_tests {
         drop(live);
         crate::path_gate::top_level(
             fx.state
-                .doc_sessions
+                .workspace
+                .docs
                 .flush_pass(&workspace, &fx.state.self_writes),
         )
         .await;
@@ -65317,7 +65806,7 @@ mod workspace_copy_tests {
         #[cfg(unix)]
         {
             let fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             workspace.create_dir("to").unwrap();
             let written = Arc::new(AtomicBool::new(false));
@@ -65353,7 +65842,7 @@ mod workspace_copy_tests {
         }
         for change in ["written as it is read", "written once its stage is sealed"] {
             let fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             workspace.write_text("b.md", "two\n").unwrap();
             workspace.create_dir("to").unwrap();
@@ -65407,11 +65896,12 @@ mod workspace_copy_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_copy_into_a_missing_folder_is_not_found_and_makes_nothing() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         let mut page = fx
             .state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "win-1", None)
             .await
             .unwrap();
@@ -65462,7 +65952,7 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn reads_and_attaches_under_a_staging_copys_fences_answer_busy() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (step, held) = holding(|| ());
@@ -65476,7 +65966,8 @@ mod workspace_copy_tests {
             let waited = start.elapsed();
             let attach = fx
                 .state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, path, "win-1", None)
                 .await;
             refused.push((
@@ -65496,7 +65987,8 @@ mod workspace_copy_tests {
             let (read, _) = http(&fx.state, "GET", &format!("/api/fs/{path}"), "").await;
             let attached = fx
                 .state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, path, "win-1", None)
                 .await
                 .is_ok();
@@ -65533,7 +66025,7 @@ mod workspace_copy_tests {
         let mut seen = Vec::new();
         for key in ["to", "a.md"] {
             let fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             workspace.create_dir("to").unwrap();
             let published = Arc::new(AtomicUsize::new(0));
@@ -65547,17 +66039,20 @@ mod workspace_copy_tests {
             super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
             let copying = start_copy(&fx, &["a.md"], "to", None);
             held.reached().await;
-            let key_held = fx.state.gate.test_hold_key(key).await;
+            let key_held = fx.state.workspace.gate.test_hold_key(key).await;
             held.release();
             until_yielding("the copy's first re-entry waiting for the held key", || {
                 fx.users(key) == 2
             })
             .await;
-            let (before, first) = (stage_entries(&fx.path("to")), fx.state.gate.test_attempts());
+            let (before, first) = (
+                stage_entries(&fx.path("to")),
+                fx.state.workspace.gate.test_attempts(),
+            );
             tokio::time::sleep(ADMISSION_WAIT * 3 / 2).await;
             until_yielding(
                 "the copy's second re-entry waiting for the held key",
-                || fx.state.gate.test_attempts() > first && fx.users(key) == 2,
+                || fx.state.workspace.gate.test_attempts() > first && fx.users(key) == 2,
             )
             .await;
             let after = stage_entries(&fx.path("to"));
@@ -65601,15 +66096,18 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn a_copy_busy_at_three_reentries_answers_path_busy_and_leaves_nothing() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (step, held) = holding(|| ());
         super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
         let mut copying = start_copy(&fx, &["a.md"], "to", None);
         held.reached().await;
-        let key = fx.state.gate.test_hold_key("to/a.md").await;
-        let (before, start) = (fx.state.gate.test_attempts(), tokio::time::Instant::now());
+        let key = fx.state.workspace.gate.test_hold_key("to/a.md").await;
+        let (before, start) = (
+            fx.state.workspace.gate.test_attempts(),
+            tokio::time::Instant::now(),
+        );
         held.release();
         until_yielding("the copy's first re-entry waiting for the held key", || {
             fx.users("to/a.md") == 2
@@ -65619,7 +66117,10 @@ mod workspace_copy_tests {
             .await
             .expect("the copy is answered at its third re-entry's deadline")
             .unwrap();
-        let (waited, attempts) = (start.elapsed(), fx.state.gate.test_attempts() - before);
+        let (waited, attempts) = (
+            start.elapsed(),
+            fx.state.workspace.gate.test_attempts() - before,
+        );
         let retry = retry_after(&response);
         let (status, body) = status_and_body(response).await;
         let left = settled(&fx, "to").await;
@@ -65662,7 +66163,7 @@ mod workspace_copy_tests {
         let mut expected = Vec::new();
         for ending in ["the request dropped", "the lane shut down"] {
             let mut fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             workspace.write_text("b.md", "two\n").unwrap();
             workspace.create_dir("to").unwrap();
@@ -65688,7 +66189,7 @@ mod workspace_copy_tests {
             };
             until_yielding("the copy's stages, fences and slot gone", || {
                 stages(&fx.path("to")).is_empty()
-                    && fx.state.gate.fences().is_empty()
+                    && fx.state.workspace.gate.fences().is_empty()
                     && test_support::lane_counts(&fx.tenant) == (0, 0)
             })
             .await;
@@ -65697,7 +66198,7 @@ mod workspace_copy_tests {
                 answer,
                 read_second.load(Ordering::SeqCst),
                 entries_in(&fx.path("to")),
-                fx.state.gate.test_keys_in_use(),
+                fx.state.workspace.gate.test_keys_in_use(),
             ));
             expected.push((
                 ending,
@@ -65734,7 +66235,7 @@ mod workspace_copy_tests {
         let mut expected = Vec::new();
         for ending in ["the request dropped", "the lane shut down"] {
             let mut fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             workspace.create_dir("to").unwrap();
             let here = std::thread::current().id();
@@ -65744,7 +66245,7 @@ mod workspace_copy_tests {
             super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
             let copying = start_copy(&fx, &["a.md"], "to", None);
             held.reached().await;
-            let key = fx.state.gate.test_hold_key("to/a.md").await;
+            let key = fx.state.workspace.gate.test_hold_key("to/a.md").await;
             held.release();
             until_yielding("the copy's first re-entry waiting for the held key", || {
                 fx.users("to/a.md") == 2
@@ -65765,7 +66266,7 @@ mod workspace_copy_tests {
             let waited = start.elapsed();
             until_yielding("the copy's stages, fences and slot gone", || {
                 stages(&fx.path("to")).is_empty()
-                    && fx.state.gate.fences().is_empty()
+                    && fx.state.workspace.gate.fences().is_empty()
                     && test_support::lane_counts(&fx.tenant) == (0, 0)
             })
             .await;
@@ -65776,7 +66277,10 @@ mod workspace_copy_tests {
                 (ending == "the lane shut down").then_some(waited < ADMISSION_WAIT),
                 removed_on != here,
                 fx.path("to/a.md").exists(),
-                (fx.users("to/a.md"), fx.state.gate.test_keys_in_use()),
+                (
+                    fx.users("to/a.md"),
+                    fx.state.workspace.gate.test_keys_in_use(),
+                ),
             ));
             expected.push((
                 ending,
@@ -65821,7 +66325,7 @@ mod workspace_copy_tests {
         let mut expected = Vec::new();
         for ending in ["the request dropped", "the lane shut down"] {
             let mut fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             workspace.create_dir("to").unwrap();
             let (step, held) = holding(|| ());
@@ -65865,8 +66369,8 @@ mod workspace_copy_tests {
                 status,
                 workspace.read_text("to/a.md").ok(),
                 noted,
-                fx.state.gate.test_keys_in_use(),
-                fx.state.gate.fences().is_empty(),
+                fx.state.workspace.gate.test_keys_in_use(),
+                fx.state.workspace.gate.fences().is_empty(),
                 after,
             ));
             expected.push((
@@ -65896,7 +66400,7 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn the_root_fence_is_not_had_beside_a_staging_copy() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("b.md", "two\n").unwrap();
         workspace.create_dir("to").unwrap();
@@ -65904,7 +66408,7 @@ mod workspace_copy_tests {
         super::copy_stage_hold::set(workspace.root(), "to/b.md", step);
         let copying = start_copy(&fx, &["a.md", "b.md"], "to", None);
         held.reached().await;
-        let gate = &fx.state.gate;
+        let gate = &fx.state.workspace.gate;
         let (before, start) = (gate.test_attempts(), tokio::time::Instant::now());
         let fenced = crate::path_gate::top_level(gate.fence(None, None)).await;
         let during = (
@@ -65949,7 +66453,7 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn a_second_copy_onto_a_staging_copys_name_answers_path_busy() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a/x.md", "first\n").unwrap();
         workspace.write_text("b/x.md", "second\n").unwrap();
         workspace.create_dir("to").unwrap();
@@ -65957,7 +66461,7 @@ mod workspace_copy_tests {
         super::copy_stage_hold::set(workspace.root(), "to/x.md", step);
         let first = start_copy(&fx, &["a/x.md"], "to", None);
         held.reached().await;
-        let gate = &fx.state.gate;
+        let gate = &fx.state.workspace.gate;
         let (before, start) = (gate.test_attempts(), tokio::time::Instant::now());
         let mut second = start_copy(&fx, &["b/x.md"], "to", None);
         until_yielding("the second copy asked the gate", || {
@@ -66013,11 +66517,11 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn a_copy_holds_one_lease_at_a_time() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("b.md", "two\n").unwrap();
         workspace.create_dir("to").unwrap();
-        let gate = Arc::clone(&fx.state.gate);
+        let gate = Arc::clone(&fx.state.workspace.gate);
         let (staging_step, staging) = noting({
             let gate = Arc::clone(&gate);
             move || (gate.test_keys_in_use(), gate.test_tree_free())
@@ -66090,7 +66594,7 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn a_copy_holds_one_slot_until_it_ends() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let lane = || {
@@ -66106,7 +66610,7 @@ mod workspace_copy_tests {
         let copying = start_copy(&fx, &["a.md"], "to", None);
         held.reached().await;
         let staging = lane();
-        let key = fx.state.gate.test_hold_key("to/a.md").await;
+        let key = fx.state.workspace.gate.test_hold_key("to/a.md").await;
         held.release();
         until_yielding("the copy's first re-entry waiting for the held key", || {
             fx.users("to/a.md") == 2
@@ -66124,12 +66628,12 @@ mod workspace_copy_tests {
         .await;
 
         let (releases, jobs) = test_support::saturate_admission(&fx.tenant);
-        let before = fx.state.gate.test_attempts();
+        let before = fx.state.workspace.gate.test_attempts();
         let (full, retry, _) = answered(start_copy(&fx, &["a.md"], "to", None)).await;
         let refused = (
             full,
             retry,
-            fx.state.gate.test_attempts() - before,
+            fx.state.workspace.gate.test_attempts() - before,
             entries_in(&fx.path("to")),
         );
         drop(releases);
@@ -66169,7 +66673,7 @@ mod workspace_copy_tests {
     #[tokio::test]
     async fn a_copy_whose_folder_is_removed_once_opened_is_not_found() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (step, removed) = noting({
@@ -66207,7 +66711,7 @@ mod workspace_copy_tests {
     #[tokio::test]
     async fn a_copy_whose_folder_is_swapped_before_its_publication_publishes_nothing() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (step, swapped) = noting({
@@ -66262,7 +66766,7 @@ mod workspace_copy_tests {
     async fn a_copy_batch_is_judged_whole_and_published_item_by_item() {
         const CAP: u64 = 4096;
         let fx = capped(CAP);
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         std::fs::write(fx.path("big.bin"), vec![0x42; CAP as usize + 1]).unwrap();
         workspace.create_dir("to").unwrap();
@@ -66285,7 +66789,7 @@ mod workspace_copy_tests {
         );
 
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (step, staged) = noting(|| ());
@@ -66311,7 +66815,7 @@ mod workspace_copy_tests {
         );
 
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         for source in ["a.md", "b.md", "c.md"] {
             workspace.write_text(source, "one\n").unwrap();
         }
@@ -66364,7 +66868,12 @@ mod workspace_copy_tests {
         let mut seen = Vec::new();
         for dest in ["to", "missing"] {
             let fx = Fixture::new();
-            fx.state.try_workspace().unwrap().create_dir("to").unwrap();
+            fx.state
+                .workspace
+                .test_workspace()
+                .unwrap()
+                .create_dir("to")
+                .unwrap();
             let (status, _, body) = answered(start_copy(&fx, &[], dest, None)).await;
             seen.push((
                 dest,
@@ -66406,7 +66915,7 @@ mod workspace_copy_tests {
     #[tokio::test]
     async fn a_copys_notes_are_its_windows_before_it_takes_its_name() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (seen, noted) = std::sync::mpsc::channel();
@@ -66436,7 +66945,7 @@ mod workspace_copy_tests {
         let mut rows = Vec::new();
         for close in ["the drawings frozen", "the tenant stopping"] {
             let (fx, stop) = stoppable();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "one\n").unwrap();
             workspace.create_dir("to").unwrap();
             let (step, held) = holding(|| ());
@@ -66444,7 +66953,7 @@ mod workspace_copy_tests {
             let copying = start_copy(&fx, &["a.md"], "to", None);
             held.reached().await;
             let frozen = if close == "the drawings frozen" {
-                Some(fx.state.scene_sessions.freeze())
+                Some(fx.state.workspace.scenes.freeze())
             } else {
                 stop.send(true).unwrap();
                 None
@@ -66487,14 +66996,14 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn a_copy_asks_about_its_tenants_close_once_before_it_publishes() {
         let (fx, stop) = stoppable();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (step, held) = holding(|| ());
         super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
         let copying = start_copy(&fx, &["a.md"], "to", None);
         held.reached().await;
-        let key = fx.state.gate.test_hold_key("to/a.md").await;
+        let key = fx.state.workspace.gate.test_hold_key("to/a.md").await;
         held.release();
         until_yielding("the copy's first re-entry waiting for the held key", || {
             fx.users("to/a.md") == 2
@@ -66512,7 +67021,7 @@ mod workspace_copy_tests {
         );
 
         let (fx, stop) = stoppable();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("b.md", "two\n").unwrap();
         workspace.create_dir("to").unwrap();
@@ -66561,19 +67070,19 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn a_copy_holds_its_folders_key_by_its_path_and_a_move_holds_none() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("b.md", "two\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (step, publishing) = noting({
-            let gate = Arc::clone(&fx.state.gate);
+            let gate = Arc::clone(&fx.state.workspace.gate);
             move || gate.test_users("to")
         });
         super::copy_publish_hold::set(workspace.root(), "to/a.md", step);
         let (status, _, _) = answered(start_copy(&fx, &["a.md"], "./to/", None)).await;
         let spelled = (status, publishing.try_recv().ok());
 
-        let key = fx.state.gate.test_hold_key("to").await;
+        let key = fx.state.workspace.gate.test_hold_key("to").await;
         let (status, _, body) = answered(start_copy(&fx, &[], "to", None)).await;
         let empty = (status, body["moved"].clone());
         let moving = tokio::spawn({
@@ -66608,7 +67117,7 @@ mod workspace_copy_tests {
     #[tokio::test]
     async fn a_folder_copys_notes_are_its_windows() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("n/a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let (seen, noted) = std::sync::mpsc::channel();
@@ -66642,7 +67151,7 @@ mod workspace_copy_tests {
         {
             use chan_workspace::fs_ops::durability_hooks::{node, observe, Op};
             let fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             workspace.write_text("n/a.md", "one\n").unwrap();
             workspace.create_dir("to").unwrap();
             let folder = node(&fx.path("to")).unwrap();
@@ -66682,7 +67191,7 @@ mod workspace_copy_tests {
     #[tokio::test(start_paused = true)]
     async fn a_copys_publication_waits_for_no_lane_worker() {
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let here = std::thread::current().id();
@@ -66698,7 +67207,7 @@ mod workspace_copy_tests {
         super::copy_publish_hold::set(workspace.root(), "to/a.md", publishing_step);
         let copying = start_copy(&fx, &["a.md"], "to", None);
         let staged_on = held.reached().await;
-        let key = fx.state.gate.test_hold_key("to/a.md").await;
+        let key = fx.state.workspace.gate.test_hold_key("to/a.md").await;
         held.release();
         until_yielding("the copy's first re-entry waiting for the held key", || {
             fx.users("to/a.md") == 2
@@ -66769,14 +67278,14 @@ mod workspace_copy_tests {
             "ended between its re-entries",
         ] {
             let fx = Fixture::new();
-            let workspace = fx.state.try_workspace().unwrap();
+            let workspace = fx.state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             for source in ["a.md", "b.md", "c.md"] {
                 workspace.write_text(source, "one\n").unwrap();
             }
             workspace.create_dir("to").unwrap();
             let (probe, at_probe) = noting({
-                let (gate, folder) = (Arc::clone(&fx.state.gate), fx.path("to"));
+                let (gate, folder) = (Arc::clone(&fx.state.workspace.gate), fx.path("to"));
                 move || {
                     (
                         stages(&folder),
@@ -66828,7 +67337,7 @@ mod workspace_copy_tests {
                     super::copy_stage_hold::set(&root, "to/a.md", step);
                     let mut copying = start_copy(&fx, &["a.md"], "to", None);
                     held.reached().await;
-                    key = Some(fx.state.gate.test_hold_key("to/a.md").await);
+                    key = Some(fx.state.workspace.gate.test_hold_key("to/a.md").await);
                     held.release();
                     until_yielding("the copy's first re-entry waiting for the held key", || {
                         fx.users("to/a.md") == 2
@@ -66848,7 +67357,7 @@ mod workspace_copy_tests {
             };
             let probed = heard(&at_probe).await;
             until_yielding("no fence left after the probe", || {
-                fx.state.gate.fences().is_empty()
+                fx.state.workspace.gate.fences().is_empty()
             })
             .await;
             let answer = status.map(|(status, error)| {
@@ -66905,7 +67414,7 @@ mod workspace_copy_tests {
             .unwrap();
         let fx = runtime.block_on(async { Fixture::new() });
         let state = Arc::clone(&fx.state);
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.create_dir("to").unwrap();
         let folder = fx.path("to");
@@ -66919,7 +67428,7 @@ mod workspace_copy_tests {
         };
         let before = entries();
         let (step, held) = holding({
-            let (gate, folder) = (Arc::clone(&state.gate), folder.clone());
+            let (gate, folder) = (Arc::clone(&state.workspace.gate), folder.clone());
             move || {
                 (
                     std::thread::current().id(),
@@ -66959,7 +67468,7 @@ mod workspace_copy_tests {
                     &body,
                     parked.staged(),
                     None,
-                    state.gate.test_generation(),
+                    state.workspace.gate.test_generation(),
                 )
                 .await;
                 let Ok((plan, paths, _)) = checked else {
@@ -67088,7 +67597,7 @@ mod workspace_copy_tests {
     async fn a_copy_whose_folder_sync_fails_once_named_answers_its_error() {
         use chan_workspace::fs_ops::durability_hooks::{node, observe, Op};
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("b.md", "two\n").unwrap();
         workspace.create_dir("to").unwrap();
@@ -67140,7 +67649,7 @@ mod workspace_copy_tests {
     async fn a_copy_batch_holds_one_descriptor_of_its_folder() {
         const SETTLE_READS: usize = 32;
         let fx = Fixture::new();
-        let workspace = fx.state.try_workspace().unwrap();
+        let workspace = fx.state.workspace.test_workspace().unwrap();
         for source in ["a.md", "b.md", "c.md"] {
             workspace.write_text(source, "one\n").unwrap();
         }
@@ -67246,7 +67755,7 @@ mod typed_op_tests {
     /// The tenant's admission log, each hidden name a removal reserved at
     /// the root spelled [`RESERVED`].
     fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
-        let mut log = state.gate.test_witness().admissions();
+        let mut log = state.workspace.gate.test_witness().admissions();
         for key in log.iter_mut().flat_map(|record| &mut record.keys) {
             if key.starts_with(".chan-trash-del-") {
                 RESERVED.clone_into(key);
@@ -67383,8 +67892,8 @@ mod typed_op_tests {
         async fn a_workspace_read_admits_its_path_once_in_every_mode() {
             let (_cfg, root, state) = divert_app();
             std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
-            let generation = state.gate.test_generation();
-            let log = state.gate.test_witness();
+            let generation = state.workspace.gate.test_generation();
+            let log = state.workspace.gate.test_witness();
             let mut admitted = Vec::new();
             for (name, mode, content) in modes() {
                 let response = send(&state, "GET", &in_mode("/api/fs/note.md", mode), None).await;
@@ -67416,10 +67925,10 @@ mod typed_op_tests {
         #[tokio::test]
         async fn a_draft_read_pins_its_draft_once_and_admits_nothing() {
             let (_cfg, _root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let id = workspace.create_draft("d", "draft.md", "hello\n").unwrap();
-            let generation = state.gate.test_generation();
-            let log = state.gate.test_witness();
+            let generation = state.workspace.gate.test_generation();
+            let log = state.workspace.gate.test_witness();
             let uri = format!("/api/fs/d/draft.md?root=draft&draft_id={id}");
             for (name, mode, content) in modes() {
                 let response = send(&state, "GET", &in_mode(&uri, mode), None).await;
@@ -67470,9 +67979,13 @@ mod typed_op_tests {
         async fn a_filesystem_download_admits_nothing_wherever_its_path_lies() {
             let (_cfg, root, state) = divert_app();
             let other = TempDir::new().unwrap();
-            state.library.register_workspace(other.path()).unwrap();
+            state
+                .workspace
+                .library
+                .register_workspace(other.path())
+                .unwrap();
             let outside = TempDir::new().unwrap();
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             let mut taken = Vec::new();
             for (place, dir) in [
                 ("inside the served workspace", root.path()),
@@ -67506,13 +68019,13 @@ mod typed_op_tests {
         async fn a_head_of_each_arm_admits_and_records_as_its_get_does() {
             let (_cfg, root, state) = divert_app();
             std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let id = workspace.create_draft("d", "draft.md", "hello\n").unwrap();
             let outside = TempDir::new().unwrap();
             let file = outside.path().join("probe.bin");
             std::fs::write(&file, "probe").unwrap();
-            let generation = state.gate.test_generation();
-            let log = state.gate.test_witness();
+            let generation = state.workspace.gate.test_generation();
+            let log = state.workspace.gate.test_witness();
             for (branch, uri) in [
                 (Branch::Workspace, "/api/fs/note.md".to_owned()),
                 (
@@ -67589,7 +68102,7 @@ mod typed_op_tests {
         async fn a_read_refused_before_its_arm_records_no_branch_and_admits_nothing() {
             let (_cfg, root, state) = divert_app();
             std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             for (uri, refusal) in [
                 (
                     "/api/fs/no%00te.md",
@@ -67665,8 +68178,8 @@ mod typed_op_tests {
         async fn a_file_read_refuses_an_admit_another_tenant_minted() {
             let (_cfg, root, ours) = divert_app();
             let (_their_cfg, _their_root, theirs) = divert_app();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             std::fs::write(root.path().join("note.md"), "ours\n").unwrap();
             let foreign = file_admit(&theirs).await;
             let response = top_level(ours.workspace.op_read_file(&ours, foreign)).await;
@@ -67691,24 +68204,26 @@ mod typed_op_tests {
         async fn a_draft_read_refuses_an_admit_another_tenant_minted() {
             let (_cfg, _root, ours) = divert_app();
             let (_their_cfg, _their_root, theirs) = divert_app();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             let id = ours
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .unwrap()
                 .create_draft("d", "draft.md", "ours\n")
                 .unwrap();
             let foreign = draft_admit(&theirs, &id).await;
             let response = top_level(ours.workspace.op_read_draft(&ours, foreign)).await;
             assert_identity_refused(response).await;
-            assert_eq!(ours.gate.test_witness().effects(), []);
-            assert_eq!(theirs.gate.test_witness().effects(), []);
+            assert_eq!(ours.workspace.gate.test_witness().effects(), []);
+            assert_eq!(theirs.workspace.gate.test_witness().effects(), []);
 
             let own = draft_admit(&ours, &id).await;
             let response = top_level(ours.workspace.op_read_draft(&ours, own)).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(body_json(response).await["content"], "ours\n");
             let effects: Vec<_> = ours
+                .workspace
                 .gate
                 .test_witness()
                 .effects()
@@ -67813,7 +68328,7 @@ mod typed_op_tests {
 
         fn drafted() -> Drafted {
             let (cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let id = workspace.create_draft("d", "draft.md", "hello\n").unwrap();
             let uri = format!("/api/fs/d/draft.md?root=draft&draft_id={id}");
             let folder = workspace.drafts_dir().join("d");
@@ -67843,8 +68358,8 @@ mod typed_op_tests {
         async fn a_workspace_write_admits_its_path_to_stage_and_to_publish() {
             let (_cfg, root, state) = divert_app();
             std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
-            let generation = state.gate.test_generation();
-            let log = state.gate.test_witness();
+            let generation = state.workspace.gate.test_generation();
+            let log = state.workspace.gate.test_witness();
             let response = put(&state, "/api/fs/note.md", "changed\n").await;
             assert_eq!(response.status(), StatusCode::OK);
             let issued = issued(&response);
@@ -67876,8 +68391,8 @@ mod typed_op_tests {
                 uri,
                 folder,
             } = drafted();
-            let generation = state.gate.test_generation();
-            let log = state.gate.test_witness();
+            let generation = state.workspace.gate.test_generation();
+            let log = state.workspace.gate.test_witness();
             let response = put(&state, &uri, "changed\n").await;
             assert_eq!(response.status(), StatusCode::OK);
             let first = issued(&response);
@@ -67922,7 +68437,7 @@ mod typed_op_tests {
         async fn a_write_refused_before_its_arm_records_no_branch_and_admits_nothing() {
             let (_cfg, root, state) = divert_app();
             std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             for (uri, refusal) in [
                 (
                     "/api/fs/note.md?expected_mtime=abc",
@@ -67983,8 +68498,8 @@ mod typed_op_tests {
         /// that gate that admits no path is at `at`, and count the times.
         fn move_at(state: &Arc<AppState>, at: Step, moved: Move) -> Arc<AtomicUsize> {
             let moves = Arc::new(AtomicUsize::new(0));
-            state.gate.test_witness().on_step({
-                let gate = Arc::downgrade(&state.gate);
+            state.workspace.gate.test_witness().on_step({
+                let gate = Arc::downgrade(&state.workspace.gate);
                 let moves = Arc::clone(&moves);
                 move |step: Step| {
                     if step == at {
@@ -68032,7 +68547,7 @@ mod typed_op_tests {
                 let response = put(&state, &uri, "changed\n").await;
                 assert_eq!(moves.load(Ordering::SeqCst), 1, "{name}");
                 let issued = assert_path_busy(response, name).await;
-                let log = state.gate.test_witness();
+                let log = state.workspace.gate.test_witness();
                 assert_eq!(log.branches(), [took(Branch::Draft, issued)], "{name}");
                 assert_eq!(log.effects(), [], "{name}: no pin and no write");
                 assert_eq!(admissions(&state), [], "{name}");
@@ -68058,7 +68573,7 @@ mod typed_op_tests {
                     uri,
                     folder,
                 } = drafted();
-                let generation = state.gate.test_generation();
+                let generation = state.workspace.gate.test_generation();
                 let before = entries_in(&folder);
                 // In the write's job, the body staged whole and judged,
                 // before the job's own look at the gate.
@@ -68070,7 +68585,7 @@ mod typed_op_tests {
                     "{name}: the write came to its publication"
                 );
                 let issued = assert_path_busy(response, name).await;
-                let log = state.gate.test_witness();
+                let log = state.workspace.gate.test_witness();
                 assert_eq!(log.branches(), [took(Branch::Draft, issued)], "{name}");
                 assert_eq!(
                     log.effects(),
@@ -68142,7 +68657,7 @@ mod typed_op_tests {
             let (_cfg, root, state) = divert_app();
             std::fs::write(root.path().join("note.md"), "hello\n").unwrap();
             let row = minted_row::<PutFsPath>(&state, "/api/fs/note.md").await;
-            state.gate.test_advance_generation();
+            state.workspace.gate.test_advance_generation();
             let input = write_input("note.md", WriteFileQuery::default(), "changed\n");
             let admit = match row.resolve(input).await {
                 PutFsPathArms::Workspace(admit) => admit,
@@ -68165,8 +68680,8 @@ mod typed_op_tests {
         async fn a_file_write_refuses_an_admit_another_tenant_minted() {
             let (_cfg, root, ours) = divert_app();
             let (_their_cfg, _their_root, theirs) = divert_app();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             std::fs::write(root.path().join("note.md"), "ours\n").unwrap();
             let foreign = file_admit(&theirs, "theirs\n").await;
             let response = top_level(ours.workspace.op_write_file(&ours, foreign)).await;
@@ -68197,20 +68712,21 @@ mod typed_op_tests {
                 folder,
             } = drafted();
             let (_their_cfg, _their_root, theirs) = divert_app();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             let foreign = draft_admit(&theirs, &id, "theirs\n").await;
             let response = top_level(ours.workspace.op_draft_write(&ours, foreign)).await;
             assert_identity_refused(response).await;
             assert_eq!(draft_text(&folder), "hello\n");
-            assert_eq!(ours.gate.test_witness().effects(), []);
-            assert_eq!(theirs.gate.test_witness().effects(), []);
+            assert_eq!(ours.workspace.gate.test_witness().effects(), []);
+            assert_eq!(theirs.workspace.gate.test_witness().effects(), []);
 
             let own = draft_admit(&ours, &id, "written\n").await;
             let response = top_level(ours.workspace.op_draft_write(&ours, own)).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(draft_text(&folder), "written\n");
             let effects: Vec<_> = ours
+                .workspace
                 .gate
                 .test_witness()
                 .effects()
@@ -68249,7 +68765,7 @@ mod typed_op_tests {
     async fn a_delete_admits_its_path_and_its_reserved_name_once() {
         let (_cfg, root, state) = divert_app();
         std::fs::write(root.path().join("note.md"), "to the trash\n").unwrap();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let response = send(&state, "DELETE", "/api/fs/note.md", None).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(issued(&response).ticket, "the row holds a ticket");
@@ -68277,7 +68793,10 @@ mod typed_op_tests {
     async fn a_delete_refuses_an_admit_another_tenant_minted() {
         let (_cfg, root, ours) = divert_app();
         let (_their_cfg, _their_root, theirs) = divert_app();
-        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        assert_eq!(
+            ours.workspace.gate.test_generation(),
+            theirs.workspace.gate.test_generation()
+        );
         std::fs::write(root.path().join("note.md"), "stays\n").unwrap();
         let foreign =
             minted_admit::<DeleteFsPath>(&theirs, "/api/fs/note.md", delete_input()).await;
@@ -68304,7 +68823,7 @@ mod typed_op_tests {
         let (_cfg, root, state) = divert_app();
         std::fs::write(root.path().join("note.md"), "stays\n").unwrap();
         let admit = minted_admit::<DeleteFsPath>(&state, "/api/fs/note.md", delete_input()).await;
-        state.gate.test_advance_generation();
+        state.workspace.gate.test_advance_generation();
         let response = top_level(state.workspace.op_delete_path(&state, admit)).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::RETRY_AFTER], "1");
@@ -68321,7 +68840,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_create_admits_its_path_and_its_folders_once() {
         let (_cfg, root, state) = divert_app();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let body = json!({"path": "made/new.md", "is_dir": false, "content": "hello\n"});
         let response = send(&state, "POST", "/api/fs?w=w-1", Some(body)).await;
         assert_eq!(response.status(), StatusCode::CREATED);
@@ -68360,7 +68879,10 @@ mod typed_op_tests {
     async fn a_create_refuses_an_admit_another_tenant_minted() {
         let (_cfg, root, ours) = divert_app();
         let (_their_cfg, their_root, theirs) = divert_app();
-        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        assert_eq!(
+            ours.workspace.gate.test_generation(),
+            theirs.workspace.gate.test_generation()
+        );
         let foreign = minted_admit::<PostFs>(&theirs, "/api/fs", create_input()).await;
         let response = top_level(ours.workspace.op_create_path(&ours, foreign)).await;
         assert_identity_refused(response).await;
@@ -68404,7 +68926,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_create_over_its_body_limit_is_minted_and_admits_nothing() {
         let (_cfg, root, state) = divert_app();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let response = padded_create(&state, "over.md", CREATE_LIMIT + 1).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(
@@ -68431,7 +68953,7 @@ mod typed_op_tests {
     /// to it, known to the link graph, and an empty folder `shelf`.
     fn linked_notes() -> (TempDir, TempDir, Arc<AppState>) {
         let (cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
@@ -68449,7 +68971,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_move_admits_its_names_twice_and_each_note_it_rewrites() {
         let (_cfg, root, state) = linked_notes();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let body = json!({"from": "a.md", "to": "shelf/a.md"});
         let response = send(&state, "POST", "/api/move", Some(body)).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -68503,7 +69025,10 @@ mod typed_op_tests {
     async fn a_move_refuses_an_admit_another_tenant_minted() {
         let (_cfg, root, ours) = linked_notes();
         let (_their_cfg, _their_root, theirs) = divert_app();
-        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        assert_eq!(
+            ours.workspace.gate.test_generation(),
+            theirs.workspace.gate.test_generation()
+        );
         let foreign = minted_admit::<PostMove>(&theirs, "/api/move", move_input()).await;
         let response = top_level(ours.workspace.op_move_paths(&ours, foreign)).await;
         assert_identity_refused(response).await;
@@ -68532,7 +69057,7 @@ mod typed_op_tests {
     /// `moved.md` and an empty folder `dest`.
     fn transfer_sources() -> (TempDir, TempDir, Arc<AppState>) {
         let (cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_bytes("copied.bin", b"payload").unwrap();
         workspace.write_text("moved.md", "moved\n").unwrap();
         workspace.create_dir("dest").unwrap();
@@ -68550,7 +69075,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_transfer_admits_its_batch_and_re_enters_it_once() {
         let (_cfg, root, state) = transfer_sources();
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         let body = json!({"op": "copy", "sources": ["copied.bin"], "dest_dir": "dest"});
         let response = send(&state, "POST", "/api/fs/transfer", Some(body)).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -68627,7 +69152,10 @@ mod typed_op_tests {
     async fn a_transfer_refuses_an_admit_another_tenant_minted() {
         let (_cfg, root, ours) = transfer_sources();
         let (_their_cfg, _their_root, theirs) = divert_app();
-        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        assert_eq!(
+            ours.workspace.gate.test_generation(),
+            theirs.workspace.gate.test_generation()
+        );
         let foreign =
             minted_admit::<PostFsTransfer>(&theirs, "/api/fs/transfer", transfer_input()).await;
         let response = top_level(ours.workspace.op_transfer_paths(&ours, foreign)).await;
@@ -68652,10 +69180,11 @@ mod typed_op_tests {
         crate::path_gate::doc_sessions::DocAttachHandle,
     ) {
         let (cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("resolve.md", "baseline\n").unwrap();
         let page = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "resolve.md", "win-1", None)
             .await
             .unwrap();
@@ -68674,7 +69203,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_resolution_admits_its_sessions_path_once() {
         let ((_cfg, root, state), page) = conflicted_note().await;
-        let generation = state.gate.test_generation();
+        let generation = state.workspace.gate.test_generation();
         // What the fixture's attach admitted, before the request.
         let attached = admissions(&state);
         let body = json!({"path": "resolve.md", "action": "reload"});
@@ -68708,7 +69237,10 @@ mod typed_op_tests {
     async fn a_resolution_refuses_an_admit_another_tenant_minted() {
         let ((_cfg, root, ours), page) = conflicted_note().await;
         let (_their_cfg, _their_root, theirs) = divert_app();
-        assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+        assert_eq!(
+            ours.workspace.gate.test_generation(),
+            theirs.workspace.gate.test_generation()
+        );
         let attached = admissions(&ours);
         let foreign =
             minted_admit::<PostSessionConflictsResolve>(&theirs, RESOLVE, resolve_input()).await;
@@ -68882,7 +69414,7 @@ mod typed_op_tests {
         #[tokio::test]
         async fn a_workspace_upload_takes_the_workspace_arm_and_admits_as_an_upload_twice() {
             let (_cfg, root, state) = divert_app();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let response = upload(&state, UPLOAD, "", "a.bin", b"mine").await;
             assert_eq!(response.status(), StatusCode::OK);
             let issued = issued(&response);
@@ -68892,7 +69424,7 @@ mod typed_op_tests {
                 json!({"path": "a.bin", "size": 4})
             );
             assert_eq!(read(&root, "a.bin").as_deref(), Some("mine"));
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             assert_eq!(log.branches(), [took(Branch::Workspace, issued)]);
             // The root's key, then the path's.
             let as_upload = admission(Op::Upload, &["", "a.bin"], generation);
@@ -68917,7 +69449,7 @@ mod typed_op_tests {
             let (_cfg, root, state) = divert_app();
             let sub = root.path().join("sub");
             std::fs::create_dir(&sub).unwrap();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let uri = format!("{FILESYSTEM}&w=w-1");
             let response = upload(&state, &uri, sub.to_str().unwrap(), "a.bin", b"mine").await;
             assert_eq!(response.status(), StatusCode::OK);
@@ -68933,7 +69465,7 @@ mod typed_op_tests {
                 Some(vec!["a.bin".to_owned()]),
                 "the file, and no temporary beside it"
             );
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             assert_eq!(log.branches(), [took(Branch::FsInside, issued)]);
             let create = admission(Op::Create, &["sub", "sub/a.bin"], generation);
             assert_eq!(
@@ -68960,7 +69492,7 @@ mod typed_op_tests {
             let (_cfg, root, state) = divert_app();
             let sub = root.path().join("sub");
             std::fs::create_dir(&sub).unwrap();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let first = upload_into(&state, &sub, "a.bin", b"first").await;
             assert_eq!(first.status(), StatusCode::OK);
             let second = upload_into(&state, &sub, "a.bin", b"second").await;
@@ -68976,7 +69508,11 @@ mod typed_op_tests {
             assert_eq!(read(&root, "sub/a.bin").as_deref(), Some("first"));
             assert_eq!(entries_in(&sub), Some(vec!["a.bin".to_owned()]));
             assert_eq!(
-                state.gate.test_witness().branches_of(issued.nonce),
+                state
+                    .workspace
+                    .gate
+                    .test_witness()
+                    .branches_of(issued.nonce),
                 [took(Branch::FsInside, issued)]
             );
             let create = admission(Op::Create, &["sub", "sub/a.bin"], generation);
@@ -69048,7 +69584,7 @@ mod typed_op_tests {
                 };
                 std::fs::create_dir(&sub).unwrap();
                 std::fs::create_dir_all(&other).unwrap();
-                let generation = state.gate.test_generation();
+                let generation = state.workspace.gate.test_generation();
                 upload_commit_hold::set(
                     root.path(),
                     "sub/a.bin",
@@ -69073,7 +69609,7 @@ mod typed_op_tests {
                      aside, the names where the link leads)"
                 );
                 assert_eq!(
-                    state.gate.test_witness().branches(),
+                    state.workspace.gate.test_witness().branches(),
                     [took(Branch::FsInside, issued)],
                     "{place}"
                 );
@@ -69103,15 +69639,15 @@ mod typed_op_tests {
             let other = root.path().join("other");
             std::fs::create_dir(&sub).unwrap();
             std::fs::create_dir(&other).unwrap();
-            let generation = state.gate.test_generation();
-            let key = state.gate.test_hold_key("sub/a.bin").await;
-            let before = state.gate.test_attempts();
+            let generation = state.workspace.gate.test_generation();
+            let key = state.workspace.gate.test_hold_key("sub/a.bin").await;
+            let before = state.workspace.gate.test_attempts();
             let request = tokio::spawn({
                 let (state, sub) = (Arc::clone(&state), sub.clone());
                 async move { upload_into(&state, &sub, "a.bin", b"mine").await }
             });
             until_yielding("the upload asked the gate", || {
-                request.is_finished() || state.gate.test_attempts() > before
+                request.is_finished() || state.workspace.gate.test_attempts() > before
             })
             .await;
             assert!(
@@ -69154,10 +69690,13 @@ mod typed_op_tests {
         async fn an_upload_into_another_registered_workspace_answers_409_and_writes_nowhere() {
             let (_cfg, root, ours) = divert_app();
             let (_their_cfg, their_root, theirs) = divert_app();
-            ours.library.register_workspace(their_root.path()).unwrap();
+            ours.workspace
+                .library
+                .register_workspace(their_root.path())
+                .unwrap();
             let folder = their_root.path().join("folder");
             std::fs::create_dir(&folder).unwrap();
-            let log = ours.gate.test_witness();
+            let log = ours.workspace.gate.test_witness();
             let mut taken = Vec::new();
             for dir in [their_root.path(), folder.as_path()] {
                 let response = upload_into(&ours, dir, "a.bin", b"mine").await;
@@ -69222,7 +69761,7 @@ mod typed_op_tests {
             );
             assert_eq!(entries_in(outside.path()), Some(vec!["a.bin".to_owned()]));
             assert_eq!(entries_in(root.path()), Some(Vec::new()));
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             assert_eq!(log.branches(), [took(Branch::FsOutside, issued)]);
             assert_eq!(admissions(&state), [], "the external writer admits no path");
             assert_eq!(log.effects(), []);
@@ -69240,7 +69779,7 @@ mod typed_op_tests {
         async fn an_upload_rejected_before_its_file_part_writes_and_admits_nothing() {
             let (_cfg, root, state) = divert_app();
             let outside = TempDir::new().unwrap();
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             for uri in [UPLOAD, FILESYSTEM] {
                 let request = Request::post(uri)
                     .header(header::CONTENT_TYPE, "application/json")
@@ -69298,7 +69837,7 @@ mod typed_op_tests {
         async fn an_upload_its_resolver_refuses_takes_no_arm() {
             let (_cfg, root, state) = divert_app();
             let (job, _reply, _progress) = state.window_bus.register_export("out.pdf".into());
-            let log = state.gate.test_witness();
+            let log = state.workspace.gate.test_witness();
             let parts = [
                 ("dir", None, &b""[..]),
                 ("file", Some("a.bin"), &b"mine"[..]),
@@ -69384,7 +69923,10 @@ mod typed_op_tests {
         async fn an_upload_refuses_an_admit_another_tenant_minted() {
             let (_cfg, root, ours) = divert_app();
             let (_their_cfg, their_root, theirs) = divert_app();
-            assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+            assert_eq!(
+                ours.workspace.gate.test_generation(),
+                theirs.workspace.gate.test_generation()
+            );
             let foreign = upload_admit(&theirs).await;
             let response = top_level(ours.workspace.op_upload_file(&ours, foreign)).await;
             assert_identity_refused(response).await;
@@ -69411,7 +69953,10 @@ mod typed_op_tests {
         async fn an_inside_upload_refuses_an_admit_another_tenant_minted() {
             let (_cfg, root, ours) = divert_app();
             let (_their_cfg, their_root, theirs) = divert_app();
-            assert_eq!(ours.gate.test_generation(), theirs.gate.test_generation());
+            assert_eq!(
+                ours.workspace.gate.test_generation(),
+                theirs.workspace.gate.test_generation()
+            );
             let our_sub = root.path().join("sub");
             let their_sub = their_root.path().join("sub");
             std::fs::create_dir(&our_sub).unwrap();
@@ -69421,7 +69966,7 @@ mod typed_op_tests {
             let issued = issued(&response);
             assert_identity_refused(response).await;
             assert_eq!(
-                theirs.gate.test_witness().branches(),
+                theirs.workspace.gate.test_witness().branches(),
                 [took(Branch::FsInside, issued)],
                 "the request took the arm on the row of the tenant it was sent to"
             );
@@ -69505,12 +70050,13 @@ mod typed_op_tests {
         #[tokio::test]
         async fn an_inside_upload_over_a_live_document_whose_file_is_gone_is_refused() {
             let (_cfg, root, state) = divert_app();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let sub = root.path().join("sub");
             std::fs::create_dir(&sub).unwrap();
             workspace.write_text("sub/note.md", "theirs\n").unwrap();
             let page = state
-                .doc_sessions
+                .workspace
+                .docs
                 .attach(&workspace, "sub/note.md", "win-1", None)
                 .await
                 .unwrap();
@@ -69570,7 +70116,7 @@ mod typed_op_tests {
             let nested = root.path().join("nested");
             std::fs::create_dir(&folder).unwrap();
             std::fs::create_dir(&nested).unwrap();
-            state.library.register_workspace(&nested).unwrap();
+            state.workspace.library.register_workspace(&nested).unwrap();
             let mut answers = Vec::new();
             let mut expected = Vec::new();
             for (dir, rel) in [
@@ -69637,7 +70183,11 @@ mod typed_op_tests {
             let (_cfg, _root, state) = crate::routes::tests::served_state();
             let outside = tempfile::tempdir().unwrap();
             let other = tempfile::tempdir().unwrap();
-            state.library.register_workspace(other.path()).unwrap();
+            state
+                .workspace
+                .library
+                .register_workspace(other.path())
+                .unwrap();
             let folder = other.path().join("folder");
             std::fs::create_dir(&folder).unwrap();
             let mut answers = Vec::new();

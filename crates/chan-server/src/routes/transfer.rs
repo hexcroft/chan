@@ -3371,7 +3371,11 @@ mod tests {
         let (_cfg, root, state) = crate::routes::tests::served_state();
         let outside = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        state.library.register_workspace(other.path()).unwrap();
+        state
+            .workspace
+            .test_library()
+            .register_workspace(other.path())
+            .unwrap();
         let folder = root.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
         // The directory asked, where it resolves, whether the external

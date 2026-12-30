@@ -746,11 +746,6 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
 
     let state = Arc::new(AppState {
         workspace: tenant_workspace.clone(),
-        // The state's own handle and root, which tests read.
-        #[cfg(test)]
-        library,
-        #[cfg(test)]
-        workspace_root,
         #[cfg(test)]
         unserve: unserve_scope,
         #[cfg(test)]
@@ -809,7 +804,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         session_reaper,
     ];
     #[cfg(test)]
-    mcp_bridge::readiness::recovery_start(&state.workspace_root, &state).await;
+    mcp_bridge::readiness::recovery_start(&state.workspace.root, &state).await;
     // Every recovery record a previous process left becomes a session (or a
     // draft) before the tenant serves a request, so no path whose text the
     // file lacks reads as free.

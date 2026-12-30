@@ -1877,6 +1877,55 @@ impl TenantWorkspace {
     }
 }
 
+/// Reads of a tenant's parts for tests outside this module tree, which
+/// cannot name its fields. Each answers what the tenant holds; none hands
+/// out its cell, a guard over the cell or a lease.
+#[cfg(test)]
+impl TenantWorkspace {
+    /// The workspace the cell holds, as [`Self::snapshot`] answers it.
+    pub(crate) fn test_workspace(&self) -> Result<Arc<Workspace>, StateAccessError> {
+        Ok(self.snapshot()?.0)
+    }
+
+    /// The workspace and the indexer the cell holds, the pair
+    /// [`Self::snapshot`] answers.
+    pub(crate) fn test_snapshot(
+        &self,
+    ) -> Result<(Arc<Workspace>, Arc<indexer::Indexer>), StateAccessError> {
+        self.snapshot()
+    }
+
+    /// The tenant's gate.
+    pub(crate) fn test_gate(&self) -> &Arc<PathGate> {
+        &self.gate
+    }
+
+    /// The tenant's document registry.
+    pub(crate) fn test_docs(&self) -> &Arc<doc_sessions::DocRegistry> {
+        &self.docs
+    }
+
+    /// The tenant's drawing registry.
+    pub(crate) fn test_scenes(&self) -> &Arc<scene_sessions::SceneRegistry> {
+        &self.scenes
+    }
+
+    /// The root the tenant was built over.
+    pub(crate) fn test_root(&self) -> &PathBuf {
+        &self.root
+    }
+
+    /// The registry the tenant's workspace is a row of.
+    pub(crate) fn test_library(&self) -> &Library {
+        &self.library
+    }
+
+    /// The scope the tenant is served in.
+    pub(crate) fn test_scope(&self) -> &chan_library::UnserveScope {
+        &self.scope
+    }
+}
+
 /// Run `operation` as a top-level operation: an HTTP request, a socket after
 /// its upgrade, a flusher tick, a reconciler event, a load of records, a
 /// control request. In tests it counts the leases the operation holds;

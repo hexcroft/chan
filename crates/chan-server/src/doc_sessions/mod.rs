@@ -29578,9 +29578,10 @@ mod tests {
     async fn a_sync_flush_asks_nothing_of_a_conflicted_session_and_tells_its_asker_alone() {
         use crate::routes::doc::tests::{note_state, post_sync};
         let (_cfg, _root, state) = note_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let mut peer = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "peer", None)
             .await
             .unwrap();
@@ -29624,9 +29625,10 @@ mod tests {
     async fn a_conflict_taken_while_a_sync_flush_waits_for_the_io_lock_is_told_its_asker_alone() {
         use crate::routes::doc::tests::{note_state, post_sync};
         let (_cfg, _root, state) = note_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let mut peer = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "peer", None)
             .await
             .unwrap();
@@ -29688,9 +29690,10 @@ mod tests {
     async fn a_sync_flush_whose_write_fails_answers_the_failure_form_with_its_error() {
         use crate::routes::doc::tests::{note_state, post_sync};
         let (_cfg, _root, state) = note_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let peer = state
-            .doc_sessions
+            .workspace
+            .docs
             .attach(&workspace, "a.md", "peer", None)
             .await
             .unwrap();
@@ -45293,8 +45296,8 @@ mod tests {
             let fx = Fixture {
                 _cfg: cfg,
                 root,
-                workspace: state.try_workspace().unwrap(),
-                registry: Arc::clone(&state.doc_sessions),
+                workspace: state.workspace.test_workspace().unwrap(),
+                registry: Arc::clone(&state.workspace.docs),
                 self_writes: Arc::new(SelfWrites::new()),
             };
             let page = fx

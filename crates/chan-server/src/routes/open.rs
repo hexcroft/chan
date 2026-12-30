@@ -337,12 +337,12 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn open_creation_alone_waits_for_the_parent_and_leaf() {
         let (_cfg, root, mut rx, state, _guard) = test_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let router = crate::router(Arc::clone(&state));
         workspace.write_text("notes/old.md", "original").unwrap();
         let path = "notes/new.md";
-        let parent = state.gate.test_hold_key("notes").await;
-        let attempts = state.gate.test_attempts();
+        let parent = state.workspace.test_gate().test_hold_key("notes").await;
+        let attempts = state.workspace.test_gate().test_attempts();
         let (status, body) = post_open_existing(router.clone(), path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(rx.try_recv().is_err());
@@ -353,11 +353,11 @@ pub(crate) mod tests {
             assert_eq!(existing.0, StatusCode::OK, "{}", existing.1);
             assert_eq!(next_frame(&mut rx)["path"], "notes/old.md");
         }
-        assert_eq!(state.gate.test_attempts(), attempts);
+        assert_eq!(state.workspace.test_gate().test_attempts(), attempts);
         drop(parent);
 
         for key in ["notes", path] {
-            let held = state.gate.test_hold_key(key).await;
+            let held = state.workspace.test_gate().test_hold_key(key).await;
             let response = post_open_response(
                 router.clone(),
                 serde_json::json!({"window_id":"w-1","target":"./notes//new.md"}),
@@ -372,8 +372,8 @@ pub(crate) mod tests {
             assert!(!root.path().join(path).exists());
             assert!(rx.try_recv().is_err());
             assert!(!state.self_writes.should_suppress(path));
-            assert!(state.gate.fences().is_empty());
-            assert_eq!(state.gate.test_keys_in_use(), 0);
+            assert!(state.workspace.test_gate().fences().is_empty());
+            assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
         }
     }
 
@@ -381,7 +381,7 @@ pub(crate) mod tests {
     async fn open_creation_never_makes_a_parent_lost_before_admission() {
         let (_cfg, root, mut rx, state, _guard) = test_state();
         let parent = root.path().join("notes");
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "notes/new.md";
         workspace.write_text(path, "old").unwrap();
         let stat = workspace.stat(path).unwrap();
@@ -392,7 +392,11 @@ pub(crate) mod tests {
             stat.mtime_ns,
             7,
         );
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state
+            .workspace
+            .test_docs()
+            .load_recoveries(&workspace)
+            .await;
         workspace.remove(path).unwrap();
         crate::routes::files::create_plan_hold::set(
             root.path(),
@@ -440,11 +444,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn open_creation_preserves_a_deleted_documents_unwritten_edit() {
         let (_cfg, root, mut rx, state, _guard) = test_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "dirty.md";
         workspace.write_text(path, "base").unwrap();
         let page = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, path, "w-1", None)
             .await
             .unwrap();
@@ -481,7 +486,7 @@ pub(crate) mod tests {
 
         let (_cfg, _root, mut rx, state, _guard) = test_state();
         let router = crate::router(Arc::clone(&state));
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "notes/n.md";
         workspace.write_text(path, "").unwrap();
         let stat = workspace.stat(path).unwrap();
@@ -494,9 +499,13 @@ pub(crate) mod tests {
         );
         let history =
             || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "", &stat);
-        state.doc_sessions.load_recoveries(&workspace).await;
+        state
+            .workspace
+            .test_docs()
+            .load_recoveries(&workspace)
+            .await;
         workspace.remove(path).unwrap();
-        let frozen = state.doc_sessions.freeze();
+        let frozen = state.workspace.test_docs().freeze();
         let (status, body) = post_open(router.clone(), path).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(history(), Some((id, 7)));
@@ -512,8 +521,8 @@ pub(crate) mod tests {
             move || {
                 let keys = ["notes", path];
                 *seen.lock().unwrap() = Some((
-                    keys.map(|key| state.gate.test_users(key)),
-                    keys.map(|key| state.gate.fences().covers(key)),
+                    keys.map(|key| state.workspace.test_gate().test_users(key)),
+                    keys.map(|key| state.workspace.test_gate().fences().covers(key)),
                     state.self_writes.origin(path),
                 ));
             }
@@ -527,8 +536,8 @@ pub(crate) mod tests {
             seen.lock().unwrap().take(),
             Some(([1, 1], [false, true], SelfWriteOrigin::Window("w-1".into())))
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     #[tokio::test]

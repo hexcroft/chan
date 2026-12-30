@@ -1156,9 +1156,9 @@ mod tests {
     async fn a_dial_of_a_busy_drawing_hears_path_busy_and_a_redial_attaches() {
         let (_cfg, _root, state) = board_state();
         let (address, server) = serve(Arc::clone(&state)).await;
-        let held = crate::path_gate::top_level(state.gate.admit(
+        let held = crate::path_gate::top_level(state.workspace.gate.admit(
             crate::path_gate::Op::Attach,
-            state.gate.test_generation(),
+            state.workspace.gate.test_generation(),
             vec!["b.excalidraw".to_owned()],
             None,
         ))
@@ -1171,18 +1171,19 @@ mod tests {
         drop(held);
 
         // A claim over the drawing's folder fences its cold attach too.
-        let workspace = state.try_workspace().unwrap();
-        state.doc_sessions.ensure_inventory(&workspace).await;
+        let workspace = state.workspace.test_workspace().unwrap();
+        state.workspace.docs.ensure_inventory(&workspace).await;
         let prefixes = [String::new()];
-        let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+        let planned = state.workspace.docs.indexed_paths(&prefixes).unwrap();
         let claim = state
-            .doc_sessions
+            .workspace
+            .docs
             .try_claim(&prefixes, &planned)
             .unwrap()
             .expect("the test claims the workspace");
         let (texts, close) = whole_exchange(address, "b.excalidraw").await;
         assert_hello_then_refusal(&texts, close, "path-busy");
-        assert!(state.scene_sessions.get("b.excalidraw").is_none());
+        assert!(state.workspace.scenes.get("b.excalidraw").is_none());
         drop(claim);
 
         let mut client = dial(address, "b.excalidraw").await;
@@ -1203,11 +1204,11 @@ mod tests {
         assert_eq!(next_frame(&mut first).await["type"], "hello");
         assert_eq!(next_frame(&mut first).await["type"], "snapshot");
         assert!(
-            state.scene_sessions.get("b.excalidraw").is_some(),
+            state.workspace.scenes.get("b.excalidraw").is_some(),
             "fixture: the drawing is live"
         );
 
-        let key = state.gate.test_hold_key("b.excalidraw").await;
+        let key = state.workspace.gate.test_hold_key("b.excalidraw").await;
         let mut busy = dial(address, "b.excalidraw").await;
         let hello = next_frame(&mut busy).await;
         let refused = next_frame(&mut busy).await;
@@ -1247,22 +1248,24 @@ mod tests {
     #[tokio::test]
     async fn a_dial_of_a_drawing_a_move_holds_hears_path_busy_and_a_redial_attaches() {
         let (_cfg, _root, state) = board_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (address, server) = serve(Arc::clone(&state)).await;
         let _canvas = state
-            .scene_sessions
+            .workspace
+            .scenes
             .attach(&workspace, "b.excalidraw", "win-0")
             .await
             .unwrap();
         let (crate::path_gate::scene_sessions::MoveWrite::Marked(io), Some(leaving)) = state
-            .scene_sessions
+            .workspace
+            .scenes
             .test_write_for_move("b.excalidraw", &workspace, &state.self_writes)
             .await
         else {
             panic!("the move's write marks the drawing");
         };
         drop(io);
-        let keys = state.gate.test_keys_in_use();
+        let keys = state.workspace.gate.test_keys_in_use();
         let mut busy = dial(address, "b.excalidraw").await;
         let hello = next_frame(&mut busy).await;
         let refused = next_frame(&mut busy).await;
@@ -1461,14 +1464,14 @@ mod tests {
     /// before the test inspects the authority, disk and a new attachment.
     async fn delayed_push(extra: &str, nonce: u64) {
         let (_cfg, _root, state) = board_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let x = json!({"id":"x","type":"rectangle","index":"a3","version":1,"versionNonce":2,"isDeleted":false});
         workspace
             .write_text("b.excalidraw", &drawing(json!([label("initial", 2, 5), x])))
             .unwrap();
         let (address, server) = serve(state.clone()).await;
         let (mut page, opening) = open_board(address, extra).await;
-        let session = state.scene_sessions.get("b.excalidraw").unwrap();
+        let session = state.workspace.scenes.get("b.excalidraw").unwrap();
         session.set_replace_nonce_for_test(7);
         let mut held = add_stroke();
         held["elements"]
@@ -1558,7 +1561,8 @@ mod tests {
         let (mut page, opening) = open_board(address, RETRY).await;
         let held = add_stroke();
         let disk = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .unwrap()
             .read_text("b.excalidraw")
             .unwrap();
@@ -1630,7 +1634,8 @@ mod tests {
         let (mut board, opening) = open_board(address, RETRY).await;
         let (mut pane, _) = open_board(address, RETRY).await;
         state
-            .scene_sessions
+            .workspace
+            .scenes
             .get("b.excalidraw")
             .unwrap()
             .set_replace_nonce_for_test(7);
@@ -1782,7 +1787,7 @@ mod tests {
         let (_cfg, _root, state) = board_state();
         let (address, server) = serve(state.clone()).await;
         let (mut board, opening) = open_board(address, RETRY).await;
-        let session = state.scene_sessions.get("b.excalidraw").unwrap();
+        let session = state.workspace.scenes.get("b.excalidraw").unwrap();
         session.test_fail_after_preflight();
         let typed = drawing(json!([label("typed", 1, 7)]));
         let failed = source_put(&state, &opening, typed, StatusCode::SERVICE_UNAVAILABLE).await;
@@ -1829,7 +1834,7 @@ mod tests {
         let (_cfg, _root, state) = board_state();
         let (address, server) = serve(state.clone()).await;
         let (mut board, opening) = open_board(address, extra).await;
-        let session = state.scene_sessions.get("b.excalidraw").unwrap();
+        let session = state.workspace.scenes.get("b.excalidraw").unwrap();
         session.set_replace_id_for_test(prior);
         source_put(&state, &opening, drawing(json!([])), StatusCode::OK).await;
         receipt(&mut board, &prior.saturating_add(1).to_string()).await;
@@ -1925,9 +1930,10 @@ mod tests {
             let mut first = dial(address, "b.excalidraw").await;
             assert_eq!(next_frame(&mut first).await["type"], "hello");
             assert_eq!(next_frame(&mut first).await["type"], "snapshot");
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let session = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .get("b.excalidraw")
                 .expect("the session lives");
             let (scene, version) = (
@@ -1941,11 +1947,12 @@ mod tests {
                 chan_workspace::WorkspaceGeneration::default(),
             );
             state
-                .scene_sessions
+                .workspace
+                .scenes
                 .reconcile_event(&workspace, removed)
                 .await;
             session.test_backdate_pending_removal();
-            state.scene_sessions.reconcile_pending(&workspace).await;
+            state.workspace.scenes.reconcile_pending(&workspace).await;
             assert!(session.is_removed(), "fixture: the session is removed");
             let (mut board, _first) = if dials_after_the_removal {
                 let mut board = dial(address, "b.excalidraw").await;
@@ -2065,7 +2072,7 @@ mod tests {
         let mut outcomes = Vec::new();
         for rename_fails in [true, false] {
             let (_cfg, root, state) = board_state();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let (address, server) = serve(state.clone()).await;
             let mut board = dial(address, "b.excalidraw").await;
             assert_eq!(next_frame(&mut board).await["type"], "hello");
@@ -2112,7 +2119,8 @@ mod tests {
                 .expect("send the push again");
             let (answer, answer_close) = answer_to_push(&mut redial).await;
             let session = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .get("b.excalidraw")
                 .expect("the session lives");
             crate::path_gate::scene_sessions::flush_session(
@@ -2206,7 +2214,7 @@ mod tests {
         })
         .to_string();
         let (_cfg, root, state) = board_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace
             .write_text("other.excalidraw", board_text)
             .unwrap();
@@ -2231,16 +2239,17 @@ mod tests {
         );
         let tree_exclusive = crate::path_gate::top_level(async {
             state
+                .workspace
                 .gate
                 .try_admit(
                     crate::path_gate::Op::Flush,
-                    state.gate.test_generation(),
+                    state.workspace.gate.test_generation(),
                     "c.md",
                 )
                 .is_none()
         })
         .await
-            && state.gate.test_users("b.excalidraw") == 1;
+            && state.workspace.gate.test_users("b.excalidraw") == 1;
         let pushed = std::time::Instant::now();
         board
             .send(tokio_tungstenite::tungstenite::Message::text(push.clone()))
@@ -2375,7 +2384,7 @@ mod tests {
         use futures::SinkExt;
         use tower::ServiceExt;
         let (_cfg, root, state) = board_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let (address, server) = serve(state.clone()).await;
         let mut pages = Vec::new();
         for window in ["win-1", "win-2"] {
@@ -2428,7 +2437,8 @@ mod tests {
         let stat = workspace.stat("b.excalidraw").unwrap();
         assert_eq!(stat.mtime_ns, Some(file_time), "fixture: the file's time");
         let session = state
-            .scene_sessions
+            .workspace
+            .scenes
             .get("b.excalidraw")
             .expect("the session lives");
         session.test_force_conflict(disk.clone(), &stat);
@@ -2613,7 +2623,7 @@ mod tests {
         )
         .await;
         assert!(
-            state.scene_sessions.get(DRAFT_SPELLING).is_none(),
+            state.workspace.scenes.get(DRAFT_SPELLING).is_none(),
             "the refused dial left a session on the user file"
         );
         assert_eq!(
@@ -2636,7 +2646,7 @@ mod tests {
             )
             .await;
             assert!(
-                state.scene_sessions.get(DRAFT_SPELLING).is_none(),
+                state.workspace.scenes.get(DRAFT_SPELLING).is_none(),
                 "`{tag}`: the refused dial left a session on the user file"
             );
         }
@@ -2803,7 +2813,7 @@ mod tests {
 
         /// The tenant's admission log.
         fn admissions(state: &AppState) -> Vec<AdmissionRecord> {
-            state.gate.test_witness().admissions()
+            state.workspace.gate.test_witness().admissions()
         }
 
         /// One admission the gate granted: `op` over the key `path`, in
@@ -2859,11 +2869,12 @@ mod tests {
         #[tokio::test]
         async fn a_drawing_socket_dialled_through_the_tenants_router_attaches_once() {
             let (_cfg, _root, state) = board_state();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let (address, server) = serve_app(crate::router(Arc::clone(&state))).await;
             let mut client = attach_board(address).await;
             let session = state
-                .scene_sessions
+                .workspace
+                .scenes
                 .get(BOARD)
                 .expect("the dial loads the board");
             assert_eq!(session.attach_count(), 1, "the socket holds its attachment");
@@ -2936,8 +2947,8 @@ mod tests {
         async fn a_drawing_socket_admit_minted_by_another_tenant_is_refused() {
             let (_cfg, _root, ours) = board_state();
             let (_their_cfg, _their_root, theirs) = board_state();
-            let generation = ours.gate.test_generation();
-            assert_eq!(generation, theirs.gate.test_generation());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
             let (address, server, mut answers) = serve_socket_admits(&theirs, &ours).await;
             let dial = tokio_tungstenite::connect_async(format!(
                 "ws://{address}/api/scene/ws?path={BOARD}&w=win-1"
@@ -2956,8 +2967,8 @@ mod tests {
                 serde_json::from_slice::<Value>(&body).expect("a JSON answer"),
                 json!({"error": "operation identity mismatch"})
             );
-            assert!(ours.scene_sessions.get(BOARD).is_none());
-            assert!(theirs.scene_sessions.get(BOARD).is_none());
+            assert!(ours.workspace.scenes.get(BOARD).is_none());
+            assert!(theirs.workspace.scenes.get(BOARD).is_none());
             assert_eq!(admissions(&ours), []);
             assert_eq!(admissions(&theirs), []);
             server.abort();
@@ -2985,14 +2996,14 @@ mod tests {
         async fn a_dial_minted_before_a_new_generation_hears_path_busy() {
             use futures::StreamExt;
             let (_cfg, _root, state) = board_state();
-            let generation = state.gate.test_generation();
+            let generation = state.workspace.gate.test_generation();
             let running = Arc::clone(&state);
             let advanced = move |row: Row<GetSceneWs>,
                                  Query(query): Query<SceneQuery>,
                                  ws: WebSocketUpgrade| {
                 let running = Arc::clone(&running);
                 async move {
-                    running.gate.test_advance_generation();
+                    running.workspace.gate.test_advance_generation();
                     running
                         .workspace
                         .op_scene_socket(&running, row.admit((query, ws)))
@@ -3026,12 +3037,12 @@ mod tests {
                 (1008, "path-busy")
             );
             assert_eq!(
-                state.gate.test_generation(),
+                state.workspace.gate.test_generation(),
                 generation + 1,
                 "the handler began one generation"
             );
             assert!(
-                state.scene_sessions.get(BOARD).is_none(),
+                state.workspace.scenes.get(BOARD).is_none(),
                 "nothing attached"
             );
             assert_eq!(admissions(&state), [], "the attach was not admitted");

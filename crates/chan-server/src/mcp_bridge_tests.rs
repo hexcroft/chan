@@ -264,7 +264,7 @@ impl Tenant {
     }
 
     pub(super) fn workspace(&self) -> Arc<chan_workspace::Workspace> {
-        self.state().try_workspace().unwrap()
+        self.state().workspace.test_workspace().unwrap()
     }
 
     /// Stop the tenant's background tasks, its flushers among them, so text
@@ -801,7 +801,8 @@ async fn tenant_start_loads_recoveries_beside_a_held_cell_before_a_close_can_hol
             .await
             .expect("the tenant's start did not reach its recovery load")
             .expect("the hold was dropped unrun");
-        let chan_library::UnserveScope::Standalone { editors, .. } = &state.unserve else {
+        let chan_library::UnserveScope::Standalone { editors, .. } = state.workspace.test_scope()
+        else {
             panic!("a standalone tenant's close scope");
         };
         let editors = Arc::clone(editors);
@@ -828,7 +829,8 @@ async fn tenant_start_loads_recoveries_beside_a_held_cell_before_a_close_can_hol
             assert_eq!(reply["result"]["serverInfo"]["name"], "chan", "{reply}");
             served = Some(
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get("a.md")
                     .map(|session| session.http_read_view().content),
             );
@@ -873,7 +875,8 @@ async fn hosted_bridge_reads_the_live_head() {
         let workspace = tenant.workspace();
         let doc = tenant
             .state()
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "a.md", "window", None)
             .await
             .unwrap();
@@ -1005,7 +1008,8 @@ async fn hosted_inside_character_offsets_answer_as_standalone() {
         );
         let doc = tenant
             .state()
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -1014,7 +1018,8 @@ async fn hosted_inside_character_offsets_answer_as_standalone() {
             .unwrap();
         let canvas = tenant
             .state()
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "d.excalidraw", "window")
             .await
             .unwrap();

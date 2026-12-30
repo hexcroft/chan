@@ -2884,7 +2884,11 @@ mod tests {
     #[tokio::test]
     async fn a_graph_answer_gated_by_a_full_rebuild_says_so() {
         let app = graph_route_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         assert_the_graph_is_answered_ungated(&app, "with no rebuild begun").await;
 
@@ -2969,7 +2973,11 @@ mod tests {
         use std::io::Read;
 
         let app = graph_route_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
 
         for uri in ["/api/graph?stream=1", "/api/graph"] {
@@ -3026,7 +3034,11 @@ mod tests {
         use tower::ServiceExt;
 
         let app = graph_route_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let held = stream_hold::hold(workspace.root());
 
@@ -3094,7 +3106,11 @@ mod tests {
         use tower::ServiceExt;
 
         let app = graph_route_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let held = stream_hold::hold(workspace.root());
         stream_hold::KEEPALIVE
@@ -3650,7 +3666,11 @@ mod tests {
     #[tokio::test]
     async fn links_resolve_by_their_targets_on_disk_over_the_listing_cap() {
         let app = evidence_route_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let stored: std::collections::BTreeSet<String> = workspace
             .graph()
@@ -3766,7 +3786,11 @@ mod tests {
     #[tokio::test]
     async fn link_targets_on_disk_finds_files_and_folders_in_scope() {
         let app = evidence_route_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let graph = workspace.graph().unwrap();
         let indexed = graph.files().unwrap();
@@ -3859,7 +3883,11 @@ mod tests {
     /// the listing cap and then over it.
     async fn folder_layer_answers() -> [(&'static str, serde_json::Value); 2] {
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let under = graph_route_body(&app, "/api/graph").await;
         let limit = over_the_listing_cap(&workspace);
@@ -3928,7 +3956,11 @@ mod tests {
         use super::tree_walks::{taken, Walk};
 
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let root = workspace.root().to_path_buf();
         let walks = || (taken(&root, Walk::Listing), taken(&root, Walk::Directories));
@@ -4137,7 +4169,11 @@ mod tests {
     /// and the files the whole-tree walk lists, which must be under the
     /// listing cap.
     async fn backlinks_fixture_read(app: &GraphRouteApp) -> Arc<chan_workspace::Workspace> {
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let graph = workspace.graph().unwrap();
         let indexed: std::collections::BTreeSet<String> =
@@ -4558,7 +4594,11 @@ mod tests {
         use super::path_reads::{taken, Read};
 
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let root = workspace.root().to_path_buf();
         // The reads of kind `read` made since `before` was taken, per path.
@@ -4729,7 +4769,11 @@ mod tests {
     #[tokio::test]
     async fn over_the_listing_cap_a_language_node_counts_the_file_nodes_it_reaches() {
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let (lib, unlinked) = (format!("{DEEP}/lib.rs"), format!("{DEEP}/unlinked.rs"));
         put(workspace.root(), &lib, b"pub fn one() -> u8 {\n    1\n}\n");
@@ -4823,7 +4867,11 @@ mod tests {
     #[tokio::test]
     async fn the_directory_walk_lists_the_listings_directories_within_its_bound() {
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         let (_, listed_dirs) = listed(&view_of(&app));
         assert_eq!(
             listed_dirs.len(),
@@ -4850,7 +4898,11 @@ mod tests {
     #[tokio::test]
     async fn link_targets_on_disk_reads_folders_from_the_walked_directories() {
         let app = evidence_route_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let graph = workspace.graph().unwrap();
         let indexed = graph.files().unwrap();
@@ -5289,7 +5341,11 @@ mod tests {
     #[tokio::test]
     async fn over_the_listing_cap_the_answer_says_it_holds_every_folder_and_not_every_file() {
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let (under, under_metas, under_ahead) = tree_marks(&app).await;
         let limit = over_the_listing_cap(&workspace);
@@ -5335,7 +5391,11 @@ mod tests {
     async fn over_the_cap_for_the_folders_too_the_graph_keeps_the_depth_bounded_folders_and_says_so(
     ) {
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let limit = over_the_listing_cap(&workspace);
         let directories = super::tree_walks::lower_directory_walk(workspace.root(), 1);
@@ -5401,7 +5461,11 @@ mod tests {
         use tower::ServiceExt;
 
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let limit = over_the_listing_cap(&workspace);
         let held = stream_hold::hold(workspace.root());
@@ -5497,7 +5561,11 @@ mod tests {
     async fn over_the_listing_cap_a_file_scope_answer_and_a_scoped_stream_say_nothing_of_the_tree()
     {
         let app = folder_layer_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let limit = over_the_listing_cap(&workspace);
         let file: serde_json::Value = serde_json::from_str(
@@ -6579,7 +6647,7 @@ mod tests {
     #[tokio::test]
     async fn available_graph_stream_serves_references_before_language_counts() {
         let app = graph_route_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         recovery_settled(&workspace).await;
         let uri = "/api/graph?stream=1&available=true";
         let cold = graph_route_body(&app, uri).await;
@@ -6636,7 +6704,7 @@ mod tests {
     #[tokio::test]
     async fn language_graph_files_remain_paged_over_the_listing_cap() {
         let app = graph_route_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         for i in 0..129 {
             put(
                 app._root.path(),
@@ -6663,7 +6731,7 @@ mod tests {
         use tower::ServiceExt;
 
         let app = graph_route_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         workspace.set_reports_enabled(false).unwrap();
         for uri in [
             "/api/graph/languages?language=Rust",
@@ -7018,7 +7086,11 @@ mod tests {
     #[tokio::test]
     async fn a_graph_read_through_a_view_that_is_not_current_answers_as_the_check() {
         let app = graph_route_app();
-        let workspace = app.state.try_workspace().expect("graph route workspace");
+        let workspace = app
+            .state
+            .workspace
+            .test_workspace()
+            .expect("graph route workspace");
         recovery_settled(&workspace).await;
         let params = GraphParams {
             scope: GraphScope::Workspace,
@@ -7076,7 +7148,7 @@ mod tests {
         };
         let kept = view_of(&app);
         let before = answers(&kept);
-        app.state.gate.test_advance_generation();
+        app.state.workspace.test_gate().test_advance_generation();
         let stale = answers(&kept);
         let fresh = answers(&view_of(&app));
         let all = |answer: &str| -> [String; 3] { std::array::from_fn(|_| answer.to_string()) };

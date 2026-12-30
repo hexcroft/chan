@@ -749,17 +749,17 @@ mod tests {
             artifacts.tasks.shutdown().await;
             drop(artifacts.mcp_bridge.take());
             let state = artifacts.state.clone();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let archive_dir = private_tempdir().unwrap();
             let archive = if import {
                 let path = archive_dir.path().join("metadata.tar.zst");
-                state.library.export_metadata_archive(&state.workspace_root, &path,
+                state.workspace.test_library().export_metadata_archive(state.workspace.test_root(), &path,
                     chan_workspace::MetadataExportOptions { chan_version: "test".into() }).unwrap();
                 Some(std::fs::read(path).unwrap())
             } else {
                 None
             };
-            let doc = state.doc_sessions.attach(&workspace, "live.md", "window", None).await.unwrap();
+            let doc = state.workspace.test_docs().attach(&workspace, "live.md", "window", None).await.unwrap();
             doc.session().apply_replace("writer", "flushed content").unwrap();
             drop(workspace);
             let resolver_cell = state.workspace_cell.clone();
@@ -788,7 +788,7 @@ mod tests {
             *probe.lock().unwrap() = Some(entered);
             let (flushing, mut flush_started) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel();
-            crate::routes::install_test_session_close_gate(&state.workspace_root, flushing, released);
+            crate::routes::install_test_session_close_gate(state.workspace.test_root(), flushing, released);
             let app = axum::Router::new()
                 .route("/reset", axum::routing::post(crate::path_gate::lifecycle::storage::api_storage_reset))
                 .route("/import", axum::routing::post(crate::path_gate::lifecycle::metadata::api_metadata_import))
@@ -878,7 +878,7 @@ mod tests {
             release.send(()).unwrap();
             let response = swapping.await.unwrap().unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            assert!(state.try_workspace().is_ok(), "swap left the tenant without a workspace");
+            assert!(state.workspace.test_workspace().is_ok(), "swap left the tenant without a workspace");
             let listed = read_rpc(&mut read).await;
             let listing = listed["result"]["content"][0]["text"].as_str()
                 .unwrap_or_else(|| panic!("list_files lost the replacement workspace: {listed}"));
@@ -955,7 +955,8 @@ mod tests {
             let workspace = tenant.workspace();
             let doc = tenant
                 .state()
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, path, "window", None)
                 .await
                 .unwrap();
