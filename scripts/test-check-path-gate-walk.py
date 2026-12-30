@@ -3776,10 +3776,10 @@ class InventoryTests(FixtureCase):
         for klass in walk.DEFAULT_POLICY.inventory.values():
             counts[klass] = counts.get(klass, 0) + 1
         self.assertEqual(counts, {
-            "content": 59, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
-            "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 10, "reads": 85,
+            "content": 60, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 10,
+            "handles": 18, "raw-paths": 8, "maintenance": 11, "plans": 11, "reads": 85,
         })
-        self.assertEqual(len(walk.DEFAULT_POLICY.inventory), 234)
+        self.assertEqual(len(walk.DEFAULT_POLICY.inventory), 238)
 
 
 # The writer inventory's classes, name by class, written out from its
@@ -3801,7 +3801,7 @@ WRITTEN_INVENTORY = {
         "rename_planned", "stage_copy", "publish_staged_copy", "discard_removal", "remove_planned", "stage_removal",
         "discard_staged", "remove_staged", "recopy_drifted", "remove_verified", "release_leftovers",
         "stage_promotion", "publish_promotion", "settle_promotion", "discard_promotion", "apply_contact",
-        "rewrite_candidate",
+        "rewrite_candidate", "publish_move",
     ),
     "sidecar": (
         "create_draft", "keep_recovered_draft", "create_draft_dir", "discard_draft", "discard_broken_draft",
@@ -3821,12 +3821,13 @@ WRITTEN_INVENTORY = {
     "recovery": (
         "stop_open_recovery", "set_recovery_driver", "clear_recovery_driver", "request_recovery",
         "request_policy_recovery", "begin_recovery", "finish_recovery", "revalidate_root", "watch",
+        "replay_moves",
     ),
     "handles": (
         "draft_files", "pin_draft", "begin_draft_lifecycle", "editor_sessions", "graph", "listed_files", "scope_policy",
         "read_bytes_bounded", "read_bytes_bounded_slice", "read_cold_text", "open_stage_in_existing",
         "open_create_stage_in_existing", "copy_source", "copy_folder", "reserve_removal",
-        "try_begin_draft_lifecycle", "stage_recovered_original",
+        "try_begin_draft_lifecycle", "move_store", "stage_recovered_original",
     ),
     "raw-paths": (
         "root", "canonical_root", "resolve_physical_path", "resolve_write_target", "resolve_physical_dir", "paths",
@@ -3840,7 +3841,7 @@ WRITTEN_INVENTORY = {
     "plans": (
         "missing_folders", "plan_rename", "plan_removal", "verify_removal", "rewrite_candidates",
         "plan_promotion", "plan_contacts_import", "verify_promotion_source", "classify_side",
-        "preview_rewrite",
+        "preview_rewrite", "plan_move",
     ),
     "reads": (
         "bootstrap", "bootstrap_dir", "classify_workspace_path", "contacts", "contacts_filtered", "dashboard_snapshot",
@@ -3889,11 +3890,11 @@ class WrittenInventoryTests(unittest.TestCase):
         self.assertEqual(
             {klass: len(names) for klass, names in WRITTEN_INVENTORY.items()},
             {
-                "content": 59, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
-                "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 10, "reads": 85,
+                "content": 60, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 10,
+                "handles": 18, "raw-paths": 8, "maintenance": 11, "plans": 11, "reads": 85,
             },
         )
-        self.assertEqual(len(written_inventory()), 234)
+        self.assertEqual(len(written_inventory()), 238)
 
     def test_checker_inventory_equals_the_written_inventory(self) -> None:
         written = written_inventory()
@@ -3920,8 +3921,8 @@ class NestedImplInventoryTests(FixtureCase):
     SEARCH_RS = f"{WORKSPACE}/workspace_search.rs"
 
     def assertExtraUnlisted(self, result: walk.WalkResult) -> None:
-        self.assertEqual(len(FIXTURE_INVENTORY), 234)
-        self.assertEqual(len(result.inventory), 235)
+        self.assertEqual(len(FIXTURE_INVENTORY), 238)
+        self.assertEqual(len(result.inventory), 239)
         line = line_of(self.tree.read(self.SEARCH_RS), "pub fn extra")
         finding = self.assertFinding(result, "inventory-unlisted", self.SEARCH_RS, line)
         self.assertIn("`pub fn extra`", finding.message)
@@ -3982,7 +3983,7 @@ class NestedImplInventoryTests(FixtureCase):
         )
         result = self.tree.walk(walk.MODE_INVENTORY)
         self.assertClean(result)
-        self.assertEqual(len(result.inventory), 234)
+        self.assertEqual(len(result.inventory), 238)
 
     def test_nested_block_that_cannot_be_read_is_a_finding(self) -> None:
         self.tree.append(
@@ -4056,7 +4057,7 @@ class WorkspaceAliasInventoryTests(FixtureCase):
         )
         result = self.tree.walk(walk.MODE_INVENTORY)
         self.assertClean(result)
-        self.assertEqual(len(result.inventory), 234)
+        self.assertEqual(len(result.inventory), 238)
 
 
 class OpNameFreeFnTests(FixtureCase):

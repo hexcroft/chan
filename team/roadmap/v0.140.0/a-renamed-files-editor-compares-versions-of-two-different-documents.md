@@ -66,3 +66,10 @@ At start, before any record loads, each open intent is finished or dropped: dest
 4. A file another program puts at the destination before the rename is never replaced; the move refuses.
 5. A v0.138.0 page across a move keeps its text and takes its missing-file flow.
 6. Each rule has a test shown red with the rule removed.
+
+## Built
+
+- Workspace move core, crash replay, offline wipe guards, and orphan sweeps landed on `main` at `e02d1ea12` (`crates/chan-workspace/src/{atomic_write_temp,file_identity,fs_ops,lib,library,lock,move_hooks,move_intent,move_intent_tests,move_kill_tests,move_private,move_replay,move_replay_crash_tests,move_replay_tests,move_volume,move_volume_tests,no_replace,no_replace/fallback,rooted_fs,sidecar_store,workspace,workspace_move,workspace_move_tests,workspace_rename_log_tests}.rs` and `crates/chan-workspace/design.md`). Added `MoveClass` allowlisted-volume classification (`ext4`, `btrfs`, local APFS, local NTFS) with fallback outside those volumes, `MoveIntent` strict canonical records and `moves-tmp/` sidecar staging barriers, `Workspace::{move_store,plan_move,publish_move,replay_moves}` (`238` facade methods classified in `scripts/check-path-gate-walk.py`), strict pinned temporary file-number verification, startup replay over real `SIGKILL` crash cuts with `choose_beside` recovery, offline wipe refusals over unresolved move state, and handle-relative orphan cleanup. Verified on Linux (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` default and `test-hooks`, `cargo doc --locked --no-deps -p chan-workspace`, `2,174` workspace lib tests across both feature sets, unforced real `btrfs` crash/replay suites, `make check-windows-test-target`, and `make path-gate-walk-check`), native Windows 11 26H2 NTFS and `CHAN_CASEFOLD_TEST_DIR`, WSL2 native `ext4`, and adversarial mutation checks.
+- Remaining: server move transaction, continuity witness, recovery owner, `moved` frame wiring, and joining the certified workspace-app rename-following client.
+
+Next: build server transaction and join client.

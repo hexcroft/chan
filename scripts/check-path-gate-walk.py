@@ -6837,7 +6837,7 @@ INVENTORY_CONTENT = (
     "rename_planned", "stage_copy", "publish_staged_copy", "discard_removal", "remove_planned",
     "stage_removal", "discard_staged", "remove_staged", "recopy_drifted", "remove_verified",
     "release_leftovers", "stage_promotion", "publish_promotion", "settle_promotion",
-    "discard_promotion", "apply_contact", "rewrite_candidate",
+    "discard_promotion", "apply_contact", "rewrite_candidate", "publish_move",
     # A write preflight: it creates missing parent folders and an atomic temporary.
     "ensure_writable",
 )
@@ -6863,13 +6863,14 @@ INVENTORY_DERIVED = (
 INVENTORY_RECOVERY = (
     "stop_open_recovery", "set_recovery_driver", "clear_recovery_driver", "request_recovery",
     "request_policy_recovery", "begin_recovery", "finish_recovery", "revalidate_root", "watch",
+    "replay_moves",
 )
 INVENTORY_HANDLES = (
     "draft_files", "pin_draft", "begin_draft_lifecycle", "editor_sessions", "graph",
     "listed_files", "scope_policy", "read_bytes_bounded", "read_bytes_bounded_slice",
     "read_cold_text",
     "open_stage_in_existing", "open_create_stage_in_existing", "copy_source", "copy_folder",
-    "reserve_removal", "try_begin_draft_lifecycle",
+    "reserve_removal", "try_begin_draft_lifecycle", "move_store",
     # It writes a recovered original's stage beside the drafts and answers
     # it for its caller to publish or drop.
     "stage_recovered_original",
@@ -6894,6 +6895,9 @@ INVENTORY_PLANS = (
     "classify_side",
     # A move's link rewrite planned; it changes no file, graph row or log.
     "preview_rewrite",
+    # A durable move's pre-publication plan; it syncs destination folders and
+    # captures source identity without moving user files.
+    "plan_move",
 )
 INVENTORY_READS = (
     "bootstrap", "bootstrap_dir", "classify_workspace_path", "contacts", "contacts_filtered",
