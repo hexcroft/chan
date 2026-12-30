@@ -122,7 +122,7 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [iPad hardware keyboard shortcuts][ipadkeys] | built | owner |
 | [program resume through OSC 7577][resume7577] | not started | design |
 | [creates and uploads that replace][filesafety] | built | landed |
-| [rename compares two versions][renameversions] | part built | build |
+| [rename compares two versions][renameversions] | built | landed |
 | [a push acked before it is durable][durableack] | built | landed |
 | [version and id end with the object][lineage] | built | landed |
 | [lost answers settled by inference][settlement] | built | landed |
