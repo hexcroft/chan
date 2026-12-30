@@ -215,19 +215,25 @@ impl TenantWorkspace {
     ) -> Result<String, OpenError> {
         let admitted = admit.verify(self)?;
         let admitted = Admitted::from_http(admitted)?;
-        open_for_http(state, admitted.input).await
+        open_for_http(state, admitted.input, admitted.expected).await
     }
 }
 
 /// The local body of an open, for a request over HTTP: the window's
 /// command rides the tenant's events, and a create runs on the tenant's
-/// own state, which a request in hand keeps alive.
-async fn open_for_http(state: &Arc<AppState>, input: OpenInput) -> Result<String, OpenError> {
+/// own state, which a request in hand keeps alive, admitted in the
+/// generation `expected` the request was minted in.
+async fn open_for_http(
+    state: &Arc<AppState>,
+    input: OpenInput,
+    expected: u64,
+) -> Result<String, OpenError> {
     control::open_path(
         input,
         || Some(Arc::clone(state)),
         &state.session_registry,
         &state.events_tx,
+        expected,
     )
     .await
 }
@@ -708,6 +714,46 @@ mod tests {
             OpenArms::Workspace(admit) => admit,
             _ => panic!("a path in the workspace takes the Workspace arm"),
         }
+    }
+
+    /// An open of a missing file whose row was minted in one generation and
+    /// resolved once the gate began another, the gate open: the resolver
+    /// takes the tenant's workspace with no look at the generation, so the
+    /// request takes the Workspace arm, and the create's admission is made
+    /// in the generation the request was minted in, which the gate left.
+    /// The open answers 503 `path_busy` with `Retry-After: 1`: nothing is
+    /// admitted, made or queued.
+    #[tokio::test]
+    async fn an_open_whose_generation_moved_before_its_create_creates_nothing() {
+        let (_cfg, root, mut rx, state, _guard) = test_state();
+        let before = names_in(root.path());
+        let log = state.workspace.gate.test_witness();
+        let row = minted_row::<PostOpen>(&state, OPEN).await;
+        state.workspace.gate.test_advance_generation();
+        let request = OpenRequest {
+            window_id: "w-1".into(),
+            target: "fresh.md".into(),
+            must_exist: false,
+        };
+        let admit = match row.resolve(request).await {
+            OpenArms::Workspace(admit) => admit,
+            _ => panic!("a path in the workspace takes the Workspace arm"),
+        };
+        let refused = top_level(state.workspace.op_open_path(&state, admit))
+            .await
+            .expect_err("a create in a generation the gate left is refused");
+        let response = refused.into_response();
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(
+            answer(response).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "path busy", "code": "path_busy"})
+            )
+        );
+        assert_eq!(log.admissions(), [], "nothing is admitted");
+        assert_eq!(names_in(root.path()), before, "nothing is made");
+        assert_eq!(commands(&mut rx), [] as [Value; 0], "nothing is queued");
     }
 
     /// Two tenants in one generation: an open's admit one minted, handed

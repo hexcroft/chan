@@ -540,7 +540,9 @@ pub(crate) struct OpenInput {
 }
 
 /// Shared by `POST /api/open` and `cs open`. Only a missing file that the
-/// caller wants created needs a live tenant and a path admission.
+/// caller wants created needs a live tenant and a path admission, which is
+/// made in the generation `expected` the open's admit was minted in: a gate
+/// that left it refuses the create.
 ///
 /// It runs on what the request's one probe found of the path
 /// ([`Resolved`]) and never asks the tree where the path lies: the name the
@@ -551,6 +553,7 @@ pub(in crate::path_gate) async fn open_path(
     state: impl FnOnce() -> Option<Arc<AppState>>,
     session_registry: &Arc<SessionRegistry>,
     events_tx: &broadcast::Sender<String>,
+    expected: u64,
 ) -> Result<String, OpenError> {
     let OpenInput {
         window_id,
@@ -601,7 +604,7 @@ pub(in crate::path_gate) async fn open_path(
             // Once we start creating a file, a disconnect must not leave
             // the command that opens it behind.
             crate::routes::run_to_end("open", async move {
-                let target = create_for_open(&state, workspace, rel, &window_id).await?;
+                let target = create_for_open(&state, workspace, rel, &window_id, expected).await?;
                 queue_open(
                     target,
                     &window_id,
@@ -622,11 +625,11 @@ async fn create_for_open(
     workspace: Arc<Workspace>,
     rel: String,
     window_id: &str,
+    expected: u64,
 ) -> Result<OpenTarget, OpenError> {
     use crate::path_gate::doc_sessions::Destination;
     use chan_workspace::ChanError;
 
-    let expected = state.workspace.gate.generation_at_call();
     let admitted = crate::routes::admit_create(state, &workspace, &rel, expected).await;
     let (paths, folders) = match admitted {
         Ok(admitted) => admitted,
@@ -788,7 +791,8 @@ async fn open_admitted(
         .verify(tenant)
         .and_then(Admitted::from_control)
         .map_err(|refused| OpenError::from(refused).message)?;
-    open_path(admitted.input, state, session_registry, events_tx)
+    let expected = admitted.expected;
+    open_path(admitted.input, state, session_registry, events_tx, expected)
         .await
         .map_err(|error| error.message)
 }
@@ -828,9 +832,16 @@ pub(crate) async fn test_open_path(
         destination,
         focus,
     };
-    open_path(input, live, &state.session_registry, &state.events_tx)
-        .await
-        .map_err(|error| error.message)
+    let expected = state.workspace.gate.test_generation();
+    open_path(
+        input,
+        live,
+        &state.session_registry,
+        &state.events_tx,
+        expected,
+    )
+    .await
+    .map_err(|error| error.message)
 }
 
 /// A host-routed open's acknowledgment and destination.
@@ -3086,6 +3097,80 @@ is_lead = false
         assert_eq!(
             answers, expected,
             "(whether a reopen is owed, the command's answer)"
+        );
+    }
+
+    /// `cs terminal team new` minted its admit in one generation and, while
+    /// its grid check waits on the window's pane reply, a reset swaps the
+    /// tenant's cell to a second root's workspace and the gate opens in the
+    /// next generation. The write runs on the workspace the cell holds then,
+    /// but its one admission is made in the generation of the dispatch's
+    /// admit, which the gate left: the command answers the busy words of
+    /// that refusal, nothing is admitted, the team is written in neither
+    /// root, and no member is spawned.
+    #[tokio::test]
+    async fn a_team_new_whose_generation_moved_while_it_waits_on_the_window_writes_nothing() {
+        let (_cfg, root, state) = open_state();
+        let (ctx, _window, mut events) = grid_tenant(&state);
+        let other_cfg = tempfile::tempdir().expect("a second config");
+        let other_root = tempfile::tempdir().expect("a second root");
+        let library = chan_workspace::Library::open_at(other_cfg.path().join("config.toml"))
+            .expect("a second library");
+        library
+            .register_workspace(other_root.path())
+            .expect("the second root registered");
+        let other = library
+            .open_workspace(other_root.path())
+            .expect("the second root's workspace");
+        let (before, other_before) = (names_in(root.path()), names_in(other_root.path()));
+        let gate = &ctx.adapter.tenant.gate;
+        let generation = gate.test_generation();
+
+        let command = test_request(team_new_of(&positioned_team(), Some(WINDOW), false), &ctx);
+        let layout = async {
+            let query = next_pane_query(&mut events).await;
+            {
+                let mut cell = ctx.adapter.tenant.cell.try_write().expect("a free cell");
+                let indexer = Arc::clone(&cell.as_ref().expect("a workspace in the cell").indexer);
+                *cell = Some(crate::path_gate::WorkspaceCell {
+                    workspace: Arc::clone(&other),
+                    watch_handle: None,
+                    indexer,
+                });
+                gate.test_advance_generation();
+            }
+            reply_panes(&ctx.window_bus, &query, 1);
+        };
+        let (response, ()) = tokio::join!(command, layout);
+        assert_eq!(told(response), "error: path busy");
+        assert_eq!(
+            (gate.test_generation(), gate.test_open()),
+            (generation + 1, true),
+            "fixture: the gate is open in the next generation"
+        );
+        assert!(
+            Arc::ptr_eq(&cell_workspace(&ctx.adapter), &other),
+            "fixture: the cell holds the second root's workspace"
+        );
+        assert_one_team_admit(
+            &ctx.adapter,
+            generation,
+            "a generation moved past the reply",
+        );
+        assert_eq!(gate.test_witness().admissions(), []);
+        assert_eq!(
+            names_in(root.path()),
+            before,
+            "nothing is written in the first root"
+        );
+        assert_eq!(
+            names_in(other_root.path()),
+            other_before,
+            "nor in the second"
+        );
+        assert!(
+            state.terminal_sessions.roster().is_empty(),
+            "and no member is spawned"
         );
     }
 

@@ -337,16 +337,16 @@ impl TenantWorkspace {
 }
 
 impl TenantWorkspace {
-    /// Write the attachment bound to the admit as a new file beside a
-    /// document of the workspace, in the directory the form named, under
-    /// the first name that is free: the uploaded name's slug, then the slug
-    /// with a numbered suffix, and last the slug with the time. Each name
-    /// is tried under an admission of its own ([`admit_create`]), with the
-    /// folders it lacks held and made, is noted for the request's window
-    /// before it is published, and is published only where nothing has it.
-    /// A name found taken at its preparation or at its publication lets its
-    /// admission go, and the next is tried. The work runs to its end as a
-    /// task of its own, whatever becomes of the request.
+    /// Write the attachment bound to the admit as a new file beside a document
+    /// of the workspace, in the directory the form named, under the first name
+    /// that is free: the uploaded name's slug, then the slug with a numbered
+    /// suffix, and last the slug with the time. Each name is tried under an
+    /// admission of its own ([`admit_create`]), made in the generation the
+    /// request was minted in, with the folders it lacks held and made, is noted
+    /// for the request's window before it is published, and is published only
+    /// where nothing has it. A name found taken at its preparation or at its
+    /// publication lets its admission go, and the next is tried. The work runs
+    /// to its end as a task of its own, whatever becomes of the request.
     ///
     /// Refused with nothing written: an admit that is not this tenant's own
     /// for this operation; a cell that is held or empty; a directory the
@@ -360,15 +360,18 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<AttachFile>,
     ) -> Response {
-        let Attachment {
-            window,
-            dir,
-            draft_id: _,
-            stem,
-            ext,
-            bytes,
-        } = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let (
+            Attachment {
+                window,
+                dir,
+                draft_id: _,
+                stem,
+                ext,
+                bytes,
+            },
+            expected,
+        ) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         // The work below outlives this call's borrow of the state.
@@ -393,7 +396,6 @@ impl TenantWorkspace {
                 {
                     return failed.into_response();
                 }
-                let expected = state.workspace.gate.generation_at_call();
                 let admitted = admit_create(&state, &workspace, &rel, expected).await;
                 let (paths, folders) = match admitted {
                     Ok(admitted) => admitted,

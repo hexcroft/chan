@@ -474,6 +474,7 @@ impl TenantWorkspace {
         };
         #[cfg(test)]
         let records = Records::of(self, admitted.source, admitted.expected);
+        let expected = admitted.expected;
         let (window, payload) = admitted.input;
         // The promotion's task outlives this call's borrow of the state.
         let state = Arc::clone(state);
@@ -486,7 +487,8 @@ impl TenantWorkspace {
             #[cfg(test)]
             records,
         };
-        let promoted = run_to_end("promote draft", promote(state, workspace, payload, asker)).await;
+        let promoting = promote(state, workspace, payload, asker, expected);
+        let promoted = run_to_end("promote draft", promoting).await;
         promoted.unwrap_or_else(IntoResponse::into_response)
     }
 }
@@ -549,14 +551,16 @@ const LIFECYCLE_PACE: std::time::Duration = std::time::Duration::from_millis(10)
 /// publication before it removes its stage and answers busy.
 const PUBLISH_ADMISSIONS: usize = 3;
 
-/// A promotion's whole flow, answered.
+/// A promotion's whole flow, answered, its admission made in the generation
+/// `expected` its request was minted in.
 async fn promote(
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     payload: TaggedDraftPromotePayload,
     asker: Asker,
+    expected: u64,
 ) -> Response {
-    match promotion(state, workspace, payload, asker).await {
+    match promotion(state, workspace, payload, asker, expected).await {
         Ok(Publication::File(publication)) => publication.run().await,
         Ok(Publication::Folder(publication)) => publication.run().await,
         Err(answer) => answer,
@@ -565,14 +569,16 @@ async fn promote(
 
 /// A promotion up to its publication, a refusal on the way answered with
 /// everything it took let go: the draft's looks and the plan; a lane slot,
-/// for a draft with companions; the admission with the draft's lifecycle;
-/// the looks and the preparation under them; and, for a draft with
-/// companions, the stage and the claim with its exclusive lease.
+/// for a draft with companions; the admission with the draft's lifecycle,
+/// in the generation `expected`; the looks and the preparation under them;
+/// and, for a draft with companions, the stage and the claim with its
+/// exclusive lease.
 async fn promotion(
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     payload: TaggedDraftPromotePayload,
     asker: Asker,
+    expected: u64,
 ) -> Result<Publication, Response> {
     let TaggedDraftPromotePayload { source, target } = payload;
     let planned = run_blocking("plan a draft's promotion", {
@@ -591,7 +597,7 @@ async fn promotion(
             Some(promotion_slot(&state).await?)
         }
     };
-    let admitted = admit_with_lifecycle(&state, &workspace, &plan).await?;
+    let admitted = admit_with_lifecycle(&state, &workspace, &plan, expected).await?;
     let plan = look_and_prepare(&state, &workspace, plan, &admitted).await?;
     let publish = PublishJob::new(state, workspace, &plan, source, asker);
     match slot {
@@ -685,17 +691,20 @@ struct Admitted {
 /// task runs again, which can be late: a pace that ends at or past the
 /// deadline answers `draft_busy`; an admission that does, or that is
 /// granted at or past it, is `path_busy`, a re-admission's included; a
-/// lifetime the try finds retired or replaced is `draft_stale`.
+/// lifetime the try finds retired or replaced is `draft_stale`. Every
+/// admission is made in the generation `expected`, and a gate that left it
+/// refuses the try at once, `path_busy`.
 async fn admit_with_lifecycle(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     plan: &PromotionPlan,
+    expected: u64,
 ) -> Result<Admitted, Response> {
     let start = tokio::time::Instant::now();
     let deadline = start + ADMISSION_WAIT;
     let mut pace = tokio::time::interval_at(start + LIFECYCLE_PACE, LIFECYCLE_PACE);
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut admitted = admit_promotion(state, workspace, plan, deadline).await;
+    let mut admitted = admit_promotion(state, workspace, plan, deadline, expected).await;
     loop {
         let paths = admitted?;
         // The gate judges the deadline when an admission begins, and a key
@@ -719,16 +728,18 @@ async fn admit_with_lifecycle(
             _ => return Err(err_from(&busy_draft(plan.name()))),
         }
         // Each try is a fresh admission, made with nothing held.
-        admitted = admit_promotion(state, workspace, plan, deadline).await;
+        admitted = admit_promotion(state, workspace, plan, deadline, expected).await;
     }
 }
 
-/// One admission of a promotion by `deadline` ([`promotion_keys`]).
+/// One admission of a promotion by `deadline` in the generation `expected`
+/// ([`promotion_keys`]).
 async fn admit_promotion(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     plan: &PromotionPlan,
     deadline: tokio::time::Instant,
+    expected: u64,
 ) -> Result<MutationPaths, Response> {
     let (prefixes, exact) = promotion_keys(plan);
     let admitted = state
@@ -736,7 +747,7 @@ async fn admit_promotion(
         .admit_mutation(
             workspace,
             Op::Create,
-            state.workspace.gate.generation_at_call(),
+            expected,
             &prefixes,
             &exact,
             Some(deadline),
@@ -4772,7 +4783,15 @@ mod tests {
         let payload: super::TaggedDraftPromotePayload =
             serde_json::from_value(json!({"source": source, "target": SAVED})).unwrap();
         let state = Arc::clone(&fx.state);
-        match super::promotion(state, Arc::clone(&fx.workspace), payload, fx.asker()).await {
+        let generation = fx.state.gate.test_generation();
+        let promoting = super::promotion(
+            state,
+            Arc::clone(&fx.workspace),
+            payload,
+            fx.asker(),
+            generation,
+        );
+        match promoting.await {
             Ok(super::Publication::Folder(publication)) => *publication,
             _ => panic!("fixture: the promotion did not reach its publication"),
         }
@@ -4926,6 +4945,50 @@ mod tests {
                 0
             ),
             "(the status, the code, the name, the target made, the gate's attempts)"
+        );
+    }
+
+    /// A promotion whose gate began a new generation between its look at
+    /// its draft's marker and its admission, the gate open: its admission is
+    /// made in the generation its request was minted in, which the gate
+    /// left, so it is refused at once, `path_busy` with `Retry-After: 1`
+    /// as a key held past the deadline answers it, with no attempt made.
+    /// The draft stays pinnable with no look of its source recorded, and
+    /// nothing is at the target, nothing held.
+    #[tokio::test]
+    async fn a_promotion_whose_generation_moved_before_its_admission_promotes_nothing() {
+        use super::promotion_step::{set, Step};
+        let fx = Promo::new();
+        let source = fx.draft(false);
+        let gate = Arc::clone(&fx.state.gate);
+        let _looked = set(fx.workspace.root(), SAVED, Step::Looked, move || {
+            gate.test_advance_generation();
+        });
+        let attempts = fx.state.gate.test_attempts();
+        let (status, retry, body) = answered(fx.promote(&source, SAVED, None)).await;
+        assert_eq!(
+            (
+                (status, retry, body["code"].clone()),
+                fx.pinnable(&source),
+                fx.recorded(&source),
+                fx.path(SAVED).exists(),
+                fx.state.gate.test_attempts() - attempts,
+                fx.clean(),
+            ),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_owned()),
+                    json!("path_busy")
+                ),
+                true,
+                Vec::<&str>::new(),
+                false,
+                0,
+                (0, true),
+            ),
+            "((the status, Retry-After, code), the draft pinnable, its records, the target \
+             made, the gate's attempts, (keys in use, no fence))"
         );
     }
 
@@ -5290,7 +5353,9 @@ mod tests {
         let Ok(slot) = super::promotion_slot(state).await else {
             panic!("fixture: the promotion takes a slot");
         };
-        let Ok(admitted) = super::admit_with_lifecycle(state, workspace, &plan).await else {
+        let generation = state.gate.test_generation();
+        let Ok(admitted) = super::admit_with_lifecycle(state, workspace, &plan, generation).await
+        else {
             panic!("fixture: the promotion is admitted");
         };
         let Ok(plan) = super::look_and_prepare(state, workspace, plan, &admitted).await else {
@@ -5378,6 +5443,7 @@ mod tests {
             &fx.state,
             &fx.workspace,
             &plan,
+            fx.state.gate.test_generation(),
         )));
         let waiting = poll_fn(|cx| Poll::Ready(admitting.as_mut().poll(cx).is_pending())).await;
         let users = fx.state.gate.test_users("notes");

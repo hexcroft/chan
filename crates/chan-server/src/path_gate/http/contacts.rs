@@ -98,8 +98,8 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<ImportContacts>,
     ) -> Response {
-        let (query, mut multipart) = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let ((query, mut multipart), expected) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
         // The import below outlives this call's borrow of the state.
@@ -238,6 +238,7 @@ impl TenantWorkspace {
             dest_dir,
             overwrite,
             window,
+            expected,
         );
         let outcomes = match run_to_end(IMPORT, import).await {
             Ok(Ok(outcomes)) => outcomes,
@@ -291,7 +292,9 @@ impl TenantWorkspace {
 /// chunk is the request's; once its folders are made each note has its own
 /// outcome. Last, one job indexes the notes written, so the contact pickers
 /// list them at the answer; an index that failed is logged. The outcomes are
-/// one per contact, in input order.
+/// one per contact, in input order. Every lookup and every chunk's
+/// admission is made in the generation `expected` the request was minted
+/// in ([`Batch::expected`]).
 async fn import_contacts(
     state: Arc<AppState>,
     workspace: Arc<Workspace>,
@@ -299,6 +302,7 @@ async fn import_contacts(
     dest_dir: String,
     overwrite: bool,
     window: Option<String>,
+    expected: u64,
 ) -> Result<Vec<ImportOutcome>, Box<Response>> {
     let planned = run_blocking(IMPORT, {
         let workspace = Arc::clone(&workspace);
@@ -323,6 +327,7 @@ async fn import_contacts(
         plan,
         overwrite,
         window,
+        expected,
     };
     let mut outcomes = Outcomes::new(notes);
     for (number, range) in (1..).zip(chunks(notes)) {
@@ -348,14 +353,19 @@ fn chunks(notes: usize) -> Vec<Range<usize>> {
 }
 
 /// One import's plan and what it is written with: the tenant's state, the
-/// workspace it was planned in, the overwrite choice, and the requesting
-/// window.
+/// workspace it was planned in, the overwrite choice, the requesting
+/// window, and the generation its request was minted in.
 struct Batch {
     state: Arc<AppState>,
     workspace: Arc<Workspace>,
     plan: Arc<ContactsPlan>,
     overwrite: bool,
     window: Option<String>,
+    /// The generation every lookup and every chunk's admission of the
+    /// import is made in: a gate that left it, after a reset or an import,
+    /// refuses each of them, so no chunk runs on a workspace swapped in
+    /// since the request was minted.
+    expected: u64,
 }
 
 impl Batch {
@@ -426,10 +436,14 @@ impl Batch {
         for (index, note) in self.notes(&range) {
             let mut doc = None;
             if self.replacing(note) {
-                let expected = self.state.workspace.gate.generation_at_call();
-                match document_writer(&self.state, &self.workspace, note.path(), true, expected)
-                    .await
-                {
+                let looked = document_writer(
+                    &self.state,
+                    &self.workspace,
+                    note.path(),
+                    true,
+                    self.expected,
+                );
+                match looked.await {
                     Ok(writer) => doc = writer,
                     Err(refused) => outcomes.set(index, failed(note, reason_of(refused).await)),
                 }
@@ -504,10 +518,11 @@ impl Batch {
         .to_owned()
     }
 
-    /// Admit a chunk ([`TenantWorkspace::admit_mutation`], [`Op::Create`]): a
-    /// claim on each of `claims`, and `exact` held by their exact keys. Not
-    /// admitted by its deadline is 503 `path_busy`; a plan that failed is
-    /// its error.
+    /// Admit a chunk ([`TenantWorkspace::admit_mutation`], [`Op::Create`]) in
+    /// the import's generation ([`Self::expected`]): a claim on each of
+    /// `claims`, and `exact` held by their exact keys. Not admitted by its
+    /// deadline, or refused because the gate left that generation, is 503
+    /// `path_busy`; a plan that failed is its error.
     async fn admit(
         &self,
         claims: &[String],
@@ -520,7 +535,7 @@ impl Batch {
             .admit_mutation(
                 &self.workspace,
                 Op::Create,
-                self.state.workspace.gate.generation_at_call(),
+                self.expected,
                 claims,
                 exact,
                 cutoff,
@@ -2799,6 +2814,50 @@ mod tests {
                 )
             ),
             "(the key let go at the third chunk's step, the answer)"
+        );
+    }
+
+    /// A later chunk whose gate began a new generation before its
+    /// admission, the gate open, fails its notes `path busy`, as a chunk not
+    /// admitted in time does, and the import goes on: every chunk is
+    /// admitted in the generation the request was minted in, so the next
+    /// chunk is refused too and its note fails the same way, while the
+    /// first chunk's notes stay imported. No admission is granted in the
+    /// new generation.
+    #[tokio::test]
+    async fn a_contacts_chunk_after_a_new_generation_fails_its_notes_and_the_import_goes_on() {
+        let (_cfg, _root, state, workspace) = app();
+        workspace.create_dir("Contacts").unwrap();
+        let generation = state.gate.test_generation();
+        import_step::set(workspace.root(), "Contacts", At::Plan(2), {
+            let gate = Arc::clone(&state.gate);
+            move || gate.test_advance_generation()
+        });
+        let answer = import(&state, "", "Contacts", &names(1..=129), false).await;
+        let admitted: Vec<u64> = state
+            .gate
+            .test_witness()
+            .admissions()
+            .iter()
+            .map(|record| record.generation)
+            .collect();
+        assert_eq!(
+            (
+                answer,
+                admitted.is_empty(),
+                admitted.iter().any(|at| *at != generation),
+            ),
+            (
+                listed(
+                    notes("Contacts", 1..=64),
+                    vec![],
+                    vec![],
+                    failed(65..=129, BUSY)
+                ),
+                false,
+                false,
+            ),
+            "(the answer, no admission, an admission in another generation than the request's)"
         );
     }
 

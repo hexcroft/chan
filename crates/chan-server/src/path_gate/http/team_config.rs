@@ -59,15 +59,15 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<WriteTeamConfig>,
     ) -> Result<String, TeamRefusal> {
-        let (write, window) = match admit.verify(self) {
-            Ok(admitted) => admitted.input,
+        let ((write, window), expected) = match admit.verify(self) {
+            Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return Err(TeamRefusal::whole(refused.into_response()).await),
         };
         let workspace = match self.snapshot().map(|(workspace, _)| workspace) {
             Ok(workspace) => workspace,
             Err(error) => return Err(TeamRefusal::whole(err_state(&error)).await),
         };
-        write_team(Arc::clone(state), workspace, write, window).await
+        write_team(Arc::clone(state), workspace, write, window, expected).await
     }
 }
 
@@ -432,14 +432,16 @@ enum Holder {
 ///
 /// The work runs to its end as a task of its own: a caller dropped
 /// meanwhile, a closed request or control socket, drops only its wait, never
-/// half a batch. A task that did not return answers 500.
+/// half a batch. A task that did not return answers 500. Every admission of
+/// the write is made in the generation `expected` its admit was minted in.
 async fn write_team(
     state: Arc<AppState>,
     workspace: Arc<Workspace>,
     write: TeamWrite,
     window: Option<String>,
+    expected: u64,
 ) -> Result<String, TeamRefusal> {
-    let batch = write_team_batch(state, workspace, write, window);
+    let batch = write_team_batch(state, workspace, write, window, expected);
     match crate::routes::run_to_end(TEAM_WRITE, batch).await {
         Ok(ended) => ended,
         Err(failed) => Err(TeamRefusal::whole(failed.into_response()).await),
@@ -456,7 +458,9 @@ async fn write_team(
 /// ([`document_writer`]), which loads a stored history and keeps its
 /// session pinned to the end. A claim would refuse that load, so it comes
 /// first, and it admits its own path, so it holds nothing by the time the
-/// write is admitted.
+/// write is admitted. The lookups' admissions and the write's are made in
+/// the generation `expected`: a gate that left it, after a reset or an
+/// import, refuses the write, 503 `path_busy`, with nothing made.
 ///
 /// The admission claims the two files and holds beside them, by their exact
 /// keys, the folders the write makes and the one it makes them in
@@ -483,6 +487,7 @@ async fn write_team_batch(
     workspace: Arc<Workspace>,
     write: TeamWrite,
     window: Option<String>,
+    expected: u64,
 ) -> Result<String, TeamRefusal> {
     let TeamWrite {
         dir: named,
@@ -530,7 +535,6 @@ async fn write_team_batch(
         (&bootstrap_file, &mut bootstrap_doc),
     ] {
         if !file.keep {
-            let expected = state.workspace.gate.generation_at_call();
             *doc = match document_writer(&state, &workspace, &file.rel, true, expected).await {
                 Ok(loaded) => loaded,
                 Err(refused) => return Err(TeamRefusal::of_file(refused, &file.rel, None).await),
@@ -552,7 +556,7 @@ async fn write_team_batch(
             .admit_mutation(
                 &workspace,
                 crate::path_gate::Op::Create,
-                state.workspace.gate.generation_at_call(),
+                expected,
                 &claims,
                 &folders.exact_keys(),
                 cutoff,
@@ -3424,6 +3428,47 @@ sleep 3"
             ),
             "(the step ran, the answer, what the team directory holds, journals a folder, \
              the config)"
+        );
+    }
+
+    /// A write whose gate began a new generation after its look at the
+    /// folders, before its admission, the gate open: the admission is made
+    /// in the generation the request was minted in, which the gate left, so
+    /// the write answers 503 `path_busy` with `Retry-After: 1` and makes
+    /// nothing: neither file nor any subfolder of the team directory exists,
+    /// nothing is admitted and nothing is held.
+    #[tokio::test]
+    async fn a_team_write_whose_generation_moved_before_its_admission_writes_nothing() {
+        let (_cfg, root, state, workspace) = team_app();
+        write_step::set(workspace.root(), "t", write_step::At::Plan, {
+            let gate = Arc::clone(&state.gate);
+            move || gate.test_advance_generation()
+        });
+        let answer = write_answer(&state, "", write_body("t", &sample_config())).await;
+        assert_eq!(
+            (
+                answer,
+                entries_in(&root.path().join("t")),
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+            ),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_string()),
+                    json!({ "error": "path busy", "code": "path_busy" })
+                ),
+                None,
+                0,
+                true,
+            ),
+            "(the answer, what the team directory holds, the gate's keys in use, no fence \
+             raised)"
+        );
+        assert_eq!(
+            state.gate.test_witness().admissions(),
+            [],
+            "nothing is admitted"
         );
     }
 
