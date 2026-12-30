@@ -16,10 +16,6 @@ mod attachments;
 mod backslash_name_tests;
 mod build_info;
 mod contacts;
-// pub(crate) so the document registry, the conflict resolution and their
-// tests name the document socket's frames and request types here: `doc`
-// re-exports them from `crate::path_gate::session::doc`, the wire
-// contract's single source.
 pub(crate) mod doc;
 pub(crate) mod drafts;
 // pub(crate) so the path gate's operation on the excluded names calls the
@@ -49,9 +45,6 @@ pub(crate) mod preflight;
 pub(crate) mod refusal_tests;
 mod report;
 mod reports_toggle;
-// pub(crate) so the drawing registry names the drawing socket's frames
-// here: `scene` re-exports them from `crate::path_gate::session::scene`,
-// the wire contract's single source.
 pub(crate) mod scene;
 // pub(crate) so the path gate's screensaver operation names the body its
 // admit binds.
@@ -319,22 +312,11 @@ pub(crate) use extensions::loggable_uri;
 pub use extensions::{
     api_extensions, extension_response_policy, proxy_extension, proxy_extension_root,
 };
-#[cfg(all(test, unix))]
-pub(crate) use files::create_plan_hold;
-pub(crate) use files::{
-    admit_create, editors_closing, editors_frozen_response, held_preconditions, session_path,
-    upload_leaf_filename, write_hosted_text, write_session_under, DiskWrite, DiskWriteError,
-    FolderLookFailed, HostedIssue, SessionWrite, WriteLease, SESSION_WRITE_DISPATCHES,
-};
-#[cfg(test)]
-pub(crate) use files::{
-    after_preflight_hold, commit_answers, commit_handover_hold, issue_point_hold,
-    judged_again_hold, take_back_hold, write_end_hold,
-};
 pub use files::{
     api_create_file, api_delete_file, api_fs_transfer, api_list_files, api_move, api_read_file,
     api_resolve_session_conflict, api_upload_file, api_write_file,
 };
+pub(crate) use files::{session_path, upload_leaf_filename};
 pub use fs_graph::{api_fs_graph, FsGraphResponse, FsGraphScope};
 pub use graph::{
     api_backlinks, api_graph, api_headings, api_language_graph, api_link_targets, api_links,
@@ -357,19 +339,18 @@ pub(crate) use library::{
     installed_launcher_router, installed_phone_launcher_router, MountAdmission, WindowFeedRefusal,
 };
 pub use mentions::api_get_mentions;
+// The devserver's and the MCP bridge's tests hold a session's close with
+// it.
 #[cfg(all(test, unix))]
-pub(crate) use metadata::install_test_session_close_gate;
+pub(crate) use crate::path_gate::lifecycle::metadata::install_test_session_close_gate;
+// The devserver's tests run a step inside a cell's fill with it.
 #[cfg(all(test, unix))]
-pub(crate) use metadata::on_test_cell_fill;
-#[cfg(test)]
-pub(crate) use metadata::EditorFreeze;
+pub(crate) use crate::path_gate::lifecycle::metadata::on_test_cell_fill;
 pub use metadata::{
     answers_unsaved_text, removal_refusal_sentence, unsaved_text_words, unwritten_text_sentence,
 };
 pub use metadata::{api_metadata_export, api_metadata_import};
-pub(crate) use metadata::{
-    held_records_refusal, held_records_sentence, hold_editors, unwritten_text_refusal, HoldClaim,
-};
+pub(crate) use metadata::{held_records_refusal, held_records_sentence, unwritten_text_refusal};
 pub use open::api_open;
 pub(crate) use preferences::broadcast_config_changed;
 pub use preferences::{api_get_config, api_patch_config};

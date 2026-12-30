@@ -1,11 +1,15 @@
-//! What the control socket may do with the scope its tenant is served in.
+//! What the control socket and the routes may do with the scope a tenant is
+//! served in.
 //!
 //! The scope ([`UnserveScope`]) is the host that mounted the tenant, a
 //! standalone serve whose one workspace it is, or neither. The socket never
 //! holds it. It holds two projections of it, each taken from its control
 //! adapter ([`ControlAdapter`](super::ControlAdapter)): a [`CloseHandle`],
 //! which closes whatever the process serves for a path, and a
-//! [`WindowHost`], the host's window, membership and tunnel calls.
+//! [`WindowHost`], the host's window, membership and tunnel calls. A route
+//! is given one answer of the host's at a time, whether it lists a window
+//! as one of the tenant's ([`TenantWorkspace::managed_window_membership`]),
+//! and neither the scope nor the host.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,6 +17,7 @@ use std::sync::Arc;
 use chan_library::{HostControl, UnserveScope};
 use chan_shell::ControlResponse;
 
+use crate::path_gate::{MembershipUnavailable, TenantWorkspace};
 use crate::{
     DiscardPolicy, DiscardWindowOutcome, ExpectedControlTenant, ReapControlWindowOutcome,
     ResolvedWindowTarget, WindowRecord,
@@ -354,5 +359,31 @@ impl WindowHost {
     /// [`HostControl::tunnel_registry`].
     pub(crate) fn tunnel_registry(&self) -> Arc<chan_revtunnel::server::TunnelRegistry> {
         self.0.tunnel_registry()
+    }
+}
+
+impl TenantWorkspace {
+    /// Whether the host that serves the tenant lists `window_id` as a
+    /// window of `library_id` on the tenant mounted at `tenant_prefix`: what
+    /// a managed page's layout write and event attach are held to.
+    ///
+    /// [`MembershipUnavailable`] where there is no host to ask, the tenant
+    /// being served standalone or by a host that is gone, and where the
+    /// host could not read its windows.
+    pub(crate) fn managed_window_membership(
+        &self,
+        library_id: &str,
+        tenant_prefix: &str,
+        window_id: &str,
+    ) -> Result<bool, MembershipUnavailable> {
+        let chan_library::UnserveScope::Host(host) = &self.scope else {
+            return Err(MembershipUnavailable);
+        };
+        let host = host.upgrade().ok_or(MembershipUnavailable)?;
+        host.managed_window_exists(library_id, tenant_prefix, window_id)
+            .map_err(|error| {
+                tracing::warn!(%error, "checking managed window membership");
+                MembershipUnavailable
+            })
     }
 }

@@ -15,12 +15,13 @@ use chan_workspace::{
 
 use crate::error::{err, err_from, err_state, path_busy_response};
 use crate::path_gate::doc_sessions::{Destination, DocWriter, MergedCheck};
+use crate::path_gate::http::files::{
+    document_writer, editors_closing, editors_frozen_response, make_folders, replace_held,
+    replace_held_validated, HeldReplace, SessionWrite,
+};
 use crate::path_gate::op::{Admit, WriteTeamConfig};
 use crate::path_gate::TenantWorkspace;
-use crate::routes::files::{
-    document_writer, editors_closing, editors_frozen_response, make_folders, replace_held,
-    replace_held_validated, session_path, HeldReplace, SessionWrite,
-};
+use crate::routes::files::session_path;
 use crate::routes::run_blocking;
 #[cfg(test)]
 use crate::routes::team_config::{

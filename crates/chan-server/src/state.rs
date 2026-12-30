@@ -187,8 +187,8 @@ pub struct AppState {
     /// (`chan_library::TenantStop`). Shared with the tenant's task owner.
     pub tenant_stop: Arc<chan_library::TenantStop>,
     /// Set while a removal's or a turn-off's hold on this tenant's editors
-    /// is in flight (`routes::HoldClaim`): one runs at a time, and a close
-    /// that comes meanwhile is answered at once.
+    /// is in flight (`path_gate::lifecycle::metadata::HoldClaim`): one runs
+    /// at a time, and a close that comes meanwhile is answered at once.
     pub(crate) editor_hold_in_flight: std::sync::atomic::AtomicBool,
     /// The tenant's workspace as the path gate's own code holds it: the cell
     /// that carries the live workspace and its indexer, the gate, both editor

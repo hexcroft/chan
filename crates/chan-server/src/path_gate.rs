@@ -1633,30 +1633,6 @@ impl TenantWorkspace {
         }
     }
 
-    /// Whether the host that serves the tenant lists `window_id` as a
-    /// window of `library_id` on the tenant mounted at `tenant_prefix`: what
-    /// a managed page's layout write and event attach are held to.
-    ///
-    /// [`MembershipUnavailable`] where there is no host to ask, the tenant
-    /// being served standalone or by a host that is gone, and where the
-    /// host could not read its windows.
-    pub(crate) fn managed_window_membership(
-        &self,
-        library_id: &str,
-        tenant_prefix: &str,
-        window_id: &str,
-    ) -> Result<bool, MembershipUnavailable> {
-        let chan_library::UnserveScope::Host(host) = &self.scope else {
-            return Err(MembershipUnavailable);
-        };
-        let host = host.upgrade().ok_or(MembershipUnavailable)?;
-        host.managed_window_exists(library_id, tenant_prefix, window_id)
-            .map_err(|error| {
-                tracing::warn!(%error, "checking managed window membership");
-                MembershipUnavailable
-            })
-    }
-
     /// Snapshot the cell's workspace and indexer together without waiting
     /// for a reset or an import that holds it: one `try_read`, a clone of
     /// each, and the guard let go, so the two are of one cell state and a

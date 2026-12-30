@@ -480,7 +480,7 @@ impl OpenError {
     fn frozen() -> Self {
         Self::with_response(
             crate::error::WORKSPACE_BUSY,
-            crate::routes::editors_frozen_response("create"),
+            crate::path_gate::http::files::editors_frozen_response("create"),
         )
     }
 
@@ -667,12 +667,13 @@ async fn create_for_open(
     use crate::path_gate::doc_sessions::Destination;
     use chan_workspace::ChanError;
 
-    let admitted = crate::routes::admit_create(state, &workspace, &rel, expected).await;
+    let admitted =
+        crate::path_gate::http::files::admit_create(state, &workspace, &rel, expected).await;
     let (paths, folders) = match admitted {
         Ok(admitted) => admitted,
         Err(response) => return Err(OpenError::admission(response).await),
     };
-    if crate::routes::editors_closing(state) {
+    if crate::path_gate::http::files::editors_closing(state) {
         return Err(OpenError::frozen());
     }
     // Open resolved the parent. If it has gone away, leave its history
@@ -712,7 +713,7 @@ async fn create_for_open(
                         workspace.root(),
                         &rel,
                     );
-                    if crate::routes::editors_closing(&state) {
+                    if crate::path_gate::http::files::editors_closing(&state) {
                         return None;
                     }
                     Some(workspace.create_file_in_existing(&rel, ""))
@@ -1088,7 +1089,7 @@ impl std::fmt::Display for WorkspaceRelError {
 /// root itself. A path that does not exist yet is placed by its parent, so
 /// a file to create has a name. Both are canonicalized, so a path reached
 /// through a link or `..` is placed where the filesystem holds it.
-pub(crate) fn abs_to_workspace_rel(
+pub(in crate::path_gate) fn abs_to_workspace_rel(
     root: &Path,
     requested: &Path,
 ) -> Result<String, WorkspaceRelError> {
@@ -3412,6 +3413,55 @@ is_lead = false
         assert!(
             state.terminal_sessions.roster().is_empty(),
             "and no member is spawned"
+        );
+    }
+
+    /// A temporary directory only its owner may enter.
+    #[cfg(unix)]
+    fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abs_to_workspace_rel_bounds_paths_to_the_workspace_root() {
+        // A workspace transfer must stay within the workspace root: in-root
+        // paths relativize, an escape is rejected, and the root itself (where
+        // `.` resolves) is the empty rel.
+        let root = private_tempdir().unwrap();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        std::fs::write(root.path().join("notes/a.md"), b"x").unwrap();
+
+        assert_eq!(
+            abs_to_workspace_rel(root.path(), &root.path().join("notes/a.md")).unwrap(),
+            "notes/a.md"
+        );
+        assert_eq!(abs_to_workspace_rel(root.path(), root.path()).unwrap(), "");
+
+        let outside = private_tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"x").unwrap();
+        let err = abs_to_workspace_rel(root.path(), &outside.path().join("secret")).unwrap_err();
+        // Typed, so `cs open` can route an escape instead of refusing it -- and
+        // still the exact string every other caller has always sent.
+        assert_eq!(err, WorkspaceRelError::Escape);
+        assert_eq!(err.to_string(), "path escapes workspace root");
+
+        // A relative path is refused -- the CLI always absolutizes first.
+        assert_eq!(
+            abs_to_workspace_rel(root.path(), std::path::Path::new("notes/a.md")).unwrap_err(),
+            WorkspaceRelError::NotAbsolute
+        );
+        // A missing PARENT is unresolvable, not an escape: there is nothing to
+        // route, so this stays an error on every surface.
+        let missing =
+            abs_to_workspace_rel(root.path(), &root.path().join("nope/x.md")).unwrap_err();
+        assert!(
+            matches!(missing, WorkspaceRelError::Unresolvable(ref m) if m.contains("canonicalize path")),
+            "{missing:?}"
         );
     }
 }

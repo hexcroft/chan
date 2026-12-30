@@ -4664,7 +4664,7 @@ mod tests {
     /// keeps them frozen until it drops.
     async fn removal_hold(state: &Arc<AppState>) -> Box<dyn std::any::Any + Send> {
         Box::new(
-            crate::routes::hold_editors(Arc::clone(state))
+            crate::path_gate::lifecycle::metadata::hold_editors(Arc::clone(state))
                 .await
                 .expect("a hold on the editors")
                 .0,

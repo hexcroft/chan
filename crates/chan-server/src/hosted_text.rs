@@ -78,6 +78,11 @@ use crate::path_gate::doc_sessions::{
     PathHold, MCP_CLIENT,
 };
 use crate::path_gate::files::{ReadFileInput, WriteFileInput};
+use crate::path_gate::http::files::{
+    editors_closing, held_preconditions, write_hosted_text, write_session_under, DiskWrite,
+    DiskWriteError, FolderLookFailed, HostedIssue, SessionWrite, WriteLease,
+    SESSION_WRITE_DISPATCHES,
+};
 use crate::path_gate::http::Nonce;
 use crate::path_gate::op::{Admit, Admitted, McpOp, McpTool, OpRefused, ReadFile, WriteFile};
 use crate::path_gate::scene_sessions::scene::{Scene, SceneError};
@@ -85,11 +90,6 @@ use crate::path_gate::scene_sessions::{
     flush_session_under as flush_scene_session_under, SceneSession,
 };
 use crate::path_gate::{self, Op, PathGate, TenantWorkspace};
-use crate::routes::{
-    editors_closing, held_preconditions, write_hosted_text, write_session_under, DiskWrite,
-    DiskWriteError, FolderLookFailed, HostedIssue, SessionWrite, WriteLease,
-    SESSION_WRITE_DISPATCHES,
-};
 use crate::self_writes::{AuthorClaims, WritePreconditions};
 use crate::state::{AppState, StateAccessError};
 
@@ -531,7 +531,10 @@ impl Call {
         for dispatch in 0..SESSION_WRITE_DISPATCHES {
             if dispatch > 0 {
                 #[cfg(test)]
-                crate::routes::judged_again_hold::run(&self.state.workspace.root, &self.key);
+                crate::path_gate::http::files::judged_again_hold::run(
+                    &self.state.workspace.root,
+                    &self.key,
+                );
                 if editors_closing(&self.state) {
                     return Err(HostedTextError::Busy);
                 }
@@ -1480,10 +1483,10 @@ mod tests {
         seed_cold_checkpoint, DocAttachHandle, DocSession, OutItem, RecordGate, Resume, MCP_CLIENT,
     };
     use crate::path_gate::files::WriteFileInput;
+    use crate::path_gate::http::files::SESSION_WRITE_DISPATCHES;
     use crate::path_gate::op::{Admitted, McpTool, WriteFile};
     use crate::path_gate::scene_sessions::{SceneAttachHandle, SceneSession};
-    use crate::routes::doc::WireUpdate;
-    use crate::routes::SESSION_WRITE_DISPATCHES;
+    use crate::path_gate::session::doc::WireUpdate;
     use crate::state::AppState;
 
     /// How long a test waits for a step it expects.
@@ -3254,7 +3257,7 @@ mod tests {
     ) -> (String, bool) {
         let rel = format!("notes/{leaf}");
         let cancel = Arc::new(AtomicBool::new(false));
-        crate::routes::issue_point_hold::set(
+        crate::path_gate::http::files::issue_point_hold::set(
             fx.workspace.root(),
             &rel,
             Box::new({
@@ -3578,7 +3581,7 @@ mod tests {
         ] {
             let (reached_tx, reached) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
-            crate::routes::create_plan_hold::set(
+            crate::path_gate::http::files::create_plan_hold::set(
                 fx.workspace.root(),
                 rel,
                 Box::new(move || {
@@ -3635,7 +3638,7 @@ mod tests {
         ] {
             let (reached_tx, reached) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
-            crate::routes::create_plan_hold::set(
+            crate::path_gate::http::files::create_plan_hold::set(
                 fx.workspace.root(),
                 rel,
                 Box::new(move || {
@@ -3831,7 +3834,7 @@ mod tests {
         }));
 
         docs.test_retiring("g2.md");
-        crate::routes::commit_handover_hold::set(
+        crate::path_gate::http::files::commit_handover_hold::set(
             fx.workspace.root(),
             "g2.md",
             Box::new({
@@ -3861,7 +3864,7 @@ mod tests {
     /// hook a classic write is judged again at.
     fn judged_again(fx: &Fixture, rel: &str) -> Arc<AtomicUsize> {
         let judged = Arc::new(AtomicUsize::new(0));
-        crate::routes::judged_again_hold::set(
+        crate::path_gate::http::files::judged_again_hold::set(
             fx.workspace.root(),
             rel,
             Box::new({
@@ -3978,7 +3981,7 @@ mod tests {
     /// each such point from this one on, keeping each page's handle.
     fn attach_each_time_judged_again(fx: &Arc<Fixture>, pages: Arc<Mutex<Vec<DocAttachHandle>>>) {
         let fx_again = Arc::clone(fx);
-        crate::routes::judged_again_hold::set(
+        crate::path_gate::http::files::judged_again_hold::set(
             fx.workspace.root(),
             "x.md",
             Box::new(move || {
@@ -4175,7 +4178,7 @@ mod tests {
         let session = Arc::clone(page.handle.session());
         holds::SELECTED.set(fx.root.path(), "x.md", move || session.test_close());
         let judged = Arc::new(AtomicUsize::new(0));
-        crate::routes::judged_again_hold::set(
+        crate::path_gate::http::files::judged_again_hold::set(
             fx.workspace.root(),
             "x.md",
             Box::new({
@@ -4381,7 +4384,7 @@ mod tests {
         }));
         let landed_arm = (answer(&written), fx.text("c.md"));
 
-        crate::routes::commit_handover_hold::set(
+        crate::path_gate::http::files::commit_handover_hold::set(
             fx.workspace.root(),
             "n.md",
             Box::new({
@@ -4844,10 +4847,10 @@ mod tests {
         ));
 
         let label = "a cold file at its commit's handover";
-        let hold = crate::routes::commit_handover_hold::set;
+        let hold = crate::path_gate::http::files::commit_handover_hold::set;
         seen.push(cold_parked(&fx, label, "h.md", hold).await);
         let label = "a cold file in its commit job";
-        let hold = crate::routes::issue_point_hold::set_before;
+        let hold = crate::path_gate::http::files::issue_point_hold::set_before;
         seen.push(cold_parked(&fx, label, "i.md", hold).await);
 
         let owed: Vec<Parked> = seen
@@ -4903,7 +4906,7 @@ mod tests {
 
         fx.put("k.md", "cold\n");
         let (step, reached, release) = held_step();
-        crate::routes::issue_point_hold::set(fx.workspace.root(), "k.md", step);
+        crate::path_gate::http::files::issue_point_hold::set(fx.workspace.root(), "k.md", step);
         let (cancel, writing) = spawn_write(&fx, "k.md", "new\n", None);
         let (at, waiting) = cancel_parked(reached, writing, &cancel).await;
         let _ = release.send(());
@@ -5697,7 +5700,11 @@ mod tests {
         let fx = Arc::new(fixture());
         fx.put("j.md", "cold\n");
         let (step, reached, release) = held_step();
-        crate::routes::issue_point_hold::set_before(fx.workspace.root(), "j.md", step);
+        crate::path_gate::http::files::issue_point_hold::set_before(
+            fx.workspace.root(),
+            "j.md",
+            step,
+        );
         let (_, writing) = spawn_write(&fx, "j.md", "new\n", None);
         let parked = tokio::time::timeout(BOUND, reached)
             .await
@@ -6059,7 +6066,7 @@ mod tests {
         let claimed = fx.mtime_ns(rel);
         let path = fx.root.path().join(rel);
         let saved = saved.to_owned();
-        crate::routes::after_preflight_hold::set(
+        crate::path_gate::http::files::after_preflight_hold::set(
             fx.workspace.root(),
             rel,
             Box::new(move || saved_elsewhere(&path, &saved)),
@@ -6126,7 +6133,7 @@ mod tests {
         fx.put(rel, old);
         let claimed = fx.mtime_ns(rel);
         let path = fx.root.path().join(rel);
-        crate::routes::after_preflight_hold::set(
+        crate::path_gate::http::files::after_preflight_hold::set(
             fx.workspace.root(),
             rel,
             Box::new({
@@ -6192,7 +6199,7 @@ mod tests {
                 docs.test_retiring("gone.md");
             }
         });
-        crate::routes::commit_handover_hold::set(
+        crate::path_gate::http::files::commit_handover_hold::set(
             fx.workspace.root(),
             "gone.md",
             Box::new(move || std::fs::write(&path, "new\n").unwrap()),
@@ -6211,10 +6218,10 @@ mod tests {
 
     /// Tell `ended` once the next disk-path write of `rel` has ended, its
     /// commit job, its take-back and its provisional hold included
-    /// ([`crate::routes::write_end_hold`]).
+    /// ([`crate::path_gate::http::files::write_end_hold`]).
     fn on_write_end(fx: &Fixture, rel: &str) -> tokio::sync::oneshot::Receiver<()> {
         let (end, ended) = tokio::sync::oneshot::channel();
-        crate::routes::write_end_hold::set(
+        crate::path_gate::http::files::write_end_hold::set(
             fx.workspace.root(),
             rel,
             Box::new(move || {
@@ -6270,7 +6277,7 @@ mod tests {
         let _ = release.send(());
         to_its_end(writing).await;
         let ended = write_ended(end).await;
-        let job = crate::routes::commit_answers::answered(fx.workspace.root(), rel);
+        let job = crate::path_gate::http::files::commit_answers::answered(fx.workspace.root(), rel);
         let users = let_go(fx, rel).await;
         let unchanged = (fx.text(rel), fx.mtime_ns(rel)) == before;
         (
@@ -6294,7 +6301,7 @@ mod tests {
     async fn a_hosted_commit_job_held_before_its_issue_point_is_busy_by_the_deadline() {
         let fx = Arc::new(fixture());
         let label = "a commit job before its issue point";
-        let hold = crate::routes::issue_point_hold::set_before;
+        let hold = crate::path_gate::http::files::issue_point_hold::set_before;
         let seen = commit_job_held_past_the_deadline(&fx, label, "held.md", "new\n", hold).await;
         assert_eq!(
             seen,
@@ -6315,7 +6322,7 @@ mod tests {
     async fn a_hosted_commit_job_held_before_an_equal_body_is_busy_by_the_deadline() {
         let fx = Arc::new(fixture());
         let label = "a commit job before an equal body";
-        let hold = crate::routes::after_preflight_hold::set;
+        let hold = crate::path_gate::http::files::after_preflight_hold::set;
         let seen = commit_job_held_past_the_deadline(&fx, label, "equal.md", "cold\n", hold).await;
         assert_eq!(
             seen,
@@ -6337,7 +6344,11 @@ mod tests {
         fx.put("flag.md", "same\n");
         let before = (fx.text("flag.md"), fx.mtime_ns("flag.md"));
         let (step, reached, release) = held_step();
-        crate::routes::after_preflight_hold::set(fx.workspace.root(), "flag.md", step);
+        crate::path_gate::http::files::after_preflight_hold::set(
+            fx.workspace.root(),
+            "flag.md",
+            step,
+        );
         let (cancel, writing) = spawn_write(&fx, "flag.md", "same\n", None);
         let parked = tokio::time::timeout(BOUND, reached)
             .await
@@ -6374,9 +6385,9 @@ mod tests {
         let rel = "top/leaf/item.md";
         let made_folders = ["top".to_owned(), "top/leaf".to_owned()];
         let (step, reached, release) = held_step();
-        crate::routes::issue_point_hold::set_before(fx.workspace.root(), rel, step);
+        crate::path_gate::http::files::issue_point_hold::set_before(fx.workspace.root(), rel, step);
         let (held_tx, mut held_at_take_back) = tokio::sync::oneshot::channel();
-        crate::routes::take_back_hold::set(
+        crate::path_gate::http::files::take_back_hold::set(
             fx.workspace.root(),
             "top",
             Box::new({
@@ -6433,7 +6444,7 @@ mod tests {
         fx.put("late.md", "cold\n");
         let before = (fx.text("late.md"), fx.mtime_ns("late.md"));
         let looked = Arc::new(AtomicBool::new(false));
-        crate::routes::after_preflight_hold::set(
+        crate::path_gate::http::files::after_preflight_hold::set(
             fx.workspace.root(),
             "late.md",
             Box::new({
@@ -6442,7 +6453,11 @@ mod tests {
             }),
         );
         let (step, reached, release) = held_step();
-        crate::routes::commit_handover_hold::set(fx.workspace.root(), "late.md", step);
+        crate::path_gate::http::files::commit_handover_hold::set(
+            fx.workspace.root(),
+            "late.md",
+            step,
+        );
         let end = on_write_end(&fx, "late.md");
         let (_, writing) = spawn_write(&fx, "late.md", "new\n", None);
         let parked = tokio::time::timeout(BOUND, reached)
@@ -6484,7 +6499,7 @@ mod tests {
     async fn a_hosted_commit_job_held_before_its_issue_finds_it_given_up() {
         let fx = Arc::new(fixture());
         let label = "a commit job before it takes its issue";
-        let hold = crate::routes::issue_point_hold::set_turn;
+        let hold = crate::path_gate::http::files::issue_point_hold::set_turn;
         let seen = commit_job_held_past_the_deadline(&fx, label, "turn.md", "new\n", hold).await;
         assert_eq!(
             seen,

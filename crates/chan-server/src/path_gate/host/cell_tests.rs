@@ -417,7 +417,9 @@ async fn the_hosts_calls_into_a_tenant_whose_cell_a_reset_holds_keep_no_worker()
 
     let (entered, held) = tokio::sync::oneshot::channel();
     let (release, released) = mpsc::channel();
-    crate::routes::install_test_session_close_gate(&stored, entered, released);
+    crate::path_gate::lifecycle::metadata::install_test_session_close_gate(
+        &stored, entered, released,
+    );
     let reset = axum::http::Request::post("/held/api/storage/reset")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(r#"{"mode":"workspace"}"#))

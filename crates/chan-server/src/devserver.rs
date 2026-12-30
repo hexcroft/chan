@@ -6873,7 +6873,7 @@ mod tests {
     async fn editors_held(state: &Arc<crate::state::AppState>) -> Box<dyn std::any::Any + Send> {
         let hold = within(
             "a hold on the editors",
-            crate::routes::hold_editors(Arc::clone(state)),
+            crate::path_gate::lifecycle::metadata::hold_editors(Arc::clone(state)),
         )
         .await
         .expect("a hold on the editors")

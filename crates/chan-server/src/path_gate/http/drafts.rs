@@ -33,6 +33,7 @@ use crate::bulk_transfer::{
 use crate::error::{err, err_code, err_from, err_state, path_busy_response};
 use crate::extract::Json;
 use crate::path_gate::doc_sessions::Destination;
+use crate::path_gate::http::files::{draft_event, editors_closing, editors_frozen_response};
 #[cfg(test)]
 use crate::path_gate::http::Nonce;
 use crate::path_gate::op::{
@@ -57,7 +58,7 @@ use crate::routes::drafts::{
 };
 #[cfg(test)]
 use crate::routes::drafts::{inspect_draft_sync, NEW_DRAFT_CONTENT, NEW_SLIDES_CONTENT};
-use crate::routes::files::{draft_event, editors_closing, editors_frozen_response, FileIdentity};
+use crate::routes::files::FileIdentity;
 use crate::routes::{run_blocking, run_to_end, DropOnPool, PoolJobFailed};
 use crate::self_writes::SelfWriteReservation;
 use crate::state::AppState;

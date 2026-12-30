@@ -15,8 +15,8 @@
 //! Fan-out uses one unbounded mpsc outbox per attachment, and every
 //! server->client frame is enqueued while the session state lock is
 //! held, so each socket sees a strict per-session FIFO. The wire
-//! shapes come from `crate::routes::scene`, the single source for the
-//! scene ws contract.
+//! shapes come from `crate::path_gate::session::scene`, the single source
+//! for the scene ws contract.
 //!
 //! While a session is live the server is the single writer to disk:
 //! the flusher debounces dirty sessions to atomic CAS writes of the
@@ -92,8 +92,8 @@ use crate::path_gate::doc_sessions::{
     read_cell, read_cell_once_let_go, sweep_record, CellRead, Destination, CELL_RETRY,
     STOP_CELL_WARN_AFTER,
 };
+use crate::path_gate::session::scene::{PeerSceneCursor, ServerFrame};
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
-use crate::routes::scene::{PeerSceneCursor, ServerFrame};
 use crate::self_writes::{
     check_write_preconditions, LiveAuthority, SelfWrites, WritePreconditionError,
     WritePreconditions,

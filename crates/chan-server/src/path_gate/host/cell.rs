@@ -50,10 +50,11 @@ impl chan_library::WorkspaceCellHandle for CellHandle {
                 Ok((Box::new(()) as chan_library::EditorHold, Vec::new()))
             }));
         };
-        let claim = crate::routes::HoldClaim::take(&state)?;
+        let claim = crate::path_gate::lifecycle::metadata::HoldClaim::take(&state)?;
         Some(Box::pin(async move {
             let _claim = claim;
-            let (freeze, unrecorded) = crate::routes::hold_editors(state).await?;
+            let (freeze, unrecorded) =
+                crate::path_gate::lifecycle::metadata::hold_editors(state).await?;
             Ok((Box::new(freeze) as chan_library::EditorHold, unrecorded))
         }))
     }

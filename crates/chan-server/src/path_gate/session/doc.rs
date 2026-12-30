@@ -5061,7 +5061,8 @@ pub(crate) mod tests {
             let push =
                 format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#);
 
-            let (at, release) = crate::routes::files::move_gap_hold::hold(workspace.root(), "a.md");
+            let (at, release) =
+                crate::path_gate::http::files::move_gap_hold::hold(workspace.root(), "a.md");
             let moving = tokio::spawn(post_move(state.clone(), "a.md", "b.md"));
             assert!(
                 matches!(
@@ -5182,9 +5183,10 @@ pub(crate) mod tests {
         let epoch = epoch_of(&snapshot);
         let push =
             format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#);
-        let (at_gap, gap) = crate::routes::files::move_gap_hold::hold(workspace.root(), "a.md");
+        let (at_gap, gap) =
+            crate::path_gate::http::files::move_gap_hold::hold(workspace.root(), "a.md");
         let (at_exclusive, exclusive) =
-            crate::routes::files::move_exclusive_hold::hold(workspace.root(), "a.md");
+            crate::path_gate::http::files::move_exclusive_hold::hold(workspace.root(), "a.md");
         let moving = tokio::spawn(post_move(state.clone(), "a.md", "b.md"));
         assert!(
             matches!(tokio::time::timeout(ten, at_gap).await, Ok(Ok(()))),

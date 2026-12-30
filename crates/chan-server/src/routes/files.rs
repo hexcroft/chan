@@ -8,9 +8,7 @@
 //! tenant's operation. So have the read and the write of `/api/fs/{*path}`
 //! and the upload to `/api/fs/upload`, whose rows have several arms: each
 //! handler hands what its request carries to its row's resolver and runs
-//! the arm the resolver picked, or answers what the resolver ran. This
-//! module re-exports the items other routes call there, under the names the
-//! routes use.
+//! the arm the resolver picked, or answers what the resolver ran.
 
 use std::{convert::Infallible, sync::Arc};
 
@@ -35,18 +33,9 @@ use crate::routes::run_blocking;
 use crate::self_writes::LiveAuthority;
 use crate::state::AppState;
 
-pub(crate) use crate::path_gate::files::{
-    admit_create, create_folder_keys, document_writer, draft_event, editors_closing,
-    editors_frozen_response, held_preconditions, look_at_folders, make_folders, replace_held,
-    replace_held_validated, take_back_folders, write_hosted_text, write_session_under, DiskWrite,
-    DiskWriteError, FolderLookFailed, HeldReplace, HostedIssue, SessionWrite, WriteLease,
-    SESSION_WRITE_DISPATCHES,
-};
+// The open route's tests hold a creation's plan with it.
 #[cfg(test)]
-pub(crate) use crate::path_gate::files::{
-    after_preflight_hold, commit_answers, commit_handover_hold, create_plan_hold, issue_point_hold,
-    judged_again_hold, move_exclusive_hold, move_gap_hold, take_back_hold, write_end_hold,
-};
+pub(crate) use crate::path_gate::files::create_plan_hold;
 
 /// File capability named by a workspace window. Omission on existing file
 /// routes selects the user-root workspace capability.

@@ -37,10 +37,10 @@ use crate::extract::Query;
 use crate::path_gate::op::{Admit, Admitted, SceneSocket};
 use crate::path_gate::scene_sessions::scene::SceneError;
 use crate::path_gate::scene_sessions::{AttachError, PushError};
+use crate::path_gate::session::doc::names_another_root;
 #[cfg(test)]
 use crate::path_gate::Row;
 use crate::path_gate::TenantWorkspace;
-use crate::routes::doc::names_another_root;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
 use crate::state::AppState;
@@ -2078,8 +2078,10 @@ mod tests {
             assert_eq!(next_frame(&mut board).await["type"], "hello");
             assert_eq!(next_frame(&mut board).await["type"], "snapshot");
 
-            let (at, release) =
-                crate::routes::files::move_gap_hold::hold(workspace.root(), "b.excalidraw");
+            let (at, release) = crate::path_gate::http::files::move_gap_hold::hold(
+                workspace.root(),
+                "b.excalidraw",
+            );
             let moving = tokio::spawn(post_move(state.clone(), "b.excalidraw", "c.excalidraw"));
             assert!(
                 matches!(
@@ -2223,9 +2225,11 @@ mod tests {
         assert_eq!(next_frame(&mut board).await["type"], "hello");
         assert_eq!(next_frame(&mut board).await["type"], "snapshot");
         let (at_gap, gap) =
-            crate::routes::files::move_gap_hold::hold(workspace.root(), "b.excalidraw");
-        let (at_exclusive, exclusive) =
-            crate::routes::files::move_exclusive_hold::hold(workspace.root(), "b.excalidraw");
+            crate::path_gate::http::files::move_gap_hold::hold(workspace.root(), "b.excalidraw");
+        let (at_exclusive, exclusive) = crate::path_gate::http::files::move_exclusive_hold::hold(
+            workspace.root(),
+            "b.excalidraw",
+        );
         let moving = tokio::spawn(post_move(state.clone(), "b.excalidraw", "c.excalidraw"));
         assert!(
             matches!(tokio::time::timeout(ten, at_gap).await, Ok(Ok(()))),

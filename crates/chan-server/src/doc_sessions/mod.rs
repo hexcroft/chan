@@ -22,8 +22,8 @@
 //! held: doc updates are keystroke-scale and must never drop or
 //! reorder (a lost update permanently desyncs a client), so each
 //! socket sees a strict per-session FIFO consistent with version
-//! order. The wire shapes come from `crate::routes::doc`, the single
-//! source for the doc ws contract.
+//! order. The wire shapes come from `crate::path_gate::session::doc`, the
+//! single source for the doc ws contract.
 //!
 //! While a session is live the server is the single writer to disk:
 //! the flusher debounces dirty sessions to atomic CAS writes, and the
@@ -144,9 +144,9 @@ use crate::path_gate::doc_sessions::recovery::{
     GoneFiles, KeptDraft, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind,
     RecoveryRecord, RecoveryState,
 };
+use crate::path_gate::session::doc::{PeerCursor, ServerFrame, WireUpdate};
 use crate::path_gate::WorkspaceCellLock;
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
-use crate::routes::doc::{PeerCursor, ServerFrame, WireUpdate};
 use crate::self_writes::{
     check_write_preconditions_based, AuthorClaims, LiveAuthority, PathLook, SelfWriteReservation,
     SelfWrites, WritePreconditionError, WritePreconditions,
@@ -29576,7 +29576,7 @@ mod tests {
     /// and its failure count and last error stay where they were.
     #[tokio::test]
     async fn a_sync_flush_asks_nothing_of_a_conflicted_session_and_tells_its_asker_alone() {
-        use crate::routes::doc::tests::{note_state, post_sync};
+        use crate::path_gate::session::doc::tests::{note_state, post_sync};
         let (_cfg, _root, state) = note_state();
         let workspace = state.workspace.test_workspace().unwrap();
         let mut peer = state
@@ -29623,7 +29623,7 @@ mod tests {
     /// were.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_conflict_taken_while_a_sync_flush_waits_for_the_io_lock_is_told_its_asker_alone() {
-        use crate::routes::doc::tests::{note_state, post_sync};
+        use crate::path_gate::session::doc::tests::{note_state, post_sync};
         let (_cfg, _root, state) = note_state();
         let workspace = state.workspace.test_workspace().unwrap();
         let mut peer = state
@@ -29688,7 +29688,7 @@ mod tests {
     /// the flush's failure form carrying the error the session keeps.
     #[tokio::test]
     async fn a_sync_flush_whose_write_fails_answers_the_failure_form_with_its_error() {
-        use crate::routes::doc::tests::{note_state, post_sync};
+        use crate::path_gate::session::doc::tests::{note_state, post_sync};
         let (_cfg, _root, state) = note_state();
         let workspace = state.workspace.test_workspace().unwrap();
         let peer = state
@@ -45256,7 +45256,7 @@ mod tests {
             assert_eq!(record_in_store(&fx, name), Some(("conflicted", false)));
         }
 
-        use crate::routes::doc::tests::{note_state, post_sync, refused_rotation};
+        use crate::path_gate::session::doc::tests::{note_state, post_sync, refused_rotation};
 
         const SELECTOR: &str = "lineage/f/a.md/record";
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -51,13 +51,13 @@ use chan_workspace::{ChanError, MissingFolders, Workspace};
 
 use crate::error::{err, err_from, err_state, path_busy_response};
 use crate::path_gate::doc_sessions::{Destination, DocWriter};
+use crate::path_gate::http::files::{
+    create_folder_keys, document_writer, editors_closing, editors_frozen_response, look_at_folders,
+    make_folders, replace_held, HeldReplace, SessionWrite,
+};
 use crate::path_gate::op::{Admit, ImportContacts};
 use crate::path_gate::{
     Lease, MutationPaths, Op, Refused, TenantWorkspace, ADMISSION_WAIT, ROOT_KEY,
-};
-use crate::routes::files::{
-    create_folder_keys, document_writer, editors_closing, editors_frozen_response, look_at_folders,
-    make_folders, replace_held, HeldReplace, SessionWrite,
 };
 use crate::routes::{run_blocking, run_to_end};
 use crate::state::AppState;

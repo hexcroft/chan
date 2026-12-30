@@ -38,6 +38,10 @@ use crate::error::{err, err_from, err_state};
 use crate::extract::Multipart;
 use crate::path_gate::doc_sessions::Destination;
 use crate::path_gate::endpoint::PostAttachments;
+use crate::path_gate::http::files::{
+    admit_create, draft_event, editors_closing, editors_frozen_response, make_folders,
+    take_back_folders,
+};
 use crate::path_gate::op::{Admit, AttachFile, DraftAttach};
 #[cfg(test)]
 use crate::path_gate::op::{Source, TypedOp};
@@ -45,10 +49,7 @@ use crate::path_gate::op::{Source, TypedOp};
 use crate::path_gate::witness::{Effect, EffectRecord, Step};
 use crate::path_gate::{Row, TenantWorkspace};
 use crate::route_authority::Branch;
-use crate::routes::files::{
-    admit_create, draft_event, editors_closing, editors_frozen_response, make_folders,
-    session_path, take_back_folders, FileIdentity, FileRoot, MutationWindowQuery,
-};
+use crate::routes::files::{session_path, FileIdentity, FileRoot, MutationWindowQuery};
 use crate::routes::{run_blocking, run_to_end};
 use crate::signal::now_unix_secs;
 use crate::state::AppState;

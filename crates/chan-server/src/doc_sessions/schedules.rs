@@ -27,7 +27,7 @@ use tower::ServiceExt;
 
 use super::tests::{crashed_copy, fixture, Fixture};
 use super::{attach_load, changes::ChangeSetJson, flush_session, lineage, recovery};
-use crate::routes::doc::{schedule_ws, DocQuery, CAPS};
+use crate::path_gate::session::doc::{schedule_ws, DocQuery, CAPS};
 use crate::state::{test_support::workspace_app_state, AppState};
 
 const FIXTURE: &[u8] = include_bytes!("../../../../fixtures/doc-schedules/schedules.json");

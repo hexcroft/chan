@@ -1356,7 +1356,7 @@ impl TenantWorkspace {
         };
         // Ahead of both registries: they are keyed by a bare path, and a
         // draft's path can spell a user file's.
-        if crate::routes::doc::names_another_root(body.root, body.draft_id.as_deref()) {
+        if crate::path_gate::session::doc::names_another_root(body.root, body.draft_id.as_deref()) {
             return err(
                 StatusCode::BAD_REQUEST,
                 "session conflicts are resolved for workspace files only".into(),
@@ -25058,7 +25058,7 @@ mod scene_divert_tests {
                 Some(scene_version),
             )
         };
-        let hold = crate::routes::hold_editors(state.clone())
+        let hold = crate::path_gate::lifecycle::metadata::hold_editors(state.clone())
             .await
             .expect("a hold on the editors")
             .0;
@@ -25172,7 +25172,7 @@ mod scene_divert_tests {
     async fn a_session_conflict_is_not_resolved_while_the_editors_are_frozen() {
         let (_cfg, _root, state) = divert_app();
         let (doc, canvas) = conflicted_note_and_board(&state).await;
-        let hold = crate::routes::hold_editors(state.clone())
+        let hold = crate::path_gate::lifecycle::metadata::hold_editors(state.clone())
             .await
             .expect("a hold on the editors")
             .0;
@@ -29307,7 +29307,7 @@ mod text_safety_tests {
 
     async fn check_replacement(method: &str, reap: bool) {
         use crate::path_gate::doc_sessions::{OutItem, PushError, Resume};
-        use crate::routes::doc::WireUpdate;
+        use crate::path_gate::session::doc::WireUpdate;
 
         fn opening(handle: &mut DocAttachHandle) -> Value {
             let OutItem::Frame(frame) = handle.take_items().try_recv().unwrap() else {
@@ -38114,7 +38114,9 @@ mod text_safety_tests {
             let (_made, _) = asked_to_make(&workspace, "new", {
                 let (state, frozen) = (Arc::clone(&state), Arc::clone(&frozen));
                 move || {
-                    *frozen.lock().unwrap() = Some(crate::routes::EditorFreeze::new(&state));
+                    *frozen.lock().unwrap() = Some(
+                        crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state),
+                    );
                 }
             });
             let answer = answered(&state, "POST", uri, body).await;
@@ -38178,7 +38180,7 @@ mod text_safety_tests {
             state.workspace.gate.test_attempts() > before
         })
         .await;
-        let freeze = crate::routes::EditorFreeze::new(&state);
+        let freeze = crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state);
         drop(other);
         let answer = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
@@ -44999,7 +45001,7 @@ mod text_safety_tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             // A turn-off's hold: the editors frozen, the session closed, the
             // workspace's cell let go.
-            let frozen = crate::routes::EditorFreeze::new(&state);
+            let frozen = crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state);
             drop(page);
             state
                 .workspace
@@ -45912,8 +45914,9 @@ mod text_safety_tests {
                     Box::new(move || match lands {
                         Lands::Stop => stop.send(true).unwrap(),
                         Lands::BothFrozen => {
-                            *frozen.lock().unwrap() =
-                                Some(Box::new(crate::routes::EditorFreeze::new(&state)));
+                            *frozen.lock().unwrap() = Some(Box::new(
+                                crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state),
+                            ));
                         }
                         Lands::DrawingsFrozen => {
                             *frozen.lock().unwrap() =
@@ -46634,7 +46637,9 @@ mod text_safety_tests {
                 workspace.root(),
                 "a.md",
                 Box::new(move || {
-                    *frozen.lock().unwrap() = Some(crate::routes::EditorFreeze::new(&state));
+                    *frozen.lock().unwrap() = Some(
+                        crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state),
+                    );
                 }),
             );
         }
@@ -50464,7 +50469,7 @@ mod text_safety_tests {
         workspace.write_text("c.md", "sea\n").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
         let before = page.session().http_read_view();
-        let frozen = crate::routes::EditorFreeze::new(&state);
+        let frozen = crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state);
         let batch = under_admission(
             &state,
             &[],
@@ -53405,7 +53410,7 @@ mod text_safety_tests {
         let file = std::fs::read_to_string(root.path().join("a.md")).ok();
         let after = (state.self_writes.origin("a.md"), held_by_gate(&state));
         let frozen = {
-            let _freeze = crate::routes::EditorFreeze::new(&state);
+            let _freeze = crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state);
             let (status, answer) = http(
                 &state,
                 "POST",
@@ -56965,7 +56970,7 @@ mod text_safety_tests {
             let changes = insertion(at, len, text);
             let epoch = self.handle.session().epoch();
             if matches!(self.frames, PageFrames::Wire(_)) {
-                let update = crate::routes::doc::WireUpdate {
+                let update = crate::path_gate::session::doc::WireUpdate {
                     client_id: self.client.to_owned(),
                     changes,
                     seq: Some(json!(self.seq + 1)),
@@ -59749,7 +59754,7 @@ mod text_safety_tests {
         });
         at_rewrite_of("second.md", at).await;
         let before = state.workspace.gate.test_attempts();
-        let freeze = crate::routes::EditorFreeze::new(&state);
+        let freeze = crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state);
         release.send(()).unwrap();
         let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
@@ -59814,7 +59819,7 @@ mod text_safety_tests {
         });
         at_rewrite_of("index.md", at).await;
         let before = state.workspace.gate.test_attempts();
-        let freeze = crate::routes::EditorFreeze::new(&state);
+        let freeze = crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state);
         release.send(()).unwrap();
         let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
@@ -59885,7 +59890,8 @@ mod text_safety_tests {
             let moving = move_t(&state);
             let held = held_before_moved(&mut at, &moving).await;
             let before = state.workspace.gate.test_attempts();
-            let freeze = held.then(|| crate::routes::EditorFreeze::new(&state));
+            let freeze =
+                held.then(|| crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state));
             let _ = release.send(());
             let moved = move_answer(moving).await;
             let reading = (
@@ -59918,7 +59924,8 @@ mod text_safety_tests {
                 None
             };
             let before = state.workspace.gate.test_attempts();
-            let freeze = held.then(|| crate::routes::EditorFreeze::new(&state));
+            let freeze =
+                held.then(|| crate::path_gate::lifecycle::metadata::EditorFreeze::new(&state));
             let _ = release.send(());
             let moved = move_answer(moving).await;
             let reading = (
@@ -61827,7 +61834,9 @@ mod workspace_upload_ordering_tests {
         let session = Arc::clone(handle.session());
         let mut frozen = None;
         let response = replace_held_on_its_session(&fx, "a.md", &session, b"mine\n", || {
-            frozen = Some(crate::routes::EditorFreeze::new(&fx.state));
+            frozen = Some(crate::path_gate::lifecycle::metadata::EditorFreeze::new(
+                &fx.state,
+            ));
         })
         .await;
         let retry = response.headers().contains_key(header::RETRY_AFTER);
@@ -61909,7 +61918,9 @@ mod workspace_upload_ordering_tests {
                 stop.send(true).unwrap();
                 None
             } else {
-                Some(crate::routes::EditorFreeze::new(&fx.state))
+                Some(crate::path_gate::lifecycle::metadata::EditorFreeze::new(
+                    &fx.state,
+                ))
             };
             let mut answers = Vec::new();
             for rel in ["stored.md", "live.md"] {

@@ -783,8 +783,8 @@ mod tenant_gate_tests {
     }
 }
 
-/// The close of what a bare scope serves, for the tests that hold a scope
-/// and no tenant.
+/// The close of what a bare scope serves, for this file's tests and the
+/// devserver's that hold a scope and no tenant.
 #[cfg(test)]
 pub(crate) use crate::path_gate::control::handle_unserve;
 
@@ -6478,9 +6478,8 @@ mod tests {
     use serde_json::Value;
 
     use crate::path_gate::control::{
-        abs_to_workspace_rel, escape_guidance, host_unserve_bound, route_open_if_outside_workspace,
-        test_open_path, OpenRoutingError, RoutedOpen, HOST_UNSERVE_TEST_BOUND,
-        HOST_UNSERVE_TIMEOUT,
+        escape_guidance, host_unserve_bound, route_open_if_outside_workspace, test_open_path,
+        OpenRoutingError, RoutedOpen, HOST_UNSERVE_TEST_BOUND, HOST_UNSERVE_TIMEOUT,
     };
 
     #[test]
@@ -9167,44 +9166,6 @@ mod tests {
     fn parent_rel_returns_empty_for_root_file() {
         assert_eq!(parent_rel("a.png"), "");
         assert_eq!(parent_rel("notes/a.png"), "notes");
-    }
-
-    #[test]
-    fn abs_to_workspace_rel_bounds_paths_to_the_workspace_root() {
-        // A workspace transfer must stay within the workspace root: in-root
-        // paths relativize, an escape is rejected, and the root itself (where
-        // `.` resolves) is the empty rel.
-        let root = private_tempdir().unwrap();
-        std::fs::create_dir(root.path().join("notes")).unwrap();
-        std::fs::write(root.path().join("notes/a.md"), b"x").unwrap();
-
-        assert_eq!(
-            abs_to_workspace_rel(root.path(), &root.path().join("notes/a.md")).unwrap(),
-            "notes/a.md"
-        );
-        assert_eq!(abs_to_workspace_rel(root.path(), root.path()).unwrap(), "");
-
-        let outside = private_tempdir().unwrap();
-        std::fs::write(outside.path().join("secret"), b"x").unwrap();
-        let err = abs_to_workspace_rel(root.path(), &outside.path().join("secret")).unwrap_err();
-        // Typed, so `cs open` can route an escape instead of refusing it -- and
-        // still the exact string every other caller has always sent.
-        assert_eq!(err, WorkspaceRelError::Escape);
-        assert_eq!(err.to_string(), "path escapes workspace root");
-
-        // A relative path is refused -- the CLI always absolutizes first.
-        assert_eq!(
-            abs_to_workspace_rel(root.path(), std::path::Path::new("notes/a.md")).unwrap_err(),
-            WorkspaceRelError::NotAbsolute
-        );
-        // A missing PARENT is unresolvable, not an escape: there is nothing to
-        // route, so this stays an error on every surface.
-        let missing =
-            abs_to_workspace_rel(root.path(), &root.path().join("nope/x.md")).unwrap_err();
-        assert!(
-            matches!(missing, WorkspaceRelError::Unresolvable(ref m) if m.contains("canonicalize path")),
-            "{missing:?}"
-        );
     }
 
     /// How long a [`HeldCell`] keeps the write guard when nobody lets it go.
