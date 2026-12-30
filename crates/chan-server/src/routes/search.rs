@@ -11,23 +11,24 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chan_workspace::{
-    fs_ops, EffectiveSearchMode, SearchMode, SearchOpts, TreeEntry, WorkspaceReadiness,
+    EffectiveSearchMode, SearchMode, SearchOpts, TreeEntry, WorkspaceReadiness,
     WorkspaceSearchRequest,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err, err_from, err_state};
+use crate::error::{err, err_from, err_state, refused_read};
 use crate::extract::{Json, Query, Rejection};
-use crate::indexer::spine::{parent_dir, IndexingDirectoryState, IndexingStateNode, Mode, Scan};
-use crate::indexer::IndexStatus;
+use crate::path_gate::read::WorkspaceReadView;
+use crate::path_gate::{
+    endpoint, parent_dir, IndexStatus, IndexingDirectoryState, IndexingStateNode, Row,
+};
 use crate::routes::blocking_response;
 use crate::state::AppState;
-use crate::stream_bridge::{BridgeSender, StreamBridge};
+use crate::stream_bridge::StreamBridge;
 
 /// Missing-file recovery params. `q` is the complete basename.
 #[derive(Deserialize)]
@@ -54,12 +55,12 @@ const MAX_FILE_SEARCH_LIMIT: usize = 50;
 const MAX_CONTENT_SEARCH_LIMIT: u32 = 200;
 
 fn filename_recovery(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     basename: &str,
     limit: usize,
 ) -> chan_workspace::Result<Vec<TreeEntry>> {
-    filename_recovery_with_contact_paths(workspace, basename, limit, || {
-        Ok(workspace
+    filename_recovery_with_contact_paths(view, basename, limit, || {
+        Ok(view
             .contacts()?
             .into_iter()
             .map(|contact| contact.rel_path)
@@ -68,12 +69,12 @@ fn filename_recovery(
 }
 
 fn filename_recovery_with_contact_paths(
-    workspace: &chan_workspace::Workspace,
+    view: &WorkspaceReadView,
     basename: &str,
     limit: usize,
     load_contact_paths: impl FnOnce() -> chan_workspace::Result<BTreeSet<String>>,
 ) -> chan_workspace::Result<Vec<TreeEntry>> {
-    let tree = workspace.list_tree()?;
+    let tree = view.list_tree()?;
     let contact_paths = load_contact_paths()?;
     let mut hits: Vec<TreeEntry> = tree
         .into_iter()
@@ -96,12 +97,12 @@ pub async fn api_search_files(
     State(state): State<Arc<AppState>>,
     Query(p): Query<FileSearchParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     blocking_response("file search", move || {
-        match filename_recovery(&workspace, &p.q, p.limit) {
+        match filename_recovery(&view, &p.q, p.limit) {
             Ok(hits) => Json(hits).into_response(),
             Err(error) => err_from(&error),
         }
@@ -164,25 +165,23 @@ pub async fn api_search_content(
     State(state): State<Arc<AppState>>,
     Query(p): Query<ContentSearchParams>,
 ) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    search_content_with_mode_resolver(workspace, p, |workspace| {
+    search_content_with_mode_resolver(view, p, |view| {
         Ok((
-            legacy_search_mode(workspace.effective_search_mode()?),
-            workspace.readiness(),
+            legacy_search_mode(view.effective_search_mode()?),
+            view.readiness(),
         ))
     })
     .await
 }
 
 async fn search_content_with_mode_resolver(
-    workspace: Arc<chan_workspace::Workspace>,
+    view: WorkspaceReadView,
     p: ContentSearchParams,
-    resolve_mode: impl FnOnce(
-            &chan_workspace::Workspace,
-        ) -> chan_workspace::Result<(SearchMode, WorkspaceReadiness)>
+    resolve_mode: impl FnOnce(&WorkspaceReadView) -> chan_workspace::Result<(SearchMode, WorkspaceReadiness)>
         + Send
         + 'static,
 ) -> Response {
@@ -190,7 +189,7 @@ async fn search_content_with_mode_resolver(
     blocking_response("content search", move || {
         // Effective mode reads disk-backed configuration. Resolve it with
         // readiness and search in this one blocking operation.
-        let (mode, readiness) = match resolve_mode(&workspace) {
+        let (mode, readiness) = match resolve_mode(&view) {
             Ok(snapshot) => snapshot,
             Err(error) => return err_from(&error),
         };
@@ -208,7 +207,7 @@ async fn search_content_with_mode_resolver(
             limit: expanded_content_candidate_limit(response_limit),
             scope: p.scope,
         };
-        let results = match workspace.search(&p.q, &opts) {
+        let results = match view.search(&p.q, &opts) {
             Ok(r) => r,
             Err(e) => return err_from(&e),
         };
@@ -216,7 +215,7 @@ async fn search_content_with_mode_resolver(
             results.hits.into_iter().map(ContentHit::from),
             response_limit,
         );
-        let readiness = workspace.readiness();
+        let readiness = view.readiness();
         if !readiness.is_ready() {
             return Json(ContentSearchResponse {
                 ready: false,
@@ -250,12 +249,12 @@ pub async fn api_search_workspace(
             return crate::error::err(StatusCode::BAD_REQUEST, rejection.body_text());
         }
     };
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     blocking_response("workspace search", move || {
-        match workspace.workspace_search(&request) {
+        match view.workspace_search(&request) {
             Ok(result) => Json(result).into_response(),
             Err(error) => err_from(&error),
         }
@@ -315,11 +314,11 @@ where
 /// flight and to Idle (with chunk + vector counts plus the
 /// embedding model id) when it settles.
 pub async fn api_index_status(State(state): State<Arc<AppState>>) -> Response {
-    match state.try_workspace_and_indexer() {
-        Ok((workspace, indexer)) => {
-            let readiness = workspace.readiness();
+    match state.workspace.read_view() {
+        Ok(view) => {
+            let readiness = view.readiness();
             Json(IndexStatusResponse {
-                status: indexer.snapshot(),
+                status: view.index_status(),
                 readiness,
             })
             .into_response()
@@ -350,8 +349,8 @@ pub async fn api_indexing_state(
     RawQuery(query): RawQuery,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let (workspace, indexer) = match state.try_workspace_and_indexer() {
-        Ok(pair) => pair,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(e) => return err_state(&e),
     };
     let mut stream = false;
@@ -365,29 +364,12 @@ pub async fn api_indexing_state(
             _ => {}
         }
     }
-    let scan = indexer.spine.acquire(stream).await;
-    let status = indexer.snapshot();
-    let readiness = workspace.readiness();
+    let scan = view.indexing_scan(stream).await;
+    let status = view.index_status();
+    let readiness = view.readiness();
     if stream {
         let mut bridge = StreamBridge::spawn(state.bulk_transfer.stall_signal(), move |frames| {
-            let result = stream_spine(
-                scan,
-                &workspace,
-                status,
-                readiness,
-                since.as_deref(),
-                frames,
-            );
-            if let Err(error) = result {
-                if !matches!(error, chan_workspace::ChanError::Cancelled) {
-                    let _ = send_event(
-                        frames,
-                        SpineEvent::Error {
-                            error: error.to_string(),
-                        },
-                    );
-                }
-            }
+            scan.stream(status, readiness, since.as_deref(), frames)
         });
         let Some(first) = bridge.first().await else {
             return err(
@@ -402,12 +384,11 @@ pub async fn api_indexing_state(
     }
     let opened = opened_dirs(query.as_deref());
     blocking_response("indexing state", move || {
-        let answer = match scan.load(&workspace, None, |_| Ok(()), |_| Ok(()), || false) {
+        let answer = match scan.nodes(&status, readiness) {
             Ok(answer) => answer,
-            Err(error) => return err_from(&error),
+            Err(refused) => return refused_read(&refused),
         };
-        let (_, current) = current_activity(&workspace, &status, readiness);
-        Json(levels(&answer.snapshot.nodes, &opened, current, readiness)).into_response()
+        Json(levels(answer.nodes(), &opened, answer.current(), readiness)).into_response()
     })
     .await
 }
@@ -452,173 +433,23 @@ fn levels(
     }
 }
 
-/// A batch carries the most recent file, while a scan or recovery can
-/// have no path at all. Neither changes a directory's committed coverage.
-fn activity(status: &IndexStatus, readiness: WorkspaceReadiness) -> (&'static str, Option<&str>) {
-    match status {
-        IndexStatus::Building { file, .. } if file.is_empty() => ("scanning", None),
-        IndexStatus::Building { file, .. } | IndexStatus::Reindexing { file } => (
-            "indexing",
-            fs_ops::is_indexable_text(file).then_some(file.as_str()),
-        ),
-        IndexStatus::Idle {
-            embedding: Some(progress),
-            ..
-        } => (
-            "embedding",
-            progress.file.as_deref().filter(|file| !file.is_empty()),
-        ),
-        IndexStatus::Idle { .. } if !readiness.is_ready() => ("scanning", None),
-        IndexStatus::Idle { .. } => ("idle", None),
-        IndexStatus::Error { .. } => ("error", None),
-    }
-}
-
-/// A watcher can be forgetting a path already gone, or the last file
-/// reported by a slow batch can have vanished since its progress tick.
-fn current_activity<'a>(
-    workspace: &chan_workspace::Workspace,
-    status: &'a IndexStatus,
-    readiness: WorkspaceReadiness,
-) -> (&'static str, Option<&'a str>) {
-    let (stage, file) = activity(status, readiness);
-    let file = file.filter(|path| {
-        workspace.scope_policy().includes(path, false)
-            && matches!(
-                workspace.classify_workspace_path(path),
-                Ok(chan_workspace::WorkspacePath::Regular(_))
-            )
-    });
-    (stage, file)
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum SpineEvent<'a> {
-    Meta {
-        root: &'a str,
-        mode: Mode,
-        activity: &'a str,
-        file: Option<&'a str>,
-    },
-    Nodes {
-        nodes: &'a [IndexingStateNode],
-    },
-    Done {
-        revision: &'a str,
-    },
-    Error {
-        error: String,
-    },
-}
-
-fn send_event(frames: &BridgeSender<Bytes>, event: SpineEvent<'_>) -> chan_workspace::Result<()> {
-    let mut line = serde_json::to_vec(&event)
-        .map_err(|e| chan_workspace::ChanError::Io(format!("indexing stream: {e}")))?;
-    line.push(b'\n');
-    if !frames.send(Bytes::from(line)) {
-        return Err(chan_workspace::ChanError::Cancelled);
-    }
-    Ok(())
-}
-
-fn stream_spine(
-    scan: Scan,
-    workspace: &chan_workspace::Workspace,
-    status: IndexStatus,
-    readiness: WorkspaceReadiness,
-    since: Option<&str>,
-    frames: &BridgeSender<Bytes>,
-) -> chan_workspace::Result<()> {
-    const BATCH: usize = 128;
-    let (activity, file) = current_activity(workspace, &status, readiness);
-    let mut pending = Vec::with_capacity(BATCH);
-    let flush = |batch: &mut Vec<IndexingStateNode>| -> chan_workspace::Result<()> {
-        if !batch.is_empty() {
-            send_event(frames, SpineEvent::Nodes { nodes: batch })?;
-            batch.clear();
-        }
-        Ok(())
-    };
-    let mut seen = 0;
-    let mut last = std::time::Instant::now();
-    let answer = scan.load(
-        workspace,
-        since,
-        |mode| {
-            send_event(
-                frames,
-                SpineEvent::Meta {
-                    root: "",
-                    mode,
-                    activity,
-                    file,
-                },
-            )
-        },
-        |path| {
-            let Some(path) = path else {
-                return flush(&mut pending);
-            };
-            pending.push(IndexingStateNode::pending(path.to_owned()));
-            seen += 1;
-            if seen <= 2
-                || pending.len() == BATCH
-                || last.elapsed() >= std::time::Duration::from_millis(50)
-            {
-                flush(&mut pending)?;
-                last = std::time::Instant::now();
-            }
-            Ok(())
-        },
-        || frames.is_closed(),
-    )?;
-    flush(&mut pending)?;
-    if answer.mode != Mode::Unchanged {
-        for (i, node) in answer.snapshot.nodes.iter().enumerate() {
-            if frames.is_closed() {
-                return Err(chan_workspace::ChanError::Cancelled);
-            }
-            if answer.mode == Mode::Patch
-                && answer.previous.as_ref().and_then(|old| old.nodes.get(i)) == Some(node)
-            {
-                continue;
-            }
-            if seen > 0 && node.children_count == 0 && node.indexable_files == 0 {
-                continue;
-            }
-            pending.push(node.clone());
-            if pending.len() == BATCH {
-                flush(&mut pending)?;
-            }
-        }
-        flush(&mut pending)?;
-    }
-    send_event(
-        frames,
-        SpineEvent::Done {
-            revision: &answer.snapshot.revision,
-        },
-    )
-}
-
 /// Trigger a full reindex of the workspace (search + graph). Routed
 /// through the background indexer's coordinator so the request
 /// coalesces with anything already queued and the status
 /// snapshot transitions cleanly through Building -> Idle.
 /// Returns 202 Accepted: the work runs in the background and
 /// progress is observable via `/api/index/status`.
-pub async fn api_index_rebuild(State(state): State<Arc<AppState>>) -> Response {
-    match state.try_indexer() {
-        Ok(indexer) => {
-            indexer.request_rebuild();
-            (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({"queued": true})),
-            )
-                .into_response()
-        }
-        Err(e) => err_state(&e),
+pub async fn api_index_rebuild(
+    row: Row<endpoint::PostIndexRebuild>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    match state.workspace.op_request_rebuild(row.admit(())) {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"queued": true})),
+        )
+            .into_response(),
+        Err(refused) => refused.into_response(),
     }
 }
 
@@ -628,6 +459,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
+    use chan_workspace::fs_ops;
     use tempfile::TempDir;
     use tower::ServiceExt;
 
@@ -703,7 +535,7 @@ mod tests {
         current: Option<&str>,
         opened: &[&str],
     ) -> IndexingStateResponse {
-        let nodes = crate::indexer::spine::walk(
+        let nodes = crate::path_gate::indexer::spine::walk(
             Vec::new(),
             entries.iter().cloned(),
             &mut indexed.iter().map(|path| path.to_string()).collect(),
@@ -719,9 +551,10 @@ mod tests {
         )
     }
 
+    /// The file an activity identifies, or none, decides which directories
+    /// read as indexing; the committed coverage of the others stands.
     #[test]
     fn indexing_state_keeps_coverage_when_no_file_identifies_the_activity() {
-        use crate::indexer::EmbedProgress;
         let entries = vec![
             tree_entry("notes", true),
             tree_entry("notes/current.md", false),
@@ -730,41 +563,8 @@ mod tests {
             tree_entry("assets", true),
             tree_entry("assets/logo.png", false),
         ];
-        let embed = |file| IndexStatus::Idle {
-            indexed_docs: 2,
-            indexed_vectors: 0,
-            model: String::new(),
-            embedding: Some(EmbedProgress {
-                done: 1,
-                total: 2,
-                file,
-            }),
-        };
         let current = "notes/current.md";
-        for (status, phase, file) in [
-            (
-                IndexStatus::Building {
-                    current: 0,
-                    total: 0,
-                    file: String::new(),
-                },
-                "scanning",
-                None,
-            ),
-            (
-                IndexStatus::Reindexing {
-                    file: current.into(),
-                },
-                "indexing",
-                Some(current),
-            ),
-            (embed(Some(current.into())), "embedding", Some(current)),
-            (embed(None), "embedding", None),
-        ] {
-            assert_eq!(
-                activity(&status, WorkspaceReadiness::default()),
-                (phase, file)
-            );
+        for file in [None, Some(current)] {
             let response = build_indexing_state(&entries, &[current, "notes2/done.txt"], file, &[]);
             let state = if file.is_some() {
                 IndexingDirectoryState::Indexing
@@ -955,9 +755,10 @@ mod tests {
         use std::time::Duration;
 
         let app = route_test_app();
-        let workspace = app
+        let view = app
             .state
-            .try_workspace()
+            .workspace
+            .read_view()
             .expect("content search test workspace");
         let (resolver_started_tx, resolver_started_rx) = mpsc::channel();
         let (release_resolver_tx, release_resolver_rx) = mpsc::channel();
@@ -976,7 +777,7 @@ mod tests {
         });
 
         let response = search_content_with_mode_resolver(
-            workspace,
+            view,
             ContentSearchParams {
                 q: String::new(),
                 limit: default_content_limit(),
@@ -1026,12 +827,13 @@ mod tests {
     #[tokio::test]
     async fn filename_recovery_loads_one_contact_path_set() {
         let app = route_test_app();
-        let workspace = app
+        let view = app
             .state
-            .try_workspace()
+            .workspace
+            .read_view()
             .expect("filename recovery test workspace");
         let mut contact_set_queries = 0;
-        filename_recovery_with_contact_paths(&workspace, "recovery.md", 50, || {
+        filename_recovery_with_contact_paths(&view, "recovery.md", 50, || {
             contact_set_queries += 1;
             Ok(BTreeSet::new())
         })
@@ -1095,7 +897,7 @@ mod tests {
     async fn indexing_stream_delivers_deep_directories_then_only_changed_coverage() {
         use chan_workspace::workspace::listing_limit_test_hooks::{lower_tree_walk, walks_built};
         let app = route_test_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         workspace
             .write_text("notes/deep/files/item.txt", "hello")
             .unwrap();
@@ -1157,7 +959,7 @@ mod tests {
     async fn indexing_stream_invalidates_the_tree_for_scope_changes_and_directory_events() {
         use chan_workspace::{WatchEvent, WatchKind};
         let app = route_test_app();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         let first = spine_frames(&app, "").await;
         assert!(spine_rows(&first).contains_key("archive"));
         workspace
@@ -1172,7 +974,12 @@ mod tests {
         assert!(!rows.contains_key("archive"));
         assert!(!rows.contains_key("contacts"));
         workspace.write_bytes("media/day/img.png", b"raw").unwrap();
-        let indexer = app.state.try_indexer().unwrap();
+        let indexer = app
+            .state
+            .workspace
+            .test_snapshot()
+            .map(|(_, indexer)| indexer)
+            .unwrap();
         app.state
             .index_events_tx
             .send(WatchEvent::dir(
@@ -1224,7 +1031,7 @@ mod tests {
     #[test]
     fn indexing_directory_budget_does_not_count_files() {
         let files = (0..=fs_ops::LIST_TREE_LIMIT).map(|i| (format!("notes/{i}.rs"), false));
-        let rows = crate::indexer::spine::walk(
+        let rows = crate::path_gate::indexer::spine::walk(
             vec!["notes".into()],
             files.chain([
                 tree_entry("notes/deep", true),
@@ -1243,7 +1050,7 @@ mod tests {
     #[tokio::test]
     async fn indexing_cancel_during_discovery_leaves_no_partial_cache() {
         let app = route_test_app();
-        let (workspace, indexer) = app.state.try_workspace_and_indexer().unwrap();
+        let (workspace, indexer) = app.state.workspace.test_snapshot().unwrap();
         let scan = indexer.spine.acquire(true).await;
         let seen = std::cell::Cell::new(0);
         let result = scan.load(
@@ -1320,7 +1127,8 @@ mod tests {
     async fn indexing_state_endpoint_lists_the_levels_the_query_opens() {
         let app = route_test_app();
         app.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("indexing state test workspace")
             .write_text("notes/deep/inner/far.md", "# far\n")
             .unwrap();
@@ -1370,7 +1178,8 @@ mod tests {
     async fn index_status_preserves_its_tag_and_adds_recovery_readiness() {
         let app = route_test_app();
         app.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("index status test workspace")
             .request_recovery(chan_workspace::RecoveryAction::FullRebuild);
         let router = crate::router(app.state);
@@ -1397,7 +1206,8 @@ mod tests {
     async fn content_query_during_recovery_is_not_a_fresh_empty_result() {
         let app = route_test_app();
         app.state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("content recovery test workspace")
             .request_recovery(chan_workspace::RecoveryAction::Reconcile);
         let router = crate::router(app.state);

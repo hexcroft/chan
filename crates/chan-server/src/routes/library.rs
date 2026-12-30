@@ -39,6 +39,9 @@ use super::ws::PONG_FRAME;
 use crate::devserver::{bytes_eq, ForceQuery};
 use crate::error::{live_terminals_refusal, workspace_open_elsewhere, workspace_still_releasing};
 use crate::extract::{Bytes, Json, Path as AxumPath, Query};
+use crate::route_authority::{
+    checked, checked_fallback, RouteEffect, RouteTable, Verb, LAUNCHER, PHONE_LAUNCHER,
+};
 use crate::static_assets::{serve_launcher, serve_phone_launcher, LauncherSurface};
 use crate::{
     CloseOpPolicy, CloseOutcome, CreateWindow, DesktopWindowOp, DevserverEntry, DevserverInput,
@@ -426,7 +429,28 @@ fn admitting_launcher_router(
     )
 }
 
+/// The launcher's router over its surface's own table: the phone's where the
+/// policy carries a listener proof, and the launcher's otherwise.
 fn build_launcher_router(
+    host: LauncherHost,
+    desktop_bridge: bool,
+    serve_addr: Option<Arc<OnceLock<SocketAddr>>>,
+    policy: LauncherPolicy,
+) -> Router {
+    let table = if policy.listener_proof.is_some() {
+        PHONE_LAUNCHER
+    } else {
+        LAUNCHER
+    };
+    launcher_router_over(table, host, desktop_bridge, serve_addr, policy)
+}
+
+/// The launcher's router with every route, and the shell that is its
+/// fallback, registered against its row of `table`: a route with no row, and
+/// a fallback whose row is missing or states another effect than the shell's,
+/// answers a refusal instead of its handler.
+fn launcher_router_over(
+    table: RouteTable,
     host: LauncherHost,
     desktop_bridge: bool,
     serve_addr: Option<Arc<OnceLock<SocketAddr>>>,
@@ -460,11 +484,24 @@ fn build_launcher_router(
     });
     // Window mint is unavailable on the phone; remote view operations remain.
     let window_mint = if local_workspaces_allowed {
-        Router::new().route("/api/library/windows", post(handle_create_library_window))
+        Router::new().route(
+            "/api/library/windows",
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/windows",
+                post(handle_create_library_window),
+            ),
+        )
     } else {
         Router::new().route(
             "/api/library/windows",
-            post(|| async { local_workspace_refusal() }),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/windows",
+                post(|| async { local_workspace_refusal() }),
+            ),
         )
     };
     let window_close = if local_workspaces_allowed {
@@ -475,32 +512,75 @@ fn build_launcher_router(
     let windows = window_mint
         .route(
             "/api/library/windows/{window_id}",
-            delete(handle_discard_library_window),
+            checked(
+                table,
+                Verb::Delete,
+                "/api/library/windows/{window_id}",
+                delete(handle_discard_library_window),
+            ),
         )
         .route(
             "/api/library/windows/{window_id}/open",
-            post(handle_open_library_window),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/windows/{window_id}/open",
+                post(handle_open_library_window),
+            ),
         )
         .route(
             "/api/library/windows/{window_id}/hide",
-            post(handle_hide_library_window),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/windows/{window_id}/hide",
+                post(handle_hide_library_window),
+            ),
         )
         .route(
             "/api/library/windows/{window_id}/live-terminals",
-            get(handle_library_window_live_terminals),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/windows/{window_id}/live-terminals",
+                get(handle_library_window_live_terminals),
+            ),
         )
-        .route("/api/library/windows/{window_id}/close", window_close)
+        .route(
+            "/api/library/windows/{window_id}/close",
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/windows/{window_id}/close",
+                window_close,
+            ),
+        )
         .route(
             "/api/library/windows/{window_id}/native-terminal",
-            post(handle_claim_native_terminal),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/windows/{window_id}/native-terminal",
+                post(handle_claim_native_terminal),
+            ),
         )
         .route(
             "/api/library/windows/{window_id}/terminal-exit",
-            post(handle_answer_native_terminal_exit),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/windows/{window_id}/terminal-exit",
+                post(handle_answer_native_terminal_exit),
+            ),
         )
         .route(
             "/api/library/windows/{window_id}/label",
-            put(handle_set_library_window_label),
+            checked(
+                table,
+                Verb::Put,
+                "/api/library/windows/{window_id}/label",
+                put(handle_set_library_window_label),
+            ),
         )
         // SET the server-persisted visibility (the durable source of
         // truth the desktop mirrors on connect). Distinct from /open + /hide
@@ -508,16 +588,34 @@ fn build_launcher_router(
         // NOT persist.
         .route(
             "/api/library/windows/{window_id}/visibility",
-            post(handle_set_library_window_visibility),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/windows/{window_id}/visibility",
+                post(handle_set_library_window_visibility),
+            ),
         )
         // The tmux control-mode connections: the list the window feed also
         // carries, and a request of one, both the authority of the window
         // routes above, since a connection is a view over this library's
         // terminals as a window is.
-        .route("/api/library/tmux", get(handle_list_tmux_connections))
+        .route(
+            "/api/library/tmux",
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/tmux",
+                get(handle_list_tmux_connections),
+            ),
+        )
         .route(
             "/api/library/tmux/{connection}/request",
-            post(handle_tmux_connection_request),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/tmux/{connection}/request",
+                post(handle_tmux_connection_request),
+            ),
         )
         // Devserver connect is a desktop-bridge dispatch (like window open/hide),
         // not registry CRUD, so it lives here on the host-stated router rather
@@ -525,7 +623,12 @@ fn build_launcher_router(
         // a surface with no desktop bridge answers `NO_DESKTOP`/409 on its own.
         .route(
             "/api/library/devservers/{id}/connect",
-            post(handle_connect_devserver),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/devservers/{id}/connect",
+                post(handle_connect_devserver),
+            ),
         )
         // The connected-devserver bridge ops mirror connect: a desktop drains
         // them, a desktop-less surface answers NO_DESKTOP/409. Only the slash-free
@@ -533,31 +636,72 @@ fn build_launcher_router(
         // JSON body (a structured prefix in a path segment is proxy-fragile).
         .route(
             "/api/library/devservers/{id}/disconnect",
-            post(handle_disconnect_devserver),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/devservers/{id}/disconnect",
+                post(handle_disconnect_devserver),
+            ),
         )
         .route(
             "/api/library/devservers/{id}/native-trust",
-            put(handle_grant_devserver_native_trust).delete(handle_revoke_devserver_native_trust),
+            checked(
+                table,
+                Verb::Put,
+                "/api/library/devservers/{id}/native-trust",
+                checked(
+                    table,
+                    Verb::Delete,
+                    "/api/library/devservers/{id}/native-trust",
+                    put(handle_grant_devserver_native_trust)
+                        .delete(handle_revoke_devserver_native_trust),
+                ),
+            ),
         )
         .route(
             "/api/library/devservers/{id}/terminal",
-            post(handle_devserver_terminal),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/devservers/{id}/terminal",
+                post(handle_devserver_terminal),
+            ),
         )
         .route(
             "/api/library/devservers/{id}/workspaces/open",
-            post(handle_open_devserver_workspace),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/devservers/{id}/workspaces/open",
+                post(handle_open_devserver_workspace),
+            ),
         )
         .route(
             "/api/library/devservers/{id}/workspaces/on",
-            post(handle_devserver_workspace_on),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/devservers/{id}/workspaces/on",
+                post(handle_devserver_workspace_on),
+            ),
         )
         .route(
             "/api/library/devservers/{id}/workspaces/off",
-            post(handle_devserver_workspace_off),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/devservers/{id}/workspaces/off",
+                post(handle_devserver_workspace_off),
+            ),
         )
         .route(
             "/api/library/devservers/{id}/workspaces/forget",
-            post(handle_forget_devserver_workspace),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/devservers/{id}/workspaces/forget",
+                post(handle_forget_devserver_workspace),
+            ),
         )
         // Gateway connect/disconnect are desktop-bridge dispatches like the
         // devserver ops above -- they operate live connection state, not
@@ -565,21 +709,44 @@ fn build_launcher_router(
         // on its own.
         .route(
             "/api/library/gateways/{id}/connect",
-            post(handle_connect_gateway),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/gateways/{id}/connect",
+                post(handle_connect_gateway),
+            ),
         )
         .route(
             "/api/library/gateways/{id}/disconnect",
-            post(handle_disconnect_gateway),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/gateways/{id}/disconnect",
+                post(handle_disconnect_gateway),
+            ),
         )
         // Key generation discovers the gateway and writes the desktop's key
         // file, so it is a bridge op too.
         .route(
             "/api/library/gateways/{id}/wireguard-key",
-            post(handle_generate_gateway_wireguard_key),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/gateways/{id}/wireguard-key",
+                post(handle_generate_gateway_wireguard_key),
+            ),
         )
         // Native folder picker -- another desktop-bridge dispatch (the launcher's
         // New-Workspace "Browse…"), so it sits with the other bridge ops.
-        .route("/api/library/fs/pick-folder", post(handle_pick_folder))
+        .route(
+            "/api/library/fs/pick-folder",
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/fs/pick-folder",
+                post(handle_pick_folder),
+            ),
+        )
         .with_state(host.clone());
     let windows = if local_workspaces_allowed {
         windows.merge(tunnel_legs().with_state(host.clone()))
@@ -589,10 +756,23 @@ fn build_launcher_router(
     // The window set's two reads, the list and the feed, with the surface's
     // gate beside the host.
     let window_feed = Router::new()
-        .route("/api/library/windows", get(handle_list_library_windows))
+        .route(
+            "/api/library/windows",
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/windows",
+                get(handle_list_library_windows),
+            ),
+        )
         .route(
             "/api/library/windows/watch",
-            get(handle_watch_library_windows),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/windows/watch",
+                get(handle_watch_library_windows),
+            ),
         )
         .with_state(Arc::new(WindowFeed {
             host: host.clone(),
@@ -610,16 +790,44 @@ fn build_launcher_router(
     let workspaces = Router::new()
         .route(
             "/api/library/workspaces",
-            get(handle_list_workspaces).post(handle_add_workspace),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/workspaces",
+                checked(
+                    table,
+                    Verb::Post,
+                    "/api/library/workspaces",
+                    get(handle_list_workspaces).post(handle_add_workspace),
+                ),
+            ),
         )
-        .route("/api/library/workspaces/{id}/on", post(handle_workspace_on))
+        .route(
+            "/api/library/workspaces/{id}/on",
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/workspaces/{id}/on",
+                post(handle_workspace_on),
+            ),
+        )
         .route(
             "/api/library/workspaces/{id}/off",
-            post(handle_workspace_off),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/workspaces/{id}/off",
+                post(handle_workspace_off),
+            ),
         )
         .route(
             "/api/library/workspaces/{id}",
-            delete(handle_remove_workspace),
+            checked(
+                table,
+                Verb::Delete,
+                "/api/library/workspaces/{id}",
+                delete(handle_remove_workspace),
+            ),
         )
         .with_state(launcher_state.clone());
     // Library config: this library's own pane-highlight colour. GET + PUT on
@@ -631,19 +839,49 @@ fn build_launcher_router(
     let config = Router::new()
         .route(
             "/api/library/local-color",
-            get(handle_get_local_color).put(handle_set_local_color),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/local-color",
+                checked(
+                    table,
+                    Verb::Put,
+                    "/api/library/local-color",
+                    get(handle_get_local_color).put(handle_set_local_color),
+                ),
+            ),
         )
         .route(
             "/api/library/local-color/watch",
-            get(handle_watch_local_color),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/local-color/watch",
+                get(handle_watch_local_color),
+            ),
         )
         .route(
             "/api/library/local-theme",
-            get(handle_get_local_theme).put(handle_set_local_theme),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/local-theme",
+                checked(
+                    table,
+                    Verb::Put,
+                    "/api/library/local-theme",
+                    get(handle_get_local_theme).put(handle_set_local_theme),
+                ),
+            ),
         )
         .route(
             "/api/library/local-theme/watch",
-            get(handle_watch_local_theme),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/local-theme/watch",
+                get(handle_watch_local_theme),
+            ),
         )
         // Before the gate, so the bearer check answers a wrong method first.
         .method_not_allowed_fallback(crate::error::method_not_allowed)
@@ -655,7 +893,12 @@ fn build_launcher_router(
     let command_mint = Router::new()
         .route(
             "/api/library/command-capabilities",
-            post(handle_mint_library_command_capability),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/command-capabilities",
+                post(handle_mint_library_command_capability),
+            ),
         )
         // Before the layers, so the 405 carries the capability headers and the
         // bearer check answers a wrong method first.
@@ -675,19 +918,39 @@ fn build_launcher_router(
     let command_uses = Router::new()
         .route(
             "/api/library/command-capabilities/{capability}",
-            get(handle_library_command_snapshot),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/command-capabilities/{capability}",
+                get(handle_library_command_snapshot),
+            ),
         )
         .route(
             "/api/library/command-capabilities/{capability}/actions",
-            post(handle_library_command_action),
+            checked(
+                table,
+                Verb::Post,
+                "/api/library/command-capabilities/{capability}/actions",
+                post(handle_library_command_action),
+            ),
         )
         .route(
             "/api/library/command-capabilities/{capability}/windows/{window_id}/launch",
-            get(handle_library_command_launch),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/command-capabilities/{capability}/windows/{window_id}/launch",
+                get(handle_library_command_launch),
+            ),
         )
         .route(
             "/api/library/command-capabilities/{capability}/windows/{window_id}/live-terminals",
-            get(handle_library_command_live_terminals),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/command-capabilities/{capability}/windows/{window_id}/live-terminals",
+                get(handle_library_command_live_terminals),
+            ),
         )
         // Before the layer, so the 405 carries the capability headers.
         .method_not_allowed_fallback(crate::error::method_not_allowed)
@@ -699,11 +962,31 @@ fn build_launcher_router(
     let gateways = Router::new()
         .route(
             "/api/library/gateways",
-            get(handle_list_gateways).post(handle_add_gateway),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/gateways",
+                checked(
+                    table,
+                    Verb::Post,
+                    "/api/library/gateways",
+                    get(handle_list_gateways).post(handle_add_gateway),
+                ),
+            ),
         )
         .route(
             "/api/library/gateways/{id}",
-            put(handle_update_gateway).delete(handle_remove_gateway),
+            checked(
+                table,
+                Verb::Put,
+                "/api/library/gateways/{id}",
+                checked(
+                    table,
+                    Verb::Delete,
+                    "/api/library/gateways/{id}",
+                    put(handle_update_gateway).delete(handle_remove_gateway),
+                ),
+            ),
         )
         .with_state(launcher_state.clone());
     // Devservers: list on BOTH surfaces (a registry-less surface returns empty);
@@ -712,11 +995,31 @@ fn build_launcher_router(
     let devservers = Router::new()
         .route(
             "/api/library/devservers",
-            get(handle_list_devservers).post(handle_add_devserver),
+            checked(
+                table,
+                Verb::Get,
+                "/api/library/devservers",
+                checked(
+                    table,
+                    Verb::Post,
+                    "/api/library/devservers",
+                    get(handle_list_devservers).post(handle_add_devserver),
+                ),
+            ),
         )
         .route(
             "/api/library/devservers/{id}",
-            put(handle_update_devserver).delete(handle_remove_devserver),
+            checked(
+                table,
+                Verb::Put,
+                "/api/library/devservers/{id}",
+                checked(
+                    table,
+                    Verb::Delete,
+                    "/api/library/devservers/{id}",
+                    put(handle_update_devserver).delete(handle_remove_devserver),
+                ),
+            ),
         )
         .with_state(launcher_state);
     // The launcher-management routes (windows / workspaces / devservers) stay
@@ -730,7 +1033,15 @@ fn build_launcher_router(
     // The list's router goes first, so that its GET stays the first method
     // of the path it shares with the mint, as when one route held both.
     let launcher_api = window_feed
-        .route("/api/metrics", get(crate::routes::metrics::api_metrics))
+        .route(
+            "/api/metrics",
+            checked(
+                table,
+                Verb::Get,
+                "/api/metrics",
+                get(crate::routes::metrics::api_metrics),
+            ),
+        )
         .merge(windows)
         .merge(workspaces)
         .merge(gateways)
@@ -770,7 +1081,7 @@ fn build_launcher_router(
     {
         app.route(
             "/_chan/mobile/listener-proof",
-            post(move |req: Request<Body>| {
+checked(table, Verb::Post, "/_chan/mobile/listener-proof", post(move |req: Request<Body>| {
                 let key = Arc::clone(&key);
                 let proof_addr = proof_addr.clone();
                 async move {
@@ -790,18 +1101,18 @@ fn build_launcher_router(
                     )
                         .into_response()
                 }
-            }),
-        )
+            })))
     } else {
         app
     };
-    let app = app.fallback(move |req: Request<Body>| async move {
+    let shell: Router = Router::new().fallback(move |req: Request<Body>| async move {
         if local_workspaces_allowed {
             serve_launcher(req.uri().clone(), surface).await
         } else {
             serve_phone_launcher(req.uri().clone(), surface).await
         }
     });
+    let app = app.merge(checked_fallback(table, RouteEffect::Static, shell));
     #[cfg(test)]
     let app = crate::refusal_check::check(app);
     app
@@ -1442,15 +1753,30 @@ fn tunnel_legs() -> Router<LauncherHost> {
     Router::new()
         .route(
             chan_revtunnel::wire::CONTROL_PATH,
-            get(super::tunnel::handle_tunnel_control),
+            checked(
+                LAUNCHER,
+                Verb::Get,
+                chan_revtunnel::wire::CONTROL_PATH,
+                get(super::tunnel::handle_tunnel_control),
+            ),
         )
         .route(
             chan_revtunnel::wire::CONN_PATH,
-            get(super::tunnel::handle_tunnel_conn),
+            checked(
+                LAUNCHER,
+                Verb::Get,
+                chan_revtunnel::wire::CONN_PATH,
+                get(super::tunnel::handle_tunnel_conn),
+            ),
         )
         .route(
             chan_revtunnel::wire::STATE_PATH,
-            get(super::tunnel::handle_tunnel_state),
+            checked(
+                LAUNCHER,
+                Verb::Get,
+                chan_revtunnel::wire::STATE_PATH,
+                get(super::tunnel::handle_tunnel_state),
+            ),
         )
         // Before the gate, so the owner check answers a wrong method first.
         .method_not_allowed_fallback(crate::error::method_not_allowed)
@@ -11554,5 +11880,153 @@ mod phone_launcher_policy_tests {
             .unwrap();
         let response = router.oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod fallback_row_tests {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use axum::Router;
+    use chan_workspace::Library;
+    use tower::ServiceExt;
+
+    use super::{
+        launcher_router_over, phone_tenant_gate, LauncherHost, LauncherPolicy, ListenerProof,
+    };
+    use crate::route_authority::test_support::{with_fallback_effect, without_fallback};
+    use crate::route_authority::{RouteEffect, RouteTable, LAUNCHER, PHONE_LAUNCHER};
+    use crate::WorkspaceHost;
+
+    /// The launcher's router over `table`, as the desktop and the devserver
+    /// install theirs or, for `phone`, as the phone installs its own.
+    fn launcher(table: RouteTable, phone: bool) -> (tempfile::TempDir, Router) {
+        let cfg = tempfile::tempdir().unwrap();
+        let library = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        let builder = if phone {
+            crate::phone_route_builder()
+        } else {
+            crate::route_builder()
+        };
+        let host = Arc::new(WorkspaceHost::new(library, builder));
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let serve_addr = Arc::new(OnceLock::new());
+        serve_addr.set(local).unwrap();
+        let listener_proof = phone.then(|| ListenerProof {
+            key: Arc::new([7u8; 32]),
+            addr: Arc::new(RwLock::new(Some(local))),
+        });
+        let router = launcher_router_over(
+            table,
+            LauncherHost::Direct(host),
+            false,
+            Some(serve_addr),
+            LauncherPolicy {
+                bearer: None,
+                listener_proof,
+                local_workspaces_allowed: !phone,
+                admission: None,
+                removal: None,
+                feed_gate: None,
+            },
+        );
+        let router = if phone {
+            phone_tenant_gate(router)
+        } else {
+            router
+        };
+        (cfg, router)
+    }
+
+    /// The status, content type and body of a request's answer.
+    async fn answer(router: &Router, method: &str, uri: &str) -> (StatusCode, String, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            content_type,
+            String::from_utf8_lossy(&body).into_owned(),
+        )
+    }
+
+    /// The generated manifest, which the shell serves whether or not the
+    /// launcher's bundle is built, and a path under `/api` that no route
+    /// matches, which the shell answers 404 in the envelope.
+    const MANIFEST: &str = "/manifest.webmanifest";
+    const NO_ROUTE: &str = "/api/not-a-route";
+    const UNCLASSIFIED: &str = r#"{"error":"unclassified route"}"#;
+
+    /// The shell is a launcher's fallback only while the fallback row of its
+    /// surface's table says so. With that row left out, or restated as
+    /// another effect, every path no route matched answers the unclassified
+    /// refusal, and a named route is served as before.
+    async fn serves_its_shell_only_through_its_fallback_row(table: RouteTable, phone: bool) {
+        let (_cfg, served) = launcher(table, phone);
+        let (status, content_type, _) = answer(&served, "GET", MANIFEST).await;
+        assert_eq!(
+            (status, content_type.as_str()),
+            (StatusCode::OK, "application/manifest+json"),
+            "the shell's manifest"
+        );
+        let (status, _, body) = answer(&served, "GET", NO_ROUTE).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::NOT_FOUND, r#"{"error":"not found"}"#),
+            "the shell's answer under /api"
+        );
+
+        for (case, table) in [
+            ("no fallback row", without_fallback(table)),
+            (
+                "a fallback row of another effect",
+                with_fallback_effect(table, RouteEffect::HostAdmin),
+            ),
+        ] {
+            let (_cfg, refused) = launcher(table, phone);
+            for (method, uri) in [("GET", "/"), ("GET", MANIFEST), ("POST", NO_ROUTE)] {
+                let (status, _, body) = answer(&refused, method, uri).await;
+                assert_eq!(
+                    (status, body.as_str()),
+                    (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED),
+                    "{case}: {method} {uri}"
+                );
+            }
+            // A route with its row answers for itself: the path's two
+            // methods are its own, and a third is refused as theirs.
+            let (status, _, body) = answer(&refused, "PATCH", "/api/library/windows").await;
+            assert_eq!(
+                (status, body.as_str()),
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    r#"{"error":"method not allowed"}"#
+                ),
+                "{case}: a named route"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_launcher_serves_its_shell_only_through_its_tables_fallback_row() {
+        serves_its_shell_only_through_its_fallback_row(LAUNCHER, false).await;
+    }
+
+    #[tokio::test]
+    async fn the_phone_launcher_serves_its_shell_only_through_its_tables_fallback_row() {
+        serves_its_shell_only_through_its_fallback_row(PHONE_LAUNCHER, true).await;
     }
 }

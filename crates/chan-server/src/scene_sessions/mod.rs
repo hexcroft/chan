@@ -15,8 +15,8 @@
 //! Fan-out uses one unbounded mpsc outbox per attachment, and every
 //! server->client frame is enqueued while the session state lock is
 //! held, so each socket sees a strict per-session FIFO. The wire
-//! shapes come from `crate::routes::scene`, the single source for the
-//! scene ws contract.
+//! shapes come from `crate::path_gate::session::scene`, the single source
+//! for the scene ws contract.
 //!
 //! While a session is live the server is the single writer to disk:
 //! the flusher debounces dirty sessions to atomic CAS writes of the
@@ -61,7 +61,7 @@
 
 pub mod scene;
 
-use crate::collab_sessions::CloseEnd;
+use crate::path_gate::collab_sessions::CloseEnd;
 use chan_library::StopKind;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -75,25 +75,27 @@ use chan_workspace::{
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 
-use crate::collab_sessions::FlushWrite;
-use crate::collab_sessions::{
+use crate::disk_echo::{content_hash, DiskEchoRing};
+use crate::path_gate::collab_sessions::FlushWrite;
+use crate::path_gate::collab_sessions::{
     keep_notices, look_at_disk, unreadable_disk_hash, ClosedSessions, DurableBaseline, FreezeHold,
     Freezes, HttpReadView, HttpWriteView, KeptNotice, MergeOutcome, RecoveryNotice,
     SessionConflict, SessionState, REMOVED_DISK_MARKER, UNREADABLE_DISK_MARKER,
 };
-pub(crate) use crate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
-use crate::disk_echo::{content_hash, DiskEchoRing};
-use crate::doc_sessions::recovery::{
+pub(crate) use crate::path_gate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
+use crate::path_gate::doc_sessions::recovery::{
     self, GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind,
     RecoveryRecord, RecoveryState,
 };
-use crate::doc_sessions::Wait;
-use crate::doc_sessions::{
+use crate::path_gate::doc_sessions::Wait;
+use crate::path_gate::doc_sessions::{
     read_cell, read_cell_once_let_go, sweep_record, CellRead, Destination, CELL_RETRY,
     STOP_CELL_WARN_AFTER,
 };
+use crate::path_gate::session::scene::{PeerSceneCursor, ServerFrame};
+#[cfg(test)]
+use crate::path_gate::witness::{self, Entry, Origin, Spawner};
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
-use crate::routes::scene::{PeerSceneCursor, ServerFrame};
 use crate::self_writes::{
     check_write_preconditions, LiveAuthority, SelfWrites, WritePreconditionError,
     WritePreconditions,
@@ -102,7 +104,7 @@ use scene::{Applied, Scene, SceneError};
 
 /// A session's io lock, held under a share of the lease that covers the
 /// session's path ([`SceneSession::lock_io`]), as a document session's is.
-type IoGuard = Covered<crate::collab_sessions::IoGuard>;
+type IoGuard = Covered<crate::path_gate::collab_sessions::IoGuard>;
 
 /// Debounce between a session turning dirty and its disk flush; parity
 /// with the doc flusher and the SPA's classic autosave debounce.
@@ -147,7 +149,7 @@ pub struct SceneRegistry {
     /// conflict or a draft, for the person to be told.
     notices: Mutex<Vec<KeptNotice>>,
     #[cfg(test)]
-    read_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
+    read_gate: Mutex<Option<crate::path_gate::doc_sessions::RecordGate>>,
 }
 
 /// One live scene: the authority element state plus everything needed
@@ -180,15 +182,15 @@ pub struct SceneSession {
     #[cfg(test)]
     fail_after_preflight: AtomicBool,
     #[cfg(test)]
-    record_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
+    record_gate: Mutex<Option<crate::path_gate::doc_sessions::RecordGate>>,
     #[cfg(test)]
-    write_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
+    write_gate: Mutex<Option<crate::path_gate::doc_sessions::RecordGate>>,
     #[cfg(test)]
-    store_gate: Mutex<Option<crate::doc_sessions::StoreGate>>,
+    store_gate: Mutex<Option<crate::path_gate::doc_sessions::StoreGate>>,
     #[cfg(test)]
-    resolve_gate: Mutex<Option<crate::doc_sessions::RecordGate>>,
+    resolve_gate: Mutex<Option<crate::path_gate::doc_sessions::RecordGate>>,
     #[cfg(test)]
-    file_write_gate: Mutex<Option<crate::doc_sessions::StoreGate>>,
+    file_write_gate: Mutex<Option<crate::path_gate::doc_sessions::StoreGate>>,
 }
 
 struct AttachSink {
@@ -330,8 +332,15 @@ pub struct SceneAttachHandle {
     registry: Arc<SceneRegistry>,
     session: Arc<SceneSession>,
     attach_id: u64,
+    #[cfg(test)]
+    origin: Option<Origin>,
     replace_retry: bool,
     frames: Option<mpsc::UnboundedReceiver<String>>,
+    /// The generation the attach was admitted in. A push takes no admission,
+    /// so its acceptance checks that the gate is open in this one: a reset or
+    /// an import that began another since leaves the attachment taking no
+    /// edit.
+    generation: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -470,7 +479,9 @@ pub enum PushError {
     Closed,
     #[error("the drawing was replaced; reconnect to send edits")]
     Replaced,
-    /// A storage reset is under way (see the document registry's).
+    /// A storage reset is under way, or a reset or an import began a
+    /// generation after the attach was admitted (see the document
+    /// registry's).
     #[error("the workspace is being reset; the edit was not applied and is sent again later")]
     Resetting,
     /// The session is in the removed state: it takes no edit until a file is
@@ -493,8 +504,8 @@ fn now_unix_millis() -> i64 {
 }
 
 /// Serialization of the scene wire frames cannot fail: every shape is
-/// string-keyed plain data. The pin tests in routes/scene.rs would
-/// catch a change that breaks this before it could panic here.
+/// string-keyed plain data. The pin tests in path_gate/session/scene.rs
+/// would catch a change that breaks this before it could panic here.
 fn serialize(frame: &ServerFrame) -> String {
     serde_json::to_string(frame).expect("serialize scene server frame")
 }
@@ -638,7 +649,7 @@ impl SceneState {
 impl SceneSession {
     fn new(path: &str, seed_text: &str, scene: Scene, stat: &FileStat) -> Self {
         #[cfg(test)]
-        crate::collab_sessions::worked_on::note(path);
+        crate::path_gate::collab_sessions::worked_on::note(path);
         // The seed is disk-adopted content: a stale read serving those
         // raw bytes back later must count as an echo, not an external
         // edit. The ring holds raw file text, not the serialize_file
@@ -710,7 +721,7 @@ impl SceneSession {
         record: RecoveryRecord,
     ) -> Result<Self, String> {
         #[cfg(test)]
-        crate::collab_sessions::worked_on::note(path);
+        crate::path_gate::collab_sessions::worked_on::note(path);
         let mut session = Self::settle_recovery(path, disk, unreadable_disk, record)?;
         session
             .state
@@ -1144,7 +1155,7 @@ impl SceneSession {
     /// Hold this session's next record write or removal at its gate, after
     /// its capture, as a document session's.
     #[cfg(test)]
-    pub(crate) fn test_hold_next_record(&self, gate: crate::doc_sessions::RecordGate) {
+    pub(crate) fn test_hold_next_record(&self, gate: crate::path_gate::doc_sessions::RecordGate) {
         *self
             .record_gate
             .lock()
@@ -1154,7 +1165,7 @@ impl SceneSession {
     /// Hold the IO of this session's next record write or removal inside its
     /// blocking job, as a document session's.
     #[cfg(test)]
-    pub(crate) fn test_hold_next_store(&self, gate: crate::doc_sessions::StoreGate) {
+    pub(crate) fn test_hold_next_store(&self, gate: crate::path_gate::doc_sessions::StoreGate) {
         *self
             .store_gate
             .lock()
@@ -1164,7 +1175,7 @@ impl SceneSession {
     /// Hold this session's next write of its file inside the blocking job
     /// that does it, as a document session's.
     #[cfg(test)]
-    pub(crate) fn test_hold_in_next_write(&self, gate: crate::doc_sessions::StoreGate) {
+    pub(crate) fn test_hold_in_next_write(&self, gate: crate::path_gate::doc_sessions::StoreGate) {
         *self
             .file_write_gate
             .lock()
@@ -1188,7 +1199,7 @@ impl SceneSession {
     /// Hold this session's next reload that resolves between its change of
     /// the session and its record step.
     #[cfg(test)]
-    pub(crate) fn test_hold_after_resolve(&self, gate: crate::doc_sessions::RecordGate) {
+    pub(crate) fn test_hold_after_resolve(&self, gate: crate::path_gate::doc_sessions::RecordGate) {
         *self
             .resolve_gate
             .lock()
@@ -1212,7 +1223,7 @@ impl SceneSession {
     /// capture that decides it and before the write, as a document
     /// session's.
     #[cfg(test)]
-    pub(crate) fn test_hold_next_write(&self, gate: crate::doc_sessions::RecordGate) {
+    pub(crate) fn test_hold_next_write(&self, gate: crate::path_gate::doc_sessions::RecordGate) {
         *self
             .write_gate
             .lock()
@@ -1256,7 +1267,7 @@ impl SceneSession {
     /// session outside its registry's gate.
     #[cfg(test)]
     async fn persist_pending_recovery(self: &Arc<Self>, workspace: &Arc<Workspace>) {
-        let cover = crate::doc_sessions::test_cover(&self.path).await;
+        let cover = crate::path_gate::doc_sessions::test_cover(&self.path).await;
         self.persist_pending_recovery_under(workspace, cover).await;
     }
 
@@ -1293,6 +1304,13 @@ impl SceneSession {
     #[cfg(test)]
     pub fn attach_count(&self) -> usize {
         self.attach_count.load(Ordering::Relaxed)
+    }
+
+    /// Whether the session is dirty and whether a prompt flush is pending.
+    #[cfg(test)]
+    pub(in crate::path_gate) fn test_flush_state(&self) -> (bool, bool) {
+        let st = self.lock_state();
+        (st.session_state.is_dirty(), st.flush_now)
     }
 
     /// Swap the echo ring for one with a short TTL so tests can
@@ -1429,7 +1447,7 @@ impl SceneSession {
     ) -> Result<HttpReplaceOutcome, SceneError> {
         let incoming = Scene::parse(body);
         #[cfg(test)]
-        crate::collab_sessions::worked_on::note(&self.path);
+        crate::path_gate::collab_sessions::worked_on::note(&self.path);
         let mut st = self.lock_state();
         // Frozen first, as a document session's: a write met by a close
         // that holds the editors is refused, not judged again.
@@ -1880,7 +1898,7 @@ impl SceneSession {
     ///
     /// The reload runs under `cover`, a lease that covers the session's path,
     /// which its io lock is taken under.
-    pub(crate) async fn reload_conflict_under(
+    pub(in crate::path_gate) async fn reload_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
@@ -1921,7 +1939,7 @@ impl SceneSession {
         editors: &Freezes,
         chosen: &ChosenOver,
     ) -> Resolution {
-        let cover = crate::doc_sessions::test_cover(&self.path).await;
+        let cover = crate::path_gate::doc_sessions::test_cover(&self.path).await;
         self.reload_conflict_under(workspace, editors, chosen, cover)
             .await
     }
@@ -2021,7 +2039,7 @@ impl SceneSession {
     ///
     /// The overwrite runs under `cover`, a lease that covers the session's
     /// path, which goes with the io lock into its flush.
-    pub(crate) async fn overwrite_conflict_under(
+    pub(in crate::path_gate) async fn overwrite_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
@@ -2112,7 +2130,7 @@ impl SceneSession {
         editors: &Freezes,
         chosen: &ChosenOver,
     ) -> Resolution {
-        let cover = crate::doc_sessions::test_cover(&self.path).await;
+        let cover = crate::path_gate::doc_sessions::test_cover(&self.path).await;
         self.overwrite_conflict_under(workspace, self_writes, editors, chosen, cover)
             .await
     }
@@ -2371,8 +2389,11 @@ impl SceneAttachHandle {
     /// lost the merge everywhere, nothing to fan), and the ack says
     /// that the push changed nothing. An Err means the
     /// route should answer an `error` frame and drop this attachment;
-    /// the authority scene is untouched (the push is all-or-nothing). A
-    /// session in the removed state takes none ([`PushError::Removed`]), nor
+    /// the authority scene is untouched (the push is all-or-nothing). An
+    /// attachment whose generation the gate has left, by a reset or an
+    /// import that began another since its attach, takes none, as a frozen
+    /// registry takes none ([`PushError::Resetting`]). A session in the
+    /// removed state takes none ([`PushError::Removed`]), nor
     /// does one a move or a delete holds, from its flag on
     /// ([`PushError::Moving`]): either sets its flag under the state lock this
     /// push holds to its end, so a push that took the lock first is in the
@@ -2389,6 +2410,14 @@ impl SceneAttachHandle {
             return Err(PushError::Closed);
         }
         if self.registry.freezes.held() {
+            return Err(PushError::Resetting);
+        }
+        // A push takes no admission, so it is accepted only while the gate
+        // is open in the generation its attach was admitted in: once a reset
+        // or an import began another, a busy restore of the same workspace
+        // included, the attachment takes no edit and its canvas attaches
+        // again. Checked under the state lock, before anything changes.
+        if !self.registry.gate.open_in(self.generation) {
             return Err(PushError::Resetting);
         }
         // A move or a delete holds the session: the canvas dials again, as a
@@ -2417,6 +2446,14 @@ impl SceneAttachHandle {
             st.mark_dirty();
             st.recovery_pending = true;
         }
+        #[cfg(test)]
+        self.registry.gate.test_witness().record(Entry::Push {
+            origin: self.origin,
+            generation: self.generation,
+            attach_id: self.attach_id,
+            path: self.session.path.clone(),
+            version: st.version,
+        });
         let ok = serialize(&ServerFrame::PushOk {
             version: st.version,
             changed,
@@ -2462,17 +2499,29 @@ impl SceneAttachHandle {
 impl Drop for SceneAttachHandle {
     fn drop(&mut self) {
         let mut st = self.session.lock_state();
-        st.attaches.remove(&self.attach_id);
+        let _removed = st.attaches.remove(&self.attach_id).is_some();
         if st.cursors.remove(&self.attach_id).is_some() {
             let frame = serialize(&ServerFrame::CursorGone { id: self.attach_id });
             st.fan(&frame);
         }
         let last = st.attaches.is_empty();
-        if last && !self.session.closed.load(Ordering::Relaxed) {
+        let asked = last && !self.session.closed.load(Ordering::Relaxed);
+        if asked {
             self.session
                 .detached_at
                 .store(now_unix_millis(), Ordering::Relaxed);
             st.flush_now = true;
+        }
+        #[cfg(test)]
+        if _removed {
+            self.registry.gate.test_witness().record(Entry::Detach {
+                origin: self.origin,
+                generation: self.generation,
+                attach_id: self.attach_id,
+                path: self.session.path.clone(),
+                dirty: st.session_state.is_dirty(),
+                asked,
+            });
         }
         drop(st);
         self.session.attach_count.fetch_sub(1, Ordering::Relaxed);
@@ -2513,7 +2562,7 @@ impl SceneRegistry {
     /// Hold the next first attach once it holds its path's lock, before its
     /// disk read, as the document registry's.
     #[cfg(test)]
-    pub(crate) fn test_hold_next_read(&self, gate: crate::doc_sessions::RecordGate) {
+    pub(crate) fn test_hold_next_read(&self, gate: crate::path_gate::doc_sessions::RecordGate) {
         *self
             .read_gate
             .lock()
@@ -2566,7 +2615,7 @@ impl SceneRegistry {
     /// at what each tells of: a notice whose draft or set-aside record is
     /// gone ends. Blocking.
     pub(crate) fn recovery_notices_on_disk(&self, workspace: &Workspace) -> Vec<RecoveryNotice> {
-        crate::collab_sessions::notices_still_there(
+        crate::path_gate::collab_sessions::notices_still_there(
             &self.notices,
             self.recovery_notices(),
             workspace,
@@ -2610,20 +2659,39 @@ impl SceneRegistry {
         self.lock_sessions().values().cloned().collect()
     }
 
-    /// Attach to the session for `path`, creating it from disk on the
-    /// first attachment. The returned handle's frame stream already
-    /// carries the full snapshot, enqueued under the same lock that
-    /// registers the attachment, so no update can slip in between.
-    ///
-    /// Run in the caller's operation, or as one of its own from a bare test
-    /// body.
+    /// [`Self::attach_in`] in the gate's generation read at the call: a
+    /// test's stand-in for a canvas's dial.
+    #[cfg(test)]
     pub async fn attach(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
         window_id: &str,
     ) -> Result<SceneAttachHandle, AttachError> {
-        path_gate::entry(self.attach_admitted(workspace, path, window_id)).await
+        self.attach_in(workspace, path, window_id, self.gate.test_generation())
+            .await
+    }
+
+    /// Attach to the session for `path`, creating it from disk on the
+    /// first attachment. The returned handle's frame stream already
+    /// carries the full snapshot, enqueued under the same lock that
+    /// registers the attachment, so no update can slip in between.
+    ///
+    /// The attach is admitted in the generation `expected` its dial was
+    /// minted in, so a dial minted before a reset or an import began another
+    /// is busy and registers nothing; the handle keeps `expected` for its
+    /// pushes.
+    ///
+    /// Run in the caller's operation, or as one of its own from a bare test
+    /// body.
+    pub(in crate::path_gate) async fn attach_in(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        window_id: &str,
+        expected: u64,
+    ) -> Result<SceneAttachHandle, AttachError> {
+        path_gate::entry(self.attach_admitted(workspace, path, window_id, expected)).await
     }
 
     async fn attach_admitted(
@@ -2631,6 +2699,7 @@ impl SceneRegistry {
         workspace: &Arc<Workspace>,
         path: &str,
         window_id: &str,
+        expected: u64,
     ) -> Result<SceneAttachHandle, AttachError> {
         // One spelling of a path, as the document registry keys on.
         let path =
@@ -2648,7 +2717,7 @@ impl SceneRegistry {
             // could not represent).
             let lease = self
                 .gate
-                .admit(Op::Attach, vec![path.to_owned()], None)
+                .admit(Op::Attach, expected, vec![path.to_owned()], None)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
             // A move or a delete holds the session: the canvas dials again and
@@ -2674,14 +2743,15 @@ impl SceneRegistry {
                 // A file back at a removed session's path folds in before
                 // the page attaches, under the attach's lease; parity with
                 // doc_sessions.
-                if crate::doc_sessions::file_is_back(workspace, path).await {
+                if crate::path_gate::doc_sessions::file_is_back(workspace, path).await {
                     reconcile_session_under(&session, workspace, lease.share()).await;
                 }
             }
             {
                 let sessions = self.lock_sessions();
                 if let Some(session) = sessions.get(path) {
-                    if let Some(handle) = self.register_attach(session.clone(), window_id) {
+                    if let Some(handle) = self.register_attach(session.clone(), window_id, expected)
+                    {
                         return Ok(handle);
                     }
                 }
@@ -2738,7 +2808,7 @@ impl SceneRegistry {
             match sessions.get(path) {
                 Some(existing) if !existing.closed.load(Ordering::Relaxed) => {
                     let session = existing.clone();
-                    if let Some(handle) = self.register_attach(session, window_id) {
+                    if let Some(handle) = self.register_attach(session, window_id, expected) {
                         return Ok(handle);
                     }
                     // Raced a close between the lookups; start over.
@@ -2747,7 +2817,7 @@ impl SceneRegistry {
                     let session = Arc::new(session);
                     sessions.insert(path.to_string(), session.clone());
                     let handle = self
-                        .register_attach(session, window_id)
+                        .register_attach(session, window_id, expected)
                         .expect("fresh session cannot be closed under the map lock");
                     return Ok(handle);
                 }
@@ -2756,23 +2826,34 @@ impl SceneRegistry {
     }
 
     /// The load every open makes ([`Self::load_recoveries_with`] and
-    /// [`GoneFiles::Draft`]): a test's stand-in for a workspace's open, a
-    /// top-level operation of the path gate's checks wherever the test runs
-    /// it.
+    /// [`GoneFiles::Draft`]) in the gate's generation read at the call: a
+    /// test's stand-in for a workspace's open, a top-level operation of the
+    /// path gate's checks wherever the test runs it.
     #[cfg(test)]
     pub(crate) async fn load_recoveries(&self, workspace: &Arc<Workspace>) {
-        path_gate::top_level(self.load_recoveries_with(workspace, GoneFiles::Draft)).await;
+        path_gate::top_level(self.load_recoveries_with(
+            workspace,
+            GoneFiles::Draft,
+            self.gate.test_generation(),
+        ))
+        .await;
     }
 
-    /// [`Self::load_records`], run in the caller's operation, or as one of
-    /// its own from a bare test body.
-    pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
-        path_gate::entry(self.load_records(workspace, gone)).await;
+    /// [`Self::load_records`] in the generation `expected`, as the document
+    /// registry's load is admitted, run in the caller's operation, or as one
+    /// of its own from a bare test body.
+    pub(crate) async fn load_recoveries_with(
+        &self,
+        workspace: &Arc<Workspace>,
+        gone: GoneFiles,
+        expected: u64,
+    ) {
+        path_gate::entry(self.load_records(workspace, gone, expected)).await;
     }
 
     /// Load every drawing record a previous process left, before the
     /// workspace serves a request; the document registry's
-    /// [`load_recoveries_with`](crate::doc_sessions::DocRegistry::load_recoveries_with)
+    /// [`load_recoveries_with`](crate::path_gate::doc_sessions::DocRegistry::load_recoveries_with)
     /// rule, for scenes. A record whose drawing this reader cannot read is
     /// set aside as any record it cannot use. Each path's admission, as
     /// recovery, also through a closed gate, is awaited without a thread, and
@@ -2782,7 +2863,9 @@ impl SceneRegistry {
     /// job holds a share of the path's lease until it returns, so an open
     /// whose task is aborted meanwhile lets no other work on the path past
     /// the key while the job can still write.
-    async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+    async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Recoveries);
         let listed = Arc::clone(workspace);
         let paths =
             match tokio::task::spawn_blocking(move || recovery::list(&listed, RecoveryKind::Scene))
@@ -2803,7 +2886,11 @@ impl SceneRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let lease = match self.gate.admit(Op::Recover, vec![path.clone()], None).await {
+            let lease = match self
+                .gate
+                .admit(Op::Recover, expected, vec![path.clone()], None)
+                .await
+            {
                 Ok(lease) => lease,
                 Err(Busy) => {
                     tracing::warn!(
@@ -2858,10 +2945,14 @@ impl SceneRegistry {
     /// None when the session is closed (caller retries against the
     /// map). Callers hold the registry map lock, which is what makes
     /// the closed check race-free against the reaper and `close_all`.
+    ///
+    /// The handle keeps `expected`, the generation the attach was admitted
+    /// in, which every push of the attachment is accepted in.
     fn register_attach(
         self: &Arc<Self>,
         session: Arc<SceneSession>,
         window_id: &str,
+        expected: u64,
     ) -> Option<SceneAttachHandle> {
         let attach_id = self.next_attach_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -2893,8 +2984,11 @@ impl SceneRegistry {
             registry: Arc::clone(self),
             session,
             attach_id,
+            #[cfg(test)]
+            origin: witness::origin(),
             replace_retry: false,
             frames: Some(rx),
+            generation: expected,
         })
     }
 
@@ -2909,27 +3003,60 @@ impl SceneRegistry {
     /// session a move or a delete holds ([`MoveState`]) is passed over once
     /// admitted and keeps what it owes the same way, for a tick once the hold
     /// has ended.
-    pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
-        path_gate::entry(self.flush_due(workspace, self_writes)).await;
+    ///
+    /// Each try is made in the generation `expected`, the one the flusher
+    /// read with `workspace` from the workspace cell ([`read_cell`]): a gate
+    /// that has left it admits none of them, and every session keeps what it
+    /// owes for a tick that reads the cell again.
+    pub(in crate::path_gate) async fn flush_pass_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+        expected: u64,
+    ) {
+        path_gate::entry(self.flush_due(workspace, self_writes, expected)).await;
     }
 
-    async fn flush_due(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
+    /// [`Self::flush_pass_in`] in the gate's generation read at the call: the
+    /// sweep as a test runs it.
+    #[cfg(test)]
+    pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
+        self.flush_pass_in(workspace, self_writes, self.gate.test_generation())
+            .await;
+    }
+
+    async fn flush_due(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::SceneFlusher);
         for session in self.sessions_snapshot() {
             let (due, recovery_pending) = {
                 let st = session.lock_state();
-                (
-                    st.flush_now
-                        || st
-                            .session_state
-                            .dirty_since()
-                            .is_some_and(|since| since.elapsed() >= SCENE_FLUSH_DEBOUNCE),
-                    st.recovery_pending,
-                )
+                let due = st.flush_now
+                    || st
+                        .session_state
+                        .dirty_since()
+                        .is_some_and(|since| since.elapsed() >= SCENE_FLUSH_DEBOUNCE);
+                #[cfg(test)]
+                if due || st.session_state.is_dirty() || st.recovery_pending {
+                    if let Some(Origin::Background {
+                        spawner: Spawner::SceneFlusher,
+                        pass,
+                    }) = witness::origin()
+                    {
+                        self.gate.test_witness().record(Entry::Sample {
+                            pass,
+                            path: session.path.clone(),
+                            flush_now: st.flush_now,
+                            due,
+                        });
+                    }
+                }
+                (due, st.recovery_pending)
             };
             if !(due || recovery_pending) {
                 continue;
             }
-            let Some(cover) = self.gate.try_admit(Op::Flush, &session.path) else {
+            let Some(cover) = self.gate.try_admit(Op::Flush, expected, &session.path) else {
                 continue;
             };
             // A move or a delete holds the session: what it owes stays in its
@@ -2953,24 +3080,35 @@ impl SceneRegistry {
     /// the closed flag and reseeds.
     ///
     /// As the document registry's reaper
-    /// ([`DocRegistry::reap_pass`](crate::doc_sessions::DocRegistry::reap_pass)),
+    /// ([`DocRegistry::reap_pass_in`](crate::path_gate::doc_sessions::DocRegistry::reap_pass_in)),
     /// in the path gate's order: each session the pass looked at is tried at
     /// the gate without waiting, then its `io_lock` and record lock, and one
     /// whose path is busy or whose write is in flight is left for a later
     /// pass. Under the map lock the session must still be the map's at its
     /// path, and under its state lock it is judged as before: detached past
     /// the grace, clean, with a record that says its state, and held by no
-    /// move or delete ([`MoveState`]), whose hold leaves it open.
-    pub fn reap_pass(&self) {
-        path_gate::entry_now(|| self.reap_detached());
+    /// move or delete ([`MoveState`]), whose hold leaves it open. Each
+    /// session is tried in the generation `expected`, the one the flusher
+    /// read from the workspace cell: a gate that has left it admits none.
+    pub(in crate::path_gate) fn reap_pass_in(&self, expected: u64) {
+        path_gate::entry_now(|| self.reap_detached(expected));
     }
 
-    fn reap_detached(&self) {
+    /// [`Self::reap_pass_in`] in the gate's generation read at the call: the
+    /// reaper as a test runs it.
+    #[cfg(test)]
+    pub fn reap_pass(&self) {
+        self.reap_pass_in(self.gate.test_generation());
+    }
+
+    fn reap_detached(&self, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::SceneFlusher);
         let now = now_unix_millis();
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
             // next pass looks again.
-            let Some(_path) = self.gate.try_admit(Op::Reap, &session.path) else {
+            let Some(_path) = self.gate.try_admit(Op::Reap, expected, &session.path) else {
                 continue;
             };
             // Left for a later pass while a write of it is in flight, as
@@ -3013,22 +3151,32 @@ impl SceneRegistry {
     /// whose scene reached neither its file nor its record is kept open in
     /// the registry, with its attachments, and told so. The answer names
     /// both. As the document registry's close
-    /// ([`close_all_admitted`](crate::doc_sessions::DocRegistry::close_all_admitted)),
+    /// ([`close_all_admitted`](crate::path_gate::doc_sessions::DocRegistry::close_all_admitted)),
     /// each session is closed under its path's admission as lifecycle work,
-    /// and one whose path is not admitted in time is kept open as it is and
-    /// its path answered apart.
+    /// in the generation `expected` that the caller's root fence began, and
+    /// one whose path is not admitted in time is kept open as it is and its
+    /// path answered apart.
     pub(crate) async fn close_all_admitted(
         &self,
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
+        expected: u64,
     ) -> (ClosedSessions, Vec<String>) {
-        path_gate::entry(self.close_sessions(reason, workspace, self_writes, CloseEnd::Keep)).await
+        path_gate::entry(self.close_sessions(
+            reason,
+            workspace,
+            self_writes,
+            CloseEnd::Keep,
+            expected,
+        ))
+        .await
     }
 
-    /// [`Self::close_all_admitted`], a path not admitted in time named among
-    /// the kept: the close as a test reads it, a top-level operation of the
-    /// path gate's checks wherever the test runs it.
+    /// [`Self::close_all_admitted`] in the gate's generation read at the
+    /// call, a path not admitted in time named among the kept: the close as
+    /// a test reads it, a top-level operation of the path gate's checks
+    /// wherever the test runs it.
     #[cfg(test)]
     pub async fn close_all(
         &self,
@@ -3036,8 +3184,13 @@ impl SceneRegistry {
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> ClosedSessions {
-        let (mut closed, busy) =
-            path_gate::top_level(self.close_all_admitted(reason, workspace, self_writes)).await;
+        let (mut closed, busy) = path_gate::top_level(self.close_all_admitted(
+            reason,
+            workspace,
+            self_writes,
+            self.gate.test_generation(),
+        ))
+        .await;
         closed.kept.extend(busy);
         closed.kept.sort();
         closed
@@ -3053,20 +3206,36 @@ impl SceneRegistry {
     /// and its record as they were, and named nowhere: each of its sockets
     /// tells its board, at the end of its shutdown grace, what the session
     /// shows of its scene (`SceneAttachHandle::unconfirmed_at_shutdown`), and
-    /// a drawing whose outcome is not known is then told `closed`.
+    /// a drawing whose outcome is not known is then told `closed`. So is
+    /// every session where the gate has left the generation `expected`, the
+    /// one its caller read with `workspace`: each admission is made in it.
+    pub(in crate::path_gate) async fn close_all_at_shutdown_in(
+        &self,
+        workspace: Option<&Arc<Workspace>>,
+        self_writes: &SelfWrites,
+        stop: StopKind,
+        expected: u64,
+    ) -> ClosedSessions {
+        let end = match stop {
+            StopKind::Close => CloseEnd::ForGood,
+            StopKind::Exit => CloseEnd::Exit,
+        };
+        path_gate::entry(self.close_sessions("shutdown", workspace, self_writes, end, expected))
+            .await
+            .0
+    }
+
+    /// [`Self::close_all_at_shutdown_in`] in the gate's generation read at
+    /// the call: the shutdown's close as a test runs it.
+    #[cfg(test)]
     pub async fn close_all_at_shutdown(
         &self,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
         stop: StopKind,
     ) -> ClosedSessions {
-        let end = match stop {
-            StopKind::Close => CloseEnd::ForGood,
-            StopKind::Exit => CloseEnd::Exit,
-        };
-        path_gate::entry(self.close_sessions("shutdown", workspace, self_writes, end))
+        self.close_all_at_shutdown_in(workspace, self_writes, stop, self.gate.test_generation())
             .await
-            .0
     }
 
     /// The body of both closes; `end` says whether a session whose scene
@@ -3082,7 +3251,10 @@ impl SceneRegistry {
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
         end: CloseEnd,
+        expected: u64,
     ) -> (ClosedSessions, Vec<String>) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
         let keep = end == CloseEnd::Keep;
         let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
@@ -3090,13 +3262,13 @@ impl SceneRegistry {
         // before it. A record write not admitted here is the close's to make.
         if keep {
             if let Some(ws) = workspace {
-                self.record_each(&sessions, ws).await;
+                self.record_each(&sessions, ws, expected).await;
             }
         }
         let mut closed = ClosedSessions::default();
         let mut busy = Vec::new();
         for session in sessions {
-            let Some(cover) = self.close_admission(&session.path).await else {
+            let Some(cover) = self.close_admission(&session.path, expected).await else {
                 busy.push(session.path.clone());
                 continue;
             };
@@ -3156,12 +3328,13 @@ impl SceneRegistry {
     }
 
     /// `path`'s admission for a session's part in a close of the editors,
-    /// as lifecycle work: None, told in the log, where the path was not
-    /// admitted in time, and the session is left as it is.
-    async fn close_admission(&self, path: &str) -> Option<Lease> {
+    /// as lifecycle work in the generation `expected`: None, told in the
+    /// log, where the path was not admitted in time or the gate has left
+    /// `expected`, and the session is left as it is.
+    async fn close_admission(&self, path: &str, expected: u64) -> Option<Lease> {
         match self
             .gate
-            .admit(Op::Close, vec![path.to_owned()], None)
+            .admit(Op::Close, expected, vec![path.to_owned()], None)
             .await
         {
             Ok(lease) => Some(lease),
@@ -3177,17 +3350,20 @@ impl SceneRegistry {
     }
 
     /// Write or remove each of `sessions`' records for its state now, each
-    /// under its path's admission as lifecycle work, and answer the paths not
-    /// admitted in time, whose records are as they were. A failure is logged
-    /// and leaves the record pending.
+    /// under its path's admission as lifecycle work in the generation
+    /// `expected`, and answer the paths not admitted, whose records are as
+    /// they were. A failure is logged and leaves the record pending.
     async fn record_each(
         &self,
         sessions: &[Arc<SceneSession>],
         workspace: &Arc<Workspace>,
+        expected: u64,
     ) -> Vec<String> {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
         let mut busy = Vec::new();
         for session in sessions {
-            let Some(cover) = self.close_admission(&session.path).await else {
+            let Some(cover) = self.close_admission(&session.path, expected).await else {
                 busy.push(session.path.clone());
                 continue;
             };
@@ -3199,31 +3375,34 @@ impl SceneRegistry {
     }
 
     /// Write or remove every session's record for its state now, before any
-    /// file is written, as the document registry's `record_all`.
-    pub(crate) async fn record_all(&self, workspace: &Arc<Workspace>) {
-        self.record_all_admitted(workspace).await;
-    }
-
-    /// [`Self::record_all`], answering the paths whose record write was not
-    /// admitted in time.
-    pub(crate) async fn record_all_admitted(&self, workspace: &Arc<Workspace>) -> Vec<String> {
-        path_gate::entry(self.record_each(&self.sessions_snapshot(), workspace)).await
+    /// file is written, as the document registry's `record_all_in`, each in
+    /// the generation `expected`, answering the paths whose record write was
+    /// not admitted in time or not in that generation.
+    pub(in crate::path_gate) async fn record_all_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        expected: u64,
+    ) -> Vec<String> {
+        path_gate::entry(self.record_each(&self.sessions_snapshot(), workspace, expected)).await
     }
 
     /// Flush every session and write or remove its record for the state the
     /// flush leaves, closing none, and return the paths whose scene reached
     /// neither its file nor its record: what a removal or a turn-off asks
     /// before it closes anything, once both kinds are recorded, as the
-    /// document registry's does.
+    /// document registry's does, each admitted in the generation `expected`.
     pub(crate) async fn flush_and_record_all(
         &self,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
+        expected: u64,
     ) -> Vec<String> {
         path_gate::entry(async {
+            #[cfg(test)]
+            let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
             let mut unrecorded = Vec::new();
             for session in self.sessions_snapshot() {
-                let Some(cover) = self.close_admission(&session.path).await else {
+                let Some(cover) = self.close_admission(&session.path, expected).await else {
                     unrecorded.push(session.path.clone());
                     continue;
                 };
@@ -3240,17 +3419,22 @@ impl SceneRegistry {
         .await
     }
 
-    /// [`Self::flush_all_admitted`], a path not admitted in time named among
-    /// those still not on disk: the flush as a test reads it, a top-level
-    /// operation of the path gate's checks wherever the test runs it.
+    /// [`Self::flush_all_admitted`] in the gate's generation read at the
+    /// call, a path not admitted in time named among those still not on
+    /// disk: the flush as a test reads it, a top-level operation of the path
+    /// gate's checks wherever the test runs it.
     #[cfg(test)]
     pub async fn flush_all(
         &self,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
     ) -> Vec<String> {
-        let (mut unwritten, busy) =
-            path_gate::top_level(self.flush_all_admitted(workspace, self_writes)).await;
+        let (mut unwritten, busy) = path_gate::top_level(self.flush_all_admitted(
+            workspace,
+            self_writes,
+            self.gate.test_generation(),
+        ))
+        .await;
         unwritten.extend(busy);
         unwritten.sort();
         unwritten
@@ -3259,16 +3443,20 @@ impl SceneRegistry {
     /// Flush every session now, closing none. Returns the paths whose scene
     /// is still not on disk, and apart from them those whose path was not
     /// admitted in time, as the document registry's
-    /// [`flush_all_admitted`](crate::doc_sessions::DocRegistry::flush_all_admitted).
+    /// [`flush_all_admitted`](crate::path_gate::doc_sessions::DocRegistry::flush_all_admitted),
+    /// each admitted in the generation `expected`.
     pub(crate) async fn flush_all_admitted(
         &self,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
+        expected: u64,
     ) -> (Vec<String>, Vec<String>) {
         path_gate::entry(async {
+            #[cfg(test)]
+            let _pass = self.gate.test_witness().pass(Spawner::Shutdown);
             let (mut unwritten, mut busy) = (Vec::new(), Vec::new());
             for session in self.sessions_snapshot() {
-                let Some(cover) = self.close_admission(&session.path).await else {
+                let Some(cover) = self.close_admission(&session.path, expected).await else {
                     busy.push(session.path.clone());
                     continue;
                 };
@@ -3292,7 +3480,7 @@ impl SceneRegistry {
             .iter()
             .filter(|(path, session)| {
                 !session.closed.load(Ordering::Relaxed)
-                    && crate::collab_sessions::at_or_under(path, at)
+                    && crate::path_gate::collab_sessions::at_or_under(path, at)
             })
             .map(|(path, _)| path.clone())
             .collect()
@@ -3307,7 +3495,7 @@ impl SceneRegistry {
     ///
     /// Under `held`, a lease its caller holds, which must cover `path`
     /// ([`Self::covering`]): one that does not is the error.
-    pub(crate) async fn flush_path(
+    pub(in crate::path_gate) async fn flush_path(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
@@ -3328,8 +3516,12 @@ impl SceneRegistry {
 
     /// A share of `held`, a lease its caller holds, for work on `path`, as
     /// the document registry's
-    /// [`covering`](crate::doc_sessions::DocRegistry::covering).
-    pub(crate) fn covering(&self, held: &Lease, path: &str) -> Result<Lease, ChanError> {
+    /// [`covering`](crate::path_gate::doc_sessions::DocRegistry::covering).
+    pub(in crate::path_gate) fn covering(
+        &self,
+        held: &Lease,
+        path: &str,
+    ) -> Result<Lease, ChanError> {
         held.covering(&self.gate, path)
             .map_err(|error: Uncovered| ChanError::Io(error.to_string()))
     }
@@ -3358,7 +3550,7 @@ impl SceneRegistry {
     /// Under `held`, the move's lease, which must cover `path`
     /// ([`Self::covering`]): one that does not is [`Refused::Failed`], before
     /// anything is taken.
-    pub(crate) fn prepare_for_move(
+    pub(in crate::path_gate) fn prepare_for_move(
         &self,
         path: &str,
         held: &Lease,
@@ -3394,7 +3586,7 @@ impl SceneRegistry {
     /// A session another token holds is [`Refused::Busy`], and a path `held`
     /// does not cover is [`Refused::Failed`]: either ends the hold, every flag
     /// it set taken back and every io lock it took let go.
-    pub(crate) async fn hold_delete(
+    pub(in crate::path_gate) async fn hold_delete(
         &self,
         paths: &[String],
         held: &Lease,
@@ -3413,7 +3605,7 @@ impl SceneRegistry {
 
     /// Prepare `path`, at or under the destination of a create, a move or a
     /// copy, whose file the document registry's preparation proved absent
-    /// ([`DocRegistry::prepare_destination`](crate::doc_sessions::DocRegistry::prepare_destination)),
+    /// ([`DocRegistry::prepare_destination`](crate::path_gate::doc_sessions::DocRegistry::prepare_destination)),
     /// for what lands there, under a share of `held`, a lease its caller
     /// holds that must cover `path` ([`Self::covering`]): one that does not
     /// is [`Refused::Failed`], before the session is looked up.
@@ -3439,7 +3631,7 @@ impl SceneRegistry {
     /// nothing changed. A session another token holds is [`Refused::Busy`],
     /// its hold left as it is; a conflict whose record did not land is
     /// [`Refused::Failed`], the session kept in it.
-    pub(crate) async fn prepare_destination(
+    pub(in crate::path_gate) async fn prepare_destination(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
@@ -3495,7 +3687,7 @@ impl SceneRegistry {
     ///
     /// A token whose path `held` does not cover is the error, before any io
     /// lock is taken, with every token dropped and so every flag taken back.
-    pub(crate) async fn hold_flagged(
+    pub(in crate::path_gate) async fn hold_flagged(
         &self,
         flagged: Vec<Leaving>,
         held: &Lease,
@@ -3526,7 +3718,7 @@ impl SceneRegistry {
     /// token's flag into its mark, the session held as removed, in the same
     /// look at its state, under the state lock alone, where the document
     /// registry's
-    /// [`write_for_move`](crate::doc_sessions::DocRegistry::write_for_move)
+    /// [`write_for_move`](crate::path_gate::doc_sessions::DocRegistry::write_for_move)
     /// holds its record slot too. A push the flag refused stays unsent in its
     /// canvas, which dials again and meets the session once the move settles
     /// it; one taken before the flag is in the file the move takes. The
@@ -3546,7 +3738,7 @@ impl SceneRegistry {
     /// Under `held`, the move's lease, which must cover the session's path
     /// ([`Self::covering`]): a share of it goes with the [`MoveIo`]'s io lock.
     /// One that does not cover the path is the error.
-    pub(crate) async fn write_for_move(
+    pub(in crate::path_gate) async fn write_for_move(
         &self,
         leaving: &Leaving,
         workspace: &Arc<Workspace>,
@@ -3613,9 +3805,14 @@ impl SceneRegistry {
         &self,
         path: &str,
     ) -> Result<Option<Leaving>, Refused<ChanError>> {
-        let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
-            .await
-            .expect("the test's move is admitted");
+        let lease = path_gate::top_level(self.gate.admit(
+            Op::Move,
+            self.gate.test_generation(),
+            vec![path.to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test's move is admitted");
         self.prepare_for_move(path, &lease)
     }
 
@@ -3633,9 +3830,14 @@ impl SceneRegistry {
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
     ) -> (MoveWrite, Option<Leaving>) {
-        let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
-            .await
-            .expect("the test's move is admitted");
+        let lease = path_gate::top_level(self.gate.admit(
+            Op::Move,
+            self.gate.test_generation(),
+            vec![path.to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test's move is admitted");
         let leaving = match self.prepare_for_move(path, &lease) {
             Ok(Some(leaving)) => leaving,
             Ok(None) => return (MoveWrite::Nothing, None),
@@ -3666,42 +3868,75 @@ impl SceneRegistry {
     /// in removed, the destination merges as a modify.
     ///
     /// Each reconcile is admitted to its session's path for the work by the
-    /// admission's deadline: one not admitted in time keeps its fold owed
-    /// (`fold_owed`) for the flusher's next tick ([`Self::reconcile_pending`]).
-    pub async fn reconcile_event(&self, workspace: &Arc<Workspace>, event: WatchEvent) {
+    /// admission's deadline, in the generation `expected`, the one the
+    /// reconciler read with `workspace` from the workspace cell
+    /// ([`read_cell`]): one not admitted in time, or not in that generation,
+    /// keeps its fold owed (`fold_owed`) for the flusher's next tick
+    /// ([`Self::reconcile_pending_in`]).
+    pub(in crate::path_gate) async fn reconcile_event_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        event: WatchEvent,
+        expected: u64,
+    ) {
         path_gate::entry(async {
+            #[cfg(test)]
+            let _pass = self.gate.test_witness().pass(Spawner::SceneReconciler);
             match event.kind {
                 WatchKind::Created | WatchKind::Modified | WatchKind::Removed => {
                     if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
-                        self.reconcile_live(&session, workspace, Wait::Deadline)
+                        self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                             .await;
                     }
                 }
                 WatchKind::Renamed => {
                     if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
-                        self.reconcile_live(&session, workspace, Wait::Deadline)
+                        self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                             .await;
                     }
                     if let Some(session) = event.to.as_deref().and_then(|p| self.get(p)) {
-                        self.reconcile_live(&session, workspace, Wait::Deadline)
+                        self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                             .await;
                     }
                 }
-                WatchKind::ProviderError => self.reconcile_every(workspace).await,
+                WatchKind::ProviderError => self.reconcile_every(workspace, expected).await,
             }
         })
         .await;
     }
 
-    /// Stat-and-reconcile every live session; the answer to a lagged
-    /// or unreliable watch stream.
-    pub async fn reconcile_all(&self, workspace: &Arc<Workspace>) {
-        path_gate::entry(self.reconcile_every(workspace)).await;
+    /// [`Self::reconcile_event_in`] in the gate's generation read at the
+    /// call: the reconcile of an event as a test runs it.
+    #[cfg(test)]
+    pub async fn reconcile_event(&self, workspace: &Arc<Workspace>, event: WatchEvent) {
+        self.reconcile_event_in(workspace, event, self.gate.test_generation())
+            .await;
     }
 
-    async fn reconcile_every(&self, workspace: &Arc<Workspace>) {
+    /// Stat-and-reconcile every live session; the answer to a lagged
+    /// or unreliable watch stream. Each reconcile is admitted in the
+    /// generation `expected`, as [`Self::reconcile_event_in`]'s are.
+    pub(in crate::path_gate) async fn reconcile_all_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        expected: u64,
+    ) {
+        path_gate::entry(self.reconcile_every(workspace, expected)).await;
+    }
+
+    /// [`Self::reconcile_all_in`] in the gate's generation read at the call:
+    /// the reconcile of every session as a test runs it.
+    #[cfg(test)]
+    pub async fn reconcile_all(&self, workspace: &Arc<Workspace>) {
+        self.reconcile_all_in(workspace, self.gate.test_generation())
+            .await;
+    }
+
+    async fn reconcile_every(&self, workspace: &Arc<Workspace>, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::SceneReconciler);
         for session in self.sessions_snapshot() {
-            self.reconcile_live(&session, workspace, Wait::Deadline)
+            self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                 .await;
         }
     }
@@ -3710,26 +3945,44 @@ impl SceneRegistry {
     /// (a pending fold or a pending removal), or owing a fold a watcher's
     /// reconcile could not take (`fold_owed`); parity with doc_sessions. Runs
     /// on the flusher tick, and never waits for a path: a busy one keeps what
-    /// it owes for the next tick.
-    pub async fn reconcile_pending(&self, workspace: &Arc<Workspace>) {
-        path_gate::entry(self.reconcile_owed(workspace)).await;
+    /// it owes for the next tick, and so does every one where the gate has
+    /// left the generation `expected`, the one the tick read with
+    /// `workspace` from the workspace cell ([`read_cell`]).
+    pub(in crate::path_gate) async fn reconcile_pending_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        expected: u64,
+    ) {
+        path_gate::entry(self.reconcile_owed(workspace, expected)).await;
     }
 
-    async fn reconcile_owed(&self, workspace: &Arc<Workspace>) {
+    /// [`Self::reconcile_pending_in`] in the gate's generation read at the
+    /// call: the tick's reconcile as a test runs it.
+    #[cfg(test)]
+    pub async fn reconcile_pending(&self, workspace: &Arc<Workspace>) {
+        self.reconcile_pending_in(workspace, self.gate.test_generation())
+            .await;
+    }
+
+    async fn reconcile_owed(&self, workspace: &Arc<Workspace>, expected: u64) {
+        #[cfg(test)]
+        let _pass = self.gate.test_witness().pass(Spawner::SceneReconciler);
         for session in self.sessions_snapshot() {
             let pending = {
                 let st = session.lock_state();
                 st.session_state.has_observation() || st.fold_owed
             };
             if pending {
-                self.reconcile_live(&session, workspace, Wait::Never).await;
+                self.reconcile_live(&session, workspace, Wait::Never, expected)
+                    .await;
             }
         }
     }
 
     /// Reconcile `session` with its file under its path's admission for the
-    /// work, made as `wait` says, as the document registry's reconcile is
-    /// admitted: one not admitted keeps its fold owed (`fold_owed`).
+    /// work in the generation `expected`, made as `wait` says, as the
+    /// document registry's reconcile is admitted: one not admitted keeps its
+    /// fold owed (`fold_owed`).
     ///
     /// A session a move or a delete holds ([`MoveState`]) is not reconciled
     /// once admitted, a removed one whose file is back included: its fold stays
@@ -3742,14 +3995,15 @@ impl SceneRegistry {
         session: &Arc<SceneSession>,
         workspace: &Arc<Workspace>,
         wait: Wait,
+        expected: u64,
     ) {
         let admitted = match wait {
             Wait::Deadline => self
                 .gate
-                .admit(Op::Reconcile, vec![session.path.clone()], None)
+                .admit(Op::Reconcile, expected, vec![session.path.clone()], None)
                 .await
                 .ok(),
-            Wait::Never => self.gate.try_admit(Op::Reconcile, &session.path),
+            Wait::Never => self.gate.try_admit(Op::Reconcile, expected, &session.path),
         };
         let Some(cover) = admitted else {
             session.lock_state().fold_owed = true;
@@ -3927,7 +4181,7 @@ pub(crate) enum MoveWrite {
 /// held to the move's seal so that no reconcile reads the disk into the
 /// session meanwhile, and from there the move's fences refuse a reconcile
 /// at its admission, as the document registry's
-/// [`MoveIo`](crate::doc_sessions::MoveIo) is. Dropping it lets the io lock
+/// [`MoveIo`](crate::path_gate::doc_sessions::MoveIo) is. Dropping it lets the io lock
 /// go, then the share; the session stays marked, its mark the token's
 /// ([`Leaving`]).
 pub(crate) struct MoveIo {
@@ -3938,7 +4192,7 @@ pub(crate) struct MoveIo {
 /// ([`SceneRegistry::prepare_for_move`]) until the move settles it once its
 /// rename is done or has failed: its flag, which the move's write turns into
 /// its mark ([`SceneRegistry::write_for_move`]), as the document registry's
-/// [`Leaving`](crate::doc_sessions::Leaving) is. Flagged, the session takes
+/// [`Leaving`](crate::path_gate::doc_sessions::Leaving) is. Flagged, the session takes
 /// no push (refused `moving`) and is otherwise as it was. Marked, it is held
 /// as removed, and its canvases are told nothing until the move settles it.
 /// The token holds no lock and no share of a lease: a marked session's io
@@ -4133,8 +4387,8 @@ async fn settle_removed(
 /// The flush runs under `cover`, a lease that covers the session's path,
 /// which goes with the io guard into the write's job, and a share of it with
 /// the record lock's guard into the record write's job, as a document
-/// session's flush runs ([`crate::doc_sessions::flush_session_under`]).
-pub(crate) async fn flush_session_under(
+/// session's flush runs ([`crate::path_gate::doc_sessions::flush_session_under`]).
+pub(in crate::path_gate) async fn flush_session_under(
     session: &Arc<SceneSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
@@ -4160,7 +4414,7 @@ pub(crate) async fn flush_session(
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
 ) -> bool {
-    let cover = crate::doc_sessions::test_cover(&session.path).await;
+    let cover = crate::path_gate::doc_sessions::test_cover(&session.path).await;
     flush_session_under(session, workspace, self_writes, cover).await
 }
 
@@ -4259,6 +4513,8 @@ async fn flush_session_locked(
         let writer = Arc::clone(session);
         let cover = io.cover();
         #[cfg(test)]
+        let version = job.epoch;
+        #[cfg(test)]
         let file_write_gate = session
             .file_write_gate
             .lock()
@@ -4312,7 +4568,22 @@ async fn flush_session_locked(
         })
         .await;
         match written {
-            Ok((FlushWrite::Written, io)) => return (true, io),
+            Ok((FlushWrite::Written, io)) => {
+                #[cfg(test)]
+                if let Some(Origin::Background {
+                    spawner: Spawner::SceneFlusher,
+                    pass,
+                }) = witness::origin()
+                {
+                    cover.0.gate.test_witness().record(Entry::Settled {
+                        pass,
+                        path: session.path.clone(),
+                        version,
+                        generation: cover.generation(),
+                    });
+                }
+                return (true, io);
+            }
             Ok((FlushWrite::Failed { committed }, io)) => {
                 if !committed {
                     self_writes.cancel(self_write);
@@ -4360,7 +4631,7 @@ async fn flush_session_locked(
 ///
 /// Under `cover`, a lease that covers the session's path, which its io lock
 /// is taken under.
-pub(crate) async fn reconcile_session_under(
+pub(in crate::path_gate) async fn reconcile_session_under(
     session: &Arc<SceneSession>,
     workspace: &Arc<Workspace>,
     cover: Lease,
@@ -4379,7 +4650,7 @@ pub(crate) async fn reconcile_session_under(
 /// its registry's gate.
 #[cfg(test)]
 pub(crate) async fn reconcile_session(session: &Arc<SceneSession>, workspace: &Arc<Workspace>) {
-    let cover = crate::doc_sessions::test_cover(&session.path).await;
+    let cover = crate::path_gate::doc_sessions::test_cover(&session.path).await;
     reconcile_session_under(session, workspace, cover).await;
 }
 
@@ -4661,28 +4932,33 @@ fn reconcile_conflicted_locked(st: &mut SceneState, disk_stat: &FileStat, hash: 
 
 /// The background flusher: debounced dirty-session writes, detach
 /// flushes, the detach-grace reaper, and the flush-all on shutdown.
-/// Spawned once in build_app next to the doc-session tasks.
+/// Spawned once per workspace tenant, through
+/// `path_gate::session::spawn_scene_flusher`, next to the doc-session
+/// tasks.
 ///
-/// A tick that finds the workspace cell held does its flushes at a later
-/// tick. Told to stop beside a held cell, it looks again every `CELL_RETRY`
-/// until the cell can be read, then flushes and closes its sessions as it
-/// does beside a free one, and says in the log that it is still looking
-/// once `STOP_CELL_WARN_AFTER` has passed. The reset or the import that
-/// holds the cell flushes and closes the sessions itself only once its
-/// first wait has ended with no other owner of the workspace. One whose
-/// first wait ends busy flushes and closes them too when it reads the stop
+/// Each tick's passes are admitted in the generation its look into the
+/// workspace cell read ([`read_cell`]). A tick that finds the cell held
+/// does its flushes, its reconciles and its reaping at a later tick; one
+/// that finds it empty only reaps. Told to stop beside a held cell, it
+/// looks again every `CELL_RETRY` until the cell can be read, then flushes
+/// and closes its sessions as it does beside a free one, in the generation
+/// that look read, and says in the log that it is still looking once
+/// `STOP_CELL_WARN_AFTER` has passed. The reset or the import that holds
+/// the cell flushes and closes the sessions itself only once its first
+/// wait has ended with no other owner of the workspace. One whose first
+/// wait ends busy flushes and closes them too when it reads the stop
 /// signal as it lets the cell go; when the stop lands after that read, the
 /// cell is let go with every session as it was and the flusher is the only
 /// one left to flush them. Nothing here bounds the looking: the tenant's
 /// task owner aborts a flusher that has not ended by the end of its
 /// shutdown grace, which is why a route that sees the stop does not leave
 /// its sessions to the flusher.
-pub fn spawn_flusher(
+pub(in crate::path_gate) fn spawn_flusher(
     registry: Arc<SceneRegistry>,
-    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
+    workspace_cell: Arc<crate::path_gate::WorkspaceCellLock>,
     self_writes: Arc<SelfWrites>,
     mut shutdown_rx: watch::Receiver<bool>,
-    records_first: Option<Arc<crate::collab_sessions::RecordsFirst>>,
+    records_first: Option<Arc<crate::path_gate::collab_sessions::RecordsFirst>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -4691,8 +4967,9 @@ pub fn spawn_flusher(
                 _ = tokio::time::sleep(FLUSH_TICK) => {}
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
-                        let ws = read_cell_once_let_go(
+                        let (ws, generation) = read_cell_once_let_go(
                             &workspace_cell,
+                            &registry.gate,
                             STOP_CELL_WARN_AFTER,
                             || {
                                 tracing::warn!(
@@ -4708,24 +4985,26 @@ pub fn spawn_flusher(
                         // The records of both kinds come before either
                         // kind's files; a flusher with no partner records
                         // its own registry's. Each session's part is
-                        // admitted to its path as lifecycle work, and the
-                        // wait for the partner's records holds no lease.
+                        // admitted to its path as lifecycle work, in the
+                        // generation read with the cell, and the wait for
+                        // the partner's records holds no lease.
                         let closed = path_gate::top_level(async {
                             match &records_first {
-                                Some(first) => first.take(ws.as_ref()).await,
+                                Some(first) => first.take(ws.as_ref(), generation).await,
                                 None => {
                                     if let Some(ws) = &ws {
-                                        registry.record_all(ws).await;
+                                        registry.record_all_in(ws, generation).await;
                                     }
                                 }
                             }
                             registry
-                                .close_all_at_shutdown(
+                                .close_all_at_shutdown_in(
                                     ws.as_ref(),
                                     &self_writes,
                                     records_first
                                         .as_ref()
                                         .map_or(StopKind::Exit, |first| first.stop_kind()),
+                                    generation,
                                 )
                                 .await
                         })
@@ -4742,11 +5021,17 @@ pub fn spawn_flusher(
                 }
             }
             path_gate::top_level(async {
-                if let CellRead::Workspace(ws) = read_cell(&workspace_cell) {
-                    registry.flush_pass(&ws, &self_writes).await;
-                    registry.reconcile_pending(&ws).await;
+                match read_cell(&workspace_cell, &registry.gate) {
+                    CellRead::Workspace(ws, generation) => {
+                        registry.flush_pass_in(&ws, &self_writes, generation).await;
+                        registry.reconcile_pending_in(&ws, generation).await;
+                        registry.reap_pass_in(generation);
+                    }
+                    CellRead::Empty(generation) => registry.reap_pass_in(generation),
+                    // No generation was read with the cell, so nothing is
+                    // admitted: a held cell reaps nothing either.
+                    CellRead::Held => {}
                 }
-                registry.reap_pass();
             })
             .await;
         }
@@ -4760,10 +5045,11 @@ pub fn spawn_flusher(
 ///
 /// So does an event that met a held workspace cell: the reconciler looks
 /// again every `CELL_RETRY` and reconciles every session once the cell
-/// can be read, so no event's effect is lost to the hold.
-pub fn spawn_reconciler(
+/// can be read, so no event's effect is lost to the hold. Each reconcile is
+/// admitted in the generation its look into the cell read ([`read_cell`]).
+pub(in crate::path_gate) fn spawn_reconciler(
     registry: Arc<SceneRegistry>,
-    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
+    workspace_cell: Arc<crate::path_gate::WorkspaceCellLock>,
     mut events: broadcast::Receiver<WatchEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -4789,16 +5075,17 @@ pub fn spawn_reconciler(
                 },
                 () = tokio::time::sleep(CELL_RETRY), if owes_all => None,
             };
-            match read_cell(&workspace_cell) {
+            match read_cell(&workspace_cell, &registry.gate) {
                 CellRead::Held => owes_all = true,
                 // The route that left the cell empty closed every session.
-                CellRead::Empty => owes_all = false,
-                CellRead::Workspace(ws) => {
+                CellRead::Empty(_) => owes_all = false,
+                CellRead::Workspace(ws, generation) => {
                     if owes_all {
                         owes_all = false;
-                        path_gate::top_level(registry.reconcile_all(&ws)).await;
+                        path_gate::top_level(registry.reconcile_all_in(&ws, generation)).await;
                     } else if let Some(event) = event {
-                        path_gate::top_level(registry.reconcile_event(&ws, event)).await;
+                        path_gate::top_level(registry.reconcile_event_in(&ws, event, generation))
+                            .await;
                     }
                 }
             }
@@ -4808,8 +5095,10 @@ pub fn spawn_reconciler(
 
 #[cfg(test)]
 pub(crate) async fn characterization_http_trace(
-) -> crate::collab_sessions::characterization::HttpTrace {
-    use crate::collab_sessions::characterization::{HttpOutcomeTrace, HttpTrace, HttpViewTrace};
+) -> crate::path_gate::collab_sessions::characterization::HttpTrace {
+    use crate::path_gate::collab_sessions::characterization::{
+        HttpOutcomeTrace, HttpTrace, HttpViewTrace,
+    };
 
     fn outcome(outcome: HttpReplaceOutcome, expected_token: Option<i64>) -> HttpOutcomeTrace {
         match outcome {
@@ -6284,6 +6573,76 @@ mod tests {
         );
     }
 
+    /// The document registry's rule for drawings: a tick's sweep tries each
+    /// session in the generation its look into the workspace cell read, so
+    /// one handed a generation the gate has left writes and admits nothing,
+    /// and the session keeps its scene unwritten and the flush its detach
+    /// asked for; handed the gate's own, the same sweep writes it.
+    #[tokio::test]
+    async fn a_drawing_tick_handed_a_generation_the_gate_left_skips_its_write() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (ha, _rxa) = attach(&fx, "b.excalidraw", "w1").await;
+        ha.push(vec![elem("x", 1, 5, "a1")], None, None).unwrap();
+        let session = Arc::clone(ha.session());
+        drop(ha);
+        assert!(
+            session.lock_state().flush_now,
+            "fixture: the last detach asks for a prompt flush"
+        );
+        let before = fx.workspace.read_text("b.excalidraw").unwrap();
+        let gate = &fx.registry.gate;
+        let flushes = || -> Vec<u64> {
+            gate.test_witness()
+                .admissions()
+                .into_iter()
+                .filter(|record| record.op == Op::Flush && record.keys == ["b.excalidraw"])
+                .map(|record| record.generation)
+                .collect()
+        };
+        let left = gate.test_generation();
+        gate.test_advance_generation();
+
+        fx.registry
+            .flush_pass_in(&fx.workspace, &fx.self_writes, left)
+            .await;
+        assert_eq!(
+            fx.workspace.read_text("b.excalidraw").unwrap(),
+            before,
+            "a drawing tick handed a generation the gate left wrote the scene"
+        );
+        {
+            let st = session.lock_state();
+            assert!(
+                st.session_state.is_dirty() && st.flush_now,
+                "a drawing tick handed a generation the gate left took what the session owes"
+            );
+        }
+        assert_eq!(
+            flushes(),
+            Vec::<u64>::new(),
+            "a drawing tick handed a generation the gate left was admitted to the path"
+        );
+
+        fx.registry
+            .flush_pass_in(&fx.workspace, &fx.self_writes, left + 1)
+            .await;
+        let on_disk: Value =
+            serde_json::from_str(&fx.workspace.read_text("b.excalidraw").unwrap()).unwrap();
+        assert_eq!(
+            on_disk["elements"][0]["id"], "x",
+            "a drawing tick handed the gate's generation left the scene unwritten"
+        );
+        assert!(
+            !session.lock_state().session_state.is_dirty(),
+            "a drawing tick handed the gate's generation left the session dirty"
+        );
+        assert_eq!(
+            flushes(),
+            vec![left + 1],
+            "the path's flush admissions are not the one tick's, in the gate's generation"
+        );
+    }
+
     /// The record on disk for `path`: its lifecycle word, and whether its
     /// scene holds element `id`; or what the store holds instead.
     fn record_on_disk(fx: &Fixture, path: &str, id: &str) -> String {
@@ -6390,7 +6749,7 @@ mod tests {
         );
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
-        session.test_hold_next_record(crate::doc_sessions::RecordGate {
+        session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
             entered: entered_tx,
             release: release_rx,
         });
@@ -6444,7 +6803,7 @@ mod tests {
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         let (landed_tx, landed) = std::sync::mpsc::channel();
-        session.test_hold_next_store(crate::doc_sessions::StoreGate {
+        session.test_hold_next_store(crate::path_gate::doc_sessions::StoreGate {
             entered: entered_tx,
             release: release_rx,
             landed: landed_tx,
@@ -6558,13 +6917,13 @@ mod tests {
                 while_fenced.push((refused, attaches(&fx, path).await));
             }
 
-            let root = path_gate::top_level(gate.fence(None))
+            let root = path_gate::top_level(gate.fence(None, None))
                 .await
                 .expect("fixture: a free tree");
             root.close();
             drop(root);
             let while_closed = refused_attach(&fx, path, &session).await;
-            let root = path_gate::top_level(gate.fence(None))
+            let root = path_gate::top_level(gate.fence(None, None))
                 .await
                 .expect("fixture: a free tree");
             root.open();
@@ -6657,7 +7016,7 @@ mod tests {
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (read_release, read_released) = tokio::sync::oneshot::channel();
             fx.registry
-                .test_hold_next_read(crate::doc_sessions::RecordGate {
+                .test_hold_next_read(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: read_released,
                 });
@@ -6758,14 +7117,18 @@ mod tests {
         let (landed_tx, landed) = std::sync::mpsc::channel();
         handle
             .session()
-            .test_hold_next_store(crate::doc_sessions::StoreGate {
+            .test_hold_next_store(crate::path_gate::doc_sessions::StoreGate {
                 entered: entered_tx,
                 release: release_rx,
                 landed: landed_tx,
             });
         let caller = tokio::spawn(path_gate::top_level({
             let fx = Arc::clone(&fx);
-            async move { fx.registry.record_all_admitted(&fx.workspace).await }
+            async move {
+                fx.registry
+                    .record_all_in(&fx.workspace, fx.registry.gate.test_generation())
+                    .await
+            }
         }));
         assert!(
             heard_within(entered).await,
@@ -6805,7 +7168,7 @@ mod tests {
         let (landed_tx, landed) = std::sync::mpsc::channel();
         handle
             .session()
-            .test_hold_next_store(crate::doc_sessions::StoreGate {
+            .test_hold_next_store(crate::path_gate::doc_sessions::StoreGate {
                 entered: entered_tx,
                 release: release_rx,
                 landed: landed_tx,
@@ -6814,7 +7177,11 @@ mod tests {
             let fx = Arc::clone(&fx);
             async move {
                 fx.registry
-                    .flush_and_record_all(Some(&fx.workspace), &fx.self_writes)
+                    .flush_and_record_all(
+                        Some(&fx.workspace),
+                        &fx.self_writes,
+                        fx.registry.gate.test_generation(),
+                    )
                     .await
             }
         }));
@@ -7044,7 +7411,7 @@ mod tests {
             let (release, release_rx) = std::sync::mpsc::channel();
             let (landed_tx, landed) = std::sync::mpsc::channel();
             session.test_mark_record_pending();
-            session.test_hold_next_store(crate::doc_sessions::StoreGate {
+            session.test_hold_next_store(crate::path_gate::doc_sessions::StoreGate {
                 entered: entered_tx,
                 release: release_rx,
                 landed: landed_tx,
@@ -7148,7 +7515,7 @@ mod tests {
         backdate_detach(&session);
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
-        session.test_hold_after_resolve(crate::doc_sessions::RecordGate {
+        session.test_hold_after_resolve(crate::path_gate::doc_sessions::RecordGate {
             entered: entered_tx,
             release: release_rx,
         });
@@ -7337,7 +7704,7 @@ mod tests {
         drop(handle);
         let (close_entered_tx, close_entered) = tokio::sync::oneshot::channel();
         let (close_release, close_release_rx) = tokio::sync::oneshot::channel();
-        session.test_hold_next_record(crate::doc_sessions::RecordGate {
+        session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
             entered: close_entered_tx,
             release: close_release_rx,
         });
@@ -7362,7 +7729,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (queued_entered_tx, queued_entered) = tokio::sync::oneshot::channel();
         let (queued_release, queued_release_rx) = tokio::sync::oneshot::channel();
-        session.test_hold_next_record(crate::doc_sessions::RecordGate {
+        session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
             entered: queued_entered_tx,
             release: queued_release_rx,
         });
@@ -7412,7 +7779,7 @@ mod tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         ha.session()
-            .test_hold_next_write(crate::doc_sessions::RecordGate {
+            .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -7485,7 +7852,7 @@ mod tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         ha.session()
-            .test_hold_next_write(crate::doc_sessions::RecordGate {
+            .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -7756,6 +8123,61 @@ mod tests {
         assert!(st.flushed_mtime_ns.is_some(), "disk token adopted");
     }
 
+    /// The document registry's rule for drawings: a watcher's reconcile is
+    /// admitted in the generation its look into the workspace cell read.
+    /// Handed one the gate has left, its admission is refused at once: the
+    /// session keeps its fold owed for the flusher's tick and its scene as
+    /// it was, and its boards hear nothing. Handed the gate's own, the same
+    /// reconcile folds the hand edit in.
+    #[tokio::test]
+    async fn a_reconcile_handed_a_generation_the_gate_left_keeps_its_fold_owed() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([elem("x", 5, 10, "a1")])))]);
+        let (ha, mut rxa) = attach(&fx, "b.excalidraw", "w1").await;
+        drain(&mut rxa);
+        let before = ha.session().authority_view().0;
+        let gate = &fx.registry.gate;
+        let left = gate.test_generation();
+        gate.test_advance_generation();
+        let mut edited = elem("x", 5, 10, "a1");
+        edited
+            .as_object_mut()
+            .unwrap()
+            .insert("strokeColor".into(), "#ff0000".into());
+        fx.external_write("b.excalidraw", &body(json!([edited])));
+
+        fx.registry
+            .reconcile_event_in(&fx.workspace, modified("b.excalidraw"), left)
+            .await;
+        assert!(
+            ha.session().lock_state().fold_owed,
+            "a reconcile handed a generation the gate left owes no fold"
+        );
+        assert_eq!(
+            ha.session().authority_view().0,
+            before,
+            "a reconcile handed a generation the gate left took the hand edit"
+        );
+        assert!(
+            drain(&mut rxa).is_empty(),
+            "a reconcile handed a generation the gate left told the board something"
+        );
+
+        fx.registry
+            .reconcile_event_in(&fx.workspace, modified("b.excalidraw"), left + 1)
+            .await;
+        let frames = drain(&mut rxa);
+        assert_eq!(
+            types(&frames),
+            ["update"],
+            "a reconcile handed the gate's generation left the hand edit out"
+        );
+        assert_eq!(frames[0]["elements"][0]["strokeColor"], "#ff0000");
+        assert!(
+            !ha.session().lock_state().fold_owed,
+            "a reconcile handed the gate's generation left the fold owed"
+        );
+    }
+
     #[tokio::test]
     async fn reconcile_adopts_token_silently_on_equal_content() {
         let fx = fixture(&[("b.excalidraw", &body(json!([elem("x", 1, 1, "a1")])))]);
@@ -7907,7 +8329,7 @@ mod tests {
         drain(&mut rxa);
         let session = Arc::clone(ha.session());
         ha.push(vec![elem("y", 1, 1, "a2")], None, None).unwrap();
-        let (held, gate) = crate::doc_sessions::HeldWrite::new();
+        let (held, gate) = crate::path_gate::doc_sessions::HeldWrite::new();
         session.test_hold_in_next_write(gate);
         let flushing = {
             let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
@@ -7923,7 +8345,7 @@ mod tests {
         let held_by_the_job = session.io_lock.try_lock().is_err();
         assert!(held.release_and_end(), "the write's job ended");
         assert!(
-            crate::doc_sessions::io_free(&session.io_lock).await,
+            crate::path_gate::doc_sessions::io_free(&session.io_lock).await,
             "the write's job let go of the io lock"
         );
         let taken_in = {
@@ -8463,7 +8885,11 @@ mod tests {
         ));
         let mut handle = fx
             .registry
-            .register_attach(Arc::clone(&session), "w1")
+            .register_attach(
+                Arc::clone(&session),
+                "w1",
+                fx.registry.gate.test_generation(),
+            )
             .expect("a fresh session accepts an attachment");
         let mut rx = handle.take_frames();
         drain(&mut rx);
@@ -8572,7 +8998,7 @@ mod tests {
         );
     }
 
-    use crate::doc_sessions::held_cell;
+    use crate::path_gate::doc_sessions::held_cell;
 
     fn modified(path: &str) -> WatchEvent {
         WatchEvent::file(
@@ -8819,7 +9245,7 @@ mod tests {
             "the drawing flusher did not end as an aborted task"
         );
         assert!(
-            matches!(read_cell(&cell), CellRead::Held),
+            matches!(read_cell(&cell, &fx.registry.gate), CellRead::Held),
             "the cell was let go before the flusher ended"
         );
         assert!(
@@ -9205,7 +9631,7 @@ mod tests {
         };
         let mut pushes = Vec::new();
         let mut nonce = 10;
-        let closed = crate::doc_sessions::at_each_gate(
+        let closed = crate::path_gate::doc_sessions::at_each_gate(
             |gate| session.test_hold_next_record(gate),
             closing,
             |_| {
@@ -9256,7 +9682,7 @@ mod tests {
                     .await
             })
         };
-        let closed = crate::doc_sessions::at_each_gate(
+        let closed = crate::path_gate::doc_sessions::at_each_gate(
             |gate| session.test_hold_next_record(gate),
             closing,
             |write| {
@@ -9660,7 +10086,7 @@ mod tests {
                 path: "d/b.excalidraw".to_string(),
                 draft: "recovered-d-b".to_string(),
                 draft_id: fx.workspace.draft_id("recovered-d-b").unwrap(),
-                cause: crate::collab_sessions::DraftCause::Recovery,
+                cause: crate::path_gate::collab_sessions::DraftCause::Recovery,
             };
             let conflict = RecoveryNotice::Conflict {
                 path: "d/b.excalidraw".to_string(),
@@ -9872,10 +10298,14 @@ mod tests {
             .unwrap()
             .insert("strokeColor".into(), "#ff0000".into());
         fx.external_write("b.excalidraw", &body(json!([edited])));
-        let held =
-            path_gate::top_level(gate.admit(Op::Attach, vec!["b.excalidraw".to_owned()], None))
-                .await
-                .expect("the test holds the path");
+        let held = path_gate::top_level(gate.admit(
+            Op::Attach,
+            gate.test_generation(),
+            vec!["b.excalidraw".to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test holds the path");
         let start = tokio::time::Instant::now();
         fx.registry
             .reconcile_event(
@@ -10140,11 +10570,12 @@ mod tests {
         /// A move of `path` of the test's own, admitted as the seams admit
         /// theirs.
         async fn own_move(fx: &Fixture, path: &str) -> Lease {
-            path_gate::top_level(
-                fx.registry
-                    .gate
-                    .admit(Op::Move, vec![path.to_owned()], None),
-            )
+            path_gate::top_level(fx.registry.gate.admit(
+                Op::Move,
+                fx.registry.gate.test_generation(),
+                vec![path.to_owned()],
+                None,
+            ))
             .await
             .expect("the test's move is admitted")
         }
@@ -11095,9 +11526,14 @@ mod tests {
         /// A delete of `paths` of the test's own, admitted as the seams admit
         /// theirs.
         async fn own_delete(fx: &Fixture, paths: &[&str]) -> Lease {
-            path_gate::top_level(fx.registry.gate.admit(Op::Delete, owned(paths), None))
-                .await
-                .expect("the test's delete is admitted")
+            path_gate::top_level(fx.registry.gate.admit(
+                Op::Delete,
+                fx.registry.gate.test_generation(),
+                owned(paths),
+                None,
+            ))
+            .await
+            .expect("the test's delete is admitted")
         }
 
         /// `paths` as a hold takes them.

@@ -59,6 +59,7 @@ use crate::devserver_api::{
     WorkspaceEntry, DEVSERVER_API_PROTOCOL,
 };
 use crate::extract::{Json, Path as AxumPath, Query};
+use crate::route_authority::Verb;
 use crate::routes::WindowFeedRefusal;
 use crate::{Error, ServeConfig, WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceStatus};
 use chan_library::host::{registry_row_keys, RemovalProgress};
@@ -3989,27 +3990,75 @@ fn build_devserver_app(
     state: Arc<DevserverState>,
     host: Arc<WorkspaceHost>,
 ) -> (Router, Arc<OnceLock<SocketAddr>>) {
+    devserver_app_over(crate::route_authority::DEVSERVER, state, host)
+}
+
+/// [`build_devserver_app`] with every route, and the host's dispatch that is
+/// its fallback, registered against its row of `table`: a route with no row,
+/// and a fallback whose row is missing or states another effect than the
+/// host's own dispatch, answers a refusal instead of its handler.
+fn devserver_app_over(
+    table: crate::route_authority::RouteTable,
+    state: Arc<DevserverState>,
+    host: Arc<WorkspaceHost>,
+) -> (Router, Arc<OnceLock<SocketAddr>>) {
+    let row = |verb, path, method_router| {
+        crate::route_authority::checked(table, verb, path, method_router)
+    };
     let public = Router::new()
-        .route("/api/devserver/info", get(handle_info))
+        .route(
+            "/api/devserver/info",
+            row(Verb::Get, "/api/devserver/info", get(handle_info)),
+        )
         // The launcher root the devserver serves has no `/api/health` of its own
         // (only the per-tenant routers under each workspace prefix do), so the
         // `--service` supervisor's watchdog probes `http://<addr>/api/health` and
         // must reach a live route here, not the root fallback's 404.
-        .route("/api/health", get(handle_health))
+        .route(
+            "/api/health",
+            row(Verb::Get, "/api/health", get(handle_health)),
+        )
         .with_state(state.clone());
     let authed = Router::new()
         .route(
             "/api/devserver/workspaces",
-            get(handle_list).post(handle_open),
+            row(
+                Verb::Get,
+                "/api/devserver/workspaces",
+                row(
+                    Verb::Post,
+                    "/api/devserver/workspaces",
+                    get(handle_list).post(handle_open),
+                ),
+            ),
         )
         .route(
             "/api/devserver/workspaces/{*prefix}",
-            delete(handle_forget).post(handle_set_workspace_on),
+            row(
+                Verb::Delete,
+                "/api/devserver/workspaces/{*prefix}",
+                row(
+                    Verb::Post,
+                    "/api/devserver/workspaces/{*prefix}",
+                    delete(handle_forget).post(handle_set_workspace_on),
+                ),
+            ),
         )
-        .route("/api/devserver/rotate-token", post(handle_rotate_token))
+        .route(
+            "/api/devserver/rotate-token",
+            row(
+                Verb::Post,
+                "/api/devserver/rotate-token",
+                post(handle_rotate_token),
+            ),
+        )
         .route(
             "/api/devserver/terminal-sessions/drain",
-            post(handle_terminal_sessions_drain),
+            row(
+                Verb::Post,
+                "/api/devserver/terminal-sessions/drain",
+                post(handle_terminal_sessions_drain),
+            ),
         )
         // Before the gate, so the bearer check answers a wrong method first.
         .method_not_allowed_fallback(crate::error::method_not_allowed)
@@ -4084,9 +4133,14 @@ fn build_devserver_app(
         Some(Arc::new(removal)),
         Some(Arc::new(feed_gate)),
     ));
+    let dispatch = crate::route_authority::checked_fallback(
+        table,
+        crate::route_authority::RouteEffect::HostAdmin,
+        host.router(),
+    );
     let app = public
         .merge(authed)
-        .merge(host.router())
+        .merge(dispatch)
         .method_not_allowed_fallback(crate::error::method_not_allowed)
         .layer(middleware::from_fn_with_state(
             state,
@@ -5387,32 +5441,16 @@ mod tests {
                 options: chan_library::TerminalTenantOptions,
                 control_identity: Option<String>,
             ) -> Result<chan_library::TenantArtifacts, Error> {
-                let chan_library::TerminalTenantOptions {
-                    program,
-                    cwd,
-                    session_dir,
-                    drafts_store_root,
-                    token_file,
-                } = options;
-                let artifacts = crate::build_tenant_app(
-                    crate::TenantBuild {
-                        client_sessions: chan_library::client_sessions::ClientSessions::new(),
-                        library,
-                        tenant: crate::TenantKind::Terminal {
-                            session_dir,
-                            drafts_store_root,
-                            cwd,
-                            token_file,
-                        },
-                        desktop,
-                        unserve,
-                        control_identity,
-                        bulk_transfer: self.bulk_transfer.clone(),
-                    },
+                let artifacts = crate::build_terminal_app(
+                    library,
+                    options,
                     config,
+                    desktop,
+                    unserve,
+                    control_identity,
+                    self.bulk_transfer.clone(),
                 )
                 .await?;
-                artifacts.terminal_sessions.set_default_program(program);
                 assert!(self
                     .state_tx
                     .lock()
@@ -6135,9 +6173,10 @@ mod tests {
         .await
         .expect("mount workspace");
         let state = state_rx.await.expect("built app state");
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6167,7 +6206,7 @@ mod tests {
             "host cleared the workspace cell before close_all could flush"
         );
         assert!(
-            state.try_workspace().is_err(),
+            state.workspace.test_workspace().is_err(),
             "workspace cell stayed live after joined shutdown"
         );
     }
@@ -6204,13 +6243,14 @@ mod tests {
         .await
         .expect("mount workspace");
         let state = state_rx.await.expect("built app state");
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let record = workspace
             .paths()
             .editor_sessions
             .join("v1/documents/note.md.json");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6247,7 +6287,8 @@ mod tests {
             (
                 host.mounted_prefixes().unwrap(),
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get("note.md")
                     .map(|session| session.http_read_view().content)
             ),
@@ -6288,13 +6329,14 @@ mod tests {
         .await
         .expect("mount workspace");
         let state = state_rx.await.expect("built app state");
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let record = workspace
             .paths()
             .editor_sessions
             .join("v1/documents/note.md.json");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6304,7 +6346,7 @@ mod tests {
                 Ok(&workspace),
                 0,
                 None,
-                vec![crate::doc_sessions::changes::UpdateJson {
+                vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                     client_id: "c1".into(),
                     changes: serde_json::from_value(serde_json::json!([5, [0, "Y"]])).unwrap(),
                 }],
@@ -6313,7 +6355,8 @@ mod tests {
             .expect("push");
         // A flusher pass records the text; its write waits out the debounce.
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
             .await;
         assert!(record.is_file(), "fixture: the text is recorded");
@@ -6357,8 +6400,8 @@ mod tests {
         (host, state_rx.await.expect("built app state"))
     }
 
-    fn doc_edit(at: u64, text: &str) -> Vec<crate::doc_sessions::changes::UpdateJson> {
-        vec![crate::doc_sessions::changes::UpdateJson {
+    fn doc_edit(at: u64, text: &str) -> Vec<crate::path_gate::doc_sessions::changes::UpdateJson> {
+        vec![crate::path_gate::doc_sessions::changes::UpdateJson {
             client_id: "c1".into(),
             changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
         }]
@@ -6380,9 +6423,10 @@ mod tests {
             let root = tempfile::tempdir().expect("workspace");
             std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
             let (host, state) = mounted_with_state(config.path(), root.path(), "/dropped").await;
-            let workspace = state.try_workspace().expect("live workspace");
+            let workspace = state.workspace.test_workspace().expect("live workspace");
             let mut attachment = state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "window-1", None)
                 .await
                 .expect("attach document");
@@ -6395,7 +6439,7 @@ mod tests {
             let (release, release_rx) = tokio::sync::oneshot::channel();
             attachment
                 .session()
-                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
                 });
@@ -6477,9 +6521,10 @@ mod tests {
             );
             let prefix = state.register_workspace(root.path()).await.expect("mount");
             let tenant = state_rx.await.expect("the tenant's state");
-            let workspace = tenant.try_workspace().expect("live workspace");
+            let workspace = tenant.workspace.test_workspace().expect("live workspace");
             let mut attachment = tenant
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "window-1", None)
                 .await
                 .expect("attach document");
@@ -6492,7 +6537,7 @@ mod tests {
             let (release, release_rx) = tokio::sync::oneshot::channel();
             attachment
                 .session()
-                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                .test_hold_next_write(crate::path_gate::doc_sessions::RecordGate {
                     entered: entered_tx,
                     release: release_rx,
                 });
@@ -6569,10 +6614,11 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/neither").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/documents");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6601,14 +6647,15 @@ mod tests {
 
         let removed = host.remove_workspace_for_root(root.path(), false).await;
         let held = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         let mounted = host.is_root_mounted(root.path());
         let closed = heard_closed(&mut frames);
         let pushed = attachment
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -6618,7 +6665,8 @@ mod tests {
             )
             .await;
         let after = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
@@ -6636,7 +6684,10 @@ mod tests {
                 held.as_deref(),
                 mounted,
                 closed,
-                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded)),
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::NotRecorded)
+                ),
                 after.as_deref()
             ),
             (
@@ -6665,10 +6716,11 @@ mod tests {
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/neither-board").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/scenes");
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "board.excalidraw", "window-1")
             .await
             .expect("attach drawing");
@@ -6701,7 +6753,8 @@ mod tests {
 
         let removed = host.remove_workspace_for_root(root.path(), false).await;
         let held = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .get("board.excalidraw")
             .is_some_and(|session| session.http_read_view().content.contains("\"latest\""));
         let mounted = host.is_root_mounted(root.path());
@@ -6736,13 +6789,14 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/mid-close").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let record = workspace
             .paths()
             .editor_sessions
             .join("v1/documents/note.md.json");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6757,7 +6811,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel();
         attachment
             .session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -6770,7 +6824,7 @@ mod tests {
         at_record.await.expect("the removal reached the record");
         let pushed = attachment
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -6792,7 +6846,10 @@ mod tests {
              holds {on_disk:?}, the record {recorded:?}"
         );
         assert!(
-            matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
+            matches!(
+                pushed,
+                Err(crate::path_gate::doc_sessions::PushError::Resetting)
+            ),
             "the push during the removal answered {pushed:?}"
         );
         assert_eq!(
@@ -6816,7 +6873,7 @@ mod tests {
     async fn editors_held(state: &Arc<crate::state::AppState>) -> Box<dyn std::any::Any + Send> {
         let hold = within(
             "a hold on the editors",
-            crate::routes::hold_editors(Arc::clone(state)),
+            crate::path_gate::lifecycle::metadata::hold_editors(Arc::clone(state)),
         )
         .await
         .expect("a hold on the editors")
@@ -6829,10 +6886,11 @@ mod tests {
     /// write the tenant's reconciler makes of the session after its close,
     /// a late reconcile of the close's own file write, as a push to a
     /// closed session. Either way nothing is taken.
-    fn refused_by_a_close(pushed: &Result<u64, crate::doc_sessions::PushError>) -> bool {
+    fn refused_by_a_close(pushed: &Result<u64, crate::path_gate::doc_sessions::PushError>) -> bool {
         matches!(
             pushed,
-            Err(crate::doc_sessions::PushError::Resetting | crate::doc_sessions::PushError::Closed)
+            Err(crate::path_gate::doc_sessions::PushError::Resetting
+                | crate::path_gate::doc_sessions::PushError::Closed)
         )
     }
 
@@ -6841,14 +6899,14 @@ mod tests {
     /// push is given what `state` answers for its workspace at that moment.
     async fn push_at_end(
         state: &crate::state::AppState,
-        attachment: &crate::doc_sessions::DocAttachHandle,
+        attachment: &crate::path_gate::doc_sessions::DocAttachHandle,
         text: &str,
-    ) -> Result<u64, crate::doc_sessions::PushError> {
+    ) -> Result<u64, crate::path_gate::doc_sessions::PushError> {
         let view = attachment.session().http_read_view();
         let end = view.content.encode_utf16().count() as u64;
         attachment
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -6871,9 +6929,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/earlier").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6887,18 +6946,19 @@ mod tests {
             tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
         };
         let mut pushes = Vec::new();
-        let removed = crate::doc_sessions::at_each_record_write(&session, removing, |write| {
-            // The first is the removal's own hold writing the record.
-            if write == 1 {
-                drop(earlier.take());
-            } else {
-                pushes.push(
-                    futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
-                        .expect("a push answers in one poll"),
-                );
-            }
-        })
-        .await;
+        let removed =
+            crate::path_gate::doc_sessions::at_each_record_write(&session, removing, |write| {
+                // The first is the removal's own hold writing the record.
+                if write == 1 {
+                    drop(earlier.take());
+                } else {
+                    pushes.push(
+                        futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                            .expect("a push answers in one poll"),
+                    );
+                }
+            })
+            .await;
         assert!(
             !pushes.is_empty(),
             "fixture: no record write after the first"
@@ -6920,9 +6980,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/through").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -6940,13 +7001,14 @@ mod tests {
             tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
         };
         let mut pushes = Vec::new();
-        let removed = crate::doc_sessions::at_each_record_write(&session, removing, |_| {
-            pushes.push(
-                futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
-                    .expect("a push answers in one poll"),
-            );
-        })
-        .await;
+        let removed =
+            crate::path_gate::doc_sessions::at_each_record_write(&session, removing, |_| {
+                pushes.push(
+                    futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                        .expect("a push answers in one poll"),
+                );
+            })
+            .await;
         assert!(pushes.len() >= 2, "fixture: the removal wrote {pushes:?}");
         assert!(
             pushes.iter().all(refused_by_a_close),
@@ -6977,15 +7039,17 @@ mod tests {
         std::fs::create_dir_all(&sub).expect("seed sub");
         std::fs::write(sub.join("other.md"), "keep").expect("seed other");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/overlap").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach note");
         let _frames = attachment.take_frames();
         let mut other = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "sub/other.md", "window-1", None)
             .await
             .expect("attach other");
@@ -7032,8 +7096,8 @@ mod tests {
         let (entered, at_record) = tokio::sync::oneshot::channel();
         let (release_record, record_released) = tokio::sync::oneshot::channel();
         let gated = Arc::clone(attachment.session());
-        crate::routes::on_test_cell_fill(&state.workspace_root, move || {
-            gated.test_hold_next_record(crate::doc_sessions::RecordGate {
+        crate::routes::on_test_cell_fill(state.workspace.test_root(), move || {
+            gated.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: record_released,
             });
@@ -7046,7 +7110,7 @@ mod tests {
         // The removal's hold has taken its share beside the reset's and waits
         // behind the reset's hold of the cell.
         within("the removal's share of the freeze", async {
-            while state.doc_sessions.freezes().holders() < 2 {
+            while state.workspace.test_docs().freezes().holders() < 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -7072,7 +7136,10 @@ mod tests {
             "fixture: the reset was refused"
         );
         assert!(
-            matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
+            matches!(
+                pushed,
+                Err(crate::path_gate::doc_sessions::PushError::Resetting)
+            ),
             "a push after the reset ended, inside the removal's hold, answered {pushed:?}; \
              removal {removed:?}"
         );
@@ -7088,9 +7155,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/turn-off").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7108,13 +7176,14 @@ mod tests {
             tokio::spawn(async move { host.close_workspace_for_root(&root, false).await })
         };
         let mut pushes = Vec::new();
-        let closed = crate::doc_sessions::at_each_record_write(&session, closing, |_| {
-            pushes.push(
-                futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
-                    .expect("a push answers in one poll"),
-            );
-        })
-        .await;
+        let closed =
+            crate::path_gate::doc_sessions::at_each_record_write(&session, closing, |_| {
+                pushes.push(
+                    futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                        .expect("a push answers in one poll"),
+                );
+            })
+            .await;
         assert!(pushes.len() >= 2, "fixture: the close wrote {pushes:?}");
         assert!(
             pushes.iter().all(refused_by_a_close),
@@ -7140,9 +7209,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/in-flight").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach note");
@@ -7181,10 +7251,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!writing.is_finished(), "fixture: the write ended early");
         let session = Arc::clone(attachment.session());
-        let gate = |session: &crate::doc_sessions::DocSession| {
+        let gate = |session: &crate::path_gate::doc_sessions::DocSession| {
             let (entered, at_record) = tokio::sync::oneshot::channel();
             let (release, released) = tokio::sync::oneshot::channel();
-            session.test_hold_next_record(crate::doc_sessions::RecordGate {
+            session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -7257,10 +7327,11 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/off-neither").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/documents");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7289,14 +7360,15 @@ mod tests {
         )
         .await;
         let held = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         let mounted = host.is_root_mounted(root.path());
         let heard = heard_closed(&mut frames);
         let pushed = attachment
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -7306,7 +7378,8 @@ mod tests {
             )
             .await;
         let after = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
@@ -7324,7 +7397,10 @@ mod tests {
                 held.as_deref(),
                 mounted,
                 heard,
-                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded)),
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::NotRecorded)
+                ),
                 after.as_deref()
             ),
             (
@@ -7351,10 +7427,11 @@ mod tests {
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/off-board").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/scenes");
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "board.excalidraw", "window-1")
             .await
             .expect("attach drawing");
@@ -7387,7 +7464,8 @@ mod tests {
         )
         .await;
         let held = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .get("board.excalidraw")
             .is_some_and(|session| session.http_read_view().content.contains("\"latest\""));
         let mounted = host.is_root_mounted(root.path());
@@ -7438,7 +7516,7 @@ mod tests {
         records: PathBuf,
         host: Arc<WorkspaceHost>,
         _state: Arc<crate::state::AppState>,
-        attachment: crate::doc_sessions::DocAttachHandle,
+        attachment: crate::path_gate::doc_sessions::DocAttachHandle,
         frames: tokio::sync::mpsc::UnboundedReceiver<String>,
         privileged: bool,
     }
@@ -7452,11 +7530,12 @@ mod tests {
             let root = tempfile::tempdir().expect("workspace");
             std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
             let (host, state) = mounted_with_state(config.path(), root.path(), prefix).await;
-            let workspace = state.try_workspace().expect("live workspace");
+            let workspace = state.workspace.test_workspace().expect("live workspace");
             let records = workspace.paths().editor_sessions.join("v1/documents");
             std::fs::create_dir_all(&records).expect("records");
             let mut attachment = state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "window-1", None)
                 .await
                 .expect("attach document");
@@ -7542,15 +7621,17 @@ mod tests {
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/kinds").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach note");
         let _frames = attachment.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "board.excalidraw", "window-1")
             .await
             .expect("attach drawing");
@@ -7570,10 +7651,12 @@ mod tests {
             )
             .expect("change");
         drop(workspace);
-        let frozen =
-            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
+        let frozen = || {
+            state.workspace.test_docs().freezes().held()
+                || state.workspace.test_scenes().freezes().held()
+        };
         let (out_of_order, removed) =
-            crate::doc_sessions::wrote_a_document_before_a_drawings_record(
+            crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
                 attachment.session(),
                 canvas.session(),
                 frozen,
@@ -7605,15 +7688,17 @@ mod tests {
         let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/kinds-down").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach note");
         let _frames = attachment.take_frames();
         let mut canvas = state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "board.excalidraw", "window-1")
             .await
             .expect("attach drawing");
@@ -7633,18 +7718,21 @@ mod tests {
             )
             .expect("change");
         drop(workspace);
-        let frozen =
-            || state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held();
-        let (out_of_order, down) = crate::doc_sessions::wrote_a_document_before_a_drawings_record(
-            attachment.session(),
-            canvas.session(),
-            frozen,
-            || {
-                let host = Arc::clone(&host);
-                tokio::spawn(async move { host.shutdown_all().await })
-            },
-        )
-        .await;
+        let frozen = || {
+            state.workspace.test_docs().freezes().held()
+                || state.workspace.test_scenes().freezes().held()
+        };
+        let (out_of_order, down) =
+            crate::path_gate::doc_sessions::wrote_a_document_before_a_drawings_record(
+                attachment.session(),
+                canvas.session(),
+                frozen,
+                || {
+                    let host = Arc::clone(&host);
+                    tokio::spawn(async move { host.shutdown_all().await })
+                },
+            )
+            .await;
         assert!(
             !out_of_order,
             "the shutdown wrote the document's file before the drawing's record; {down:?}"
@@ -7666,9 +7754,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/terminals").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7701,7 +7790,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel();
         attachment
             .session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -7744,9 +7833,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/hung").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -7756,7 +7846,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel();
         attachment
             .session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -7909,9 +7999,10 @@ mod tests {
         let first = within("the first tenant's state", states.recv())
             .await
             .expect("the first tenant's state");
-        let workspace = first.try_workspace().expect("live workspace");
+        let workspace = first.workspace.test_workspace().expect("live workspace");
         let mut held = first
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach the first mount's note");
@@ -7920,7 +8011,7 @@ mod tests {
         let (entered, at_record) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         held.session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered,
                 release: released,
             });
@@ -7962,11 +8053,12 @@ mod tests {
         let second = within("the second tenant's state", states.recv())
             .await
             .expect("the second tenant's state");
-        let workspace = second.try_workspace().expect("live workspace");
+        let workspace = second.workspace.test_workspace().expect("live workspace");
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).expect("records");
         let mut attachment = second
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach the second mount's note");
@@ -7982,7 +8074,7 @@ mod tests {
         let view = attachment.session().http_read_view();
         let answered = attachment
             .push(
-                match second.try_workspace() {
+                match second.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -8004,7 +8096,8 @@ mod tests {
         let closed = within("the first close's answer", first_close).await;
         let mounted = host.is_root_mounted(root.path());
         let kept = second
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
@@ -8034,9 +8127,10 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/detach").await;
-        let workspace = state.try_workspace().expect("live workspace");
+        let workspace = state.workspace.test_workspace().expect("live workspace");
         let mut attachment = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .expect("attach document");
@@ -8062,7 +8156,10 @@ mod tests {
         .await;
         let pushed = pushed.lock().unwrap().take();
         assert!(
-            matches!(pushed, Some(Err(crate::doc_sessions::PushError::Resetting))),
+            matches!(
+                pushed,
+                Some(Err(crate::path_gate::doc_sessions::PushError::Resetting))
+            ),
             "a push at the removal's detach answered {pushed:?}; removal {removed:?}"
         );
         assert_eq!(removed.ok(), Some(WorkspaceLifecycleOutcome::Completed));
@@ -8095,7 +8192,8 @@ mod tests {
         let mounted = fixture.host.is_root_mounted(fixture.root.path());
         let held = fixture
             ._state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         fixture.writable_again();
@@ -8331,7 +8429,8 @@ mod tests {
             std::fs::write(root.path().join("note.md"), "hello").expect("seed note");
             let (host, state) = mounted_with_state(config.path(), root.path(), "/heard").await;
             let records = state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .expect("live workspace")
                 .paths()
                 .editor_sessions
@@ -8346,14 +8445,16 @@ mod tests {
             let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
                 || std::fs::write(records.join("probe"), b"").is_ok();
             state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .get("note.md")
                 .expect("the page's session")
                 .apply_replace("c1", "hello unkept")
                 .expect("edit");
             until("the pushed edit", || {
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get("note.md")
                     .is_some_and(|session| session.http_read_view().content == "hello unkept")
             })
@@ -8423,7 +8524,8 @@ mod tests {
         std::fs::write(root.path().join("board.excalidraw"), board).expect("seed board");
         let (host, state) = mounted_with_state(config.path(), root.path(), "/drawn").await;
         let records = state
-            .try_workspace()
+            .workspace
+            .test_workspace()
             .expect("live workspace")
             .paths()
             .editor_sessions
@@ -8449,7 +8551,8 @@ mod tests {
         .await;
         until("the pushed change", || {
             state
-                .scene_sessions
+                .workspace
+                .test_scenes()
                 .get("board.excalidraw")
                 .is_some_and(|session| session.http_read_view().content.contains("\"unkept\""))
         })
@@ -8546,7 +8649,8 @@ mod tests {
             .await;
             until("the pushed edit", || {
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get("note.md")
                     .is_some_and(|session| session.http_read_view().content == "hello unconfirmed")
             })
@@ -8565,7 +8669,8 @@ mod tests {
             .await;
             until("the pushed change", || {
                 state
-                    .scene_sessions
+                    .workspace
+                    .test_scenes()
                     .get("board.excalidraw")
                     .is_some_and(|session| {
                         session.http_read_view().content.contains("\"unconfirmed\"")
@@ -8589,13 +8694,13 @@ mod tests {
             seed_note_and_board(root.path());
             let (host, state) = mounted_with_state(config.path(), root.path(), "/graced").await;
             crate::routes::test_set_editor_socket_grace(
-                &state.workspace_root,
+                state.workspace.test_root(),
                 Duration::from_millis(300),
             );
             let (address, server) = serve_host(&host).await;
             let mut socket = dial_editor(address, &state, "/graced", kind, path).await;
             push_unwritten(&mut socket, &state, kind).await;
-            let hold = crate::doc_sessions::held_cell::hold(&state.workspace_cell);
+            let hold = state.workspace.test_cell().hold();
             let down = {
                 let host = Arc::clone(&host);
                 tokio::spawn(async move { host.shutdown_all().await })
@@ -8642,19 +8747,21 @@ mod tests {
             push_unwritten(&mut socket, &state, kind).await;
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            let gate = crate::doc_sessions::RecordGate {
+            let gate = crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             };
             if kind == "doc" {
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get(path)
                     .expect("session")
                     .test_hold_next_record(gate);
             } else {
                 state
-                    .scene_sessions
+                    .workspace
+                    .test_scenes()
                     .get(path)
                     .expect("session")
                     .test_hold_next_record(gate);
@@ -8699,7 +8806,7 @@ mod tests {
             seed_note_and_board(root.path());
             let (host, state) = mounted_with_state(config.path(), root.path(), "/closing").await;
             crate::routes::test_set_editor_socket_grace(
-                &state.workspace_root,
+                state.workspace.test_root(),
                 Duration::from_millis(300),
             );
             let (address, server) = serve_host(&host).await;
@@ -8719,15 +8826,15 @@ mod tests {
             // own record write is held.
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            let gate = crate::doc_sessions::RecordGate {
+            let gate = crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             };
             if kind == "doc" {
-                let session = state.doc_sessions.get(path).expect("session");
+                let session = state.workspace.test_docs().get(path).expect("session");
                 host.test_on_next_detach(move || session.test_hold_next_record(gate));
             } else {
-                let session = state.scene_sessions.get(path).expect("session");
+                let session = state.workspace.test_scenes().get(path).expect("session");
                 host.test_on_next_detach(move || session.test_hold_next_record(gate));
             }
             let off = {
@@ -8784,7 +8891,7 @@ mod tests {
         let (host, state, address) = server_runtime.block_on(async {
             let (host, state) = mounted_with_state(config.path(), root.path(), "/exit").await;
             crate::routes::test_set_editor_socket_grace(
-                &state.workspace_root,
+                state.workspace.test_root(),
                 Duration::from_secs(120),
             );
             let (address, _server) = serve_host(&host).await;
@@ -8798,10 +8905,11 @@ mod tests {
             socket
         });
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .expect("session")
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release,
             });
@@ -8854,9 +8962,10 @@ mod tests {
         seed_note_and_board(root.path());
         let outcome = runtime.block_on(async {
             let (host, state) = mounted_with_state(config.path(), root.path(), "/parked").await;
-            let workspace = state.try_workspace().expect("live workspace");
+            let workspace = state.workspace.test_workspace().expect("live workspace");
             let mut handle = state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "w1", None)
                 .await
                 .expect("attach");
@@ -8865,7 +8974,7 @@ mod tests {
             let session = Arc::clone(handle.session());
             let (flushed_tx, flushed) = tokio::sync::oneshot::channel();
             let (flusher_release, flusher_release_rx) = tokio::sync::oneshot::channel();
-            session.test_hold_next_record(crate::doc_sessions::RecordGate {
+            session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered: flushed_tx,
                 release: flusher_release_rx,
             });
@@ -8877,7 +8986,7 @@ mod tests {
             // the next one is the first close's hold's.
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
-            session.test_hold_next_record(crate::doc_sessions::RecordGate {
+            session.test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -8940,9 +9049,10 @@ mod tests {
             let root = tempfile::tempdir().expect("workspace");
             seed_note_and_board(root.path());
             let (host, state) = mounted_with_state(config.path(), root.path(), "/held").await;
-            let workspace = state.try_workspace().expect("live workspace");
+            let workspace = state.workspace.test_workspace().expect("live workspace");
             let mut page = state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, "note.md", "w1", None)
                 .await
                 .expect("attach");
@@ -9065,8 +9175,8 @@ mod tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         crate::routes::test_hold_editor_socket_end(
-            &state.workspace_root,
-            crate::doc_sessions::RecordGate {
+            state.workspace.test_root(),
+            crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             },
@@ -9168,10 +9278,12 @@ mod tests {
         let root = tempfile::tempdir().expect("workspace");
         seed_note_and_board(root.path());
         let (host, state) = mounted_with_state(config.path(), root.path(), "/beside").await;
-        let hold = crate::doc_sessions::held_cell::hold(&state.workspace_cell);
+        let hold = state.workspace.test_cell().hold();
         let off = within("the turn-off", host.close_workspace("/beside", false)).await;
         let thawed = tokio::time::timeout(Duration::from_secs(10), async {
-            while state.doc_sessions.freezes().held() || state.scene_sessions.freezes().held() {
+            while state.workspace.test_docs().freezes().held()
+                || state.workspace.test_scenes().freezes().held()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -9214,9 +9326,13 @@ mod tests {
             .await
             .expect("mount A");
         let first_tenant = within("A's state", states.recv()).await.expect("state");
-        let workspace = first_tenant.try_workspace().expect("live workspace");
+        let workspace = first_tenant
+            .workspace
+            .test_workspace()
+            .expect("live workspace");
         let mut held = first_tenant
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "w1", None)
             .await
             .expect("attach");
@@ -9225,7 +9341,7 @@ mod tests {
         let (entered_tx, entered) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         held.session()
-            .test_hold_next_record(crate::doc_sessions::RecordGate {
+            .test_hold_next_record(crate::path_gate::doc_sessions::RecordGate {
                 entered: entered_tx,
                 release: release_rx,
             });
@@ -11578,6 +11694,87 @@ mod tests {
             Some(bearer),
         )
         .await;
+    }
+
+    /// The host's dispatch, into the tenants and the launcher, is the
+    /// devserver's fallback only while the fallback row of the devserver's
+    /// table says so. With that row left out, or restated as another effect,
+    /// every path no route matched answers the unclassified refusal, and a
+    /// named route is served as before.
+    #[tokio::test]
+    async fn the_devserver_dispatches_only_through_its_tables_fallback_row() {
+        use crate::route_authority::test_support::{with_fallback_effect, without_fallback};
+        use crate::route_authority::{RouteEffect, RouteTable, DEVSERVER};
+
+        async fn answer(app: &Router, method: &str, uri: &str) -> (StatusCode, String, String) {
+            use tower::ServiceExt;
+
+            let request = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                content_type,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+        }
+        let app_over = |table: RouteTable| {
+            let home = tempfile::tempdir().expect("home");
+            let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+            let host = state.host.clone();
+            let (app, _serve_addr) = devserver_app_over(table, state, host);
+            (home, app)
+        };
+        // The generated manifest is the launcher's shell, whether or not its
+        // bundle is built: the dispatch reached the installed launcher.
+        const MANIFEST: &str = "/manifest.webmanifest";
+        const UNCLASSIFIED: &str = r#"{"error":"unclassified route"}"#;
+
+        let (_home, served) = app_over(DEVSERVER);
+        let (status, content_type, _) = answer(&served, "GET", MANIFEST).await;
+        assert_eq!(
+            (status, content_type.as_str()),
+            (StatusCode::OK, "application/manifest+json"),
+            "the host's dispatch serves the launcher"
+        );
+
+        for (case, table) in [
+            ("no fallback row", without_fallback(DEVSERVER)),
+            (
+                "a fallback row of another effect",
+                with_fallback_effect(DEVSERVER, RouteEffect::Static),
+            ),
+        ] {
+            let (_home, refused) = app_over(table);
+            for (method, uri) in [
+                ("GET", "/"),
+                ("GET", MANIFEST),
+                ("POST", "/api/library/workspaces"),
+            ] {
+                let (status, _, body) = answer(&refused, method, uri).await;
+                assert_eq!(
+                    (status, body.as_str()),
+                    (StatusCode::INTERNAL_SERVER_ERROR, UNCLASSIFIED),
+                    "{case}: {method} {uri}"
+                );
+            }
+            // A route with its row answers for itself.
+            let (status, _, _) = answer(&refused, "GET", "/api/health").await;
+            assert_eq!(status, StatusCode::OK, "{case}: a named route");
+        }
     }
 
     #[test]
@@ -24582,7 +24779,7 @@ mod tests {
                     |sink| sink.write_chunk(b"{not a record"),
                 )
                 .unwrap();
-            let record = crate::doc_sessions::leave_dirty_record_in(
+            let record = crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
@@ -24618,7 +24815,7 @@ mod tests {
 
         {
             let workspace = state.host.library().open_workspace(root.path()).unwrap();
-            let registry = Arc::new(crate::doc_sessions::DocRegistry::new());
+            let registry = Arc::new(crate::path_gate::doc_sessions::DocRegistry::new());
             let loader = {
                 let (registry, workspace) = (Arc::clone(&registry), Arc::clone(&workspace));
                 tokio::spawn(async move { registry.load_recoveries(&workspace).await })
@@ -24659,7 +24856,7 @@ mod tests {
         // that could not look at its file leaves.
         let (record, lock) = {
             let workspace = state.host.live_workspace(root.path()).expect("mounted");
-            let record = crate::doc_sessions::leave_dirty_record_in(
+            let record = crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
@@ -24795,7 +24992,7 @@ mod tests {
         let stored = library.register_workspace(&root).unwrap().root_path;
         let store = {
             let workspace = library.open_workspace(&root).unwrap();
-            crate::doc_sessions::leave_dirty_record_in(
+            crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
@@ -24896,7 +25093,7 @@ mod tests {
     /// forget, which sweeps them before its guard looks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn records_an_older_release_left_settled_do_not_refuse_a_forget() {
-        use crate::doc_sessions::recovery::{
+        use crate::path_gate::doc_sessions::recovery::{
             RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord, RecoveryState,
         };
         let _env = chan_home_env_read();

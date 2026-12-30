@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::err;
 use crate::extract::{Json, Path as AxumPath, Query, Rejection};
+use crate::path_gate::read::{SpawnDir, TerminalAttach, WorkspaceReadView};
 use crate::routes::run_blocking;
 use crate::signal::now_unix_secs;
 use crate::state::AppState;
@@ -543,10 +544,11 @@ pub async fn api_terminal_ws(
     };
     let cwd = if query.session.is_some() {
         None
-    } else if let Ok(workspace) = state.try_workspace() {
+    } else if let Ok(view) = state.workspace.read_view() {
+        let tenant = state.workspace.clone();
         let cwd = query.cwd.clone();
         let result = run_blocking("terminal cwd", move || {
-            resolve_terminal_cwd(&workspace, cwd.as_deref())
+            tenant.terminal_spawn_dir(&view, cwd.as_deref())
         })
         .await;
         match result {
@@ -564,7 +566,7 @@ pub async fn api_terminal_ws(
                 // spawn gesture must always land somewhere sensible.
                 let cwd = query.cwd.clone();
                 let result = run_blocking("terminal cwd", move || {
-                    resolve_standalone_files_cwd(&files.fs, cwd.as_deref())
+                    SpawnDir::standalone(&files.fs, cwd.as_deref())
                 })
                 .await;
                 match result {
@@ -883,7 +885,7 @@ struct TerminalWsOptions {
     tab_id: Option<String>,
     generation: Option<u64>,
     mcp_env: bool,
-    cwd: Option<PathBuf>,
+    cwd: Option<SpawnDir>,
     command: Option<String>,
     env: BTreeMap<String, String>,
     profile: Option<String>,
@@ -1241,29 +1243,29 @@ async fn terminal_ws(
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
 
-    let create_opts = CreateOptions {
-        size: opts.size,
-        tab_name: opts.tab_name,
-        tab_group: opts.tab_group,
-        window_id: opts.window_id,
-        mcp_env: opts.mcp_env,
-        cwd: opts.cwd,
-        command: opts.command,
-        env: opts.env,
-        profile: opts.profile,
-    };
-    let mut session = match state.terminal_sessions.get_or_create_for_ws(
-        opts.session_id.as_deref(),
-        opts.since,
-        create_opts,
-        TerminalPlacement {
+    let attach = TerminalAttach {
+        id: opts.session_id.as_deref(),
+        since: opts.since,
+        options: CreateOptions {
+            size: opts.size,
+            tab_name: opts.tab_name,
+            tab_group: opts.tab_group,
+            window_id: opts.window_id,
+            mcp_env: opts.mcp_env,
+            cwd: None,
+            command: opts.command,
+            env: opts.env,
+            profile: opts.profile,
+        },
+        placement: TerminalPlacement {
             pane_id: opts.pane_id,
             side: opts.side,
             tab_id: opts.tab_id,
         },
-        opts.generation,
-        Some(opts.flow),
-    ) {
+        client_generation: opts.generation,
+        flow: Some(opts.flow),
+    };
+    let mut session = match SpawnDir::attach(opts.cwd, &state.terminal_sessions, attach) {
         Ok(session) => session,
         Err(CreateError::Capped) => {
             let _ = send_frame(
@@ -1875,7 +1877,7 @@ fn path_to_wire(path: PathBuf) -> String {
 }
 
 fn terminal_cwd_payload(
-    workspace: Option<&chan_workspace::Workspace>,
+    view: Option<&WorkspaceReadView>,
     cwd: Option<PathBuf>,
 ) -> (Option<String>, Option<String>) {
     match cwd {
@@ -1883,7 +1885,7 @@ fn terminal_cwd_payload(
             // Workspace-relative display path only when a workspace is bound;
             // a standalone terminal window has none, so it shows the absolute
             // cwd with no virtual rel.
-            let rel = workspace.and_then(|w| w.physical_path_to_virtual(&path));
+            let rel = view.and_then(|w| w.physical_path_to_virtual(&path));
             (Some(path_to_wire(path)), rel)
         }
         None => (None, None),
@@ -1891,17 +1893,17 @@ fn terminal_cwd_payload(
 }
 
 async fn terminal_cwd_payload_blocking<C>(
-    workspace: Option<Arc<chan_workspace::Workspace>>,
+    view: Option<WorkspaceReadView>,
     cwd_probe: C,
 ) -> (Option<String>, Option<String>)
 where
     C: FnOnce() -> Option<PathBuf> + Send + 'static,
 {
-    terminal_cwd_payload_blocking_with_hook(workspace, cwd_probe, || {}).await
+    terminal_cwd_payload_blocking_with_hook(view, cwd_probe, || {}).await
 }
 
 async fn terminal_cwd_payload_blocking_with_hook<C, H>(
-    workspace: Option<Arc<chan_workspace::Workspace>>,
+    view: Option<WorkspaceReadView>,
     cwd_probe: C,
     before_mapping: H,
 ) -> (Option<String>, Option<String>)
@@ -1912,7 +1914,7 @@ where
     tokio::task::spawn_blocking(move || {
         let cwd = cwd_probe();
         before_mapping();
-        terminal_cwd_payload(workspace.as_deref(), cwd)
+        terminal_cwd_payload(view.as_ref(), cwd)
     })
     .await
     .unwrap_or((None, None))
@@ -1936,40 +1938,6 @@ fn normalize_tab_group(group: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(128).collect())
-}
-
-fn resolve_terminal_cwd(
-    workspace: &chan_workspace::Workspace,
-    cwd: Option<&str>,
-) -> Result<Option<PathBuf>, String> {
-    workspace
-        .ensure_root_available()
-        .map_err(|error| format!("invalid terminal cwd: {error}"))?;
-    let Some(raw) = cwd else {
-        return Ok(None);
-    };
-    let rel = raw.trim();
-    workspace
-        .resolve_physical_dir(rel)
-        .map(Some)
-        .map_err(|e| format!("invalid terminal cwd: {e}"))
-}
-
-/// Resolve a Files-window spawn cwd through the standalone capability
-/// root. The wire form is root-relative, so an absolute path is refused
-/// by `MiniWorkspace` rather than joined under the root (joining would
-/// double-prefix a PTY-reported absolute cwd); every refusal falls back
-/// to the canonical home so the gesture stays usable when the requested
-/// directory disappeared.
-fn resolve_standalone_files_cwd(fs: &chan_workspace::MiniWorkspace, cwd: Option<&str>) -> PathBuf {
-    if let Some(raw) = cwd {
-        if let Ok(abs) = fs.resolve_directory(raw.trim()) {
-            return abs;
-        }
-    }
-    fs.resolve_directory(fs.start_rel())
-        .or_else(|_| fs.resolve_directory(""))
-        .unwrap_or_else(|_| fs.root().to_path_buf())
 }
 
 /// `GET /api/terminal/next-name`: hand out the next per-tenant default
@@ -2627,14 +2595,14 @@ mod tests {
         let canon = root.canonicalize().unwrap();
 
         assert_eq!(
-            resolve_standalone_files_cwd(&mini, Some("home/user/proj")),
-            canon.join("home/user/proj")
+            SpawnDir::standalone(&mini, Some("home/user/proj")).test_path(),
+            canon.join("home/user/proj").as_path()
         );
         // Absent, missing, and non-directory cwds all land at home.
         for cwd in [None, Some("missing"), Some("home/user/f.txt")] {
             assert_eq!(
-                resolve_standalone_files_cwd(&mini, cwd),
-                canon.join("home/user"),
+                SpawnDir::standalone(&mini, cwd).test_path(),
+                canon.join("home/user").as_path(),
                 "cwd {cwd:?} must fall back to the canonical home"
             );
         }
@@ -2653,10 +2621,14 @@ mod tests {
         // so the absolute form is refused and falls back to home; joining
         // it under the root would nest the root path inside itself.
         let absolute = canon.join("home/user/proj");
-        let resolved = resolve_standalone_files_cwd(&mini, Some(absolute.to_str().unwrap()));
-        assert_eq!(resolved, canon.join("home/user"));
+        let resolved = SpawnDir::standalone(&mini, Some(absolute.to_str().unwrap()));
+        assert_eq!(resolved.test_path(), canon.join("home/user").as_path());
         let doubled = canon.join(absolute.strip_prefix("/").expect("absolute test path"));
-        assert_ne!(resolved, doubled, "no root-inside-root concatenation");
+        assert_ne!(
+            resolved.test_path(),
+            doubled.as_path(),
+            "no root-inside-root concatenation"
+        );
     }
 
     #[test]
@@ -3083,6 +3055,18 @@ mod tests {
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
         (cfg, root, workspace)
+    }
+
+    /// A tenant of its own over the fixture's `workspace`, its library opened
+    /// again from `cfg`, and a view of it.
+    fn terminal_tenant(
+        cfg: &tempfile::TempDir,
+        workspace: &Arc<chan_workspace::Workspace>,
+    ) -> (crate::path_gate::TenantWorkspace, WorkspaceReadView) {
+        let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        let tenant = crate::path_gate::TenantWorkspace::test_over(library, Arc::clone(workspace));
+        let view = tenant.read_view().expect("a filled cell");
+        (tenant, view)
     }
 
     #[test]
@@ -3657,26 +3641,41 @@ mod tests {
 
     #[test]
     fn resolve_terminal_cwd_allows_workspace_relative_directory() {
-        let (_cfg, root, workspace) = terminal_workspace_fixture();
+        let (cfg, root, workspace) = terminal_workspace_fixture();
+        let (tenant, view) = terminal_tenant(&cfg, &workspace);
         fs::create_dir_all(root.path().join("notes/work")).expect("create dir");
 
-        let cwd = resolve_terminal_cwd(&workspace, Some("notes/work"))
+        let cwd = tenant
+            .terminal_spawn_dir(&view, Some("notes/work"))
             .expect("valid cwd")
             .expect("cwd set");
 
-        assert_eq!(cwd, root.path().canonicalize().unwrap().join("notes/work"));
+        assert_eq!(
+            cwd.test_path(),
+            root.path()
+                .canonicalize()
+                .unwrap()
+                .join("notes/work")
+                .as_path()
+        );
     }
 
     #[test]
     fn resolve_terminal_cwd_does_not_alias_a_sidecar_draft() {
-        let (_cfg, root, workspace) = terminal_workspace_fixture();
+        let (cfg, root, workspace) = terminal_workspace_fixture();
+        let (tenant, view) = terminal_tenant(&cfg, &workspace);
         workspace.create_draft_dir("untitled-1").unwrap();
-        assert!(resolve_terminal_cwd(&workspace, Some(".Drafts/untitled-1")).is_err());
+        assert!(tenant
+            .terminal_spawn_dir(&view, Some(".Drafts/untitled-1"))
+            .is_err());
         fs::create_dir_all(root.path().join(".Drafts/untitled-1")).unwrap();
 
-        let cwd = resolve_terminal_cwd(&workspace, Some(".Drafts/untitled-1"))
+        let cwd = tenant
+            .terminal_spawn_dir(&view, Some(".Drafts/untitled-1"))
             .expect("valid cwd")
-            .expect("cwd set");
+            .expect("cwd set")
+            .test_path()
+            .to_path_buf();
 
         assert_eq!(
             cwd,
@@ -3691,7 +3690,7 @@ mod tests {
             Some(".Drafts/untitled-1".to_string())
         );
 
-        let (cwd_abs, cwd_rel) = terminal_cwd_payload(Some(&workspace), Some(cwd.clone()));
+        let (cwd_abs, cwd_rel) = terminal_cwd_payload(Some(&view), Some(cwd.clone()));
         assert!(cwd_abs
             .as_deref()
             .is_some_and(|path| path.ends_with("untitled-1")));
@@ -3705,31 +3704,31 @@ mod tests {
 
     #[test]
     fn terminal_cwd_payload_preserves_root_outside_and_missing_cases() {
-        let (_cfg, root, workspace) = terminal_workspace_fixture();
+        let (cfg, root, workspace) = terminal_workspace_fixture();
+        let (_tenant, view) = terminal_tenant(&cfg, &workspace);
         let root_canon = root.path().canonicalize().expect("canonical root");
         let outside = tempfile::TempDir::new().expect("outside directory");
         let outside_canon = outside.path().canonicalize().expect("canonical outside");
 
-        let (root_abs, root_rel) = terminal_cwd_payload(Some(&workspace), Some(root_canon.clone()));
+        let (root_abs, root_rel) = terminal_cwd_payload(Some(&view), Some(root_canon.clone()));
         let root_wire = path_to_wire(root_canon);
         assert_eq!(root_abs.as_deref(), Some(root_wire.as_str()));
         assert_eq!(root_rel.as_deref(), Some(""));
 
         let (outside_abs, outside_rel) =
-            terminal_cwd_payload(Some(&workspace), Some(outside_canon.clone()));
+            terminal_cwd_payload(Some(&view), Some(outside_canon.clone()));
         let outside_wire = path_to_wire(outside_canon);
         assert_eq!(outside_abs.as_deref(), Some(outside_wire.as_str()));
         assert_eq!(outside_rel, None);
 
         let missing = workspace.root().join("removed-cwd");
         assert!(!missing.exists());
-        let (missing_abs, missing_rel) =
-            terminal_cwd_payload(Some(&workspace), Some(missing.clone()));
+        let (missing_abs, missing_rel) = terminal_cwd_payload(Some(&view), Some(missing.clone()));
         let missing_wire = path_to_wire(missing);
         assert_eq!(missing_abs.as_deref(), Some(missing_wire.as_str()));
         assert_eq!(missing_rel.as_deref(), Some("removed-cwd"));
 
-        assert_eq!(terminal_cwd_payload(Some(&workspace), None), (None, None));
+        assert_eq!(terminal_cwd_payload(Some(&view), None), (None, None));
     }
 
     #[test]
@@ -3757,7 +3756,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cwd_lookup_and_mapping_do_not_block_the_async_worker() {
-        let (_cfg, root, workspace) = terminal_workspace_fixture();
+        let (cfg, root, workspace) = terminal_workspace_fixture();
+        let (_tenant, view) = terminal_tenant(&cfg, &workspace);
         let cwd = root.path().canonicalize().expect("canonical root");
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (progress_tx, progress_rx) = std::sync::mpsc::channel();
@@ -3774,7 +3774,7 @@ mod tests {
 
         let (payload, ()) = tokio::join!(
             terminal_cwd_payload_blocking_with_hook(
-                Some(workspace),
+                Some(view),
                 move || Some(cwd),
                 move || {
                     entered_tx.send(()).expect("announce mapping hook");
@@ -3797,22 +3797,29 @@ mod tests {
 
     #[test]
     fn resolve_terminal_cwd_rejects_escape_and_files() {
-        let (_cfg, root, workspace) = terminal_workspace_fixture();
+        let (cfg, root, workspace) = terminal_workspace_fixture();
+        let (tenant, view) = terminal_tenant(&cfg, &workspace);
         fs::create_dir_all(root.path().join("notes")).expect("create dir");
         fs::write(root.path().join("notes/today.md"), "x").expect("create file");
 
-        assert!(resolve_terminal_cwd(&workspace, Some("../outside")).is_err());
-        assert!(resolve_terminal_cwd(&workspace, Some("notes/today.md")).is_err());
+        assert!(tenant
+            .terminal_spawn_dir(&view, Some("../outside"))
+            .is_err());
+        assert!(tenant
+            .terminal_spawn_dir(&view, Some("notes/today.md"))
+            .is_err());
     }
 
     #[test]
     fn resolve_terminal_cwd_refuses_a_missing_workspace_root() {
-        let (_cfg, root, workspace) = terminal_workspace_fixture();
+        let (cfg, root, workspace) = terminal_workspace_fixture();
+        let (tenant, view) = terminal_tenant(&cfg, &workspace);
         let root_path = root.path().to_path_buf();
         fs::remove_dir_all(&root_path).expect("remove harness-owned workspace");
 
-        let error = resolve_terminal_cwd(&workspace, None)
-            .expect_err("a new terminal must not start after root deletion");
+        let Err(error) = tenant.terminal_spawn_dir(&view, None) else {
+            panic!("a new terminal must not start after root deletion");
+        };
         assert!(
             error.contains("workspace root does not exist"),
             "unexpected terminal error: {error}"

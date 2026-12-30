@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 use super::readiness::{self, FirstLook, Sessions};
 use crate::control_socket::transport;
+use crate::path_gate::host::McpServerFactory;
 
 /// How long a test waits for a step it expects. A green run takes each step
 /// long before this; a step that never comes ends the test red, not hung.
@@ -263,7 +264,7 @@ impl Tenant {
     }
 
     pub(super) fn workspace(&self) -> Arc<chan_workspace::Workspace> {
-        self.state().try_workspace().unwrap()
+        self.state().workspace.test_workspace().unwrap()
     }
 
     /// Stop the tenant's background tasks, its flushers among them, so text
@@ -279,10 +280,7 @@ impl Tenant {
             self.artifacts.tasks.shutdown().await;
         }
         drop(self.artifacts.mcp_bridge.take());
-        if let Some(cell) = self.artifacts.workspace_cell.write().await.take() {
-            cell.indexer.cancel();
-            cell.workspace.stop_open_recovery();
-        }
+        self.artifacts.state.workspace.test_cell().clear().await;
     }
 }
 
@@ -350,8 +348,30 @@ impl HostedText for ProbeText {
     }
 }
 
-fn probe_text(probes: &Arc<Probes>) -> Option<Arc<dyn HostedText>> {
-    Some(Arc::new(ProbeText(Arc::clone(probes))))
+/// What a tenant sends once it is ready: a factory whose servers answer
+/// `read_file` by a [`ProbeText`] and resolve the workspace through a
+/// [`probe_resolver`], both counted in `probes`.
+fn probe_factory(probes: &Arc<Probes>) -> Option<McpServerFactory> {
+    Some(McpServerFactory::test_over(
+        probe_resolver(probes),
+        Arc::new(ProbeText(Arc::clone(probes))),
+    ))
+}
+
+/// A sender that sent a factory of `probes`, and a receiver subscribed
+/// after it sent: the factory is that receiver's current value and no
+/// change to it or to a clone of it, so only a look at the current value
+/// finds it.
+fn sent_before_subscribing(
+    probes: &Arc<Probes>,
+) -> (
+    watch::Sender<Option<McpServerFactory>>,
+    watch::Receiver<Option<McpServerFactory>>,
+) {
+    let sender = watch::Sender::new(None);
+    sender.send_replace(probe_factory(probes));
+    let ready = sender.subscribe();
+    (sender, ready)
 }
 
 /// A client of the bridge at `socket` that sends, at once, `initialize`,
@@ -412,57 +432,82 @@ async fn answered_or_not(client: &mut Client) -> Result<Answers, String> {
     }
 }
 
+/// What a session a [`probe_factory`] serves answers [`send_requests`]: the
+/// server's name, the probe's page, and the closed workspace its resolver
+/// finds.
+fn probe_answers() -> Answers {
+    (
+        json!("chan"),
+        Ok(json!("probe\n")),
+        Err(json!("workspace is closed")),
+    )
+}
+
 fn first_looks(sessions: &watch::Receiver<Sessions>) -> Vec<FirstLook> {
     sessions.borrow().first_looks.clone()
+}
+
+/// What a client met and what its bridge did by then: what the client was
+/// answered, or how its connection ended unanswered ([`answered_or_not`]);
+/// the adapter's reads and the resolver's calls; and the first look of each
+/// of the bridge's sessions.
+type Met = (Result<Answers, String>, (usize, usize), Vec<FirstLook>);
+
+/// What a client that connects to `bridge` now and sends [`send_requests`]
+/// meets, the calls counted in `probes`.
+async fn connected_now(bridge: &super::BridgeHandle, probes: &Probes) -> Met {
+    let sessions = readiness::sessions(bridge.socket_path());
+    let mut client = Client::connect(bridge.socket_path()).await;
+    send_requests(&mut client).await;
+    let answered = answered_or_not(&mut client).await;
+    (answered, probes.counts(), first_looks(&sessions))
+}
+
+/// What the one client of a bridge meets where its session found a
+/// [`probe_factory`] at its first look and served it.
+fn served_at_first_look() -> Met {
+    (Ok(probe_answers()), (1, 1), vec![FirstLook::Immediate])
 }
 
 /// A bridge serves no session before its tenant is ready, and never waits
 /// for it in its accept loop: two clients that send their requests at once
 /// both have a session, each waiting for the tenant with nothing read, and
-/// a tenant whose readiness drops unsent ends both, nothing answered and
-/// neither the adapter nor the resolver called. Once the adapter is sent,
-/// every request of both clients is answered, `read_file` by the adapter
-/// and `list_files` through the resolver; a client that connects after the
-/// sender is gone is served at once, as is one of a bridge whose tenant was
-/// ready before it bound.
+/// a tenant whose readiness drops unsent ends both, nothing answered: with
+/// no factory sent there is neither an adapter nor a resolver to call. Once
+/// the factory is sent, every request of both clients is answered,
+/// `read_file` by the factory's adapter and `list_files` through its
+/// resolver; a client that connects after the sender is gone is served at
+/// once, as is one of a bridge whose tenant was ready before it bound.
 #[tokio::test]
 async fn bridge_serves_no_session_until_ready() {
     tokio::time::timeout(4 * BOUND, async {
-        let served = (
-            json!("chan"),
-            Ok(json!("probe\n")),
-            Err(json!("workspace is closed")),
-        );
+        let served = probe_answers();
 
-        let probes = Arc::new(Probes::default());
         let (sender, ready) = watch::channel(None);
-        let bridge =
-            super::start(super::pick_socket_path(), probe_resolver(&probes), ready).unwrap();
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
         let mut sessions = readiness::sessions(bridge.socket_path());
         let mut first = waiting_client(bridge.socket_path(), &mut sessions, 1).await;
         let mut second = waiting_client(bridge.socket_path(), &mut sessions, 2).await;
         drop(sender);
         let ended = [first.ending().await, second.ending().await];
         assert_eq!(
-            (ended, probes.counts(), first_looks(&sessions)),
+            (ended, first_looks(&sessions)),
             (
                 ["ended".to_owned(), "ended".to_owned()],
-                (0, 0),
                 vec![FirstLook::Waited, FirstLook::Waited]
             ),
-            "readiness dropped unsent: (how each client's connection ended, the adapter's \
-             reads and the resolver's calls, each session's first look)"
+            "readiness dropped unsent: (how each client's connection ended, each session's \
+             first look)"
         );
         drop(bridge);
 
         let probes = Arc::new(Probes::default());
         let (sender, ready) = watch::channel(None);
-        let bridge =
-            super::start(super::pick_socket_path(), probe_resolver(&probes), ready).unwrap();
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
         let mut sessions = readiness::sessions(bridge.socket_path());
         let mut first = waiting_client(bridge.socket_path(), &mut sessions, 1).await;
         let mut second = waiting_client(bridge.socket_path(), &mut sessions, 2).await;
-        sender.send_replace(probe_text(&probes));
+        sender.send_replace(probe_factory(&probes));
         let both = [answered(&mut first).await, answered(&mut second).await];
         let counted = probes.counts();
         drop(sender);
@@ -485,9 +530,8 @@ async fn bridge_serves_no_session_until_ready() {
         drop(bridge);
 
         let probes = Arc::new(Probes::default());
-        let ready = watch::channel(probe_text(&probes)).1;
-        let bridge =
-            super::start(super::pick_socket_path(), probe_resolver(&probes), ready).unwrap();
+        let ready = watch::channel(probe_factory(&probes)).1;
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
         let sessions = readiness::sessions(bridge.socket_path());
         let mut client = Client::connect(bridge.socket_path()).await;
         send_requests(&mut client).await;
@@ -507,10 +551,148 @@ async fn bridge_serves_no_session_until_ready() {
     .expect("the test body did not end within its bound");
 }
 
+/// A factory sent before a session connects serves that session at its
+/// first look, its sender still there: where the bridge's receiver
+/// subscribed after the send, so that the session meets the factory as its
+/// current value and never as a change, and where the bridge was bound
+/// before the send.
+#[tokio::test]
+async fn bridge_serves_a_factory_sent_before_the_session_connects() {
+    tokio::time::timeout(4 * BOUND, async {
+        let probes = Arc::new(Probes::default());
+        let (sender, ready) = sent_before_subscribing(&probes);
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
+        let subscribed_after = connected_now(&bridge, &probes).await;
+        drop((bridge, sender));
+
+        let probes = Arc::new(Probes::default());
+        let (sender, ready) = watch::channel(None);
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
+        sender.send_replace(probe_factory(&probes));
+        let bound_before = connected_now(&bridge, &probes).await;
+        drop((bridge, sender));
+
+        assert_eq!(
+            (subscribed_after, bound_before),
+            (served_at_first_look(), served_at_first_look()),
+            "a factory sent before the session connected, its sender kept: what the client \
+             met of a bridge whose receiver subscribed after the send, then of one bound \
+             before it"
+        );
+    })
+    .await
+    .expect("the test body did not end within its bound");
+}
+
+/// A factory sent while a session waits for it serves that session: its
+/// first look found none, nothing answers its client while it waits, and
+/// every request the client had sent by then is answered once the factory
+/// comes.
+#[tokio::test]
+async fn bridge_serves_a_factory_sent_while_the_session_waits() {
+    tokio::time::timeout(4 * BOUND, async {
+        let probes = Arc::new(Probes::default());
+        let (sender, ready) = watch::channel(None);
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
+        let mut sessions = readiness::sessions(bridge.socket_path());
+        let mut client = waiting_client(bridge.socket_path(), &mut sessions, 1).await;
+        let while_waiting = client.met(QUIET).await;
+        sender.send_replace(probe_factory(&probes));
+        let answered = answered_or_not(&mut client).await;
+        assert_eq!(
+            (
+                while_waiting,
+                answered,
+                probes.counts(),
+                first_looks(&sessions)
+            ),
+            (
+                "open".to_owned(),
+                Ok(probe_answers()),
+                (1, 1),
+                vec![FirstLook::Waited]
+            ),
+            "a factory sent while the session waited: (how the server met the client \
+             before the send, what the client was answered after it, the adapter's reads \
+             and the resolver's calls, the session's first look)"
+        );
+        drop((bridge, sender));
+    })
+    .await
+    .expect("the test body did not end within its bound");
+}
+
+/// A sender dropped while `ready` holds no factory ends its sessions with
+/// nothing answered: the session that waited when it dropped, whose client
+/// had sent its requests, and the session of a client that connects after
+/// it, which finds no factory at its first look and none to wait for.
+#[tokio::test]
+async fn bridge_ends_a_session_whose_sender_dropped_unsent() {
+    tokio::time::timeout(4 * BOUND, async {
+        let (sender, ready) = watch::channel(None);
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
+        let mut sessions = readiness::sessions(bridge.socket_path());
+        let mut waited = waiting_client(bridge.socket_path(), &mut sessions, 1).await;
+        drop(sender);
+        let waited = waited.ending().await;
+        let mut late = Client::connect(bridge.socket_path()).await;
+        let late = late.ending().await;
+        assert_eq!(
+            (waited, late, first_looks(&sessions)),
+            (
+                "ended".to_owned(),
+                "ended".to_owned(),
+                vec![FirstLook::Waited, FirstLook::Waited]
+            ),
+            "a sender dropped with nothing sent: (how the connection of the client that \
+             waited ended, how that of a client connected after the drop ended, each \
+             session's first look)"
+        );
+        drop(bridge);
+    })
+    .await
+    .expect("the test body did not end within its bound");
+}
+
+/// A factory whose sender dropped after it sent still serves a session
+/// that connects after the drop, at its first look: where the bridge's
+/// receiver subscribed after the send, so that the session meets the
+/// factory as its current value and never as a change, and where the
+/// bridge was bound before the send.
+#[tokio::test]
+async fn bridge_serves_a_factory_whose_sender_dropped_after_it_sent() {
+    tokio::time::timeout(4 * BOUND, async {
+        let probes = Arc::new(Probes::default());
+        let (sender, ready) = sent_before_subscribing(&probes);
+        drop(sender);
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
+        let subscribed_after = connected_now(&bridge, &probes).await;
+        drop(bridge);
+
+        let probes = Arc::new(Probes::default());
+        let (sender, ready) = watch::channel(None);
+        let bridge = super::start(super::pick_socket_path(), ready).unwrap();
+        sender.send_replace(probe_factory(&probes));
+        drop(sender);
+        let bound_before = connected_now(&bridge, &probes).await;
+        drop(bridge);
+
+        assert_eq!(
+            (subscribed_after, bound_before),
+            (served_at_first_look(), served_at_first_look()),
+            "a factory whose sender dropped after it sent: what a client connected after \
+             the drop met of a bridge whose receiver subscribed after the send, then of \
+             one bound before it"
+        );
+    })
+    .await
+    .expect("the test body did not end within its bound");
+}
+
 /// A tenant's bridge is bound before the tenant loads the recovery records
 /// a previous process left, and serves nothing until they are loaded: a
 /// client that connects while the load is held has a session that found no
-/// adapter at its first look, its `initialize` is not answered while the
+/// factory at its first look, its `initialize` is not answered while the
 /// load is held, and once the load ends the same client is answered.
 #[tokio::test]
 async fn tenant_bridge_waits_for_the_recovery_load() {
@@ -593,7 +775,12 @@ async fn tenant_start_loads_recoveries_beside_a_held_cell_before_a_close_can_hol
             library,
             workspace,
         } = opened(&[("a.md", "hello")]);
-        crate::doc_sessions::leave_dirty_record_in(&workspace, "a.md", json!([5, [0, "Y"]])).await;
+        crate::path_gate::doc_sessions::leave_dirty_record_in(
+            &workspace,
+            "a.md",
+            json!([5, [0, "Y"]]),
+        )
+        .await;
         let (at_start, start_release) = readiness::hold_recovery_start(root.path());
         let (mut at_load, load_release) = readiness::hold_recovery_load(root.path());
         let mut building = tokio::spawn(async move {
@@ -611,11 +798,12 @@ async fn tenant_start_loads_recoveries_beside_a_held_cell_before_a_close_can_hol
             .await
             .expect("the tenant's start did not reach its recovery load")
             .expect("the hold was dropped unrun");
-        let chan_library::UnserveScope::Standalone { editors, .. } = &state.unserve else {
+        let chan_library::UnserveScope::Standalone { editors, .. } = state.workspace.test_scope()
+        else {
             panic!("a standalone tenant's close scope");
         };
         let editors = Arc::clone(editors);
-        let held = Arc::clone(&state.workspace_cell).write_owned().await;
+        let held = state.workspace.test_cell().write_owned().await;
         let none_at_start = editors.cell().is_none();
         start_release.send(()).unwrap();
         let mut built = None;
@@ -638,7 +826,8 @@ async fn tenant_start_loads_recoveries_beside_a_held_cell_before_a_close_can_hol
             assert_eq!(reply["result"]["serverInfo"]["name"], "chan", "{reply}");
             served = Some(
                 state
-                    .doc_sessions
+                    .workspace
+                    .test_docs()
                     .get("a.md")
                     .map(|session| session.http_read_view().content),
             );
@@ -683,7 +872,8 @@ async fn hosted_bridge_reads_the_live_head() {
         let workspace = tenant.workspace();
         let doc = tenant
             .state()
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "a.md", "window", None)
             .await
             .unwrap();
@@ -806,7 +996,7 @@ async fn hosted_inside_character_offsets_answer_as_standalone() {
         tenant.stop_tasks().await;
         let workspace = tenant.workspace();
         let stat = workspace.stat("dormant.md").unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
             &workspace,
             "dormant.md",
             "\u{fc} dormant\n".as_bytes(),
@@ -815,7 +1005,8 @@ async fn hosted_inside_character_offsets_answer_as_standalone() {
         );
         let doc = tenant
             .state()
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "live.md", "window", None)
             .await
             .unwrap();
@@ -824,7 +1015,8 @@ async fn hosted_inside_character_offsets_answer_as_standalone() {
             .unwrap();
         let canvas = tenant
             .state()
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .attach(&workspace, "d.excalidraw", "window")
             .await
             .unwrap();

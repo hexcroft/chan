@@ -8,7 +8,7 @@
 //! `library::installed_launcher_router`, and `devserver::build_devserver_app`.
 
 #[cfg(test)]
-mod announce_hold;
+pub(crate) mod announce_hold;
 #[cfg(test)]
 mod announce_tests;
 mod attachments;
@@ -16,41 +16,55 @@ mod attachments;
 mod backslash_name_tests;
 mod build_info;
 mod contacts;
-// pub(crate) so the server-side doc-session authority (registry, flusher,
-// reconciler) fans the exact ServerFrame shapes the `/api/doc/ws` route
-// serves; the frame enums in `doc` are the wire contract's single source.
-pub(crate) mod doc;
-mod drafts;
-mod excluded_dirs;
+mod doc;
+pub(crate) mod drafts;
+// pub(crate) so the path gate's operation on the excluded names calls the
+// judge of a name that holds a backslash, which stays with the route.
+pub(crate) mod excluded_dirs;
 mod extensions;
-mod files;
-mod fs_graph;
+pub(crate) mod files;
+pub(crate) mod fs_graph;
+#[cfg(any(
+    chan_gate_probe = "read",
+    chan_gate_probe = "mutator",
+    chan_gate_probe = "getter",
+    chan_gate_probe = "cell",
+    chan_gate_probe = "pin",
+    chan_gate_probe = "capability",
+    chan_gate_probe = "scope"
+))]
+mod gate_probe;
 mod graph;
 mod health;
+// pub(crate) so the path gate's semantic operation answers a model that is
+// not on disk in the route's own words.
 #[cfg(feature = "embeddings")]
-mod index;
+pub(crate) mod index;
 mod inspector;
 mod library;
 mod managed_window;
 mod mentions;
-mod metadata;
+pub(crate) mod metadata;
 pub(crate) mod metrics;
-mod open;
+pub(crate) mod open;
 mod preferences;
-mod preflight;
+// pub(crate) so the path gate's boot-decision operation names the body its
+// admit binds.
+pub(crate) mod preflight;
 #[cfg(test)]
-mod refusal_tests;
+pub(crate) mod refusal_tests;
 mod report;
 mod reports_toggle;
-// pub(crate) so the server-side scene-session authority (registry,
-// flusher, reconciler) fans the exact ServerFrame shapes the
-// `/api/scene/ws` route serves; the frame enums in `scene` are the wire
-// contract's single source.
-pub(crate) mod scene;
-mod screensaver;
+mod scene;
+// pub(crate) so the path gate's screensaver operation names the body its
+// admit binds.
+pub(crate) mod screensaver;
 mod search;
 mod session_handover;
-mod sessions;
+// pub(crate) so the path gate's session operations name the query their
+// admits bind, and run the window's part of a request and the announcement
+// of a change, which stay with the route.
+pub(crate) mod sessions;
 // pub(crate) so the terminal router (`crate::lib`) mounts the standalone
 // Files handlers and the transfer lane dispatches its shared-path GET and
 // upload branches into them.
@@ -74,7 +88,7 @@ mod window;
 // control socket's library rows.
 pub(crate) mod windows;
 mod workspace;
-mod ws;
+pub(crate) mod ws;
 #[cfg(test)]
 mod ws_close_tests;
 
@@ -86,7 +100,7 @@ use tokio::task::JoinError;
 /// another Close is rejected after the peer's Close; dropping the socket
 /// without flushing loses the echo. A peer that stops reading cannot keep
 /// the route's resources alive indefinitely.
-async fn flush_client_close<S>(socket: &mut S)
+pub(crate) async fn flush_client_close<S>(socket: &mut S)
 where
     S: futures::Sink<axum::extract::ws::Message> + Unpin,
 {
@@ -98,8 +112,8 @@ where
 /// cancelled it before it ran. It answers as a JSON 500 carrying the
 /// route's label.
 pub(crate) struct BlockingTaskFailed {
-    label: &'static str,
-    error: JoinError,
+    pub(crate) label: &'static str,
+    pub(crate) error: JoinError,
 }
 
 impl BlockingTaskFailed {
@@ -308,23 +322,12 @@ pub(crate) use extensions::loggable_uri;
 pub use extensions::{
     api_extensions, extension_response_policy, proxy_extension, proxy_extension_root,
 };
-#[cfg(all(test, unix))]
-pub(crate) use files::create_plan_hold;
-pub(crate) use files::{
-    admit_create, editors_closing, editors_frozen_response, held_preconditions, session_path,
-    upload_leaf_filename, write_hosted_text, write_session_under, DiskWrite, DiskWriteError,
-    FolderLookFailed, HostedIssue, SessionWrite, WriteLease, SESSION_WRITE_DISPATCHES,
-};
-#[cfg(test)]
-pub(crate) use files::{
-    after_preflight_hold, commit_answers, commit_handover_hold, issue_point_hold,
-    judged_again_hold, take_back_hold, write_end_hold,
-};
 pub use files::{
     api_create_file, api_delete_file, api_fs_transfer, api_list_files, api_move, api_read_file,
     api_resolve_session_conflict, api_upload_file, api_write_file,
 };
-pub use fs_graph::{api_fs_graph, build_fs_graph, FsGraphResponse, FsGraphScope};
+pub(crate) use files::{session_path, upload_leaf_filename};
+pub use fs_graph::{api_fs_graph, FsGraphResponse, FsGraphScope};
 pub use graph::{
     api_backlinks, api_graph, api_headings, api_language_graph, api_link_targets, api_links,
     api_resolve_link,
@@ -346,18 +349,18 @@ pub(crate) use library::{
     installed_launcher_router, installed_phone_launcher_router, MountAdmission, WindowFeedRefusal,
 };
 pub use mentions::api_get_mentions;
+// The devserver's and the MCP bridge's tests hold a session's close with
+// it.
 #[cfg(all(test, unix))]
-pub(crate) use metadata::install_test_session_close_gate;
+pub(crate) use crate::path_gate::lifecycle::metadata::install_test_session_close_gate;
+// The devserver's tests run a step inside a cell's fill with it.
 #[cfg(all(test, unix))]
-pub(crate) use metadata::on_test_cell_fill;
+pub(crate) use crate::path_gate::lifecycle::metadata::on_test_cell_fill;
 pub use metadata::{
     answers_unsaved_text, removal_refusal_sentence, unsaved_text_words, unwritten_text_sentence,
 };
 pub use metadata::{api_metadata_export, api_metadata_import};
-pub(crate) use metadata::{
-    held_records_refusal, held_records_sentence, hold_editors, load_editor_recoveries,
-    unwritten_text_refusal, HoldClaim,
-};
+pub(crate) use metadata::{held_records_refusal, held_records_sentence, unwritten_text_refusal};
 pub use open::api_open;
 pub(crate) use preferences::broadcast_config_changed;
 pub use preferences::{api_get_config, api_patch_config};
@@ -444,8 +447,8 @@ const EDITOR_SOCKET_SHUTDOWN_GRACE: std::time::Duration =
 pub(crate) fn editor_socket_shutdown_grace(state: &crate::state::AppState) -> std::time::Duration {
     #[cfg(test)]
     {
-        let root = std::fs::canonicalize(&state.workspace_root)
-            .unwrap_or_else(|_| state.workspace_root.clone());
+        let root = std::fs::canonicalize(state.workspace.test_root())
+            .unwrap_or_else(|_| state.workspace.test_root().clone());
         let graces = TEST_EDITOR_SOCKET_GRACES
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -471,8 +474,8 @@ static TEST_EDITOR_SOCKET_GRACES: std::sync::LazyLock<
 pub(super) async fn at_editor_socket_end(state: &crate::state::AppState) {
     #[cfg(test)]
     {
-        let root = std::fs::canonicalize(&state.workspace_root)
-            .unwrap_or_else(|_| state.workspace_root.clone());
+        let root = std::fs::canonicalize(state.workspace.test_root())
+            .unwrap_or_else(|_| state.workspace.test_root().clone());
         let gate = TEST_EDITOR_SOCKET_END_HOLDS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -491,7 +494,7 @@ pub(super) async fn at_editor_socket_end(state: &crate::state::AppState) {
 #[cfg(test)]
 static TEST_EDITOR_SOCKET_END_HOLDS: std::sync::LazyLock<
     std::sync::Mutex<
-        std::collections::HashMap<std::path::PathBuf, crate::doc_sessions::RecordGate>,
+        std::collections::HashMap<std::path::PathBuf, crate::path_gate::doc_sessions::RecordGate>,
     >,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -500,7 +503,7 @@ static TEST_EDITOR_SOCKET_END_HOLDS: std::sync::LazyLock<
 #[cfg(test)]
 pub(crate) fn test_hold_editor_socket_end(
     root: &std::path::Path,
-    gate: crate::doc_sessions::RecordGate,
+    gate: crate::path_gate::doc_sessions::RecordGate,
 ) {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     TEST_EDITOR_SOCKET_END_HOLDS
@@ -521,7 +524,7 @@ pub(crate) fn test_set_editor_socket_grace(root: &std::path::Path, grace: std::t
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::future::Future;
     use std::sync::Arc;
@@ -532,6 +535,7 @@ mod tests {
     use axum::http::header;
     use tempfile::TempDir;
 
+    use crate::path_gate::lifecycle::storage::api_storage_reset;
     use crate::state::AppState;
 
     #[tokio::test]
@@ -605,7 +609,7 @@ mod tests {
     }
 
     /// True when `text` is how a cancelled task's `JoinError` displays.
-    pub(super) fn is_cancelled_task(text: &str) -> bool {
+    pub(crate) fn is_cancelled_task(text: &str) -> bool {
         text.strip_prefix("task ")
             .and_then(|rest| rest.strip_suffix(" was cancelled"))
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
@@ -628,7 +632,7 @@ mod tests {
     }
 
     /// State for a served workspace: a workspace cell with its indexer.
-    pub(super) fn served_state() -> (TempDir, TempDir, Arc<AppState>) {
+    pub(crate) fn served_state() -> (TempDir, TempDir, Arc<AppState>) {
         let cfg = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
@@ -680,6 +684,7 @@ mod tests {
     async fn excluded_dirs_put_join_error_body() {
         let (_cfg, _root, state) = served_state();
         let response = with_blocking_tasks_cancelled(api_excluded_dirs_put(
+            crate::path_gate::Row::test_minted(&state),
             State(state),
             Json(serde_json::from_value(serde_json::json!({ "workspace": ["vendor"] })).unwrap()),
         ))
@@ -732,10 +737,10 @@ mod tests {
 
     /// Bounds a wait for a step a test holds, or for an answer: a green run
     /// ends it at once, and one that deadlocks never does.
-    pub(super) const HOLD_BOUND: Duration = Duration::from_secs(30);
+    pub(crate) const HOLD_BOUND: Duration = Duration::from_secs(30);
 
     /// Bounds a blocking spawn that must return.
-    pub(super) const BLOCKING_SPAWN_BOUND: Duration = Duration::from_secs(5);
+    pub(crate) const BLOCKING_SPAWN_BOUND: Duration = Duration::from_secs(5);
 
     /// Drive `future` to its end with `handle` on a thread of its own, as a
     /// worker of that runtime polls a task when the runtime's shutdown
@@ -743,7 +748,7 @@ mod tests {
     /// not drop it, and it is polled for as long as it touches no timer and
     /// no IO of that runtime. The thread sends what the future answered; a
     /// test joins it only once it has.
-    pub(super) fn driven_on_a_thread<F>(
+    pub(crate) fn driven_on_a_thread<F>(
         handle: &tokio::runtime::Handle,
         future: F,
     ) -> (
@@ -765,7 +770,7 @@ mod tests {
     /// Whether a blocking spawn on `handle`, from a thread of its own,
     /// returns within [`BLOCKING_SPAWN_BOUND`]. A spawn that waits leaves
     /// its thread behind, unjoined.
-    pub(super) fn a_blocking_spawn_returns(handle: &tokio::runtime::Handle) -> bool {
+    pub(crate) fn a_blocking_spawn_returns(handle: &tokio::runtime::Handle) -> bool {
         let (spawned, spawning) = std::sync::mpsc::channel();
         let other = {
             let handle = handle.clone();
@@ -783,7 +788,7 @@ mod tests {
 
     /// Whether `ready` holds within `bound`, looked at by a thread that
     /// drives no runtime, which yields between looks.
-    pub(super) fn holds_within(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    pub(crate) fn holds_within(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
         let start = std::time::Instant::now();
         loop {
             if ready() {

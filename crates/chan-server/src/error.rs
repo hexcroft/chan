@@ -11,6 +11,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
+use crate::path_gate::read::ReadRefused;
 use crate::state::StateAccessError;
 
 // The error type lives in chan-library (returned by the host lifecycle + the
@@ -249,6 +250,15 @@ pub(crate) fn path_changed_response(from: &str, to: &str, nothing_moved: bool) -
         "path_changed",
         serde_json::json!({ "paths": [from, to] }),
     )
+}
+
+/// The answer to a trusted read that has none: the cell's refusal where the
+/// read's view is no longer the cell's own, else the read's own error.
+pub(crate) fn refused_read(refused: &ReadRefused<chan_workspace::ChanError>) -> Response {
+    match refused {
+        ReadRefused::Stale(error) => err_state(error),
+        ReadRefused::Failed(error) => err_from(error),
+    }
 }
 
 /// Map chan-workspace errors to HTTP statuses. The JSON shape preserves the

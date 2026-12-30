@@ -495,7 +495,7 @@ impl HeldRawWrite {
 }
 
 async fn idle_workspace(state: &Arc<AppState>) -> std::sync::Weak<chan_workspace::Workspace> {
-    let workspace = state.try_workspace().unwrap();
+    let workspace = state.workspace.test_workspace().unwrap();
     tokio::time::timeout(HANG_GUARD, async {
         while !workspace.recovery_status().is_ready() {
             tokio::task::yield_now().await;
@@ -555,7 +555,8 @@ async fn a_silent_raw_workspace_write_releases_before_reset() {
     let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
     Arc::get_mut(&mut state).unwrap().bulk_transfer = bulk.with_stall_timeout(STALL_BOUND);
     state
-        .try_workspace()
+        .workspace
+        .test_workspace()
         .unwrap()
         .write_text("held.txt", "original\n")
         .unwrap();
@@ -607,7 +608,7 @@ async fn a_silent_raw_draft_write_releases_its_pin() {
     let (_cfg, _root, mut state) = served_state();
     let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
     Arc::get_mut(&mut state).unwrap().bulk_transfer = bulk.with_stall_timeout(STALL_BOUND);
-    let workspace = state.try_workspace().unwrap();
+    let workspace = state.workspace.test_workspace().unwrap();
     workspace.create_draft_dir("untitled").unwrap();
     let id = workspace.draft_id("untitled").unwrap();
     workspace
@@ -679,7 +680,7 @@ async fn silent_live_write(scene: bool) {
     let (_cfg, root, mut state) = served_state();
     let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
     Arc::get_mut(&mut state).unwrap().bulk_transfer = bulk.with_stall_timeout(STALL_BOUND);
-    let workspace = state.try_workspace().unwrap();
+    let workspace = state.workspace.test_workspace().unwrap();
     let (path, original) = if scene {
         (
             "held.excalidraw",
@@ -694,7 +695,8 @@ async fn silent_live_write(scene: bool) {
     } else {
         Some(
             state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .attach(&workspace, path, "raw-writer", None)
                 .await
                 .unwrap(),
@@ -703,7 +705,8 @@ async fn silent_live_write(scene: bool) {
     let drawing = if scene {
         Some(
             state
-                .scene_sessions
+                .workspace
+                .test_scenes()
                 .attach(&workspace, path, "raw-writer")
                 .await
                 .unwrap(),
@@ -767,7 +770,7 @@ async fn a_silent_raw_scene_write_preserves_authority() {
 #[tokio::test]
 async fn raw_write_complete_and_aborted_controls() {
     let (_cfg, root, state) = served_state();
-    let workspace = state.try_workspace().unwrap();
+    let workspace = state.workspace.test_workspace().unwrap();
     workspace.create_draft_dir("untitled").unwrap();
     let id = workspace.draft_id("untitled").unwrap();
     workspace
@@ -844,7 +847,8 @@ async fn raw_consumer_error_answers_without_waiting_for_the_feed() {
 async fn raw_precondition_refusal_does_not_wait_for_body_completion() {
     let (_cfg, root, state) = served_state();
     state
-        .try_workspace()
+        .workspace
+        .test_workspace()
         .unwrap()
         .write_text("held.txt", "original\n")
         .unwrap();

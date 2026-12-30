@@ -406,16 +406,16 @@ impl Freezes {
 /// carries the tenant's stop, whose kind decides how the flushers' closes
 /// end their sessions.
 pub(crate) struct RecordsFirst {
-    documents: std::sync::Arc<crate::doc_sessions::DocRegistry>,
-    drawings: std::sync::Arc<crate::scene_sessions::SceneRegistry>,
+    documents: std::sync::Arc<crate::path_gate::doc_sessions::DocRegistry>,
+    drawings: std::sync::Arc<crate::path_gate::scene_sessions::SceneRegistry>,
     taken: tokio::sync::OnceCell<[FreezeHold; 2]>,
     stop: std::sync::Arc<chan_library::TenantStop>,
 }
 
 impl RecordsFirst {
     pub(crate) fn new(
-        documents: std::sync::Arc<crate::doc_sessions::DocRegistry>,
-        drawings: std::sync::Arc<crate::scene_sessions::SceneRegistry>,
+        documents: std::sync::Arc<crate::path_gate::doc_sessions::DocRegistry>,
+        drawings: std::sync::Arc<crate::path_gate::scene_sessions::SceneRegistry>,
         stop: std::sync::Arc<chan_library::TenantStop>,
     ) -> Self {
         Self {
@@ -432,16 +432,22 @@ impl RecordsFirst {
     }
 
     /// Take the step for `workspace`, the workspace the caller read from
-    /// the tenant's cell, or wait for the caller that is taking it. A caller
+    /// the tenant's cell, or wait for the caller that is taking it. Each
+    /// record is admitted in the generation `expected`, the one the caller
+    /// read with `workspace`, of the gate both registries share. A caller
     /// dropped inside the step, as a flusher aborted at the end of its
     /// grace, leaves the step to the other.
-    pub(crate) async fn take(&self, workspace: Option<&std::sync::Arc<chan_workspace::Workspace>>) {
+    pub(crate) async fn take(
+        &self,
+        workspace: Option<&std::sync::Arc<chan_workspace::Workspace>>,
+        expected: u64,
+    ) {
         self.taken
             .get_or_init(|| async {
                 let frozen = [self.documents.freeze(), self.drawings.freeze()];
                 if let Some(workspace) = workspace {
-                    self.documents.record_all(workspace).await;
-                    self.drawings.record_all(workspace).await;
+                    self.documents.record_all_in(workspace, expected).await;
+                    self.drawings.record_all_in(workspace, expected).await;
                 }
                 frozen
             })
@@ -1192,8 +1198,8 @@ mod tests {
 
     #[tokio::test]
     async fn document_and_scene_http_metadata_transitions_match() {
-        let document = crate::doc_sessions::characterization_http_trace().await;
-        let scene = crate::scene_sessions::characterization_http_trace().await;
+        let document = crate::path_gate::doc_sessions::characterization_http_trace().await;
+        let scene = crate::path_gate::scene_sessions::characterization_http_trace().await;
 
         assert_eq!(document, scene);
         assert_eq!(

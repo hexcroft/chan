@@ -39,11 +39,14 @@ use crate::bulk_transfer::{
 };
 use crate::error::{err, err_from};
 use crate::extract::{Multipart, Path as AxumPath, Query};
+use crate::path_gate::{
+    endpoint, FilesystemUpload, Row, TerminalFsRead, TerminalFsUpload, TerminalReadArms,
+    TerminalUploadArms,
+};
 use crate::routes::files::{
     consume_transfer_body, content_disposition_archive, content_disposition_attachment,
     download_filename, is_active_content_path, query_flag, stream_upload_tracked,
-    upload_leaf_filename, with_upload_destination_checked, RequestBodyMessage,
-    UploadDestinationParts,
+    upload_leaf_filename, with_upload_destination, RequestBodyMessage, UploadDestinationParts,
 };
 use crate::state::AppState;
 use crate::static_assets::content_type_for;
@@ -107,7 +110,7 @@ pub(crate) enum TransferRoot {
 /// `/` before sending it) at the filesystem root. A standalone-terminal
 /// transfer is uid-scoped, not workspace-scoped, so the path is always
 /// absolute.
-fn abs_from_terminal_path(path: &str) -> PathBuf {
+pub(crate) fn abs_from_terminal_path(path: &str) -> PathBuf {
     PathBuf::from("/").join(path.trim_start_matches('/'))
 }
 
@@ -787,43 +790,42 @@ pub(crate) async fn filesystem_download_response(
         Some(state.events_tx.clone()),
         tracking,
         abs_from_terminal_path(path),
-        state.library.transfer_max_bytes(),
+        state.workspace.transfer_max_bytes(),
     )
     .await
 }
 
-/// `GET /api/fs/{*path}?download=1` on the terminal tenant: stream the cwd /
-/// uid-scoped file or a tar of the directory. Mounted only on the slim terminal
-/// router, so `{*path}` is always a filesystem-absolute target (see
-/// [`abs_from_terminal_path`]).
+/// `GET /api/fs/{*path}` on the terminal tenant. The row's resolver picks the
+/// arm from the `download` flag and from whether the tenant serves Files, and
+/// this runs the arm it picked: with `?download=1`, stream the cwd /
+/// uid-scoped file or a tar of the directory; a bare GET is the standalone
+/// Files application's read lane, or a refusal on a tenant without Files
+/// state. Mounted only on the slim terminal router, so `{*path}` is always a
+/// filesystem-absolute target (see [`abs_from_terminal_path`]).
 pub async fn api_terminal_read_file(
+    row: Row<endpoint::GetTerminalFsPath>,
     State(state): State<std::sync::Arc<crate::state::AppState>>,
     AxumPath(path): AxumPath<String>,
     Query(query): Query<TerminalDownloadQuery>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    // A bare GET is the standalone Files application's read lane: this
-    // route owns the path, so the dispatch happens here rather than as a
-    // second registration axum would refuse at router build. A tenant without
-    // Files state fetches no file content inline; its only legitimate GET is the
-    // download gesture.
-    if !query_flag(&query.download) {
-        if let Some(files) = state.standalone_files.clone() {
-            return crate::routes::standalone_fs::standalone_read_file(
+    let read = TerminalFsRead {
+        download: query_flag(&query.download),
+    };
+    match row.resolve(read).await {
+        TerminalReadArms::Standalone(files) => {
+            crate::routes::standalone_fs::standalone_read_file(
                 state.bulk_transfer.stall_signal(),
                 files,
                 path,
                 query_flag(&query.stream),
                 &headers,
             )
-            .await;
+            .await
         }
-        return err(
-            StatusCode::BAD_REQUEST,
-            "terminal file route requires ?download=1".into(),
-        );
+        TerminalReadArms::Filesystem => filesystem_download_response(&state, &path, &headers).await,
+        TerminalReadArms::NoFiles(refusal) | TerminalReadArms::Refused(refusal) => refusal,
     }
-    filesystem_download_response(&state, &path, &headers).await
 }
 
 /// One absolute regular-file stream, read lazily by whoever pulls it.
@@ -1007,172 +1009,47 @@ pub(crate) struct TerminalUploadQuery {
     w: Option<String>,
 }
 
-/// `POST /api/fs/upload` on the terminal tenant: write the uploaded file into
-/// the cwd / uid-scoped `dir`. This is the `cs upload` lane, which has no
-/// replace (`path`) flow: it targets a directory, not a file the user picked.
-/// Mounted only on the terminal router, so `dir` is absolute.
+/// `POST /api/fs/upload` on the terminal tenant. The row's resolver picks the
+/// arm from the `app` marker, and this runs the arm it picked. With no
+/// marker, or one that does not name Files, it is the `cs upload` lane: the
+/// uploaded file is written into the cwd / uid-scoped `dir`. That lane has
+/// no replace (`path`) flow: it targets a directory, not a file the user
+/// picked. Mounted only on the terminal router, so `dir` is absolute.
 ///
-/// `?app=files` dispatches to the standalone Files upload instead: this
-/// route owns the path, so the fork happens here rather than as a second
-/// registration axum would refuse at router build.
+/// `?app=files` is the standalone Files upload instead: this route owns the
+/// path, so the fork is its resolver's and not a second registration, which
+/// axum would refuse at router build.
 pub async fn api_terminal_upload_file(
+    row: Row<endpoint::PostTerminalFsUpload>,
     State(state): State<std::sync::Arc<crate::state::AppState>>,
     Query(query): Query<TerminalUploadQuery>,
     headers: axum::http::HeaderMap,
     multipart: Multipart,
 ) -> Response {
-    if query.app.as_deref() == Some("files") {
-        return crate::routes::standalone_fs::standalone_upload_file(
-            state, query.w, headers, multipart,
-        )
-        .await;
-    }
-    filesystem_upload_response(state, headers, multipart, false).await
-}
-
-/// Where a workspace tenant's filesystem upload lands, by the directory it
-/// names as the filesystem resolves it.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum FilesystemLocation {
-    /// In no registered workspace.
-    Outside,
-    /// In a registered workspace other than the serving tenant's, whether a
-    /// tenant serves it or not.
-    OtherRoot,
-    /// In the serving tenant's workspace. `rel` is the upload's path there,
-    /// leaf included, in the one spelling the workspace's sessions and path
-    /// locks key on ([`super::files::session_path`]): the path a caller
-    /// gives the workspace's own writers.
-    Inside {
-        // The filesystem lane reads no path: every location it classifies
-        // takes the external writer.
-        #[allow(dead_code)]
-        rel: String,
-    },
-}
-
-/// A filesystem upload's destination as [`classify_filesystem_upload`]
-/// resolved it: what the external writer needs to write where the directory
-/// first resolved while it answers in the request's spelling.
-#[derive(Debug)]
-pub(crate) struct FilesystemUpload {
-    /// The directory as the request spelled it. The answer and every refusal
-    /// name it, and the writer resolves it again to see a change.
-    requested_dir: PathBuf,
-    /// Where `requested_dir` resolved at the first look. The temporary and
-    /// the publication go here, so a link retargeted since moves neither.
-    resolved_dir: PathBuf,
-    /// The uploaded name's leaf, validated.
-    leaf: String,
-}
-
-/// Resolve the directory a workspace tenant's filesystem upload names, and
-/// say where the upload lands: in the serving tenant's workspace, in another
-/// registered one, or in neither.
-///
-/// `dir` is the absolute directory as the request spelled it and `filename`
-/// the uploaded part's name. The directory is resolved once, on the blocking
-/// pool, and judged by where it resolves: a link into the workspace is
-/// inside it and a link out of it is not. The serving tenant's canonical
-/// root is tried first and the library's cached rows are asked only about a
-/// directory outside it, so a workspace registered inside or around this one
-/// never hides it, and no other workspace's root is asked anything.
-///
-/// The first look refuses as the terminal tenant's does, in its order: a
-/// missing directory, a destination that is not a directory, then an
-/// uploaded name with no leaf. A directory inside the workspace whose path
-/// there is not UTF-8 has no lossless spelling and is refused as
-/// [`chan_workspace::ChanError::PathEscape`], since a lossy spelling could
-/// name another entry of the workspace.
-///
-/// `Err` is the response to send. On `Ok` the location says which writer
-/// owns the upload, [`FilesystemLocation::Inside`] with the path the
-/// workspace's writers take, and the [`FilesystemUpload`] is what the
-/// external writer takes.
-pub(crate) async fn classify_filesystem_upload(
-    state: &AppState,
-    dir: &str,
-    filename: &str,
-) -> Result<(FilesystemLocation, FilesystemUpload), Response> {
-    let root = state
-        .try_workspace()
-        .map_err(|error| crate::error::err_state(&error))?
-        .canonical_root();
-    let library = state.library.clone();
-    let requested_dir = abs_from_terminal_path(dir);
-    let filename = filename.to_owned();
-    super::run_blocking("resolve upload directory", move || {
-        resolve_filesystem_upload(&root, &library, requested_dir, &filename)
-    })
-    .await
-    .map_err(IntoResponse::into_response)?
-    .map_err(|error| err_from(&error))
-}
-
-/// The blocking half of [`classify_filesystem_upload`]: `root` is the
-/// serving tenant's canonical root.
-fn resolve_filesystem_upload(
-    root: &Path,
-    library: &chan_workspace::Library,
-    requested_dir: PathBuf,
-    filename: &str,
-) -> chan_workspace::Result<(FilesystemLocation, FilesystemUpload)> {
-    let leaf = upload_directory_leaf(&requested_dir, filename)?;
-    let resolved_dir = requested_dir
-        .canonicalize()
-        .map_err(chan_workspace::ChanError::from)?;
-    let location = match resolved_dir.strip_prefix(root) {
-        Ok(parent) => {
-            // The session spelling is text. A lossy conversion would spell a
-            // name that is not UTF-8 as another name, which the workspace
-            // may hold, so such a path is refused rather than respelled.
-            let rel = parent.join(&leaf);
-            let rel = rel.to_str().ok_or(chan_workspace::ChanError::PathEscape)?;
-            FilesystemLocation::Inside {
-                rel: super::files::session_path(rel)?,
-            }
-        }
-        Err(_) if in_registered_root(library, &resolved_dir) => FilesystemLocation::OtherRoot,
-        Err(_) => FilesystemLocation::Outside,
+    let upload = TerminalFsUpload {
+        files_app: query.app.as_deref() == Some("files"),
     };
-    Ok((
-        location,
-        FilesystemUpload {
-            requested_dir,
-            resolved_dir,
-            leaf,
-        },
-    ))
-}
-
-/// Whether `resolved_dir` is in a workspace the library has registered, by
-/// the canonical path each row last resolved to. No row's root is resolved
-/// again, so a root that does not answer cannot hold an upload.
-fn in_registered_root(library: &chan_workspace::Library, resolved_dir: &Path) -> bool {
-    // The registry keeps its roots without the Windows verbatim prefix that
-    // a resolved path carries there.
-    let plain = chan_workspace::paths::strip_verbatim_prefix(resolved_dir);
-    library
-        .list_workspaces()
-        .iter()
-        .any(|row| plain.starts_with(row.cached_canonical_path()))
+    match row.resolve(upload).await {
+        TerminalUploadArms::Standalone => {
+            crate::routes::standalone_fs::standalone_upload_file(state, query.w, headers, multipart)
+                .await
+        }
+        TerminalUploadArms::Filesystem => {
+            filesystem_upload_response(state, headers, multipart).await
+        }
+        TerminalUploadArms::Refused(refusal) => refusal,
+    }
 }
 
 /// Stream one upload into an absolute directory of this uid's filesystem
 /// through the external no-clobber writer, under the library's transfer
-/// ceiling.
-///
-/// `workspace_tenant` says a workspace's router serves the request. Its
-/// upload may carry no identity part, and its directory is resolved and
-/// classified against the tenant's root before the upload is admitted
-/// ([`classify_filesystem_upload`]); the writer then holds the upload to
-/// that resolution ([`write_filesystem_upload`]). The terminal tenant has
-/// no workspace to classify against and writes where its path leads.
-pub(crate) async fn filesystem_upload_response(
+/// ceiling: the terminal tenant's `cs upload` lane. The tenant has no
+/// workspace to classify a directory against and writes where its path
+/// leads.
+async fn filesystem_upload_response(
     state: std::sync::Arc<crate::state::AppState>,
     headers: axum::http::HeaderMap,
     mut multipart: Multipart,
-    workspace_tenant: bool,
 ) -> Response {
     let (tracking, _registration) = match TransferTracking::upload(&headers, &state) {
         Ok(registration) => registration,
@@ -1181,44 +1058,19 @@ pub(crate) async fn filesystem_upload_response(
     let control = tracking
         .as_ref()
         .and_then(|tracking| tracking.upload.clone());
-    with_upload_destination_checked(
+    with_upload_destination(
         &mut multipart,
         UploadDestinationParts::DirOnly,
-        workspace_tenant,
         &state.bulk_transfer.stall_signal(),
         control.as_deref(),
         async |destination, field| {
-            if workspace_tenant {
-                // Every location takes the external writer. The
-                // classification refuses a workspace path with no lossless
-                // spelling and pins the directory the writer is held to.
-                let (_location, upload) = match classify_filesystem_upload(
-                    &state,
-                    &destination.dir,
-                    &destination.filename,
-                )
-                .await
-                {
-                    Ok(classified) => classified,
-                    Err(response) => return response,
-                };
-                return stream_resolved_upload(
-                    &state.bulk_transfer,
-                    Some(state.events_tx.clone()),
-                    tracking,
-                    upload,
-                    state.library.transfer_max_bytes(),
-                    field,
-                )
-                .await;
-            }
             stream_terminal_upload(
                 &state.bulk_transfer,
                 Some(state.events_tx.clone()),
                 tracking,
                 abs_from_terminal_path(&destination.dir),
                 destination.filename,
-                state.library.transfer_max_bytes(),
+                state.workspace.transfer_max_bytes(),
                 field,
             )
             .await
@@ -1256,12 +1108,13 @@ async fn stream_terminal_upload(
     .await
 }
 
-/// The workspace tenant's lane on the shared upload job: the external
-/// writer, held to the directory `upload` resolved
-/// ([`write_filesystem_upload`]). A directory that resolves elsewhere by
-/// then answers [`path_changed_response`]; every other refusal answers as
-/// the terminal lane's does.
-async fn stream_resolved_upload(
+/// The workspace tenant's lane on the shared upload job, for an upload
+/// whose directory is in no registered workspace: the external writer, held
+/// to the directory `upload` resolved ([`write_filesystem_upload`]). A
+/// directory that resolves elsewhere by then answers
+/// [`path_changed_response`]; every other refusal answers as the terminal
+/// lane's does.
+pub(crate) async fn stream_resolved_upload(
     bulk: &BulkTransferTenant,
     events: Option<tokio::sync::broadcast::Sender<String>>,
     tracking: Option<TransferTracking>,
@@ -1269,11 +1122,7 @@ async fn stream_resolved_upload(
     limit: u64,
     field: Field<'_>,
 ) -> Response {
-    let requested = upload
-        .requested_dir
-        .join(&upload.leaf)
-        .display()
-        .to_string();
+    let requested = upload.requested_path();
     stream_upload_tracked(
         bulk,
         events,
@@ -1282,9 +1131,9 @@ async fn stream_resolved_upload(
         requested.clone(),
         move |cancel, rx| {
             write_filesystem_upload(
-                &upload.requested_dir,
-                &upload.leaf,
-                Some(upload.resolved_dir.as_path()),
+                upload.requested_dir(),
+                upload.leaf(),
+                Some(upload.resolved_dir()),
                 rx,
                 limit,
                 cancel,
@@ -1307,7 +1156,7 @@ async fn stream_resolved_upload(
 /// the same request is classified afresh and may land elsewhere, which is
 /// the sender's decision to make. `requested` is text, since a path with a
 /// name that is not UTF-8 does not serialize.
-fn path_changed_response(requested: &str) -> Response {
+pub(crate) fn path_changed_response(requested: &str) -> Response {
     crate::error::err_code(
         StatusCode::CONFLICT,
         format!("the directory of {requested} changed during the upload; nothing was written"),
@@ -1345,7 +1194,10 @@ fn post_commit_sync_dir(abs_dir: &Path) -> chan_workspace::Result<()> {
 /// The first look a filesystem upload takes at its destination, in the
 /// order its refusals answer: the directory exists, it is a directory, and
 /// the uploaded name has a leaf. Both tenants take it, so they refuse alike.
-fn upload_directory_leaf(abs_dir: &Path, original_name: &str) -> chan_workspace::Result<String> {
+pub(crate) fn upload_directory_leaf(
+    abs_dir: &Path,
+    original_name: &str,
+) -> chan_workspace::Result<String> {
     let metadata = std::fs::metadata(abs_dir).map_err(chan_workspace::ChanError::from)?;
     if !metadata.is_dir() {
         return Err(chan_workspace::ChanError::Io(format!(
@@ -1525,11 +1377,6 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_multipart_upload_streams_after_directory_metadata() {
-        use axum::http::Request;
-        use axum::routing::post;
-        use axum::Router;
-        use tower::ServiceExt;
-
         let dir = tempfile::tempdir().unwrap();
         let boundary = "terminal-upload-boundary";
         let rooted_dir = dir.path().display().to_string();
@@ -1544,24 +1391,7 @@ mod tests {
         );
         // The shared test lane is right here: this test admits one job and
         // never saturates, so it cannot refuse admission for a concurrent test.
-        let app = Router::new()
-            .route("/upload", post(api_terminal_upload_file))
-            .with_state(crate::state::test_support::make_test_state(false));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/upload")
-                    .header(
-                        header::CONTENT_TYPE,
-                        format!("multipart/form-data; boundary={boundary}"),
-                    )
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = post_terminal_upload(boundary, body).await;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -1663,11 +1493,6 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_upload_reports_the_commit_when_its_directory_fsync_fails() {
-        use axum::http::Request;
-        use axum::routing::post;
-        use axum::Router;
-        use tower::ServiceExt;
-
         let dir = tempfile::tempdir().unwrap();
         // The rename is the commit point; the directory fsync after it is
         // durability, not success. Stage that fsync failing and the file is
@@ -1686,24 +1511,7 @@ mod tests {
              committed-bytes\r\n\
              --{boundary}--\r\n"
         );
-        let app = Router::new()
-            .route("/upload", post(api_terminal_upload_file))
-            .with_state(crate::state::test_support::make_test_state(false));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/upload")
-                    .header(
-                        header::CONTENT_TYPE,
-                        format!("multipart/form-data; boundary={boundary}"),
-                    )
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = post_terminal_upload(boundary, body).await;
 
         *FAIL_DIR_SYNC_FOR
             .lock()
@@ -3530,24 +3338,42 @@ mod tests {
         );
     }
 
-    /// A workspace tenant's filesystem upload takes the external writer
-    /// wherever its directory is: in the served workspace, in another
-    /// registered workspace, in none, and through a link into the served
-    /// one. Each answers the path as asked beside the size, and the file is
-    /// where the directory resolves.
+    /// A workspace tenant's filesystem upload takes the external writer only
+    /// where its directory is in no registered workspace. A directory of the
+    /// served workspace, named directly or through a link into it, is
+    /// created through the workspace's own upload, and a directory of
+    /// another registered workspace is refused with nothing written. Each
+    /// upload that lands answers the path as asked beside the size, and the
+    /// file is where the directory resolves.
     #[tokio::test]
-    async fn filesystem_upload_takes_the_external_writer_from_every_location() {
+    async fn filesystem_upload_takes_the_external_writer_only_outside_every_workspace() {
         let (_cfg, root, state) = crate::routes::tests::served_state();
         let outside = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        state.library.register_workspace(other.path()).unwrap();
+        state
+            .workspace
+            .test_library()
+            .register_workspace(other.path())
+            .unwrap();
         let folder = root.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
+        // The directory asked, where it resolves, whether the external
+        // writer owns the upload, and whether the upload lands.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut places = vec![
-            (folder.clone(), folder),
-            (outside.path().to_path_buf(), outside.path().to_path_buf()),
-            (other.path().to_path_buf(), other.path().to_path_buf()),
+            (folder.clone(), folder, false, true),
+            (
+                outside.path().to_path_buf(),
+                outside.path().to_path_buf(),
+                true,
+                true,
+            ),
+            (
+                other.path().to_path_buf(),
+                other.path().to_path_buf(),
+                false,
+                false,
+            ),
         ];
         #[cfg(unix)]
         {
@@ -3555,9 +3381,9 @@ mod tests {
             let alias = outside.path().join("alias");
             std::fs::create_dir(&linked).unwrap();
             std::os::unix::fs::symlink(&linked, &alias).unwrap();
-            places.push((alias, linked));
+            places.push((alias, linked, false, true));
         }
-        for (dir, lands_in) in places {
+        for (dir, lands_in, external, lands) in places {
             let target = dir.join("note.bin");
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
             at_persist(&target, {
@@ -3565,22 +3391,30 @@ mod tests {
                 move || ran.store(true, std::sync::atomic::Ordering::SeqCst)
             });
             let response = post_filesystem_upload(&state, &dir, "note.bin").await;
-            let (status, body) = status_and_json(response).await;
             let asked = target.display().to_string();
+            let answer = if lands {
+                (
+                    StatusCode::OK,
+                    serde_json::json!({"path": asked, "size": 4}),
+                )
+            } else {
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "error": format!("{asked} is in another workspace; nothing was written"),
+                        "code": "upload_in_other_workspace",
+                        "paths": [asked],
+                    }),
+                )
+            };
             assert_eq!(
                 (
                     ran.load(std::sync::atomic::Ordering::SeqCst),
-                    status,
-                    body,
+                    status_and_json(response).await,
                     std::fs::read(lands_in.join("note.bin")).ok(),
                 ),
-                (
-                    true,
-                    StatusCode::OK,
-                    serde_json::json!({"path": asked, "size": 4}),
-                    Some(b"mine".to_vec()),
-                ),
-                "{}: (the external writer ran, the status, the answer, the file)",
+                (external, answer, lands.then(|| b"mine".to_vec())),
+                "{}: (the external writer ran, the answer, the file)",
                 dir.display()
             );
         }
@@ -3793,143 +3627,6 @@ mod tests {
             "(the refusal, the names in the directory, the names in the one a lossy spelling \
              names)"
         );
-    }
-
-    /// What a classification answered, as a test compares it: the location,
-    /// the directory as asked, the directory as resolved, and the leaf.
-    type Classified = (FilesystemLocation, PathBuf, PathBuf, String);
-
-    async fn classified(state: &Arc<AppState>, dir: &Path, filename: &str) -> Classified {
-        let (location, upload) = classify_filesystem_upload(state, dir.to_str().unwrap(), filename)
-            .await
-            .unwrap();
-        (
-            location,
-            upload.requested_dir,
-            upload.resolved_dir,
-            upload.leaf,
-        )
-    }
-
-    fn inside(rel: &str) -> FilesystemLocation {
-        FilesystemLocation::Inside { rel: rel.into() }
-    }
-
-    /// The served workspace's own directories classify as inside it, in the
-    /// spelling the workspace keys on: its root, a folder of it, and a
-    /// folder that is registered as a workspace of its own, since the
-    /// serving tenant is ruled out before the registry is asked. The leaf
-    /// is the uploaded name's last segment.
-    #[tokio::test]
-    async fn filesystem_upload_classifies_the_workspace_and_its_folders_as_inside() {
-        let (_cfg, root, state) = crate::routes::tests::served_state();
-        let folder = root.path().join("folder");
-        let nested = root.path().join("nested");
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::create_dir(&nested).unwrap();
-        state.library.register_workspace(&nested).unwrap();
-        let mut answers = Vec::new();
-        let mut expected = Vec::new();
-        for (dir, rel) in [
-            (root.path(), "leaf.bin"),
-            (folder.as_path(), "folder/leaf.bin"),
-            (nested.as_path(), "nested/leaf.bin"),
-        ] {
-            answers.push(classified(&state, dir, "sent/leaf.bin").await);
-            expected.push((
-                inside(rel),
-                dir.to_path_buf(),
-                dir.canonicalize().unwrap(),
-                "leaf.bin".to_string(),
-            ));
-        }
-        assert_eq!(answers, expected);
-    }
-
-    /// A link classifies by where it resolves, in both directions: one
-    /// outside the workspace that leads into it is inside, at the path the
-    /// workspace has for the directory, and one inside the workspace that
-    /// leads out of it is outside. Each keeps the directory as asked beside
-    /// the directory as resolved.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn filesystem_upload_classifies_a_link_by_where_it_resolves() {
-        use std::os::unix::fs::symlink;
-
-        let (_cfg, root, state) = crate::routes::tests::served_state();
-        let outside = tempfile::tempdir().unwrap();
-        let folder = root.path().join("folder");
-        let into = outside.path().join("into");
-        let out = root.path().join("out");
-        std::fs::create_dir(&folder).unwrap();
-        symlink(&folder, &into).unwrap();
-        symlink(outside.path(), &out).unwrap();
-        assert_eq!(
-            [
-                classified(&state, &into, "x").await,
-                classified(&state, &out, "x").await,
-            ],
-            [
-                (
-                    inside("folder/x"),
-                    into.clone(),
-                    folder.canonicalize().unwrap(),
-                    "x".to_string(),
-                ),
-                (
-                    FilesystemLocation::Outside,
-                    out.clone(),
-                    outside.path().canonicalize().unwrap(),
-                    "x".to_string(),
-                ),
-            ]
-        );
-    }
-
-    /// A directory outside the served workspace is in another registered
-    /// workspace when the library has a row for a root above it or at it,
-    /// and outside every workspace otherwise.
-    #[tokio::test]
-    async fn filesystem_upload_classifies_another_registered_workspace_apart_from_outside() {
-        let (_cfg, _root, state) = crate::routes::tests::served_state();
-        let outside = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        state.library.register_workspace(other.path()).unwrap();
-        let folder = other.path().join("folder");
-        std::fs::create_dir(&folder).unwrap();
-        let mut answers = Vec::new();
-        for dir in [outside.path(), other.path(), folder.as_path()] {
-            answers.push(classified(&state, dir, "x").await.0);
-        }
-        assert_eq!(
-            answers,
-            [
-                FilesystemLocation::Outside,
-                FilesystemLocation::OtherRoot,
-                FilesystemLocation::OtherRoot,
-            ],
-            "(outside every workspace, another workspace's root, a folder of it)"
-        );
-    }
-
-    /// The classification resolves its directory on the blocking pool, not
-    /// on the runtime thread that serves the request.
-    #[test]
-    fn filesystem_upload_resolves_its_directory_on_the_blocking_pool() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (_cfg, root, state) = crate::routes::tests::served_state();
-            let (location, _upload) = crate::state::test_support::assert_uses_blocking_pool(
-                classify_filesystem_upload(&state, root.path().to_str().unwrap(), "x"),
-            )
-            .await
-            .unwrap();
-            assert_eq!(location, inside("x"));
-        });
     }
 
     /// The writer looks at its directory again before anything else. A

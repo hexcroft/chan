@@ -109,8 +109,8 @@ pub(crate) fn join_windows_with_titles(
 pub(crate) fn enumerate_windows(state: &AppState) -> Vec<WindowInfo> {
     let connected = state.window_presence.connected_ids();
     let titles = state.window_titles.clone();
-    let (saved, saved_files): (Vec<String>, Vec<String>) = match state.try_workspace() {
-        Ok(workspace) => (workspace.list_sessions().unwrap_or_default(), Vec::new()),
+    let (saved, saved_files): (Vec<String>, Vec<String>) = match state.workspace.read_view() {
+        Ok(view) => (view.list_sessions().unwrap_or_default(), Vec::new()),
         // Workspace-less terminal tenant: a persistent launcher store when one
         // is configured (a persisted devserver terminal), else in memory. Both
         // standalone namespaces (Terminal and Files) merge into one id list,

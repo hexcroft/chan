@@ -1,38 +1,23 @@
 //! Server-wide state shared across handlers.
 //!
-//! `AppState` is the immutable boot bundle every route reaches into.
-//! `WorkspaceCell` wraps the live `Arc<Workspace>` plus its watcher and indexer
-//! so `/api/storage/reset` can swap them wholesale without restarting
-//! the process.
+//! `AppState` is the immutable boot bundle every route reaches into. It holds
+//! the tenant's workspace as one field, whose parts (the cell that
+//! `/api/storage/reset` swaps wholesale without restarting the process, the
+//! gate and the editor registries) only the path gate's own code reads.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
-use chan_workspace::{Library, WatchEvent, WatchHandle, Workspace};
+use chan_workspace::WatchEvent;
 use tokio::sync::{broadcast, watch};
 
-use crate::indexer;
 use crate::self_writes::SelfWrites;
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::{EditorPrefs, ServerConfig};
 
 /// Server state shared across all handlers.
 pub struct AppState {
-    pub library: Library,
-    /// Tenant lifecycle scope, including the weak host used to route outside opens.
-    pub unserve: chan_library::UnserveScope,
-    /// Workspace root resolved at boot. Stays stable for the server's
-    /// lifetime even when `workspace_cell` is swapped during a reset
-    /// (the swap reopens against the same root).
-    pub workspace_root: PathBuf,
-    /// Live workspace + its watcher, behind an async RwLock so
-    /// /api/storage/reset can drop and reopen them without restarting the
-    /// process. Always `Some` outside the brief swap window inside reset
-    /// itself; handlers take a fallible nonblocking snapshot so reset
-    /// contention never parks an async worker ([`WorkspaceCellLock`]).
-    pub workspace_cell: Arc<WorkspaceCellLock>,
     pub token: Option<String>,
     /// Canonical URL prefix the SPA prepends to fetch and WebSocket
     /// URLs, injected into the shell as `<meta name="chan-prefix">`.
@@ -86,27 +71,6 @@ pub struct AppState {
     /// browser reload until explicit close, workspace close, shutdown,
     /// cap eviction, or idle prune.
     pub terminal_sessions: Arc<TerminalRegistry>,
-    /// The tenant's path gate, shared with both editor registries: every
-    /// registered path operation is admitted through it
-    /// ([`crate::path_gate`]).
-    pub gate: Arc<crate::path_gate::PathGate>,
-    /// Live co-editing document sessions. The doc WebSocket route
-    /// attaches editors here; the flusher and reconciler tasks keep
-    /// the sessions and the disk in step. Survives `/api/storage/
-    /// reset` structurally (the registry object persists) but reset
-    /// closes every session via `close_all` before the cell swap.
-    pub doc_sessions: Arc<crate::doc_sessions::DocRegistry>,
-    /// Live Excalidraw scene sessions. The scene WebSocket route
-    /// attaches canvases here; the scene flusher and reconciler tasks
-    /// keep the sessions and the disk in step. Same reset semantics as
-    /// `doc_sessions`.
-    pub scene_sessions: Arc<crate::scene_sessions::SceneRegistry>,
-    /// The folders streamed disk-path writes must make and those a move's
-    /// destination lacked, provisional until the write or the move has
-    /// ended, its take-back of them included ([`ProvisionalFolders`]): what
-    /// a caller asks before it acts on a folder one of them may still
-    /// remove.
-    pub(crate) provisional_folders: Arc<ProvisionalFolders>,
     /// Process-wide shutdown signal. Fires once SIGINT/SIGTERM or
     /// the idle-timeout watcher trip. Long-lived handlers (e.g.
     /// `/ws`) observe this to close their sockets promptly so axum's
@@ -212,8 +176,8 @@ pub struct AppState {
     /// The standalone filesystem surface's state bundle, present only on a
     /// shared terminal tenant that constructed a supported one. Workspace
     /// tenants and unsupported terminal tenants carry `None`; the file routes
-    /// and the `/ws` scope plumbing read it directly and never touch
-    /// `workspace_cell`. Its presence is also what the served SPA shell
+    /// and the `/ws` scope plumbing read it directly and never touch the
+    /// workspace cell. Its presence is also what the served SPA shell
     /// advertises, so a standalone terminal window knows whether it can offer
     /// the file browser and the editor.
     pub standalone_files: Option<Arc<StandaloneFilesState>>,
@@ -223,16 +187,15 @@ pub struct AppState {
     /// (`chan_library::TenantStop`). Shared with the tenant's task owner.
     pub tenant_stop: Arc<chan_library::TenantStop>,
     /// Set while a removal's or a turn-off's hold on this tenant's editors
-    /// is in flight (`routes::HoldClaim`): one runs at a time, and a close
-    /// that comes meanwhile is answered at once.
+    /// is in flight (`path_gate::lifecycle::metadata::HoldClaim`): one runs
+    /// at a time, and a close that comes meanwhile is answered at once.
     pub(crate) editor_hold_in_flight: std::sync::atomic::AtomicBool,
-    /// Set while the tenant owes its cell a workspace: a reset or an import
-    /// let the workspace go and could not reopen it, and the tenant asks for
-    /// it again on a timer (`routes::metadata::owe_a_reopen`). A request
-    /// that finds the cell empty meanwhile is told to retry
-    /// ([`StateAccessError::Reopening`]) rather than that the workspace is
-    /// missing.
-    pub(crate) reopen_owed: std::sync::atomic::AtomicBool,
+    /// The tenant's workspace as the path gate's own code holds it: the cell
+    /// that carries the live workspace and its indexer, the gate, both editor
+    /// registries, the provisional folders, the flag an owed reopen raises
+    /// and the tenant's scope, behind fields only [`crate::path_gate`]
+    /// reads.
+    pub(crate) workspace: crate::path_gate::TenantWorkspace,
     /// A test state's own fixture resources. Last, so they outlive every
     /// other field of the state.
     #[cfg(test)]
@@ -267,172 +230,6 @@ pub struct StandaloneDrafts {
     pub wire_root: String,
 }
 
-/// Workspace + its notify watcher. Replaced wholesale by /api/storage/
-/// reset: drop the cell, run chan-workspace's reset_workspace, reopen, store
-/// a fresh cell. The watch_handle is `Option` only because reset
-/// must take it out before dropping the inner Workspace (the watcher
-/// holds a callback that references the same broadcast channel; we
-/// keep it tidy by dropping the handle first).
-pub struct WorkspaceCell {
-    pub workspace: Arc<Workspace>,
-    pub watch_handle: Option<WatchHandle>,
-    /// Background indexer for the live workspace. Replaced wholesale
-    /// on /api/storage/reset (the new workspace needs a fresh indexer
-    /// pinned to its `Arc<Workspace>`). Drop = abort = workers stop.
-    pub indexer: Arc<indexer::Indexer>,
-}
-
-/// The lock over a tenant's [`WorkspaceCell`]. Handlers, sockets and the
-/// session tasks look into it without waiting (`try_read`): a held cell
-/// answers busy. A storage reset, a metadata import and a hold on the
-/// editors take its write guard for their whole span and await their work
-/// with it held, and whatever waits for it waits in async code: no thread of
-/// the blocking pool waits for the cell, so a holder whose work needs that
-/// pool always finds a thread.
-pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
-
-/// What a mutation of a set of prefixes holds from its admission
-/// ([`AppState::admit_mutation`]): the keys of every path it may touch, the
-/// claim whose fences keep a new admission from adding a path under the
-/// prefixes, and the lease it hands to the session and history work it does
-/// on those paths. It holds them to its end, or until it turns into its
-/// fenced state ([`Self::into_fenced`]), which lets the keys and the lease
-/// go and keeps the claim. The claim goes first when it drops, then the
-/// keys and the tree.
-pub(crate) struct MutationPaths {
-    /// The paths whose keys the lease holds, sorted: the prefixes, the paths
-    /// held by their exact keys beside them, and every indexed history and
-    /// live document and drawing at or under the prefixes.
-    pub(crate) keys: Vec<String>,
-    _claim: crate::doc_sessions::Claim,
-    pub(crate) lease: crate::path_gate::Lease,
-}
-
-/// A mutation's paths in their fenced state ([`MutationPaths::into_fenced`]):
-/// the claim and the sealed keys, with no lease.
-pub(crate) type FencedPaths = crate::path_gate::Fenced<crate::doc_sessions::Claim>;
-
-/// The folders a streamed disk-path write must make, registered as
-/// provisional from before its stage job starts until the write has ended,
-/// its take-back of them included, and every folder a move's destination
-/// lacked, registered from before its seal's job is spawned until the move
-/// has ended (`routes::files::seal_move`): for each folder, how many live
-/// holds ([`ProvisionalHold`]) name it, and a count of the holds of a folder
-/// or more that were let go. While a hold names a folder, the write or the
-/// move that holds it may still remove that folder, if the write ends with
-/// its file not holding its body or the move renames nothing.
-///
-/// A caller that must not build on such a folder takes a mark
-/// ([`Self::mark`]) before its look at its folders, under its lease, and asks
-/// [`Self::settled_since`] after it, with the folders it found: true means no
-/// hold names any of them and none was let go between the two, so none of
-/// them was provisional at any time in between.
-///
-/// An entry is a folder's workspace-relative path exactly as
-/// [`chan_workspace::MissingFolders::missing`] holds it, which is the
-/// spelling the gate's keys and `session_path` use
-/// (`chan_workspace::fs_ops::rel_path_text`): `/` between components, no
-/// leading or trailing slash, no empty or `.` component. The root is never an
-/// entry. A caller of [`Self::settled_since`] spells its folders so.
-///
-/// The lock is a `std` one, held across no await and no file operation; a
-/// poisoned one is recovered, as the sessions' state locks are.
-#[derive(Default)]
-pub(crate) struct ProvisionalFolders(Mutex<(HashMap<String, usize>, u64)>);
-
-impl ProvisionalFolders {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (HashMap<String, usize>, u64)> {
-        // A poisoned lock is recovered: nothing done under the guard panics,
-        // so no change of the counts is left half made.
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    /// Register `folders` as provisional until the returned hold drops: each
-    /// is counted up once. A hold of no folder registers nothing, and its
-    /// drop counts no release.
-    pub(crate) fn hold(self: &Arc<Self>, folders: &[String]) -> ProvisionalHold {
-        if !folders.is_empty() {
-            let mut held = self.lock();
-            for folder in folders {
-                *held.0.entry(folder.clone()).or_default() += 1;
-            }
-        }
-        ProvisionalHold {
-            registry: Arc::clone(self),
-            folders: folders.to_vec(),
-        }
-    }
-
-    /// How many holds of a folder or more were let go so far: the mark a
-    /// caller takes before its look, for [`Self::settled_since`].
-    pub(crate) fn mark(&self) -> u64 {
-        self.lock().1
-    }
-
-    /// Whether no hold was let go since `mark` and none names any of
-    /// `folders`, spelled as entries are. An empty list answers by the mark
-    /// alone: true while no hold was let go since it.
-    pub(crate) fn settled_since(&self, mark: u64, folders: &[String]) -> bool {
-        let held = self.lock();
-        held.1 == mark && folders.iter().all(|folder| !held.0.contains_key(folder))
-    }
-}
-
-/// A streamed write's registration of the folders it makes, or a move's of
-/// the folders its destination lacked, as provisional
-/// ([`ProvisionalFolders::hold`]): its drop counts each folder down, removes
-/// an entry that reaches zero, and counts one release.
-pub(crate) struct ProvisionalHold {
-    registry: Arc<ProvisionalFolders>,
-    folders: Vec<String>,
-}
-
-impl Drop for ProvisionalHold {
-    fn drop(&mut self) {
-        if self.folders.is_empty() {
-            return;
-        }
-        let mut held = self.registry.lock();
-        for folder in &self.folders {
-            if let Some(count) = held.0.get_mut(folder) {
-                *count -= 1;
-                if *count == 0 {
-                    held.0.remove(folder);
-                }
-            }
-        }
-        held.1 += 1;
-    }
-}
-
-impl MutationPaths {
-    /// The mutation turned into its fenced state
-    /// ([`Mutation::into_fenced`](crate::path_gate::Mutation::into_fenced)):
-    /// the claim's fences stay raised and the sealed keys are kept, and the
-    /// keys and the tree go once the lease's last share drops, so a caller
-    /// turns once every job it gave a share to has returned. Its owner
-    /// re-enters, with the tree shared
-    /// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)) or, for a
-    /// checked change of names, exclusive
-    /// ([`Fenced::reenter_exclusive`](crate::path_gate::Fenced::reenter_exclusive)).
-    /// A workspace copy, a move, a folder's delete and the delete of a file
-    /// on another device are the mutations that turn; a move and a folder's
-    /// delete re-enter exclusive for their renames, and every other re-entry
-    /// is shared. Meanwhile only the claimed
-    /// prefixes are refused: an exact key beside them (a copy's
-    /// destination folder, the root's key for a copy into the root) is free to
-    /// any admission, so what it guards is looked at again under the
-    /// re-entered lease, and a mutation of no prefix keeps nothing refused.
-    pub(crate) fn into_fenced(self) -> FencedPaths {
-        crate::path_gate::Mutation {
-            claim: self._claim,
-            keys: self.keys,
-            lease: self.lease,
-        }
-        .into_fenced()
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum StateAccessError {
     #[error("workspace cell busy")]
@@ -444,172 +241,12 @@ pub enum StateAccessError {
     Reopening,
 }
 
-impl AppState {
-    fn try_workspace_cell(
-        &self,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, Option<WorkspaceCell>>, StateAccessError> {
-        self.workspace_cell
-            .try_read()
-            .map_err(|_| StateAccessError::Busy)
-    }
-
-    /// Snapshot the current workspace Arc without waiting for a reset
-    /// writer. The read guard lives only for the duration of the clone. The
-    /// returned Arc keeps the workspace alive even if a reset swaps
-    /// the cell out a moment later, so callers don't need to hold
-    /// the lock through their I/O.
-    pub fn try_workspace(&self) -> Result<Arc<Workspace>, StateAccessError> {
-        let cell = self.try_workspace_cell()?;
-        let Some(cell) = cell.as_ref() else {
-            return Err(self.empty_cell());
-        };
-        Ok(cell.workspace.clone())
-    }
-
-    /// Snapshot the current workspace and the gate's generation together,
-    /// under one read guard of the cell, without waiting for a reset writer:
-    /// a busy cell is [`StateAccessError::Busy`] at once. A reset or an
-    /// import holds the cell's writer while it closes the gate into a new
-    /// generation, so the two are of one workspace. The workspace comes back
-    /// weak, never as the strong clone [`Self::try_workspace`] answers: a
-    /// hosted call that holds it while it waits keeps no reset's or import's
-    /// drain from completing, and checks each lease it is admitted to
-    /// against the generation
-    /// ([`Lease::in_generation`](crate::path_gate::Lease::in_generation)),
-    /// so none reaches a workspace swapped in after the snapshot.
-    pub(crate) fn try_workspace_at(&self) -> Result<(Weak<Workspace>, u64), StateAccessError> {
-        let cell = self.try_workspace_cell()?;
-        let Some(cell) = cell.as_ref() else {
-            return Err(self.empty_cell());
-        };
-        Ok((Arc::downgrade(&cell.workspace), self.gate.generation()))
-    }
-
-    /// Snapshot the live indexer Arc without waiting for a reset writer.
-    pub fn try_indexer(&self) -> Result<Arc<indexer::Indexer>, StateAccessError> {
-        Ok(self.try_workspace_and_indexer()?.1)
-    }
-
-    /// Keep a directory coverage cache paired with its workspace across
-    /// resets. Full-text reader generations are local to an open workspace.
-    pub(crate) fn try_workspace_and_indexer(
-        &self,
-    ) -> Result<(Arc<Workspace>, Arc<indexer::Indexer>), StateAccessError> {
-        let cell = self.try_workspace_cell()?;
-        let Some(cell) = cell.as_ref() else {
-            return Err(self.empty_cell());
-        };
-        Ok((cell.workspace.clone(), cell.indexer.clone()))
-    }
-
-    /// What an empty cell is: a workspace being reopened while the tenant
-    /// owes it one, else missing.
-    fn empty_cell(&self) -> StateAccessError {
-        if self.reopen_owed.load(std::sync::atomic::Ordering::SeqCst) {
-            StateAccessError::Reopening
-        } else {
-            StateAccessError::Missing
-        }
-    }
-
-    /// The sorted unique paths a mutation of `prefixes` must hold: the
-    /// prefixes themselves, the paths `exact` names beside them, and every
-    /// indexed history at or under the prefixes, as the document index names
-    /// them
-    /// ([`DocRegistry::indexed_paths`](crate::doc_sessions::DocRegistry::indexed_paths)),
-    /// and every live document and drawing at or under them. An index whose
-    /// inventory is incomplete is the error.
-    fn mutation_inventory(
-        &self,
-        prefixes: &[String],
-        exact: &[String],
-    ) -> Result<Vec<String>, chan_workspace::ChanError> {
-        let mut paths = self.doc_sessions.indexed_paths(prefixes)?;
-        for prefix in prefixes {
-            paths.extend(self.doc_sessions.paths_at_or_under(prefix));
-            paths.extend(self.scene_sessions.paths_at_or_under(prefix));
-        }
-        paths.extend_from_slice(exact);
-        paths.sort_unstable();
-        paths.dedup();
-        Ok(paths)
-    }
-
-    /// Whether every path of the tenant's inventory at or under `prefixes`
-    /// now ([`Self::mutation_inventory`], with no exact path) is one of
-    /// `sealed`, sorted: a subset, never an equality. A move sweeps its
-    /// destinations once it is admitted, retiring histories and evicting
-    /// sessions, so its inventory may have lost paths since its seal; what
-    /// this refuses is a path that came. It takes the history index's lock
-    /// and each registry's map lock, each a `std` lock held across no await
-    /// and no file operation, and its work grows with the index's rows
-    /// times the prefixes. An inventory that fails is the error.
-    pub(crate) fn inventory_stands(
-        &self,
-        prefixes: &[String],
-        sealed: &[String],
-    ) -> Result<bool, chan_workspace::ChanError> {
-        let inventory = self.mutation_inventory(prefixes, &[])?;
-        Ok(inventory
-            .iter()
-            .all(|path| sealed.binary_search(path).is_ok()))
-    }
-
-    /// Admit `op` to a mutation of `prefixes`, the one entry of every route
-    /// that creates, deletes, moves or transfers paths: the gate's mutation
-    /// admission
-    /// ([`PathGate::admit_mutation`](crate::path_gate::PathGate::admit_mutation))
-    /// over this tenant's inventory ([`Self::mutation_inventory`]), the
-    /// prefixes claimed in the document index over the histories it names. A
-    /// standing claim lets go of everything and the gate tries again until
-    /// the admission's deadline, where it answers busy. An inventory that
-    /// changed under the keys is planned again once, and a second change
-    /// answers busy at once. An inventory that fails is the admission's
-    /// failure.
-    ///
-    /// `exact` names paths held by their exact keys alone beside the
-    /// prefixes, a create's folders, a copy's destination folder and the
-    /// folders a move's destination lacks: they join the inventory, so the
-    /// lease holds them in the gate's one order and each look again at the
-    /// inventory takes them, and they are neither claimed nor looked under,
-    /// so a create never fences the folder it creates in, a copy never fences
-    /// the folder it copies into, and the root's key
-    /// ([`ROOT_KEY`](crate::path_gate::ROOT_KEY)) never covers the tree.
-    /// `cutoff` ends the admission earlier than its own deadline, as the
-    /// gate's cutoff does.
-    pub(crate) async fn admit_mutation(
-        &self,
-        workspace: &Arc<Workspace>,
-        op: crate::path_gate::Op,
-        prefixes: &[String],
-        exact: &[String],
-        cutoff: Option<tokio::time::Instant>,
-    ) -> Result<MutationPaths, crate::path_gate::Refused<chan_workspace::ChanError>> {
-        let docs = &self.doc_sessions;
-        docs.ensure_inventory(workspace).await;
-        let inventory = || self.mutation_inventory(prefixes, exact);
-        let claim = |_: &[String]| {
-            let indexed = docs.indexed_paths(prefixes)?;
-            docs.try_claim(prefixes, &indexed)
-        };
-        let admitted = self
-            .gate
-            .admit_mutation(op, cutoff, inventory, claim)
-            .await?;
-        Ok(MutationPaths {
-            keys: admitted.keys,
-            _claim: admitted.claim,
-            lease: admitted.lease,
-        })
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     //! Minimal `AppState` builder for tests that exercise the
     //! middleware / handlers but don't need a real workspace on disk.
-    //! The `workspace_cell` is intentionally left `None`: callers that
-    //! try to reach into it receive `StateAccessError::Missing`.
+    //! The tenant's cell is intentionally left empty: callers that try to
+    //! reach into it receive `StateAccessError::Missing`.
     //!
     //! The `Library` is opened against a tempfile so that
     //! `list_workspaces` returns an empty Vec and registry writes don't
@@ -618,7 +255,6 @@ pub(crate) mod test_support {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::Duration;
 
@@ -760,15 +396,9 @@ pub(crate) mod test_support {
         // channel: the receiver stays on `false` while the state, which
         // owns the sender, lives.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        // A test state serves at once, as a tenant serves once its records
-        // are loaded.
-        let gate = crate::path_gate::PathGate::new();
-        gate.enable();
+        let workspace =
+            crate::path_gate::TenantWorkspace::test_empty(library, workspace_root.clone());
         AppState {
-            library,
-            unserve: chan_library::UnserveScope::Unsupported,
-            workspace_root: workspace_root.clone(),
-            workspace_cell: Arc::new(tokio::sync::RwLock::new(None)),
             token: None,
             prefix: Arc::from(""),
             settings_disabled: false,
@@ -786,14 +416,6 @@ pub(crate) mod test_support {
                 control_socket: chan_library::terminal_sessions::ControlSocketEnv::None,
                 terminal,
             })),
-            doc_sessions: Arc::new(crate::doc_sessions::DocRegistry::with_gate(Arc::clone(
-                &gate,
-            ))),
-            scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::with_gate(Arc::clone(
-                &gate,
-            ))),
-            provisional_folders: Arc::default(),
-            gate,
             shutdown_rx,
             scope_registry: Arc::new(crate::bus::ScopeRegistry::new()),
             survey_bus: Arc::new(crate::survey::SurveyBus::new()),
@@ -813,12 +435,12 @@ pub(crate) mod test_support {
             instance_id: "test-instance".to_string(),
             tenant_stop: Arc::default(),
             editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
-            reopen_owed: std::sync::atomic::AtomicBool::new(false),
             standalone_files: None,
             test_fixture: TestFixture {
                 _registry_dir: None,
                 _shutdown_tx: Some(shutdown_tx),
             },
+            workspace,
         }
     }
 
@@ -830,7 +452,7 @@ pub(crate) mod test_support {
         workspace: Arc<chan_workspace::Workspace>,
     ) -> AppState {
         let base = base_app_state(library, workspace_root);
-        let indexer = Arc::new(crate::indexer::Indexer::spawn(
+        let indexer = Arc::new(crate::path_gate::indexer::Indexer::spawn(
             workspace.clone(),
             base.index_events_tx.subscribe(),
             false,
@@ -839,11 +461,7 @@ pub(crate) mod test_support {
             base.events_tx.clone(),
         ));
         AppState {
-            workspace_cell: Arc::new(tokio::sync::RwLock::new(Some(super::WorkspaceCell {
-                workspace,
-                watch_handle: None,
-                indexer,
-            }))),
+            workspace: base.workspace.test_with_workspace(workspace, indexer),
             ..base
         }
     }
@@ -925,7 +543,7 @@ pub(crate) mod test_support {
     #[test]
     fn a_test_state_owns_its_registry_directory_and_shutdown_sender() {
         let state = make_test_state(false);
-        let config_path = state.library.config_path();
+        let config_path = state.workspace.test_library().config_path();
         let registry_dir = config_path
             .parent()
             .expect("registry directory")
@@ -946,7 +564,8 @@ pub(crate) mod test_support {
         // above, not this write, is what shows the state still owns it.
         let workspace = tempfile::tempdir().expect("workspace root");
         let registered = retained
-            .library
+            .workspace
+            .test_library()
             .register_workspace(workspace.path())
             .expect("a retained owner writes the registry");
         let reopened = Library::open_at(config_path).expect("reopen the registry");
@@ -976,177 +595,6 @@ pub(crate) mod test_support {
             shutdown.has_changed().is_err(),
             "the shutdown receiver sees the channel close with the last owner"
         );
-    }
-
-    /// The provisional folders: a folder is settled for a mark only while no
-    /// hold names it and no hold of a folder was let go since the mark. A
-    /// hold of `t` and `t/tasks` leaves `t/tasks` unsettled and `u` settled; a
-    /// second hold of `t/tasks`, taken and let go, leaves it unsettled for a
-    /// mark taken after that, by the first hold; once the first is let go too,
-    /// it is unsettled for a mark taken before that release and settled for
-    /// one taken after; and a hold of no folder, taken and let go, moves no
-    /// mark.
-    #[test]
-    fn a_provisional_folder_is_settled_only_with_no_hold_and_no_release_since_a_mark() {
-        let folders = Arc::new(super::ProvisionalFolders::default());
-        let names = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-        };
-        let mark = folders.mark();
-        let first = folders.hold(&names(&["t", "t/tasks"]));
-        let first_held = (
-            folders.settled_since(mark, &names(&["t/tasks"])),
-            folders.settled_since(mark, &names(&["u"])),
-        );
-        let second = folders.hold(&names(&["t/tasks"]));
-        drop(second);
-        let after_second = folders.mark();
-        let second_let_go = folders.settled_since(after_second, &names(&["t/tasks"]));
-        drop(first);
-        let after_first = folders.mark();
-        let first_let_go = (
-            folders.settled_since(after_second, &names(&["t/tasks"])),
-            folders.settled_since(after_first, &names(&["t/tasks"])),
-        );
-        drop(folders.hold(&[]));
-        let none_let_go = (
-            folders.mark() == after_first,
-            folders.settled_since(after_first, &names(&["t", "t/tasks"])),
-        );
-        assert_eq!(
-            (first_held, second_let_go, first_let_go, none_let_go),
-            ((false, true), false, (false, true), (true, true)),
-            "((the first held: t/tasks settled, u settled), the second let go: t/tasks settled \
-             for a mark after it, (the first let go: t/tasks settled for a mark before it, for \
-             one after it), (a hold of no folder let go: the mark unmoved, t and t/tasks still \
-             settled))"
-        );
-    }
-
-    /// One hold of several folders names each of them: while a hold of `t`
-    /// and `t/tasks` lives, a fresh mark is not settled for `u` beside
-    /// `t/tasks`, in either order, nor for `t` alone, and is for `u` alone and
-    /// for no folder. An empty list answers by the mark alone: once the hold
-    /// is let go it is settled for the mark of then and not for a mark from
-    /// before that release.
-    #[test]
-    fn a_provisional_hold_of_several_folders_names_each_of_them() {
-        let folders = Arc::new(super::ProvisionalFolders::default());
-        let names = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-        };
-        let held = folders.hold(&names(&["t", "t/tasks"]));
-        let mark = folders.mark();
-        let while_held = (
-            folders.settled_since(mark, &names(&["u", "t/tasks"])),
-            folders.settled_since(mark, &names(&["t/tasks", "u"])),
-            folders.settled_since(mark, &names(&["t"])),
-            folders.settled_since(mark, &names(&["u"])),
-            folders.settled_since(mark, &[]),
-        );
-        drop(held);
-        let let_go = (
-            folders.settled_since(folders.mark(), &[]),
-            folders.settled_since(mark, &[]),
-        );
-        assert_eq!(
-            (while_held, let_go),
-            ((false, false, false, true, true), (true, false)),
-            "((while the hold lives: u and t/tasks, t/tasks and u, t, u, no folder), (the hold \
-             let go: no folder for a mark of then, for the mark from before the release))"
-        );
-    }
-
-    #[test]
-    fn try_workspace_reports_missing_cell() {
-        let state = make_test_state(false);
-
-        assert!(matches!(
-            state.try_workspace(),
-            Err(super::StateAccessError::Missing)
-        ));
-    }
-
-    /// How long the contention test's writer holds the cell if the test
-    /// never releases it. Reaching it means the access parked the runtime's
-    /// only thread on the writer, and the test fails.
-    const WRITER_WATCHDOG: Duration = Duration::from_secs(30);
-
-    /// A held writer makes `try_workspace` answer `Busy` without parking the
-    /// runtime's only thread: the access and an unrelated task both finish
-    /// while the writer still holds the cell, and the test releases the
-    /// writer only after both have. A watchdog thread releases it in the
-    /// test's place after [`WRITER_WATCHDOG`], and the test then fails.
-    #[tokio::test(flavor = "current_thread")]
-    async fn try_workspace_answers_busy_while_a_writer_holds_the_cell() {
-        let state = make_test_state(false);
-        let cell = state.workspace_cell.clone();
-        let (held_tx, held_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let writer = std::thread::spawn(move || {
-            let _guard = cell.blocking_write();
-            held_tx.send(()).expect("report the held writer");
-            // The test or the watchdog sends the release; a test that
-            // panics first drops its sender, which releases it as well.
-            let _ = release_rx.recv();
-        });
-        held_rx.recv().expect("the writer holds the workspace cell");
-
-        let rescued = Arc::new(AtomicBool::new(false));
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let watchdog = std::thread::spawn({
-            let rescued = rescued.clone();
-            let release_tx = release_tx.clone();
-            move || {
-                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(WRITER_WATCHDOG)
-                {
-                    rescued.store(true, Ordering::SeqCst);
-                    let _ = release_tx.send(());
-                }
-            }
-        });
-
-        // The access is spawned first, so an access that blocks parks the
-        // only runtime thread before the unrelated task can run.
-        let access_state = state.clone();
-        let access = tokio::spawn(async move { access_state.try_workspace().map(|_| ()) });
-        let progress = tokio::spawn(tokio::task::yield_now());
-        let access = access.await.expect("access task");
-        progress.await.expect("unrelated task");
-        let _ = done_tx.send(());
-        let _ = release_tx.send(());
-        writer.join().expect("workspace cell writer");
-        watchdog.join().expect("writer watchdog");
-
-        assert!(
-            !rescued.load(Ordering::SeqCst),
-            "the watchdog released the writer: the access waited for it instead of \
-             answering busy (access: {access:?})"
-        );
-        assert!(
-            matches!(access, Err(super::StateAccessError::Busy)),
-            "a held writer makes the access answer busy: {access:?}"
-        );
-    }
-
-    #[test]
-    fn try_indexer_reports_busy_cell() {
-        let state = make_test_state(false);
-        let _writer = state
-            .workspace_cell
-            .try_write()
-            .expect("workspace cell writer");
-
-        assert!(matches!(
-            state.try_indexer(),
-            Err(super::StateAccessError::Busy)
-        ));
     }
 
     /// The runtime the blocking-pool pins need: one blocking thread.

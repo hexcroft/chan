@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
 
-use crate::indexer::IndexerHealth;
+use crate::path_gate::IndexerHealth;
 use crate::state::AppState;
 
 /// Reported until a binary declares its build. Mirrors the build scripts'
@@ -84,7 +84,11 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     // connect -- a tower-http ERROR line in the desktop log per
     // Cmd+T / Cmd+Shift+N. The indexer block is diagnostics, not a
     // liveness gate; absent simply means "no indexer here right now".
-    let indexer = state.try_indexer().ok().map(|ix| ix.health_snapshot());
+    let indexer = state
+        .workspace
+        .read_view()
+        .ok()
+        .map(|view| view.index_health());
     Json(HealthResponse {
         status: "ok",
         instance: state.instance_id.clone(),
@@ -97,7 +101,7 @@ pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::indexer::{IndexerHealth, IndexerHealthStatus};
+    use crate::path_gate::indexer::{IndexerHealth, IndexerHealthStatus};
 
     #[test]
     fn an_undeclared_build_reads_as_unknown_rather_than_empty() {

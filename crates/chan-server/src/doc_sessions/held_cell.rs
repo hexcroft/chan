@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
-use crate::indexer::Indexer;
-use crate::state::WorkspaceCell;
+use crate::path_gate::indexer::Indexer;
+use crate::path_gate::WorkspaceCell;
 
-pub(crate) type Cell = Arc<crate::state::WorkspaceCellLock>;
+pub(in crate::path_gate) type Cell = Arc<crate::path_gate::WorkspaceCellLock>;
 
 /// How long a pin waits for what must happen. Nothing the pin does after
 /// the wait is what makes it happen, so a green run ends the wait by that
@@ -79,7 +79,7 @@ const PROBE_STEP: Duration = Duration::from_millis(10);
 /// A cell that holds `workspace`. Called inside a runtime, where the indexer
 /// starts its tasks. The indexer listens on a channel of its own that closes
 /// here, so a test's watch events reach only the task under test.
-pub(crate) fn cell_of(workspace: &Arc<Workspace>) -> Cell {
+pub(in crate::path_gate) fn cell_of(workspace: &Arc<Workspace>) -> Cell {
     let (index_events, _) = broadcast::channel(1);
     let indexer = Arc::new(Indexer::spawn(
         workspace.clone(),
@@ -97,7 +97,7 @@ pub(crate) fn cell_of(workspace: &Arc<Workspace>) -> Cell {
 }
 
 /// Run `beside` while this thread holds the cell's write guard.
-pub(crate) fn while_held<T>(cell: &Cell, beside: impl FnOnce() -> T) -> T {
+pub(in crate::path_gate) fn while_held<T>(cell: &Cell, beside: impl FnOnce() -> T) -> T {
     let held = cell.try_write().expect("workspace cell");
     let out = beside();
     drop(held);
@@ -113,7 +113,7 @@ pub(crate) struct Hold {
 
 /// Take the cell's write guard and keep it until the returned [`Hold`] is
 /// dropped.
-pub(crate) fn hold(cell: &Cell) -> Hold {
+pub(in crate::path_gate) fn hold(cell: &Cell) -> Hold {
     let (let_go, told) = std::sync::mpsc::channel::<()>();
     let (holding, held) = std::sync::mpsc::channel();
     let cell = cell.clone();
@@ -169,7 +169,7 @@ pub(crate) fn within(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
 /// run at the same time so both meet the same load: a task that waits for
 /// the cell on the worker for a while and then goes on holds every probe
 /// back by that while.
-pub(crate) fn worker_stays_free<K>(start: impl FnOnce(Cell) -> K) -> bool {
+pub(in crate::path_gate) fn worker_stays_free<K>(start: impl FnOnce(Cell) -> K) -> bool {
     let runtime = one_worker();
     let cell: Cell = Arc::new(tokio::sync::RwLock::new(None));
     let held = cell.try_write().expect("workspace cell");

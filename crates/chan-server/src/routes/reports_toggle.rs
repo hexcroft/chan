@@ -10,6 +10,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{err_from, err_state};
+use crate::path_gate::op::{Admit, SetReports};
+use crate::path_gate::{endpoint, Row};
 use crate::routes::run_blocking;
 use crate::state::AppState;
 
@@ -31,14 +33,14 @@ pub async fn api_reports_state(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ReportQuery>,
 ) -> Response {
-    let (workspace, indexer) = match state.try_workspace_and_indexer() {
-        Ok(pair) => pair,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
     // A ready check can briefly contend with a watcher counting a file.
     // Keep even that read off the async executor.
     crate::routes::blocking_response("reports state", move || {
-        let enabled = match workspace.reports_enabled() {
+        let enabled = match view.reports_enabled() {
             Ok(enabled) => enabled,
             Err(e) => return err_from(&e),
         };
@@ -46,11 +48,14 @@ pub async fn api_reports_state(
             return Json(ReportsState { enabled }).into_response();
         }
         let phase = if enabled {
-            indexer.reports.prepare(workspace.clone(), query.retry)
+            match state.workspace.prepare_reports(&view, query.retry) {
+                Ok(phase) => phase,
+                Err(error) => return err_state(&error),
+            }
         } else {
             "disabled"
         };
-        let (processed, total) = workspace.report_progress();
+        let (processed, total) = view.report_progress();
         Json(serde_json::json!({
             "enabled": enabled, "state": phase, "processed": processed, "total": total,
         }))
@@ -59,28 +64,26 @@ pub async fn api_reports_state(
     .await
 }
 
-pub async fn api_reports_enable(State(state): State<Arc<AppState>>) -> Response {
-    set_reports(state, true).await
+pub async fn api_reports_enable(
+    row: Row<endpoint::PostReportsEnable>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_reports(state, row.admit(())).await
 }
 
-pub async fn api_reports_disable(State(state): State<Arc<AppState>>) -> Response {
-    set_reports(state, false).await
+pub async fn api_reports_disable(
+    row: Row<endpoint::PostReportsDisable>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    set_reports(state, row.admit(())).await
 }
 
-async fn set_reports(state: Arc<AppState>, enabled: bool) -> Response {
-    let (workspace, indexer) = match state.try_workspace_and_indexer() {
-        Ok(pair) => pair,
-        Err(error) => return err_state(&error),
-    };
-    match run_blocking("set reports", move || {
-        workspace.set_reports_enabled(enabled)?;
-        indexer.reports.toggle(enabled);
-        Ok(())
-    })
-    .await
-    {
-        Ok(Ok(())) => Json(ReportsState { enabled }).into_response(),
-        Ok(Err(e)) => err_from(&e),
+/// Run the toggle `admit` is for and answer the state it wrote: on or off
+/// is the admit's row's to say, not this function's.
+async fn set_reports(state: Arc<AppState>, admit: Admit<SetReports>) -> Response {
+    match run_blocking("set reports", move || state.workspace.op_set_reports(admit)).await {
+        Ok(Ok(enabled)) => Json(ReportsState { enabled }).into_response(),
+        Ok(Err(refused)) => refused.into_response(),
         Err(failed) => failed.into_response(),
     }
 }
@@ -168,7 +171,7 @@ mod tests {
     async fn preparing_aggregate_reports_is_opt_in_and_broadcasts_completion() {
         let app = route_test_app();
         std::fs::write(app._root.path().join("sample.rs"), "fn f() {}\n").unwrap();
-        let workspace = app.state.try_workspace().unwrap();
+        let workspace = app.state.workspace.test_workspace().unwrap();
         let mut events = app.state.events_tx.subscribe();
         let router = crate::router(app.state);
         assert_eq!(

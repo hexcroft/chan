@@ -33,7 +33,7 @@ impl Rig {
                 profile: None,
             })
             .unwrap();
-        let ctx = tests::test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let ctx = tests::test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         ctx.terminal_registry.set(registry.clone()).unwrap();
         let path = root.path().join("control.sock");
         let socket = start(path.clone(), ctx).unwrap();

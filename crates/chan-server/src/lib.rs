@@ -21,7 +21,6 @@ mod auth;
 pub mod bulk_transfer;
 mod bus;
 mod client_connections;
-mod collab_sessions;
 mod config;
 mod config_watch;
 mod control_socket;
@@ -38,7 +37,6 @@ pub mod devserver_gateway;
 /// chan-server.
 pub mod devserver_handoff;
 mod disk_echo;
-mod doc_sessions;
 mod embed_seed;
 mod error;
 mod extensions;
@@ -50,8 +48,6 @@ pub mod handoff;
 mod handover_bus;
 #[cfg(all(test, unix))]
 mod host_release_test_support;
-mod hosted_text;
-mod indexer;
 #[cfg(unix)]
 mod local_socket;
 mod mcp_bridge;
@@ -62,10 +58,8 @@ mod preferences;
 #[cfg(test)]
 mod refusal_check;
 mod round_trip_bus;
-#[cfg(test)]
 mod route_authority;
 mod routes;
-mod scene_sessions;
 mod self_writes;
 mod session_roster;
 mod signal;
@@ -145,10 +139,11 @@ pub use devserver::{
     WORKSPACE_MOUNT_TIMEOUT,
 };
 pub use devserver_gateway::{EnrolledIngress, EnrolledWireguard, PersistedGatewayEnrollment};
-pub use doc_sessions::recovery::settle_recovery_records;
 pub use error::{mount_timed_out, Error, WORKSPACE_OPEN_ELSEWHERE, WORKSPACE_STILL_RELEASING};
 pub use extensions::{ExtensionRuntime, EXTENSION_HANDSHAKE_MARKER};
 pub use mcp_bridge::run_stdio_proxy as run_mcp_stdio_proxy;
+pub use path_gate::host::{serve, settle_recovery_records};
+pub use path_gate::read::build_fs_graph;
 pub use preferences::{
     BrowserSidePanes, EditorPrefs, EditorTheme, GraphColorMode, GraphColorPrefs, GraphPalette,
     HybridSurfaceThemes, LineSpacing, PaneWidths, ShortcutOverride, SurfaceThemeChoice,
@@ -158,70 +153,33 @@ pub use preferences::{
 pub use routes::{
     answers_unsaved_text, removal_refusal_sentence, unsaved_text_words, unwritten_text_sentence,
 };
-pub use routes::{build_fs_graph, FsGraphResponse, FsGraphScope};
 /// Build identity for the process. chan-server is a library, so the id belongs
 /// to the binary that links it: that binary's build script stamps it and
 /// declares it here at startup, and every health surface reports it.
 pub use routes::{build_id, set_build_id};
+pub use routes::{FsGraphResponse, FsGraphScope};
 
-use crate::terminal_sessions::{
-    ControlSocketEnv, Registry as TerminalRegistry, RegistryConfig as TerminalRegistryConfig,
-    TerminalProfilePrefs, TerminalProfilesResolver,
+use crate::terminal_sessions::ControlSocketEnv;
+use path_gate::host::AppArtifacts;
+#[cfg(test)]
+pub(crate) use path_gate::host::{
+    build_app, build_terminal_app, test_into_tenant_artifacts as into_tenant_artifacts,
+    test_standalone_files_supported as standalone_files_supported,
 };
-use auth::{auth_middleware, load_or_create_token, load_or_create_token_at, random_token};
-use bus::{make_progress_broadcast, make_watch_bridge};
-use routes::{
-    api_backlinks, api_build_info, api_cloud_workspaces, api_create_diagram, api_create_draft,
-    api_create_file, api_create_terminal, api_delete_file, api_delete_session, api_delete_terminal,
-    api_discard_draft, api_doc_sync, api_doc_ws, api_draft_terminal_paths, api_excluded_dirs_get,
-    api_excluded_dirs_put, api_extensions, api_fs_graph, api_fs_transfer, api_get_config,
-    api_get_contacts, api_get_mentions, api_get_session, api_get_workspace, api_graph,
-    api_headings, api_health, api_index_rebuild, api_index_status, api_indexing_state,
-    api_inspect_draft, api_inspector, api_language_graph, api_link_targets, api_links,
-    api_list_drafts, api_list_files, api_list_sessions, api_list_windows, api_metadata_export,
-    api_metadata_import, api_move, api_open, api_patch_config, api_post_attachment,
-    api_post_contacts_import, api_preflight, api_preflight_decision, api_promote_draft,
-    api_put_session, api_read_file, api_report_dir, api_report_file, api_report_prefix,
-    api_reports_disable, api_reports_enable, api_reports_state, api_resolve_link,
-    api_resolve_session_conflict, api_restart_terminal, api_scene_ws, api_screensaver_clear_pin,
-    api_screensaver_patch, api_screensaver_set_pin, api_screensaver_state, api_screensaver_verify,
-    api_search_content, api_search_files, api_search_workspace, api_session_handover_reply,
-    api_set_terminal_broadcast, api_storage_reset, api_survey_reply, api_team_config_read,
-    api_team_config_write, api_terminal_next_name, api_terminal_shells, api_terminal_tmux_request,
-    api_terminal_ws, api_terminals_roster, api_upload_file, api_window_reply,
-    api_workspace_bootstrap, api_write_file, extension_response_policy, proxy_extension,
-    proxy_extension_root, spawn_roster_broadcaster, ws_upgrade,
-};
-#[cfg(feature = "embeddings")]
-use routes::{
-    api_semantic_disable, api_semantic_download, api_semantic_enable, api_semantic_model_patch,
-    api_semantic_models, api_semantic_state,
-};
-use signal::{graceful_serve, now_unix_secs, spawn_idle_watcher};
-use state::{AppState, WorkspaceCell};
-use static_assets::serve_static;
+use signal::{graceful_serve, spawn_idle_watcher};
+#[cfg(test)]
+use state::AppState;
 // The terminal-session registry lives in chan-library. Re-export it at the
 // crate root so the route layer reaches it as `crate::terminal_sessions::…`.
 pub(crate) use chan_library::terminal_sessions;
 
-use self_writes::SelfWrites;
-
-use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::DefaultBodyLimit;
-use axum::middleware;
-use axum::routing::{any, delete, get, patch, post, put};
+#[cfg(test)]
 use axum::Router;
-use chan_workspace::{
-    Library, ProgressCallback, ProgressEvent, ProgressStage, WatchEvent, Workspace,
-};
+use chan_workspace::{ProgressCallback, ProgressEvent, ProgressStage};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
-use tower_http::compression::CompressionLayer;
-use tower_http::trace::TraceLayer;
 
 /// Both tenant routers hide extension path capabilities and query bearers
 /// from the request span through the redacting formatter.
@@ -487,61 +445,10 @@ mod serve_browser_tests {
     }
 }
 
-/// Bundle returned by [`build_tenant_app`]: the prefixed axum app plus the
-/// pieces `serve()` needs out-of-band (token for the launch URL,
-/// last_activity for the idle watcher). The watch handle and
-/// indexer live inside the router's state, so dropping the router
-/// drops them; callers do not need to keep a separate handle.
-struct AppArtifacts {
-    app: Router,
-    token: Option<String>,
-    last_activity: Arc<AtomicU64>,
-    /// Live workspace cell so the serve loop can cancel the current
-    /// indexer on shutdown without keeping stale indexer handles
-    /// alive across storage reset or metadata import swaps.
-    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
-    /// Bounded owner for the terminal/session/document/scene background
-    /// tasks. Hosted and standalone teardown both await it before the
-    /// workspace cell and route state can drop.
-    tasks: chan_library::TenantTaskOwner,
-    /// The bulk transfer lane's lifecycle owner, held here so the lane
-    /// outlives every route that can submit to it. `AppState` deliberately
-    /// carries only a tenant handle, so this is the only thing keeping the
-    /// workers alive; dropping the last one shuts the lane down and joins
-    /// them.
-    bulk_transfer: Arc<crate::bulk_transfer::BulkTransferLane>,
-    /// The URL prefix injected into the SPA shell as
-    /// `<meta name="chan-prefix">`. Immutable, set from `ServeConfig::prefix`
-    /// at construction: a devserver tenant serves at its public slug even
-    /// when a tunnel connects. Shared with `AppState::prefix` and with
-    /// `TenantArtifacts::prefix` when a host mounts the tenant.
-    prefix: Arc<str>,
-    /// MCP socket bridge handle. Held here (not on AppState) so the
-    /// accept-loop closures don't have to keep the AppState alive
-    /// past serve() unwind. Drop = abort accept loop + unlink socket.
-    /// `None` when the bridge failed to bind (best-effort: agents
-    /// fall back to v1 black-box mode).
-    mcp_bridge: Option<mcp_bridge::BridgeHandle>,
-    /// First-party control socket for local CLI helpers. Held for
-    /// the same lifetime as the MCP bridge.
-    control_socket: Option<control_socket::ControlHandle>,
-    /// Live PTY registry handle. The router's state owns it too; this
-    /// copy lets a host (chan-desktop's embedded server) answer
-    /// "does window X still have shells?" without going through HTTP
-    /// (`WorkspaceHost::live_terminal_count` counts them here).
-    terminal_sessions: Arc<TerminalRegistry>,
-    /// The router's state, the same `Arc` the router serves from.
-    state: Arc<AppState>,
-    /// Shutdown signal sender. Fed by SIGINT/SIGTERM and (optionally)
-    /// the idle-timeout watcher. Receivers live on `AppState` and in
-    /// `serve()` for the runloop select.
-    shutdown_tx: Arc<watch::Sender<bool>>,
-}
-
-/// Fan one `ProgressEvent` out to several sinks. Used by [`build_tenant_app`]
-/// to tee the indexer's progress to both the WebSocket broadcast (the
-/// web UI's indexer pill) and stderr (so a foreground `chan serve` on
-/// a large tree isn't silent).
+/// Fan one `ProgressEvent` out to several sinks. Used by the tenant builder
+/// ([`path_gate::host`]) to tee the indexer's progress to both the WebSocket
+/// broadcast (the web UI's indexer pill) and stderr (so a foreground `chan
+/// serve` on a large tree isn't silent).
 struct TeeProgress(Vec<Arc<dyn ProgressCallback>>);
 
 impl ProgressCallback for TeeProgress {
@@ -712,837 +619,11 @@ fn start_control_socket(
     }
 }
 
-/// Tenant-specific capabilities and their backing stores.
-enum TenantKind {
-    Workspace {
-        workspace: Arc<Workspace>,
-        extension_catalog: Arc<extensions::ExtensionCatalog>,
-    },
-    /// The workspace-less tenant behind standalone terminal windows: the
-    /// library's shared terminal tenant (the desktop mounts it at
-    /// `/terminal`, the devserver at `/api/terminal`), whose windows load the
-    /// SPA in `?kind=terminal` mode, and the desktop's control terminals. It
-    /// omits the watcher, indexer and MCP bridge, since there is no workspace
-    /// to watch, index or expose, and its PTYs start in the tenant root
-    /// (`cwd`, else the user's home directory) rather than a workspace root.
-    /// The slim router mounts no
-    /// workspace-content route, so a workspace-only request (`/api/graph`,
-    /// `/api/index/status`, ...) 404s instead of reaching the empty
-    /// `workspace_cell`. It still binds a control socket so `cs` works inside
-    /// its terminals: terminal, pane, survey and window commands run, and
-    /// workspace commands refuse with the standalone-terminal message.
-    /// `session_dir` is the durable layout store of a shared terminal, which
-    /// is also what lets it serve Files where the platform supports the
-    /// surface and its construction succeeds; `None` keeps layouts in memory
-    /// and serves terminals only. `cwd` is where the PTYs start (a
-    /// default-terminal launch's `--dir`); `None` is the home directory.
-    /// `token_file` persists the tenant's bearer across restarts, as a
-    /// workspace's token directory does; `None` mints one per build.
-    Terminal {
-        session_dir: Option<PathBuf>,
-        drafts_store_root: Option<PathBuf>,
-        cwd: Option<PathBuf>,
-        token_file: Option<PathBuf>,
-    },
-}
-
-/// Inputs shared by workspace and terminal tenant construction. Named fields
-/// distinguish the host handles and optional control identity at call sites.
-struct TenantBuild {
-    client_sessions: Arc<chan_library::client_sessions::ClientSessions>,
-    library: Library,
-    tenant: TenantKind,
-    desktop: crate::desktop_window_ops::DesktopBridge,
-    unserve: chan_library::UnserveMode,
-    control_identity: Option<String>,
-    /// The process lane this tenant admits bulk transfers against. Passed in
-    /// rather than created here so every tenant in a hosted process shares one
-    /// allocation and one bound.
-    bulk_transfer: Arc<crate::bulk_transfer::BulkTransferLane>,
-}
-
-#[cfg(test)]
-async fn build_app(
-    library: Library,
-    workspace: Arc<Workspace>,
-    config: &ServeConfig,
-    desktop: crate::desktop_window_ops::DesktopBridge,
-    unserve: chan_library::UnserveMode,
-    control_identity: Option<String>,
-) -> Result<AppArtifacts, Error> {
-    build_tenant_app(
-        TenantBuild {
-            library,
-            tenant: TenantKind::Workspace {
-                workspace,
-                extension_catalog: extensions::empty_catalog(),
-            },
-            desktop,
-            unserve,
-            control_identity,
-            bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-            client_sessions: chan_library::client_sessions::ClientSessions::new(),
-        },
-        config,
-    )
-    .await
-}
-
 fn load_editor_prefs() -> EditorPrefs {
     EditorPrefs::load().unwrap_or_else(|e| {
         tracing::warn!("malformed editor preferences, falling back to defaults: {e}");
         EditorPrefs::default()
     })
-}
-
-/// Build the tenant's state, owned tasks, local sockets and prefixed router.
-/// Workspace tenants own indexing and editor authorities; terminal tenants
-/// serve the standalone terminal and optional Files surface. Shared by
-/// `serve()` and the `RouteLayer` tenant builder, through which the devserver
-/// and chan-desktop mount their tenants, so every path serves byte-identical
-/// request handling.
-async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<AppArtifacts, Error> {
-    let TenantBuild {
-        client_sessions,
-        library,
-        tenant,
-        desktop,
-        unserve,
-        control_identity,
-        bulk_transfer,
-    } = build;
-    let token = if config.no_token {
-        None
-    } else {
-        Some(match &tenant {
-            TenantKind::Workspace { workspace, .. } => load_or_create_token(workspace.paths())?,
-            // The devserver mounts this tenant before it serves anything, so
-            // a token file it cannot use must not fail the start: the tenant
-            // then serves a token that ends with this process, as one without
-            // a file does.
-            TenantKind::Terminal {
-                token_file: Some(path),
-                ..
-            } => load_or_create_token_at(path).unwrap_or_else(|error| {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "terminal tenant token file unusable; serving a token that ends with this process"
-                );
-                random_token()
-            }),
-            TenantKind::Terminal {
-                token_file: None, ..
-            } => random_token(),
-        })
-    };
-
-    // Seed the per-machine model cache from the embedded bundle when this
-    // build ships one (`--features embed-model`). Cheap on every launch:
-    // skipped once the default model is laid out at the target. Default
-    // builds compile it out and rely on the chan-workspace runtime resolver
-    // and the model download flow instead. Workspace tenants only: the model
-    // backs the search index, and a terminal spawns no indexer.
-    #[cfg(feature = "embed-model")]
-    if matches!(tenant, TenantKind::Workspace { .. }) {
-        embed_seed::seed_models_from_bundle();
-    }
-
-    // The indexer consumes the server's resource profile at boot.
-    let server_config = ServerConfig::load().unwrap_or_else(|e| {
-        tracing::warn!("malformed server config, falling back to defaults: {e}");
-        ServerConfig::default()
-    });
-    // Install any per-agent submit-chord overrides from `submit.toml` in the
-    // chan home (`$CHAN_HOME`, default `~/.chan`) into chan-shell, so a client
-    // changing its submit behavior is a config edit, not a rebuild. A missing
-    // or malformed file installs nothing, so the overrides already installed
-    // in this process stand (the built-in defaults until a build installs some);
-    // `CHAN_SUBMIT_<AGENT>` still wins at chord-application time.
-    // Workspace-independent, so both kinds install it.
-    submit_config::install();
-    // Editor preferences (theme, fonts, pane widths, line spacing, date
-    // format) join `ServerConfig` in the unified view over `/api/workspace`
-    // and `/api/config`, and the terminal router mounts `/api/config` too, so
-    // both kinds load them with the same fall-back policy. Workspace
-    // preferences load after indexer startup; terminals load them before
-    // constructing their event channels and standalone file surface.
-    let terminal_prefs = matches!(tenant, TenantKind::Terminal { .. }).then(load_editor_prefs);
-
-    // Unified event stream: every /ws subscriber gets watcher and
-    // progress events from the same channel. Producers serialize to
-    // JSON strings (with a `type` field as the discriminator); the WS
-    // pump just forwards strings as text frames. Buffer of 256 is
-    // enough headroom for typical bursts (mass rename, reindex
-    // progress); slow subscribers see Lagged and skip ahead rather
-    // than blocking the sender.
-    let (events_tx, _) = broadcast::channel::<String>(256);
-    // Indexer feed: raw WatchEvent for the background indexer
-    // task. Larger buffer than the JSON channel because the
-    // indexer's debounce loop drains every 200ms; bursts during
-    // git pull / mass rsync land here without lagging. A terminal tenant
-    // wires no producer to it; the feed exists so `AppState` keeps one shape
-    // for both kinds.
-    let (index_events_tx, _) = broadcast::channel::<WatchEvent>(1024);
-    // Shared dedupe queue: server writes note their path here, the
-    // watcher bridge consults it before forwarding so save->reload
-    // echoes don't fire spurious external-edit prompts in the
-    // editor. Indexer is NOT subject to this gate; in-app saves
-    // must reindex.
-    let self_writes = Arc::new(SelfWrites::new());
-    // The scoped pub/sub registry is created here so the watcher
-    // bridge can route scoped `fs` frames into it; the same
-    // Arc is stored on AppState for the /ws handler and survives a
-    // storage reset (the rebuilt bridge re-references it).
-    let scope_registry = Arc::new(bus::ScopeRegistry::new());
-    let workspace_setup = if let TenantKind::Workspace { workspace, .. } = &tenant {
-        let search_aggression = server_config.effective_search_aggression(config.search_aggression);
-        // Detect a cold (empty) index before the potentially slow pre-URL work
-        // (the watcher registration on a large tree). On a cold start, print one
-        // heads-up line here so a foreground `chan serve` on a large tree shows a
-        // sign of life instead of a silent gap before the URL. A warm restart
-        // leaves the index non-empty and stays quiet. The same flag gates the
-        // stderr progress tee below.
-        let cold_index = workspace.num_indexed().map(|n| n == 0).unwrap_or(false);
-        if cold_index {
-            eprintln!(
-                "chan: first run on this workspace; the search index builds in the \
-                     background after the URL below, so the editor and terminal are \
-                     usable right away even on a large tree."
-            );
-        }
-        // The watch bridge fans filesystem events onto the /ws broadcast and the
-        // indexer feed. Registering the watcher is the one repo-size-scaling step on
-        // the boot path: `notify`'s recursive registration walks the whole tree, and
-        // on Linux inotify has no native recursive watch, so it installs one watch
-        // per directory. The report's content scan, the larger cost, stays off this
-        // path (it runs lazily on the first report query). Registration runs just
-        // below, after the cell exists.
-        let bridge = make_watch_bridge(
-            &events_tx,
-            &index_events_tx,
-            &self_writes,
-            &scope_registry,
-            workspace.root().to_path_buf(),
-        );
-        let workspace_root = workspace.root().to_path_buf();
-        // Background indexer: subscribes to index_events_tx, runs the
-        // initial build if the index is empty, debounces incremental
-        // reindexes 1s per path. Lives for the server's lifetime.
-        // Progress fan-out: every `Workspace::reindex_with` tick (per-file
-        // index, graph rebuild, embed batch) lands on the same /ws
-        // stream as watch + LLM frames, with `type: "progress"`. The
-        // status bar in the web app subscribes to drive the live
-        // indexer pill. On a cold start we also tee that progress to stderr
-        // so the background build isn't silent in the terminal.
-        let broadcast_sink = make_progress_broadcast(&events_tx);
-        let progress_sink: Arc<dyn ProgressCallback> = if cold_index {
-            Arc::new(TeeProgress(vec![
-                broadcast_sink,
-                Arc::new(StderrIndexProgress {
-                    verbose: config.verbose,
-                    started: Instant::now(),
-                    last_emit: Mutex::new(None),
-                }),
-            ]))
-        } else {
-            broadcast_sink
-        };
-        let indexer = Arc::new(indexer::Indexer::spawn(
-            workspace.clone(),
-            index_events_tx.subscribe(),
-            true,
-            search_aggression,
-            progress_sink,
-            events_tx.clone(),
-        ));
-        Some((workspace.clone(), workspace_root, bridge, indexer))
-    } else {
-        None
-    };
-    let editor_prefs = terminal_prefs.unwrap_or_else(load_editor_prefs);
-    // Files belongs only to a durable shared terminal tenant. Capability
-    // advertisement follows successful construction, including on platforms
-    // where the file surface cannot be served.
-    let standalone_files = match &tenant {
-        TenantKind::Terminal {
-            session_dir: Some(_),
-            drafts_store_root,
-            ..
-        } => construct_standalone_files(&library, &scope_registry, drafts_store_root.as_deref()),
-        _ => None,
-    };
-    let last_activity = Arc::new(AtomicU64::new(now_unix_secs()));
-    let prefix: Arc<str> = config.prefix.as_str().into();
-    // Shutdown channel: sender lives in artifacts so the serve loop
-    // can fire it from SIGINT and the idle watcher; receivers live on
-    // AppState (for ws_pump et al) and in serve() itself for the
-    // graceful-shutdown select.
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let shutdown_tx = Arc::new(shutdown_tx);
-
-    // The tenant's path gate, before its workspace cell and its MCP bridge:
-    // closed until the records a previous process left are loaded below.
-    let gate = path_gate::PathGate::new();
-    // The workspace those records are loaded from, the one this start
-    // opened: a read of the cell finds none while another owner holds the
-    // cell for writing, and the load must not be skipped.
-    let startup_workspace = workspace_setup
-        .as_ref()
-        .map(|(workspace, ..)| Arc::clone(workspace));
-    let (workspace_root, workspace_cell, mcp_socket_path, mcp_bridge, mcp_ready) =
-        if let Some((workspace, workspace_root, bridge, indexer)) = workspace_setup {
-            // Try to bring up the MCP socket bridge before building
-            // AppState, so the resolved socket path (or `None` on failure)
-            // is part of the immutable state every handler observes.
-            let socket_path = mcp_bridge::pick_socket_path();
-            // Clone the workspace handle for the watcher registration before the cell
-            // takes ownership of the original below.
-            let watch_workspace = workspace.clone();
-            let state_for_bridge: Arc<crate::state::WorkspaceCellLock> =
-                Arc::new(tokio::sync::RwLock::new(Some(WorkspaceCell {
-                    workspace,
-                    // Filled by the registration step immediately below.
-                    watch_handle: None,
-                    indexer,
-                })));
-            // Register the filesystem watcher on the blocking pool and await it, so the
-            // cell carries a live handle before this function returns and no detached
-            // task is left holding a strong workspace handle (and its writer flock)
-            // across a later close. This step is the notify registration only: the
-            // report's content scan is lazy (first report query), so the awaited work
-            // is bounded by `notify`'s recursive directory registration. A registration
-            // failure (most often the Linux inotify watch limit,
-            // fs.inotify.max_user_watches) leaves the watcher absent and external edits
-            // reconcile on demand, rather than failing the boot.
-            let watch_cell = state_for_bridge.clone();
-            // Boot-timing anchor: on Linux this recursive registration installs one
-            // inotify watch per directory, so it is the step most sensitive to tree
-            // size.
-            let watch_t0 = Instant::now();
-            match tokio::task::spawn_blocking(move || watch_workspace.watch(bridge)).await {
-                Ok(Ok(handle)) => {
-                    tracing::debug!(
-                        t_watch_registered_ms = watch_t0.elapsed().as_millis() as u64,
-                        "boot: filesystem watcher registered"
-                    );
-                    if let Some(cell) = watch_cell.write().await.as_mut() {
-                        cell.watch_handle = Some(handle);
-                    }
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!("filesystem watcher registration failed: {e}");
-                    eprintln!(
-                        "NOTE: live file-watching is unavailable ({e}); external edits \
-                         reconcile on demand. On Linux, raise fs.inotify.max_user_watches \
-                         to re-enable it."
-                    );
-                }
-                Err(join_err) => {
-                    tracing::warn!("filesystem watcher registration task panicked: {join_err}");
-                }
-            }
-            let bridge_workspace_cell = state_for_bridge.clone();
-            // The bridge's sessions wait for the hosted text adapter, sent
-            // below once the recovery records are loaded and the gate is
-            // open; the sender drops when this function returns, and a
-            // session that connects later reads the adapter it holds.
-            let (mcp_ready, ready) = watch::channel(None);
-            // A tool waits for a cell a reset or an import holds, in async
-            // code, before its body takes a thread of the blocking pool.
-            let bridge = mcp_bridge::start(
-                socket_path.clone(),
-                move || {
-                    let cell = Arc::clone(&bridge_workspace_cell);
-                    async move {
-                        let cell = cell.read().await;
-                        let Some(cell) = cell.as_ref() else {
-                            tracing::warn!(
-                                "mcp bridge cannot snapshot workspace: workspace_cell missing"
-                            );
-                            return None;
-                        };
-                        Some(cell.workspace.clone())
-                    }
-                },
-                ready,
-            );
-            let (mcp_socket_path, mcp_bridge) = match bridge {
-                Ok(handle) => {
-                    if handle.socket_path().to_str().is_none() {
-                        tracing::warn!(
-                            "mcp bridge bound at {:?}, which is not UTF-8 and cannot be exported; \
-                         opted-in terminals get no CHAN_MCP_* descriptor; tools cannot discover \
-                         this workspace's MCP endpoint through it",
-                            handle.socket_path(),
-                        );
-                    }
-                    (Some(handle.socket_path().to_path_buf()), Some(handle))
-                }
-                Err(e) => {
-                    tracing::warn!("mcp bridge bind failed at {}: {e}", socket_path.display());
-                    (None, None)
-                }
-            };
-            #[cfg(test)]
-            mcp_bridge::readiness::note_endpoint(&workspace_root, mcp_socket_path.as_deref());
-            (
-                workspace_root,
-                state_for_bridge,
-                mcp_socket_path,
-                mcp_bridge,
-                Some(mcp_ready),
-            )
-        } else {
-            // Standalone terminals start in the tenant root (the mount's cwd,
-            // else the user's home directory) and expose no workspace or MCP
-            // bridge. The empty cell makes `try_workspace` report `Missing` on
-            // any path that reaches it; the control socket refuses workspace
-            // commands before that, by tenant kind.
-            (
-                chan_library::terminal_tenant_root(match &tenant {
-                    TenantKind::Terminal { cwd, .. } => cwd.as_deref(),
-                    TenantKind::Workspace { .. } => None,
-                }),
-                Arc::new(tokio::sync::RwLock::new(None)),
-                None,
-                None,
-                None,
-            )
-        };
-    // The terminal registry is built below (it needs the resolved control
-    // socket path for $CHAN_CONTROL_SOCKET), so the control socket gets an
-    // empty cell now and we fill it once the registry exists. Category-2
-    // control requests (cs term write / list) read it.
-    let terminal_registry_cell: control_socket::TerminalRegistryCell =
-        Arc::new(std::sync::OnceLock::new());
-    // Survey bus: shared between the control socket (the blocked
-    // `cs terminal survey` side) and AppState (the SPA reply route's
-    // `complete_survey` side). Created before the control socket so the
-    // accept loop can park surveys, and cloned onto AppState below.
-    let survey_bus = Arc::new(survey::SurveyBus::new());
-    // Window bus: same shape as the survey bus, for the blocked `cs pane`
-    // layout query. The control socket parks the query oneshot; the SPA's
-    // `POST /api/window/reply` route completes it through AppState below.
-    let window_bus = Arc::new(crate::window_bus::WindowBus::new());
-    // Handover bus: same shape again, for the blocked `cs session handover`.
-    // The requester parks a oneshot here; the leader's answer (the SPA's
-    // `POST /api/session/handover/reply` or its own CLI) completes it.
-    let handover_bus = Arc::new(handover_bus::HandoverBus::new());
-    // Shared by the `/ws` route (presence updates) and the host's window-set
-    // assembly (cloned onto AppState below).
-    let window_presence = Arc::new(window_presence::WindowPresence::new());
-    // Per-window in-flight transfer count; shared with the host's close guard
-    // the same way as presence (cloned into TenantArtifacts off AppState below).
-    let window_transfers = Arc::new(window_transfers::WindowTransfers::new());
-    // The leader/followers session for this tenant; the `/ws` pump joins it per
-    // socket and the reaper below ages out disconnected participants.
-    let client_sessions = client_sessions.tenant(
-        &config.prefix,
-        match tenant {
-            TenantKind::Workspace { .. } => "workspace",
-            TenantKind::Terminal { .. } => "terminal",
-        },
-    );
-    let session_registry = Arc::new(session_presence::SessionRegistry::new());
-    let session_reaper = session_roster::spawn_session_reaper(
-        session_registry.clone(),
-        events_tx.clone(),
-        shutdown_rx.clone(),
-    );
-    // A standalone workspace unserves by exiting the process (its shutdown
-    // signal); a hosted tenant asks the host to unmount the workspace tenant
-    // serving the named root. A terminal has no workspace to unserve, so a
-    // standalone terminal refuses, while a hosted terminal still carries the
-    // host handle so a close that lands on its socket can unmount the right
-    // workspace tenant by root.
-    // The tenant's stop, shared by its task owner, its editor sockets, its
-    // flushers' close and a standalone serve's close, which marks it a close.
-    let tenant_stop = Arc::new(chan_library::TenantStop::default());
-    let unserve_scope = match unserve {
-        chan_library::UnserveMode::Standalone if matches!(tenant, TenantKind::Workspace { .. }) => {
-            chan_library::UnserveScope::Standalone {
-                root: workspace_root.clone(),
-                shutdown_tx: shutdown_tx.clone(),
-                editors: Arc::new(chan_library::StandaloneEditors::with_stop(Arc::clone(
-                    &tenant_stop,
-                ))),
-            }
-        }
-        chan_library::UnserveMode::Host(weak) => chan_library::UnserveScope::Host(weak),
-        chan_library::UnserveMode::Standalone | chan_library::UnserveMode::Unsupported => {
-            chan_library::UnserveScope::Unsupported
-        }
-    };
-    // The socket must start before the terminal registry can name it.
-    // Only its workspace creates need the state built from that registry.
-    let control_state = Arc::new(std::sync::OnceLock::new());
-    let (control_socket_env, control_socket) = start_control_socket(
-        control_identity.as_deref(),
-        &config.prefix,
-        control_socket::ControlSocketCtx {
-            library_id: control_identity.clone(),
-            workspace_cell: workspace_cell.clone(),
-            events_tx: events_tx.clone(),
-            app_state: Arc::clone(&control_state),
-            terminal_registry: terminal_registry_cell.clone(),
-            survey_bus: survey_bus.clone(),
-            window_bus: window_bus.clone(),
-            session_registry: session_registry.clone(),
-            client_sessions: client_sessions.clone(),
-            handover_bus: handover_bus.clone(),
-            desktop: desktop.clone(),
-            tenant: match &tenant {
-                TenantKind::Workspace { .. } => control_socket::ControlTenant::Workspace,
-                TenantKind::Terminal { .. } => control_socket::ControlTenant::TerminalOnly,
-            },
-            unserve: unserve_scope.clone(),
-            standalone_files: standalone_files.clone(),
-            tunnel_max_live: server_config.tunnel.max_live(),
-        },
-    );
-    prime_terminal_shell();
-    let terminal_sessions = Arc::new(TerminalRegistry::new(TerminalRegistryConfig {
-        workspace_root: workspace_root.clone(),
-        mcp_socket_path: mcp_socket_path.clone(),
-        control_socket: control_socket_env,
-        terminal: server_config.terminal.clone(),
-    }));
-    if let Some(library_id) = control_identity {
-        terminal_sessions.install_library_id(library_id);
-    }
-    // The roster says whether a page holds each session's window, read from
-    // the presence the `/ws` route registers into, and is pushed again when a
-    // window that holds a session connects or disconnects.
-    terminal_sessions.install_window_presence(window_presence.clone());
-    if matches!(tenant, TenantKind::Terminal { .. }) {
-        // A terminal-only tenant is long-lived but has neither the workspace
-        // settings route nor its config-change push path. Pull the user's
-        // declared profiles at each PTY spawn instead. Without it this tenant
-        // spawns from the boot-time snapshot while `GET /api/terminal/shells`
-        // answers from the live config, so the picker offers a profile that
-        // clicking it does not open. `ServerConfig::load` reads the same
-        // `config::default_path()` that the workspace PATCH persists through
-        // `ServerConfig::save`; that path has one authority,
-        // `chan_workspace::paths::config_dir()`, including its CHAN_HOME override.
-        // A malformed or unreadable store returns None, so the registry keeps its
-        // last good value and creation stays available (possibly stale until the
-        // store becomes readable again).
-        terminal_sessions.install_terminal_profiles_resolver(TerminalProfilesResolver::new(|| {
-            ServerConfig::load()
-                .ok()
-                .map(|config| TerminalProfilePrefs {
-                    profiles: config.terminal.profiles,
-                    default_profile: config.terminal.default_profile,
-                })
-        }));
-    }
-    // Hand the live registry to the control socket so cs term write / list
-    // can resolve sessions. Set-once; ignore a second set (never happens).
-    let _ = terminal_registry_cell.set(terminal_sessions.clone());
-    let session_dir = match &tenant {
-        TenantKind::Workspace { .. } => None,
-        TenantKind::Terminal { session_dir, .. } => session_dir.clone(),
-    };
-    // A durable layout store (the launcher's devserver terminal session dir)
-    // means this tenant's window layouts live in `terminal_blob`. Wire the blob
-    // reaper so an EXPLICIT window discard (cs window rm / a watcher reconcile)
-    // drops the window's saved layout too -- the host's reap can't reach this
-    // chan-server store directly. Ephemeral / control tenants (`None`) leave it
-    // unset; their layout is in-memory and dies with the process.
-    if let Some(dir) = session_dir.clone() {
-        terminal_sessions.install_blob_reaper(terminal_sessions::BlobReaper::new(
-            move |window_id: &str| {
-                // A discard is authoritative for the id whichever standalone
-                // namespace stored it, so delete defensively from both the
-                // ordinary Terminal store and its Files child.
-                let _ = crate::terminal_blob::delete(&dir, window_id);
-                let _ =
-                    crate::terminal_blob::delete(&crate::terminal_blob::files_dir(&dir), window_id);
-            },
-        ));
-    }
-    let terminal_sessions_handle = terminal_sessions.clone();
-    let terminal_pruner = terminal_sessions.clone().spawn_pruner(shutdown_rx.clone());
-    // Drain the per-session `cs terminal write` queues (deliver each next
-    // poke when its agent goes idle). Sibling of the pruner.
-    let terminal_drainer = terminal_sessions.clone().spawn_drainer(shutdown_rx.clone());
-    let terminal_program_sampler = terminal_sessions
-        .clone()
-        .spawn_program_sampler(shutdown_rx.clone());
-    // Push cross-window roster snapshots onto `/ws` on every session change
-    // and every presence change of a window that holds a session.
-    let terminal_roster_broadcaster = spawn_roster_broadcaster(
-        terminal_sessions.clone(),
-        events_tx.clone(),
-        shutdown_rx.clone(),
-    );
-
-    let state = Arc::new(AppState {
-        // The host's live registry handle, shared by every tenant: a terminal
-        // has no workspace of its own, but `/api/config` still joins the
-        // library's workspace list and transfer cap into the global view.
-        library,
-        workspace_root,
-        unserve: unserve_scope,
-        workspace_cell: workspace_cell.clone(),
-        token: token.clone(),
-        prefix: prefix.clone(),
-        settings_disabled: config.settings_disabled,
-        events_tx,
-        index_events_tx,
-        bulk_transfer: bulk_transfer
-            .tenant()
-            .with_stall_timeout(server_config.transfer.stall_timeout()),
-        transfers: Arc::default(),
-        server_config: Mutex::new(server_config),
-        editor_prefs: Mutex::new(editor_prefs),
-        config_revision: AtomicU64::new(1),
-        config_write_serial: Mutex::new(()),
-        self_writes,
-        last_activity: last_activity.clone(),
-        terminal_sessions,
-        // One gate, shared by both editor registries and the routes.
-        doc_sessions: Arc::new(doc_sessions::DocRegistry::with_gate(Arc::clone(&gate))),
-        scene_sessions: Arc::new(scene_sessions::SceneRegistry::with_gate(Arc::clone(&gate))),
-        provisional_folders: Arc::default(),
-        gate,
-        shutdown_rx,
-        scope_registry,
-        survey_bus,
-        window_bus,
-        handover_bus,
-        ephemeral_sessions: Mutex::new(std::collections::HashMap::new()),
-        ephemeral_files_sessions: Mutex::new(std::collections::HashMap::new()),
-        terminal_session_dir: session_dir,
-        window_presence,
-        session_registry,
-        client_sessions,
-        pending_window_commands: Arc::new(Default::default()),
-        window_transfers,
-        window_titles: desktop.window_titles.clone(),
-        instance_id: random_token(),
-        standalone_files,
-        tenant_stop: Arc::clone(&tenant_stop),
-        editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
-        reopen_owed: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(test)]
-        test_fixture: Default::default(),
-    });
-    let mut task_handles = vec![
-        terminal_pruner,
-        terminal_drainer,
-        terminal_program_sampler,
-        terminal_roster_broadcaster,
-        session_reaper,
-    ];
-    #[cfg(test)]
-    mcp_bridge::readiness::recovery_start(&state.workspace_root, &state).await;
-    // Every recovery record a previous process left becomes a session (or a
-    // draft) before the tenant serves a request, so no path whose text the
-    // file lacks reads as free.
-    if let Some(workspace) = startup_workspace {
-        // A top-level operation of the path gate's checks.
-        path_gate::top_level(routes::load_editor_recoveries(&state, &workspace)).await;
-    }
-    // Ordinary admissions wait for the records above: the gate opens before
-    // the flushers and reconcilers start and before the first request.
-    state.gate.enable();
-    // A standalone serve's close holds this tenant's editors through the
-    // cell, as a host's close holds them through the tenant's artifacts.
-    // The handle goes in once the records above are loaded and the gate is
-    // open, so no close holds the cell or the editors while the load runs.
-    // A close before then holds nothing and stops the process: no request
-    // or tool was served yet, so a session holds only its record's text,
-    // which the shutdown's close keeps.
-    if let chan_library::UnserveScope::Standalone { editors, .. } = &state.unserve {
-        editors.install(Arc::new(CellHandle {
-            cell: state.workspace_cell.clone(),
-            state: Arc::downgrade(&state),
-        }));
-    }
-    // The MCP bridge's sessions serve from here on, each of them through
-    // the hosted text adapter: no request of any tool was read before the
-    // records above were loaded.
-    if let Some(ready) = &mcp_ready {
-        let text: Arc<dyn chan_llm::mcp::HostedText> =
-            Arc::new(hosted_text::HostedAdapter::new(Arc::downgrade(&state)));
-        ready.send_replace(Some(text));
-    }
-    if matches!(tenant, TenantKind::Workspace { .. }) {
-        let _ = control_state.set(Arc::downgrade(&state));
-        // The shutdown's first step, shared by both flushers: the records
-        // of both kinds before either kind's files.
-        let records_first = Arc::new(collab_sessions::RecordsFirst::new(
-            state.doc_sessions.clone(),
-            state.scene_sessions.clone(),
-            Arc::clone(&tenant_stop),
-        ));
-        // Doc-session background tasks: the flusher debounces dirty
-        // sessions to atomic CAS disk writes and runs the detach-grace
-        // reaper; the reconciler folds raw watcher events back into live
-        // sessions as synthetic `$disk` updates. Workspace apps only: the
-        // terminal-only app has no workspace, no doc route, nothing to
-        // flush.
-        let doc_flusher = doc_sessions::spawn_flusher(
-            state.doc_sessions.clone(),
-            state.workspace_cell.clone(),
-            state.self_writes.clone(),
-            state.shutdown_rx.clone(),
-            Some(Arc::clone(&records_first)),
-        );
-        let doc_reconciler = doc_sessions::spawn_reconciler(
-            state.doc_sessions.clone(),
-            state.workspace_cell.clone(),
-            state.index_events_tx.subscribe(),
-            state.shutdown_rx.clone(),
-        );
-        // Scene-session background tasks: the same flusher/reconciler shape
-        // for the Excalidraw authority (element-level sessions instead of
-        // update logs). Workspace apps only, like the doc tasks above.
-        let scene_flusher = scene_sessions::spawn_flusher(
-            state.scene_sessions.clone(),
-            state.workspace_cell.clone(),
-            state.self_writes.clone(),
-            state.shutdown_rx.clone(),
-            Some(records_first),
-        );
-        let scene_reconciler = scene_sessions::spawn_reconciler(
-            state.scene_sessions.clone(),
-            state.workspace_cell.clone(),
-            state.index_events_tx.subscribe(),
-            state.shutdown_rx.clone(),
-        );
-        task_handles.extend([doc_flusher, doc_reconciler, scene_flusher, scene_reconciler]);
-    }
-    // Nest under the prefix so `--prefix=/foo` makes every existing
-    // route reachable at `/foo<route>` without changing any handler.
-    // axum strips the prefix from the inner URI, so handlers continue
-    // to see paths starting with `/api`, `/ws`, etc.
-    let inner = match tenant {
-        TenantKind::Workspace {
-            extension_catalog, ..
-        } => router_with_extensions(state.clone(), extension_catalog),
-        TenantKind::Terminal { .. } => terminal_router(state.clone()),
-    };
-    let app = if config.prefix.is_empty() {
-        inner
-    } else {
-        Router::new().nest(&config.prefix, inner)
-    };
-    let tasks =
-        chan_library::TenantTaskOwner::with_stop(shutdown_tx.clone(), task_handles, tenant_stop);
-
-    Ok(AppArtifacts {
-        app,
-        token,
-        last_activity,
-        workspace_cell,
-        tasks,
-        bulk_transfer,
-        prefix,
-        mcp_bridge,
-        control_socket,
-        terminal_sessions: terminal_sessions_handle,
-        state,
-        shutdown_tx,
-    })
-}
-
-/// Whether this host platform can serve the standalone Files application:
-/// POSIX with a canonical, UTF-8 `$HOME` directory. Construction is the real
-/// gate: `construct_standalone_files` calls this and can still fail after it,
-/// and every mint path reads the constructed state, so a `true` here is not a
-/// promise.
-fn standalone_files_supported() -> bool {
-    #[cfg(not(unix))]
-    {
-        false
-    }
-    #[cfg(unix)]
-    {
-        let Some(home) = dirs::home_dir() else {
-            return false;
-        };
-        let Ok(canon) = home.canonicalize() else {
-            return false;
-        };
-        canon.is_absolute() && canon.to_str().is_some() && canon.is_dir()
-    }
-}
-
-/// Construct the standalone Files bundle for a shared terminal tenant:
-/// the `/`-rooted capability with canonical `$HOME` as the start
-/// directory, the mutation-attribution bus, the scoped watch manager
-/// producing this tenant's `fs` frames, and (when the embedder injected a
-/// store root) the per-library draft store. `None` on unsupported
-/// platforms or any construction failure; the tenant then serves
-/// terminals only. A DRAFTS failure disables drafts alone, never Files.
-fn construct_standalone_files(
-    library: &Library,
-    scope_registry: &Arc<bus::ScopeRegistry>,
-    drafts_store_root: Option<&std::path::Path>,
-) -> Option<Arc<crate::state::StandaloneFilesState>> {
-    if !standalone_files_supported() {
-        return None;
-    }
-    let home = dirs::home_dir()?;
-    let fs = match chan_workspace::MiniWorkspace::open(
-        std::path::Path::new("/"),
-        &home,
-        library.transfer_max_bytes(),
-    ) {
-        Ok(fs) => Arc::new(fs),
-        Err(error) => {
-            tracing::warn!(%error, "standalone files state unavailable; serving terminals only");
-            return None;
-        }
-    };
-    let mutations = Arc::new(crate::standalone_mutations::StandaloneMutationBus::new(
-        scope_registry.clone(),
-    ));
-    let watcher = match crate::standalone_watch::ScopedWatchManager::spawn(
-        Arc::new(MiniScopeResolver(fs.clone())),
-        scope_registry.clone(),
-        mutations.clone(),
-    ) {
-        Ok(watcher) => watcher,
-        Err(error) => {
-            tracing::warn!(%error, "standalone files watcher unavailable; serving terminals only");
-            return None;
-        }
-    };
-    let drafts = drafts_store_root.and_then(|root| {
-        let store = match chan_workspace::DraftStore::open(root) {
-            Ok(store) => store,
-            Err(error) => {
-                tracing::warn!(%error, "draft store unavailable; serving files without drafts");
-                return None;
-            }
-        };
-        // The wire prefix is how the SPA reads and edits draft content
-        // over the existing /api/fs lanes. A store the capability root
-        // cannot express (a symlinked CHAN_HOME, say) must degrade to
-        // no-drafts rather than serve paths the symlink-inert facade
-        // will refuse.
-        let Some(wire_root) = fs.wire_path_from_absolute(store.drafts_dir()) else {
-            tracing::warn!(
-                store = %store.drafts_dir().display(),
-                "draft store is not expressible as a wire path; serving files without drafts"
-            );
-            return None;
-        };
-        Some(Arc::new(crate::state::StandaloneDrafts {
-            store,
-            wire_root,
-        }))
-    });
-    Some(Arc::new(crate::state::StandaloneFilesState {
-        fs,
-        watcher,
-        mutations,
-        drafts,
-    }))
 }
 
 /// Watch-scope validation over the standalone capability root: the
@@ -1571,200 +652,16 @@ const FS_CREATE_BODY_LIMIT: usize = 16 * 1024 * 1024;
 /// pushes at update boundaries to stay under it.
 const DOC_SYNC_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// Slim sibling of [`router_with_extensions`] for a workspace-less terminal
-/// tenant.
-///
-/// Mounts ONLY the routes a terminal-only SPA needs: the terminal PTY
-/// surface (ws + CRUD + restart), the per-window session blob, the
-/// event/pane `/ws` bus, build-info / health, and the SPA shell
-/// fallback. No file / graph / index / drafts / contacts / inspector /
-/// settings route is present (they all require a live workspace), so a stray
-/// workspace-content request 404s. Auth + serve_static are layered identically to
-/// [`router_with_extensions`] so `/api/*` stays tokened -- a PTY is shell
-/// access.
+/// The terminal tenant's router as a test builds it
+/// ([`path_gate::host::tenant_router`] is what a tenant serves).
+#[cfg(test)]
 fn terminal_router(state: Arc<AppState>) -> Router {
-    let api = Router::new()
-        .route("/api/terminal/ws", get(api_terminal_ws))
-        // Per-tenant Terminal-N name sequence: standalone terminal windows
-        // share this one tenant -> one global sequence. The full router
-        // mounts the same route for per-workspace sequences.
-        .route("/api/terminal/next-name", get(api_terminal_next_name))
-        // Selectable shells. Mounted here as well as on the full router: a
-        // terminal-only window is served by THIS one and is the likeliest
-        // place to want a profile picker.
-        .route("/api/terminal/shells", get(api_terminal_shells))
-        // Cross-window roster seed; live updates ride the `/ws` bus.
-        .route("/api/terminals/roster", get(api_terminals_roster))
-        .route("/api/terminals", post(api_create_terminal))
-        .route("/api/terminals/{session}", delete(api_delete_terminal))
-        .route(
-            "/api/terminals/{session}/restart",
-            post(api_restart_terminal),
-        )
-        // Cross-window broadcast toggle (Group broadcast / per-row, other windows).
-        .route(
-            "/api/terminals/{session}/broadcast",
-            post(api_set_terminal_broadcast),
-        )
-        .route(
-            "/api/terminals/{session}/tmux-request",
-            post(api_terminal_tmux_request),
-        )
-        // Standalone-terminal file transfer: `cs upload` / `cs download` from a
-        // workspace-less terminal land here (cwd / shell-uid scoped). The
-        // handlers re-root the path at `/` and pre-flight read/write access.
-        .route(
-            "/api/fs/upload",
-            post(crate::routes::transfer::api_terminal_upload_file)
-                .layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/api/transfers/cancel",
-            post(crate::routes::transfer::api_cancel_transfer),
-        )
-        .route(
-            "/api/fs/{*path}",
-            get(crate::routes::transfer::api_terminal_read_file),
-        )
-        // Standalone Files application over `state.standalone_files`. Every
-        // handler snapshots that bundle and answers 404 on a tenant that did
-        // not construct it, so the unconditional mounts are safe on control
-        // terminals too. The bare-GET read and the `?app=files` upload are
-        // NOT mounted here: those paths belong to the transfer handlers
-        // above (axum refuses a duplicate method+path at build time), which
-        // dispatch into the Files lanes internally.
-        .route(
-            "/api/fs/context",
-            get(crate::routes::standalone_fs::api_standalone_fs_context),
-        )
-        .route(
-            "/api/fs",
-            get(crate::routes::standalone_fs::api_standalone_list_files),
-        )
-        .route(
-            "/api/fs",
-            post(crate::routes::standalone_fs::api_standalone_create_file)
-                .layer(DefaultBodyLimit::max(FS_CREATE_BODY_LIMIT)),
-        )
-        // The progressive raw-text sink owns the semantic limit
-        // (max(existing size, TEXT_WRITE_LIMIT)); a fixed framework cap
-        // would reject a valid legacy-file shrink before it reaches that
-        // policy, same as the workspace mount.
-        .route(
-            "/api/fs/{*path}",
-            put(crate::routes::standalone_fs::api_standalone_write_file)
-                .layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/api/fs/{*path}",
-            delete(crate::routes::standalone_fs::api_standalone_delete_file),
-        )
-        .route(
-            "/api/move",
-            post(crate::routes::standalone_fs::api_standalone_move),
-        )
-        .route(
-            "/api/fs/transfer",
-            post(crate::routes::standalone_fs::api_standalone_fs_transfer),
-        )
-        // Same attachment cap as the workspace mount so an upload passing
-        // the editor's client-side preflight also passes here.
-        .route(
-            "/api/attachments",
-            post(crate::routes::standalone_fs::api_standalone_post_attachment)
-                .layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
-        )
-        // Per-library drafts over `state.standalone_files.drafts`. Same
-        // wire shapes as the workspace draft routes; paths are mini wire
-        // paths, so draft content rides the `/api/fs` lanes above. Each
-        // handler answers 404 on a tenant that serves no drafts, so the
-        // unconditional mounts are safe on control terminals too.
-        .route(
-            "/api/drafts/new",
-            post(crate::routes::standalone_drafts::api_standalone_create_draft),
-        )
-        .route(
-            "/api/diagrams/new",
-            post(crate::routes::standalone_drafts::api_standalone_create_diagram),
-        )
-        .route(
-            "/api/drafts/inspect",
-            post(crate::routes::standalone_drafts::api_standalone_inspect_draft),
-        )
-        .route(
-            "/api/drafts/discard",
-            post(crate::routes::standalone_drafts::api_standalone_discard_draft),
-        )
-        .route(
-            "/api/drafts/promote",
-            post(crate::routes::standalone_drafts::api_standalone_promote_draft),
-        )
-        .route("/api/build-info", get(api_build_info))
-        .route("/api/metrics", get(crate::routes::metrics::api_metrics))
-        .route("/api/health", get(api_health))
-        // Global preferences: Settings opens the shared configuration surface,
-        // which reads and writes the `terminal` sub-config here. Both handlers
-        // are workspace-free (editor_prefs + server_config + the registry
-        // view), so they are safe on the slim tenant. PATCH skips the tunnel
-        // settings_guard: a terminal window is always a local desktop mount,
-        // never a tunnel run.
-        .route("/api/config", get(api_get_config).patch(api_patch_config))
-        // Per-window layout blob: the terminal SPA persists its split /
-        // tab layout here keyed by `?w=<window-label>`, same contract as
-        // workspace mode.
-        .route(
-            "/api/session",
-            get(api_get_session)
-                .put(api_put_session)
-                .delete(api_delete_session),
-        )
-        .route("/api/sessions", get(api_list_sessions))
-        .route("/api/session/resume", post(routes::api_resume_client))
-        // Window enumeration (connected / saved), each row stamped with
-        // the desktop's OS title. No desktop or web frontend fetches it:
-        // the desktop's Window menu and `cs window list` read the
-        // library's window records.
-        .route("/api/windows", get(api_list_windows))
-        // Blocked-CLI reply routes: the SPA completes `cs pane`
-        // (window bus) and `cs terminal survey` (survey bus) round
-        // trips here. Both buses are workspace-free, and the terminal
-        // tenant's control socket parks on the same Arcs. `cs paste`
-        // rides the same window bus and its reply carries a base64 image,
-        // so the body limit is raised past axum's 2 MiB default to clear
-        // a `MAX_CLIPBOARD_BYTES` payload (else a normal photo 413s).
-        .route(
-            "/api/window/reply",
-            post(api_window_reply).layer(DefaultBodyLimit::max(
-                chan_shell::MAX_CONTROL_REQUEST_BYTES as usize,
-            )),
-        )
-        .route("/api/survey/reply", post(api_survey_reply))
-        // cs session handover reply: the leader accepts/rejects a parked
-        // `cs session handover`, unblocking the requester's CLI.
-        .route(
-            "/api/session/handover/reply",
-            post(api_session_handover_reply),
-        )
-        // Events / broadcast / pane bus.
-        .route("/ws", get(ws_upgrade));
-    let app = Router::new()
-        .merge(api)
-        .fallback(serve_static)
-        .method_not_allowed_fallback(crate::error::method_not_allowed)
-        .layer(TraceLayer::new_for_http().make_span_with(redacted_request_span))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ))
-        .with_state(state);
-    #[cfg(test)]
-    let app = crate::refusal_check::check(app);
-    app
+    path_gate::host::test_terminal_router(&state)
 }
 
 /// chan-server's implementation of chan-library's tenant-construction boundary.
 /// `WorkspaceHost` holds an `Arc<dyn TenantBuilder>` and calls these to mount a
-/// tenant; they wrap [`build_tenant_app`] and adapt the
+/// tenant; they wrap the tenant builder in [`path_gate::host`] and adapt the
 /// route-layer `AppArtifacts` to the host-facing `TenantArtifacts`.
 pub(crate) struct RouteLayer {
     client_sessions: Arc<chan_library::client_sessions::ClientSessions>,
@@ -1824,41 +721,6 @@ pub fn phone_route_builder_with_config_hook(
 
 struct PhoneRouteBuilder {
     _config_watch: Option<config_watch::ConfigWatch>,
-}
-
-#[async_trait::async_trait]
-impl chan_library::TenantBuilder for PhoneRouteBuilder {
-    async fn build_workspace(
-        &self,
-        _library: Library,
-        _workspace: Arc<Workspace>,
-        _config: &ServeConfig,
-        _desktop: DesktopBridge,
-        _unserve: chan_library::UnserveMode,
-        _control_identity: Option<String>,
-    ) -> Result<chan_library::TenantArtifacts, Error> {
-        Err(Error::Config(
-            "local workspaces are unavailable on mobile".into(),
-        ))
-    }
-
-    async fn build_terminal(
-        &self,
-        _library: Library,
-        _config: &ServeConfig,
-        _desktop: DesktopBridge,
-        _unserve: chan_library::UnserveMode,
-        _options: chan_library::TerminalTenantOptions,
-        _control_identity: Option<String>,
-    ) -> Result<chan_library::TenantArtifacts, Error> {
-        Err(Error::Config(
-            "local terminals are unavailable on mobile".into(),
-        ))
-    }
-
-    fn settle_recovery_records(&self, store: &chan_workspace::SidecarStore) {
-        settle_recovery_records(store);
-    }
 }
 
 /// Build workspace tenants over one process-owned extension runtime. The
@@ -1999,280 +861,18 @@ impl TunnelOrigin {
     }
 }
 
-#[async_trait::async_trait]
-impl chan_library::TenantBuilder for RouteLayer {
-    async fn build_workspace(
-        &self,
-        library: Library,
-        workspace: Arc<Workspace>,
-        config: &ServeConfig,
-        desktop: DesktopBridge,
-        unserve: chan_library::UnserveMode,
-        control_identity: Option<String>,
-    ) -> Result<chan_library::TenantArtifacts, Error> {
-        let artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Workspace {
-                    workspace,
-                    extension_catalog: self.extension_catalog.clone(),
-                },
-                desktop,
-                unserve,
-                control_identity,
-                bulk_transfer: self.bulk_transfer.clone(),
-                client_sessions: self.client_sessions.clone(),
-            },
-            config,
-        )
-        .await?;
-        self.config_watch.add(&artifacts.state);
-        Ok(into_tenant_artifacts(artifacts))
-    }
-
-    async fn build_terminal(
-        &self,
-        library: Library,
-        config: &ServeConfig,
-        desktop: DesktopBridge,
-        unserve: chan_library::UnserveMode,
-        options: chan_library::TerminalTenantOptions,
-        control_identity: Option<String>,
-    ) -> Result<chan_library::TenantArtifacts, Error> {
-        let chan_library::TerminalTenantOptions {
-            program,
-            cwd,
-            session_dir,
-            drafts_store_root,
-            token_file,
-        } = options;
-        let artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir,
-                    drafts_store_root,
-                    cwd,
-                    token_file,
-                },
-                desktop,
-                unserve,
-                control_identity,
-                bulk_transfer: self.bulk_transfer.clone(),
-                client_sessions: self.client_sessions.clone(),
-            },
-            config,
-        )
-        .await?;
-        // The tenant's terminals run `program` (when set) rather than the
-        // default shell; applied before the SPA can open the first one.
-        artifacts.terminal_sessions.set_default_program(program);
-        self.config_watch.add(&artifacts.state);
-        Ok(into_tenant_artifacts(artifacts))
-    }
-
-    fn settle_recovery_records(&self, store: &chan_workspace::SidecarStore) {
-        settle_recovery_records(store);
-    }
-}
-
-/// Reduce a route-layer `AppArtifacts` to the host-facing `TenantArtifacts`:
-/// surface what the host routes / reconciles / tears down with, and stash the
-/// rest (MCP bridge, control socket, and the AppState the router owns) in the
-/// opaque keepalive. The task owner remains explicit so the host can join it
-/// before clearing the workspace cell.
-fn into_tenant_artifacts(a: AppArtifacts) -> chan_library::TenantArtifacts {
-    let AppArtifacts {
-        app,
-        token,
-        last_activity,
-        workspace_cell,
-        tasks,
-        bulk_transfer,
-        prefix,
-        mcp_bridge,
-        control_socket,
-        terminal_sessions,
-        state,
-        shutdown_tx: _,
-    } = a;
-    let window_presence = state.window_presence.clone();
-    // The SAME Arc the AppState holds, so the `/ws` route's transfer updates
-    // and the host's close-guard query read one shared count (mirror presence).
-    let window_transfers = state.window_transfers.clone();
-    // The SAME registry the `/ws` pump drives, so the host reads this tenant's
-    // leader and installs the watch-feed change signal on it (mirror presence).
-    let session_registry = state.session_registry.clone();
-    // The SAME broadcast channel the `/ws` pump forwards, so the host can send a
-    // targeted window_command teardown frame to a window's socket.
-    let events_tx = state.events_tx.clone();
-    let cell: Arc<dyn chan_library::WorkspaceCellHandle> = Arc::new(CellHandle {
-        cell: workspace_cell,
-        state: Arc::downgrade(&state),
-    });
-    chan_library::TenantArtifacts {
-        app,
-        token,
-        terminal_sessions,
-        tasks,
-        prefix,
-        window_presence,
-        window_transfers,
-        session_registry,
-        // The SAME map this tenant's `/ws` handler drains, so a frame parked
-        // for a just-minted window reaches the socket that window opens.
-        pending_window_commands: state.pending_window_commands.clone(),
-        // Installed only by a tenant that constructed a filesystem surface, so
-        // its presence is what tells the host this host can route an escaping
-        // `cs open` at all.
-        standalone_files: state.standalone_files.clone().map(|files| {
-            Arc::new(crate::control_socket::StandaloneFilesResolver(files))
-                as Arc<dyn chan_library::StandaloneFiles>
-        }),
-        events_tx,
-        cell,
-        // `bulk_transfer` rides here as the tenant's lane lifetime: the host
-        // drops this box when it unmounts the tenant, which is what releases
-        // the hosted process lane once its last tenant is gone.
-        keepalive: Box::new((
-            last_activity,
-            mcp_bridge,
-            control_socket,
-            state,
-            bulk_transfer,
-        )),
-    }
-}
-
-/// Route-layer implementation of chan-library's `WorkspaceCellHandle`: drives a
-/// tenant's `WorkspaceCell` (which owns the search indexer) on the host's
-/// behalf without exposing the concrete cell type.
-///
-/// A storage reset or a metadata import holds the cell's write guard for as
-/// long as its drain, its operation and its reopen take. The host calls
-/// `workspace` and `cancel_reindex` from runtime workers and under its
-/// routing map's read guard, so neither waits for the cell.
-///
-/// It reaches the tenant's editors through `state`, weakly: the host keeps
-/// the app state alive through the tenant's keepalive, not through this.
-struct CellHandle {
-    cell: Arc<crate::state::WorkspaceCellLock>,
-    state: Weak<AppState>,
-}
-
-impl chan_library::WorkspaceCellHandle for CellHandle {
-    /// None beside a held cell, as for a cell that holds no workspace.
-    fn workspace(&self) -> Option<Arc<Workspace>> {
-        let cell = self.cell.try_read().ok()?;
-        Some(cell.as_ref()?.workspace.clone())
-    }
-
-    /// Skipped beside a held cell. The host follows each cancel with
-    /// `clear`, which waits for the cell and cancels the indexer it then
-    /// holds.
-    fn cancel_reindex(&self) {
-        if let Ok(cell) = self.cell.try_read() {
-            if let Some(cell) = cell.as_ref() {
-                cell.indexer.cancel();
-            }
-        }
-    }
-
-    /// The tenant's one hold in flight is claimed here, without waiting;
-    /// the hold waits for a cell a reset or an import holds within its own
-    /// bound.
-    fn hold_editors(&self) -> Option<chan_library::PendingHold> {
-        let Some(state) = self.state.upgrade() else {
-            return Some(Box::pin(async {
-                Ok((Box::new(()) as chan_library::EditorHold, Vec::new()))
-            }));
-        };
-        let claim = crate::routes::HoldClaim::take(&state)?;
-        Some(Box::pin(async move {
-            let _claim = claim;
-            let (freeze, unrecorded) = crate::routes::hold_editors(state).await?;
-            Ok((Box::new(freeze) as chan_library::EditorHold, unrecorded))
-        }))
-    }
-
-    /// Waits for a held cell without a thread; the teardown of what the
-    /// cell held, which joins the recovery worker and the watcher, is a job
-    /// of the blocking pool.
-    fn clear(&self) -> chan_library::ClearCell {
-        let cell = Arc::clone(&self.cell);
-        Box::pin(async move {
-            let cell = cell.write().await.take()?;
-            tokio::task::spawn_blocking(move || {
-                let WorkspaceCell {
-                    workspace,
-                    watch_handle,
-                    indexer,
-                } = cell;
-                // Hosted shutdown stops tenant tasks and drops socket owners
-                // before clearing this cell. Release its strong workspace
-                // owners so the subsequent lock-release check can complete.
-                indexer.cancel();
-                workspace.stop_open_recovery();
-                drop(watch_handle);
-                drop(indexer);
-                // Capture the lock dir before dropping the workspace: the
-                // flock-free wait needs it, and the workspace is gone by then.
-                let lock_dir = workspace.paths().lock.clone();
-                let weak = Arc::downgrade(&workspace);
-                drop(workspace);
-                (weak, lock_dir)
-            })
-            .await
-            .ok()
-        })
-    }
-}
-
-/// Spawn the listener, build the router, and serve forever.
-/// Returns when the server stops (e.g. on SIGINT).
-///
-/// `library` is held alongside `workspace` so handlers that mutate
-/// the registry (rename, etc.) operate against the same state the
-/// CLI sees. Both are `Arc`-able and cheap to clone.
-pub async fn serve(
-    library: Library,
-    workspace: Arc<Workspace>,
+/// The standalone serve's run of the tenant [`serve`] built: the launch
+/// URL, the config watch, the idle watcher and the reindex cancel at the
+/// shutdown, the graceful drain of `listener`, then the tenant's tasks, the
+/// extension runtime and the transfer lane.
+async fn serve_tenant(
+    listener: TcpListener,
+    addr: std::net::SocketAddr,
+    boot_t0: Instant,
+    extension_runtime: ExtensionRuntime,
+    mut artifacts: AppArtifacts,
     config: ServeConfig,
 ) -> Result<(), Error> {
-    // Boot-timing anchor: the listener bind is the first observable step, and
-    // the gap from here to the "ready" URL below is the cold-boot latency that
-    // a large workspace stresses. Logged so a slow boot can be attributed to
-    // the bind vs. the router build vs. the watcher registration.
-    let boot_t0 = Instant::now();
-    let listener = TcpListener::bind(config.addr).await?;
-    let addr = listener.local_addr()?;
-    tracing::debug!(
-        t_listener_ms = boot_t0.elapsed().as_millis() as u64,
-        "boot: listener bound"
-    );
-    let extension_runtime = ExtensionRuntime::start().await;
-    // Standalone `chan serve`: no desktop attached, so no window-ops
-    // bridge and an empty (unwritten) title map. No stable control
-    // identity either -- a window-spawned serve's control socket dies
-    // with the process by design.
-    let mut artifacts = build_tenant_app(
-        TenantBuild {
-            library,
-            tenant: TenantKind::Workspace {
-                workspace,
-                extension_catalog: extension_runtime.catalog(),
-            },
-            desktop: crate::desktop_window_ops::DesktopBridge::default(),
-            unserve: chan_library::UnserveMode::Standalone,
-            control_identity: None,
-            // A standalone serve is its own process, so it owns its own lane
-            // rather than sharing a host's.
-            bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-            client_sessions: chan_library::client_sessions::ClientSessions::new(),
-        },
-        &config,
-    )
-    .await?;
     // External / CLI edits to the per-library config (`chan config`, a
     // hand-edit, a synced dotfile) refresh open windows, on top of the
     // PATCH path's push-on-write. Held for serve()'s lifetime; dropping it
@@ -2300,24 +900,23 @@ pub async fn serve(
 
     let app = metrics::with_metrics(artifacts.app.clone());
     let last_activity = artifacts.last_activity.clone();
-    let workspace_cell = artifacts.workspace_cell.clone();
 
     // Single shutdown channel fed by both the idle-timeout watcher
-    // (when --timeout is set) and SIGINT/SIGTERM. axum's
-    // with_graceful_shutdown awaits a `changed()` on it, then stops
-    // accepting new connections and drains in-flight ones. The
-    // channel itself is created inside build_tenant_app so AppState (for
-    // ws_pump and other long-lived handlers) shares the same signal.
+    // (when --timeout is set) and SIGINT/SIGTERM. Waiting with
+    // `wait_for(|stop| *stop)` also catches a stop sent before the
+    // graceful shutdown future subscribes. build_tenant_app creates the
+    // channel so AppState, ws_pump and other long-lived handlers share it.
     let signal_tx = artifacts.shutdown_tx.clone();
 
     if let Some(timeout) = config.idle_timeout {
         spawn_idle_watcher(timeout, last_activity.clone(), signal_tx.clone());
     }
 
-    tokio::spawn(cancel_reindex_at_shutdown(
-        workspace_cell,
-        signal_tx.subscribe(),
-    ));
+    // The stop's side task. Its handle is dropped: the task ends at its
+    // first read of the cell, or with the runtime.
+    artifacts
+        .shutdown
+        .cancel_reindex_at_shutdown(signal_tx.subscribe());
 
     #[cfg(all(test, unix))]
     host_release_test_support::ready(&artifacts, addr);
@@ -2367,817 +966,27 @@ async fn release_standalone_lane(lane: Arc<bulk_transfer::BulkTransferLane>, wai
 
 const STANDALONE_LANE_RELEASE_BOUND: Duration = Duration::from_secs(2);
 
-/// The standalone serve's side task: once the shutdown signal fires,
-/// cancel any in-flight reindex of the indexer the cell holds. The flag is
-/// checked at per-file boundaries inside `Workspace::reindex`, so the
-/// blocking task lands within at most one file's worth of work and the
-/// runtime drop can return cleanly.
-///
-/// It looks into the cell without waiting for it, and while a storage reset
-/// or a metadata import holds the cell it looks again every
-/// [`CELL_RETRY`](doc_sessions::CELL_RETRY): a wait for the cell would keep
-/// a runtime worker for as long as the hold lasts, and a look that gave up
-/// would miss the indexer the route plants when it lets the cell go.
-///
-/// The loop has no bound of its own. It ends when the cell reads, when a
-/// holder that panicked poisoned it, or when the runtime drops the task, so
-/// it lasts as long as the hold it waits out. A storage reset's waits are
-/// each bounded by `RESET_DRAIN_DEADLINE` and a metadata import's by
-/// `IMPORT_DRAIN_DEADLINE` (`routes::storage`, `routes::metadata`). A
-/// listener's graceful drain has a `SHUTDOWN_GRACE` deadline after the
-/// signal (`signal`). This task is dropped when the runtime stops.
-async fn cancel_reindex_at_shutdown(
-    workspace_cell: Arc<crate::state::WorkspaceCellLock>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let _ = shutdown.changed().await;
-    loop {
-        if let Ok(cell) = workspace_cell.try_read() {
-            if let Some(cell) = cell.as_ref() {
-                cell.indexer.cancel();
-            }
-            return;
-        }
-        tokio::time::sleep(doc_sessions::CELL_RETRY).await;
-    }
-}
-
+/// The workspace tenant's router with no extension, as a test builds it.
 #[cfg(test)]
 fn router(state: Arc<AppState>) -> Router {
     router_with_extensions(state, extensions::empty_catalog())
 }
 
+/// The workspace tenant's router as a test builds it
+/// ([`path_gate::host::tenant_router`] is what a tenant serves).
+#[cfg(test)]
 fn router_with_extensions(
     state: Arc<AppState>,
     extension_catalog: Arc<extensions::ExtensionCatalog>,
 ) -> Router {
-    let extension_tenant = extensions::ExtensionTenantContext {
-        scope: state.instance_id.clone(),
-        shutdown_rx: state.shutdown_rx.clone(),
-    };
-    // ---- Settings-write gate ----------------------------------------
-    //
-    // Refused with 403 by `tunnel_guard::settings_guard` on a
-    // `--no-settings` serve (kiosk / shared workstation). Reads of the
-    // same areas stay open via the main router below; the SPA can still
-    // populate values in view mode. The middleware runs as a route_layer
-    // on this sub-router so it fires before the JSON / query extractors
-    // and a malformed body cannot leak the request schema via 422.
-    let settings_writes = Router::new()
-        .route("/api/config", patch(api_patch_config))
-        .route("/api/storage/reset", post(api_storage_reset))
-        .route("/api/index/rebuild", post(api_index_rebuild));
-    // Per-workspace semantic-search write endpoints. Same
-    // settings-gated lane as `/api/index/rebuild` since flipping
-    // the workspace's `semantic_enabled` is a settings change and the
-    // download path mutates the per-machine model cache.
-    #[cfg(feature = "embeddings")]
-    let settings_writes = settings_writes
-        .route("/api/index/semantic/enable", post(api_semantic_enable))
-        .route("/api/index/semantic/disable", post(api_semantic_disable))
-        .route("/api/index/semantic/download", post(api_semantic_download))
-        .route("/api/index/semantic/model", patch(api_semantic_model_patch));
-    // Reports feature toggle endpoints. Mirror the
-    // semantic shape but NOT gated on `embeddings`; reports are
-    // part of the BM25-only baseline. Settings-writes lane because
-    // flipping the toggle is a settings change.
-    let settings_writes = settings_writes
-        .route("/api/index/reports/enable", post(api_reports_enable))
-        .route("/api/index/reports/disable", post(api_reports_disable));
-    // Screensaver overlay state + PIN endpoints.
-    // PATCH/state, POST/pin, DELETE/pin land in settings-writes.
-    // POST/verify is a read-side action (checks the stored hash)
-    // so it stays in the unrestricted lane below; non-owners
-    // can still trigger the verify path to dismiss the overlay.
-    let settings_writes = settings_writes
-        .route("/api/screensaver/state", patch(api_screensaver_patch))
-        .route("/api/screensaver/pin", post(api_screensaver_set_pin))
-        .route("/api/screensaver/pin", delete(api_screensaver_clear_pin));
-    let settings_writes = settings_writes.route("/api/metadata/export", post(api_metadata_export));
-    let settings_writes = settings_writes.route(
-        "/api/metadata/import",
-        post(api_metadata_import).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
-    );
-    // Before the gate, so the settings gate answers a wrong method first.
-    let settings_writes =
-        settings_writes.method_not_allowed_fallback(crate::error::method_not_allowed);
-    let settings_writes = settings_writes.route_layer(middleware::from_fn_with_state(
-        state.clone(),
-        tunnel_guard::settings_guard,
-    ));
-
-    // ---- Open routes ------------------------------------------------
-    //
-    // Everything not in the gated sub-router above: read-only
-    // endpoints, workspace-content writes (allowed in tunnel mode by
-    // design), and per-window session storage.
-    let api = Router::new()
-        .route("/api/workspace", get(api_get_workspace))
-        .route("/api/workspace/bootstrap", get(api_workspace_bootstrap))
-        .route("/api/cloud-workspaces", get(api_cloud_workspaces))
-        .route("/api/fs", get(api_list_files))
-        .route(
-            "/api/fs",
-            post(api_create_file).layer(DefaultBodyLimit::max(FS_CREATE_BODY_LIMIT)),
-        )
-        .route(
-            "/api/fs/upload",
-            post(api_upload_file).layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/api/transfers/cancel",
-            post(crate::routes::transfer::api_cancel_transfer),
-        )
-        // Draft files live in a sidecar root and need a tagged root and
-        // lifetime ID for file reads and writes.
-        .route("/api/drafts", get(api_list_drafts))
-        .route("/api/drafts/new", post(api_create_draft))
-        .route("/api/diagrams/new", post(api_create_diagram))
-        .route("/api/drafts/inspect", post(api_inspect_draft))
-        .route("/api/drafts/discard", post(api_discard_draft))
-        .route("/api/drafts/promote", post(api_promote_draft))
-        .route("/api/drafts/terminal-paths", post(api_draft_terminal_paths))
-        .route(
-            "/api/session-conflicts/resolve",
-            post(api_resolve_session_conflict),
-        )
-        // Path-based chan-team.toml read/write for the Team Work
-        // dialog's New/Load flow.
-        // Deliberately outside the workspace sandbox (user path,
-        // default /tmp); see routes/team_config.rs module docs.
-        .route("/api/team-config/read", post(api_team_config_read))
-        .route("/api/team-config/write", post(api_team_config_write))
-        // cs terminal survey reply: completes the parked survey
-        // oneshot on the survey bus.
-        .route("/api/survey/reply", post(api_survey_reply))
-        // cs pane / cs paste reply: completes the parked window-bus oneshot
-        // with the SPA's layout snapshot or clipboard payload. The clipboard
-        // reply carries a base64 image, so the body limit clears a
-        // `MAX_CLIPBOARD_BYTES` payload past axum's 2 MiB default.
-        .route(
-            "/api/window/reply",
-            post(api_window_reply).layer(DefaultBodyLimit::max(
-                chan_shell::MAX_CONTROL_REQUEST_BYTES as usize,
-            )),
-        )
-        // Command-launcher Open: `cs open` semantics over HTTP (Contract C).
-        // Workspace tenants only (a standalone terminal has no workspace to
-        // open into); tunnel-reachable by design, see routes/open.rs.
-        .route("/api/open", post(api_open))
-        // cs session handover reply: the leader accepts/rejects a parked
-        // `cs session handover`, unblocking the requester's CLI.
-        .route(
-            "/api/session/handover/reply",
-            post(api_session_handover_reply),
-        )
-        .route(
-            "/api/fs/{*path}",
-            get(api_read_file).delete(api_delete_file),
-        )
-        // The progressive raw-text sink owns the semantic limit:
-        // max(existing size, TEXT_WRITE_LIMIT). Any fixed framework
-        // cap would reject a valid legacy-file shrink before it reaches
-        // that policy and its atomic cleanup path.
-        .route(
-            "/api/fs/{*path}",
-            put(api_write_file).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/api/move", post(api_move))
-        .route("/api/fs/transfer", post(api_fs_transfer))
-        .route("/api/search/files", get(api_search_files))
-        .route("/api/search/content", get(api_search_content))
-        .route("/api/search/workspace", post(api_search_workspace))
-        .route("/api/index/status", get(api_index_status))
-        .route("/api/indexing/state", get(api_indexing_state))
-        // Per-workspace directory blocklist (additions on top of the global
-        // baseline). PUT re-walks off the executor via the indexer.
-        .route(
-            "/api/index/excluded-dirs",
-            get(api_excluded_dirs_get).put(api_excluded_dirs_put),
-        )
-        // First-boot workspace readiness for the locked OverlayShell:
-        // poll the snapshot, submit a step decision.
-        .route("/api/preflight", get(api_preflight))
-        .route("/api/preflight/decision", post(api_preflight_decision))
-        .route("/api/link-targets", get(api_link_targets))
-        .route("/api/resolve-link", get(api_resolve_link))
-        .route("/api/headings/{*path}", get(api_headings))
-        .route("/api/links", get(api_links))
-        // The whole workspace's graph is megabytes of JSON that repeats its
-        // keys and paths, and a window fetches it again after every change.
-        // A client that accepts gzip is sent a small fraction of it.
-        .route(
-            "/api/graph",
-            get(api_graph).layer(CompressionLayer::new().gzip(true)),
-        )
-        .route("/api/graph/languages", get(api_language_graph))
-        .route("/api/fs-graph", get(api_fs_graph))
-        .route("/api/inspector", get(api_inspector))
-        // Prefix-matched mention completion. Editor
-        // queries this to surface `@@<Name>` references across the
-        // broader markdown corpus (not just contacts).
-        .route("/api/mentions", get(api_get_mentions))
-        .route("/api/backlinks/{*path}", get(api_backlinks))
-        .route("/api/report/file", get(api_report_file))
-        .route("/api/report/prefix", get(api_report_prefix))
-        .route("/api/report/dir", get(api_report_dir))
-        .route("/api/config", get(api_get_config))
-        .route("/api/build-info", get(api_build_info))
-        .route("/api/metrics", get(crate::routes::metrics::api_metrics))
-        .route("/api/extensions", get(api_extensions))
-        // Session blob keyed by window id (?w=<id>). The frontend
-        // sends the window id as a query string (path-segment encode
-        // would force special-character escaping for free-form ids);
-        // the server matches that contract. GET on a missing key
-        // returns 204, not 404, since "no session yet" is the normal
-        // first-launch state.
-        .route(
-            "/api/session",
-            get(api_get_session)
-                .put(api_put_session)
-                .delete(api_delete_session),
-        )
-        .route("/api/sessions", get(api_list_sessions))
-        .route("/api/session/resume", post(routes::api_resume_client))
-        // Window enumeration (connected / saved), each row stamped with the
-        // desktop's OS title. No desktop or web frontend fetches it: the
-        // desktop's Window menu and `cs window list` read the library's
-        // window records.
-        .route("/api/windows", get(api_list_windows))
-        .route(
-            "/api/attachments",
-            // Image attachments cap. Axum's default body limit is
-            // 2 MiB, which rejects routine phone photos and
-            // screenshots; 50 MiB matches the editor's client-side
-            // pre-flight in `imageBubble.ts` so an upload that
-            // passes the browser check also passes here.
-            post(api_post_attachment).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
-        )
-        .route("/api/contacts", get(api_get_contacts))
-        // Google Contacts CSV exports run a few hundred KB for normal
-        // address books and into the low MB for power users. axum's
-        // 2 MB default would silently 413 the larger ones; cap at
-        // 32 MiB so we cover the realistic ceiling without inviting
-        // accidental DoS via huge uploads.
-        .route(
-            "/api/contacts/import",
-            post(api_post_contacts_import).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
-        )
-        .route("/api/health", get(api_health))
-        .route("/api/terminal/ws", get(api_terminal_ws))
-        // Live co-editing doc sessions: one duplex socket per (editor
-        // mount, document). Wire contract pinned in routes/doc.rs.
-        .route("/api/doc/ws", get(api_doc_ws))
-        // One exchange of that socket over HTTP, for a page that cannot
-        // hold one.
-        .route(
-            "/api/doc/sync",
-            post(api_doc_sync).layer(DefaultBodyLimit::max(DOC_SYNC_BODY_LIMIT)),
-        )
-        // Live Excalidraw scene sessions: one duplex socket per (canvas
-        // mount, scene). Wire contract pinned in routes/scene.rs.
-        .route("/api/scene/ws", get(api_scene_ws))
-        // Per-workspace Terminal-N sequence + cross-window roster seed.
-        // Same handlers as the slim terminal router; the per-tenant registry
-        // gives each workspace its own name sequence and roster.
-        .route("/api/terminal/next-name", get(api_terminal_next_name))
-        .route("/api/terminal/shells", get(api_terminal_shells))
-        .route("/api/terminals/roster", get(api_terminals_roster))
-        .route("/api/terminals", post(api_create_terminal))
-        .route("/api/terminals/{session}", delete(api_delete_terminal))
-        .route(
-            "/api/terminals/{session}/restart",
-            post(api_restart_terminal),
-        )
-        .route(
-            "/api/terminals/{session}/broadcast",
-            post(api_set_terminal_broadcast),
-        )
-        .route(
-            "/api/terminals/{session}/tmux-request",
-            post(api_terminal_tmux_request),
-        )
-        .route("/ws", get(ws_upgrade));
-    // Read-only semantic-search state. Gated on
-    // `embeddings` because the SemanticState payload + the
-    // `chan-workspace` resolver behind it only exist when the candle
-    // stack compiles in. Write routes (`enable` / `disable` /
-    // `download`) sit in `settings_writes` and merge below.
-    #[cfg(feature = "embeddings")]
-    let api = api
-        .route("/api/index/semantic/state", get(api_semantic_state))
-        .route("/api/index/semantic/models", get(api_semantic_models));
-    // Reports state is read-only + not settings-
-    // gated (read-only views can land in any lane).
-    let api = api.route("/api/index/reports/state", get(api_reports_state));
-    // Screensaver state + verify are read-side.
-    // /verify is unrestricted so non-owners can still unlock the
-    // overlay on shared-machine scenarios.
-    let api = api
-        .route("/api/screensaver/state", get(api_screensaver_state))
-        .route("/api/screensaver/verify", post(api_screensaver_verify));
-    let api = api.merge(settings_writes);
-    // Extension capability proxy. Over the gateway only the owner and a
-    // grantee reach it, as they reach every tenant route: the gateway binds
-    // an extension frame's link to the signed-in user who opened it and
-    // forwards the frame's requests as that user.
-    let extension_proxy = Router::new()
-        .route(
-            "/_chan/extensions/{id}/{capability}/",
-            any(proxy_extension_root),
-        )
-        .route(
-            "/_chan/extensions/{id}/{capability}/{*path}",
-            any(proxy_extension),
-        )
-        // Outermost on the namespace: every response leaving these
-        // routes carries the extension response policy so the
-        // opaque-origin frame reads true statuses instead of a CORS mask.
-        .route_layer(middleware::from_fn(extension_response_policy));
-    let api = api.merge(extension_proxy);
-    let app = Router::new()
-        .merge(api)
-        .fallback(serve_static)
-        .method_not_allowed_fallback(crate::error::method_not_allowed)
-        .layer(axum::Extension(extension_tenant))
-        .layer(axum::Extension(extension_catalog))
-        .layer(TraceLayer::new_for_http().make_span_with(redacted_request_span))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ))
-        .with_state(state);
-    #[cfg(test)]
-    let app = crate::refusal_check::check(app);
-    // Each request is a top-level operation of the path gate's checks.
-    #[cfg(test)]
-    let app = app.layer(middleware::from_fn(
-        |request: axum::extract::Request, next: middleware::Next| {
-            crate::path_gate::top_level(next.run(request))
-        },
-    ));
-    app
-}
-
-#[cfg(test)]
-mod reindex_cancel_at_shutdown_tests {
-    use super::*;
-    use std::sync::mpsc;
-
-    /// How long a hold of the cell lasts when the test does not let it go,
-    /// and how long a wait the test ends lasts at most. A green run ends
-    /// every such wait by the order of its events, long before this; a run
-    /// whose task makes an unbounded wait for the cell on the runtime's only
-    /// worker ends here, red and not hung. A bounded wait that then goes on
-    /// is read against a control probe timed in the same run instead.
-    const HANG_GUARD: Duration = Duration::from_secs(60);
-
-    /// Hold `cell`'s write guard on a thread of its own until the returned
-    /// sender is used or dropped, or [`HANG_GUARD`] passes. Joining the
-    /// thread answers whether the test let the guard go: false when the hold
-    /// ran out by itself, which only an unbounded wait for the cell reaches.
-    fn hold_until_let_go(
-        cell: &Arc<crate::state::WorkspaceCellLock>,
-    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
-        let writer_cell = Arc::clone(cell);
-        let (ready, held) = mpsc::sync_channel(0);
-        let (release, released) = mpsc::channel::<()>();
-        let writer = std::thread::spawn(move || {
-            let _guard = writer_cell.blocking_write();
-            ready.send(()).expect("signal the held write guard");
-            !matches!(
-                released.recv_timeout(HANG_GUARD),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            )
-        });
-        held.recv().expect("the writer holds the workspace cell");
-        (release, writer)
-    }
-
-    /// A cell over an empty workspace with a live indexer, and that indexer.
-    fn bound_cell() -> (
-        [tempfile::TempDir; 2],
-        Arc<crate::state::WorkspaceCellLock>,
-        Arc<indexer::Indexer>,
-    ) {
-        let cfg = tempfile::tempdir().expect("config dir");
-        let root = tempfile::tempdir().expect("workspace root");
-        let library = Library::open_at(cfg.path().join("config.toml")).expect("library");
-        library
-            .register_workspace(root.path())
-            .expect("register workspace");
-        let workspace = library.open_workspace(root.path()).expect("open workspace");
-        let (index_tx, index_rx) = broadcast::channel::<WatchEvent>(1);
-        // Keep the channel open for the indexer's lifetime; the test never
-        // sends on it.
-        std::mem::forget(index_tx);
-        let indexer = Arc::new(indexer::Indexer::spawn(
-            workspace.clone(),
-            index_rx,
-            false,
-            chan_workspace::SearchAggression::Conservative,
-            Arc::new(chan_workspace::NoProgress),
-            tokio::sync::broadcast::channel(1).0,
-        ));
-        let cell = Arc::new(tokio::sync::RwLock::new(Some(WorkspaceCell {
-            workspace,
-            watch_handle: None,
-            indexer: Arc::clone(&indexer),
-        })));
-        ([cfg, root], cell, indexer)
-    }
-
-    /// How many times a pin times its probe beside the held cell, and the
-    /// same probe with nothing held; it compares the fastest probe with the
-    /// median control.
-    const PROBES: usize = 5;
-
-    /// Run `call` on a thread of its own and wait for its answer, at most
-    /// [`HANG_GUARD`]: the answer, the time from the spawn to the answer, and
-    /// the thread, which the caller joins once nothing it holds can keep the
-    /// call waiting.
-    fn answered_on_a_thread<T: Send + 'static>(
-        call: impl FnOnce() -> T + Send + 'static,
-    ) -> (
-        Result<T, mpsc::RecvTimeoutError>,
-        Duration,
-        std::thread::JoinHandle<()>,
-    ) {
-        let (answered, answer) = mpsc::channel();
-        let started = std::time::Instant::now();
-        let thread = std::thread::spawn(move || {
-            let _ = answered.send(call());
-        });
-        let answer = answer.recv_timeout(HANG_GUARD);
-        (answer, started.elapsed(), thread)
-    }
-
-    /// A timer spawned on the runtime behind whatever the caller spawned
-    /// before it: how long it took to fire. On a runtime of one worker, a
-    /// task ahead of it that waits on the worker holds it back by that wait.
-    async fn a_timer_behind() -> Duration {
-        let started = std::time::Instant::now();
-        let (fired, progress) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let _ = fired.send(());
-        });
-        progress.await.expect("the timer task");
-        started.elapsed()
-    }
-
-    /// The stop's side task over `cell`, its signal already fired, and the
-    /// sender that keeps the signal's channel open.
-    fn the_stop_over(
-        cell: &Arc<crate::state::WorkspaceCellLock>,
-    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-        let (shutdown, signal) = watch::channel(false);
-        shutdown.send(true).expect("signal the stop");
-        let stop = tokio::spawn(cancel_reindex_at_shutdown(Arc::clone(cell), signal));
-        (shutdown, stop)
-    }
-
-    /// The stop's side task beside a cell that a storage reset or a metadata
-    /// import holds when the signal fires: it keeps no runtime worker while
-    /// it waits, and cancels the reindex once the cell is let go.
-    ///
-    /// Unrelated async work, a timer behind the stop's task on the
-    /// runtime's only worker, runs while the cell is still held, since the
-    /// test lets the hold go only after it has, and at the pace of the same
-    /// timer behind a stop over a free cell, timed in turn with it. A task
-    /// that makes an unbounded wait for the cell on that worker stops the
-    /// timer too, so the hold runs out by itself instead, and the test reads
-    /// that; one that waits on the worker for a while and then goes on holds
-    /// each timer back by that while. Each turn holds a cell of its own and
-    /// lets it go, and its stop ends, before the next control runs, so no
-    /// stop beside a hold is left to slow a control.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_stops_reindex_cancel_beside_a_held_cell_keeps_no_worker_and_cancels_once_let_go() {
-        use crate::doc_sessions::held_cell;
-        let (_control_dirs, free_cell, _free_indexer) = bound_cell();
-        let mut free = Vec::new();
-        let mut beside = Vec::new();
-        for _ in 0..PROBES {
-            let (_shutdown, stop) = the_stop_over(&free_cell);
-            free.push(a_timer_behind().await);
-            tokio::time::timeout(HANG_GUARD, stop)
-                .await
-                .expect("fixture: the stop over a free cell did not end")
-                .expect("the stop's task");
-
-            let (_dirs, cell, indexer) = bound_cell();
-            let (release, writer) = hold_until_let_go(&cell);
-            // Scheduled first: a wait for the cell here parks the only
-            // worker, and the timer behind it cannot fire.
-            let (_shutdown, stop) = the_stop_over(&cell);
-            beside.push(a_timer_behind().await);
-            let cancelled_while_held = indexer.cancel_requested();
-            let _ = release.send(());
-            let let_go_by_the_test = writer.join().expect("workspace cell writer");
-            assert!(
-                let_go_by_the_test,
-                "the stop's wait for the workspace cell starved unrelated async progress"
-            );
-            assert!(
-                !cancelled_while_held,
-                "fixture: the reindex was cancelled while the cell was held"
-            );
-            tokio::time::timeout(HANG_GUARD, stop)
-                .await
-                .expect("the stop's task did not end once the cell was let go")
-                .expect("the stop's task");
-            assert!(
-                indexer.cancel_requested(),
-                "the stop did not cancel the reindex once the cell was let go"
-            );
-        }
-
-        let (free, beside) = (held_cell::median(free), held_cell::fastest(beside));
-        assert!(
-            held_cell::at_the_controls_pace(beside, free),
-            "the stop's wait for a held workspace cell held unrelated async work \
-             back: its timer took {beside:?} at the fastest, beside a stop over a free cell {free:?}"
-        );
-    }
-
-    /// The host's look at a tenant's workspace beside a cell that a storage
-    /// reset or a metadata import holds: none at once, and the workspace
-    /// once the cell is let go.
-    ///
-    /// "At once" is read two ways. By order: each look answers while the
-    /// hold is still in place, since the test lets go only once it has the
-    /// answer. By pace: the looks beside the hold take no longer than looks
-    /// at the free cell timed between them, so a look that waits for the
-    /// cell for a while and then answers none reds too. Each look runs on a
-    /// thread of its own, so one that makes an unbounded wait for the cell
-    /// ends this test red at the hang guard and not hung.
-    #[tokio::test]
-    async fn the_hosts_look_at_a_held_cell_answers_none_at_once_and_the_workspace_once_let_go() {
-        use crate::doc_sessions::held_cell;
-        use chan_library::WorkspaceCellHandle;
-        let (_dirs, cell, _indexer) = bound_cell();
-        let handle = Arc::new(CellHandle {
-            cell: Arc::clone(&cell),
-            state: Weak::new(),
-        });
-        let look = || {
-            let looking = Arc::clone(&handle);
-            answered_on_a_thread(move || looking.workspace().is_some())
-        };
-        let mut free = Vec::new();
-        let mut beside = Vec::new();
-        for _ in 0..PROBES {
-            let (answer, took, thread) = look();
-            // Checked before the join: a look at a free cell that never
-            // answers reds here rather than holding the join.
-            assert_eq!(answer, Ok(true), "fixture: the look at a free cell");
-            thread.join().expect("the look's thread");
-            free.push(took);
-            let hold = held_cell::hold(&cell);
-            let (answer, took, thread) = look();
-            drop(hold);
-            thread.join().expect("the look's thread");
-            assert_eq!(
-                answer,
-                Ok(false),
-                "the host's look at a held workspace cell did not answer none while it was held"
-            );
-            beside.push(took);
-        }
-
-        let (free, beside) = (held_cell::median(free), held_cell::fastest(beside));
-        assert!(
-            held_cell::at_the_controls_pace(beside, free),
-            "the host's look at a held workspace cell took {beside:?} at the fastest, past the pace \
-             of a look at the free cell, {free:?}: it did not answer none at once"
-        );
-        assert!(
-            handle.workspace().is_some(),
-            "the host's look did not answer the workspace once the cell was let go"
-        );
-    }
-
-    /// The host's reindex cancel beside a held cell returns at once and
-    /// reaches no indexer, and cancels once the cell is let go. As with the
-    /// look, "at once" is that it returns while the hold is still in place,
-    /// and at the pace of a cancel of a free cell timed between; that cell
-    /// is another one, since a cancel there reaches its indexer.
-    #[tokio::test]
-    async fn the_hosts_reindex_cancel_beside_a_held_cell_returns_at_once_and_cancels_once_let_go() {
-        use crate::doc_sessions::held_cell;
-        use chan_library::WorkspaceCellHandle;
-        let (_dirs, cell, indexer) = bound_cell();
-        let (_control_dirs, free_cell, _free_indexer) = bound_cell();
-        let handle = Arc::new(CellHandle {
-            cell: Arc::clone(&cell),
-            state: Weak::new(),
-        });
-        let free_handle = Arc::new(CellHandle {
-            cell: free_cell,
-            state: Weak::new(),
-        });
-        let cancel = |handle: &Arc<CellHandle>| {
-            let cancelling = Arc::clone(handle);
-            answered_on_a_thread(move || cancelling.cancel_reindex())
-        };
-        let mut free = Vec::new();
-        let mut beside = Vec::new();
-        for _ in 0..PROBES {
-            let (answer, took, thread) = cancel(&free_handle);
-            // Checked before the join, as for the look.
-            assert_eq!(answer, Ok(()), "fixture: the cancel of a free cell");
-            thread.join().expect("the cancel's thread");
-            free.push(took);
-            let hold = held_cell::hold(&cell);
-            let (answer, took, thread) = cancel(&handle);
-            let cancelled_while_held = indexer.cancel_requested();
-            drop(hold);
-            thread.join().expect("the cancel's thread");
-            assert_eq!(
-                answer,
-                Ok(()),
-                "the host's reindex cancel waited for a held workspace cell"
-            );
-            assert!(
-                !cancelled_while_held,
-                "the host's reindex cancel reached the indexer of a held cell"
-            );
-            beside.push(took);
-        }
-
-        let (free, beside) = (held_cell::median(free), held_cell::fastest(beside));
-        assert!(
-            held_cell::at_the_controls_pace(beside, free),
-            "the host's reindex cancel beside a held workspace cell took {beside:?} at the fastest, \
-             past the pace of a cancel of a free cell, {free:?}: it did not return at once"
-        );
-        handle.cancel_reindex();
-        assert!(
-            indexer.cancel_requested(),
-            "the host's reindex cancel did not cancel once the cell was let go"
-        );
-    }
-
-    /// The host's calls into the tenant at `stored`, spawned ahead of a
-    /// timer on a runtime of one worker: what they answered (the workspace
-    /// read mounted, the open handed the mount back), and how long they and
-    /// the timer behind them took from the spawn. A call that waits on the
-    /// worker holds the timer back with it.
-    #[cfg(unix)]
-    async fn the_hosts_calls_and_a_timer(
-        host: &Arc<chan_library::WorkspaceHost>,
-        stored: &std::path::Path,
-        config: &ServeConfig,
-    ) -> ((bool, bool), Duration) {
-        let started = std::time::Instant::now();
-        // Scheduled first: a wait for the cell here parks the only worker,
-        // and the timer behind it cannot fire.
-        let calls = tokio::spawn({
-            let host = Arc::clone(host);
-            let stored = stored.to_path_buf();
-            let config = config.clone();
-            async move {
-                let mounted = host.is_workspace_mounted_by_key(&stored);
-                host.cancel_all_reindex();
-                let handed_back = host
-                    .open_or_get_registered_workspace(&stored, config)
-                    .await
-                    .is_ok();
-                (mounted, handed_back)
-            }
-        });
-        a_timer_behind().await;
-        let answers = tokio::time::timeout(HANG_GUARD, calls)
-            .await
-            .expect("the host's calls did not answer")
-            .expect("the host's calls");
-        (answers, started.elapsed())
-    }
-
-    /// While a storage reset holds a mounted tenant's cell, the host's calls
-    /// into that tenant keep no runtime worker: the workspace reads mounted
-    /// by the root its registry row stores, the reindex cancel of every
-    /// tenant returns, and an open of the mounted root hands the mount back
-    /// without its revalidation.
-    ///
-    /// The reset is held past its admission by its test gate. The calls
-    /// answer, and unrelated async work behind them on the runtime's only
-    /// worker runs, while the gate still holds, since the test lets it go
-    /// only after both, and at the pace of the same calls into the tenant
-    /// before the reset, when its cell was free. Calls that make an
-    /// unbounded wait for the cell hold the gate until it runs out by
-    /// itself, which the test reads from its release, red and not hung;
-    /// calls that wait on the worker for a while and then go on hold the
-    /// timer back by that while, past the free cell's pace.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_hosts_calls_into_a_tenant_whose_cell_a_reset_holds_keep_no_worker() {
-        use crate::doc_sessions::held_cell;
-        use tower::ServiceExt;
-        let cfg = tempfile::tempdir().expect("config dir");
-        let root = tempfile::tempdir().expect("workspace root");
-        let library = Library::open_at(cfg.path().join("config.toml")).expect("library");
-        let stored = library
-            .register_workspace(root.path())
-            .expect("register workspace")
-            .root_path;
-        let host = Arc::new(chan_library::WorkspaceHost::new(library, route_builder()));
-        let config = ServeConfig {
-            addr: "127.0.0.1:0".parse().expect("address"),
-            no_token: true,
-            prefix: "/held".to_string(),
-            idle_timeout: None,
-            open_browser: false,
-            search_aggression: None,
-            settings_disabled: false,
-            verbose: false,
-        };
-        host.open_or_get_registered_workspace(&stored, config.clone())
-            .await
-            .expect("mount the workspace");
-        let mut free = Vec::new();
-        for _ in 0..PROBES {
-            let (answers, took) = the_hosts_calls_and_a_timer(&host, &stored, &config).await;
-            assert_eq!(
-                answers,
-                (true, true),
-                "fixture: the host's calls into the tenant before the reset"
-            );
-            free.push(took);
-        }
-
-        let (entered, held) = tokio::sync::oneshot::channel();
-        let (release, released) = mpsc::channel();
-        crate::routes::install_test_session_close_gate(&stored, entered, released);
-        let reset = axum::http::Request::post("/held/api/storage/reset")
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(r#"{"mode":"workspace"}"#))
-            .expect("the reset's request");
-        let mut resetting = tokio::spawn(Arc::clone(&host).router().oneshot(reset));
-        // Admission and teardown before the gate can take arbitrarily long
-        // on a loaded host. Read its arrival, or a reset that ended without
-        // arriving, rather than timing that fixture work.
-        tokio::select! {
-            entered = held => entered.expect("fixture: the reset's gate was dropped"),
-            result = &mut resetting => panic!("fixture: the reset ended before its hold: {result:?}"),
-        }
-
-        let mut beside = Vec::new();
-        let mut answers = Vec::new();
-        for _ in 0..PROBES {
-            let (answered, took) = the_hosts_calls_and_a_timer(&host, &stored, &config).await;
-            answers.push(answered);
-            beside.push(took);
-        }
-        let look_while_held = host.live_workspace(&stored).is_some();
-        // A gate that ran out by itself has dropped its receiver.
-        let let_go_by_the_test = release.send(()).is_ok();
-        assert!(
-            let_go_by_the_test,
-            "the host's calls or unrelated async progress waited for a held workspace cell: \
-             the reset's gate ran out by itself"
-        );
-        let reset_status = tokio::time::timeout(HANG_GUARD, resetting)
-            .await
-            .expect("the reset did not answer once its gate was released")
-            .expect("the reset's task")
-            .expect("the reset's response")
-            .status();
-
-        assert!(
-            answers.iter().all(|answered| *answered == (true, true)),
-            "beside a held cell: (the workspace read mounted, the open handed the mount back) \
-             for each call: {answers:?}"
-        );
-        assert!(
-            !look_while_held,
-            "fixture: the cell was not held while the host's calls ran"
-        );
-        let (free, beside) = (held_cell::median(free), held_cell::fastest(beside));
-        assert!(
-            held_cell::at_the_controls_pace(beside, free),
-            "the host's calls into a tenant whose cell a reset holds held unrelated async \
-             work back: they and a timer took {beside:?} at the fastest, against {free:?} with the cell free"
-        );
-        assert_eq!(
-            reset_status,
-            axum::http::StatusCode::OK,
-            "fixture: the reset did not complete"
-        );
-        assert!(
-            host.live_workspace(&stored).is_some(),
-            "the host's look did not answer the workspace once the reset let its cell go"
-        );
-        host.close_workspace("/held", true)
-            .await
-            .expect("close the workspace");
-    }
+    path_gate::host::test_workspace_router(&state, extension_catalog)
 }
 
 #[cfg(test)]
 mod bulk_transfer_construction_tests {
     use super::*;
     use crate::bulk_transfer::{BulkTransferLane, ACTIVE_CAPACITY, WAITING_CAPACITY};
+    use chan_workspace::Library;
 
     /// A launcher host ends its route layer's lane with itself. The launcher
     /// router installed as the host's root fallback holds the host; while the
@@ -3261,12 +1070,15 @@ mod bulk_transfer_construction_tests {
 #[cfg(test)]
 mod tenant_builder_tests {
     use super::*;
+    use crate::auth::load_or_create_token;
     use crate::control_socket::{transport, ControlResponse};
     use crate::route_authority::{
         test_support::mounted_routes, Verb, FALLBACK, TERMINAL_TENANT, WORKSPACE_TENANT,
     };
     use axum::http::StatusCode;
+    use chan_workspace::Library;
     use std::collections::BTreeSet;
+    use std::path::PathBuf;
     use tower::ServiceExt;
 
     /// One line-framed control request and its reply over a built tenant's
@@ -3372,53 +1184,49 @@ mod tenant_builder_tests {
         )
         .await
         .unwrap();
-        let mut terminal_app = build_tenant_app(
-            TenantBuild {
-                library: library.clone(),
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: None,
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Standalone,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut terminal_app = build_terminal_app(
+            library.clone(),
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: None,
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Standalone,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .unwrap();
         // The durable terminal: the one kind that carries a session store and
         // the Files surface.
         let session_dir = tempfile::tempdir().unwrap();
-        let mut files_app = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: Some(session_dir.path().to_path_buf()),
-                    drafts_store_root: None,
-                    cwd: None,
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Standalone,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut files_app = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: Some(session_dir.path().to_path_buf()),
+                drafts_store_root: None,
+                cwd: None,
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Standalone,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .unwrap();
         // Every built tenant serves at once: its path gate opened once its
         // records were loaded.
         for state in [&workspace_app.state, &terminal_app.state, &files_app.state] {
-            let probe = async { state.gate.try_admit(crate::path_gate::Op::Read, "a.md") };
+            let probe = async { state.workspace.test_gate().test_admits_read("a.md") };
             assert!(
-                crate::path_gate::top_level(probe).await.is_some(),
+                crate::path_gate::top_level(probe).await,
                 "a built tenant's path gate is open"
             );
         }
@@ -3442,7 +1250,7 @@ mod tenant_builder_tests {
         ] {
             let expected: BTreeSet<_> = table
                 .iter()
-                .map(|(verb, path, _)| (*verb, format!("{}{path}", config.prefix)))
+                .map(|(verb, path, ..)| (*verb, format!("{}{path}", config.prefix)))
                 .collect();
             // The Debug walker sees nested method routes but not the nested
             // fallback. Include that row by walking the tenant's inner router.
@@ -3623,26 +1431,16 @@ mod tenant_builder_tests {
         assert!(workspace_app.mcp_bridge.is_some());
         assert!(terminal_app.mcp_bridge.is_none());
         assert!(files_app.mcp_bridge.is_none());
-        assert_eq!(workspace_app.state.workspace_root, workspace_root);
+        assert_eq!(*workspace_app.state.workspace.test_root(), workspace_root);
         assert_eq!(workspace_app.state.token.as_ref(), Some(&persisted_token));
         assert_eq!(
-            terminal_app.state.workspace_root,
+            *terminal_app.state.workspace.test_root(),
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
         );
         assert_ne!(terminal_app.state.token, workspace_app.state.token);
-        assert!(workspace_app
-            .state
-            .workspace_cell
-            .try_read()
-            .unwrap()
-            .is_some());
-        assert!(terminal_app
-            .state
-            .workspace_cell
-            .try_read()
-            .unwrap()
-            .is_none());
-        assert!(files_app.state.workspace_cell.try_read().unwrap().is_none());
+        assert!(!workspace_app.state.workspace.test_cell().is_empty());
+        assert!(terminal_app.state.workspace.test_cell().is_empty());
+        assert!(files_app.state.workspace.test_cell().is_empty());
         // Only the durable terminal carries its session store and the Files
         // surface, and the surface follows the platform gate the builder
         // applies.
@@ -3709,7 +1507,9 @@ mod terminal_router_tests {
     use crate::terminal_sessions::{
         AttachHandle, CloseReason, CreateOptions, RestartOverrides, SessionEvent,
     };
+    use chan_workspace::Library;
     use portable_pty::PtySize;
+    use std::path::PathBuf;
 
     const HOSTED_ENGINE_CHILD: &str = "CHAN_TEST_HOSTED_TERMINAL_ENGINE_CHILD";
     const HOSTED_ENGINE_TEST: &str =
@@ -3774,26 +1574,24 @@ mod terminal_router_tests {
             settings_disabled: false,
             verbose: false,
         };
-        let artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: Some(cwd.path().to_path_buf()),
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Unsupported,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let artifacts = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: Some(cwd.path().to_path_buf()),
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Unsupported,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .expect("build terminal app");
-        assert_eq!(artifacts.state.workspace_root, cwd.path());
+        assert_eq!(*artifacts.state.workspace.test_root(), cwd.path());
         assert_eq!(
             chan_library::terminal_tenant_root(None),
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
@@ -3823,22 +1621,20 @@ mod terminal_router_tests {
         let build = |token_file: Option<PathBuf>, no_token: bool| {
             let library = library.clone();
             async move {
-                let mut artifacts = build_tenant_app(
-                    TenantBuild {
-                        library,
-                        tenant: TenantKind::Terminal {
-                            session_dir: None,
-                            drafts_store_root: None,
-                            cwd: None,
-                            token_file,
-                        },
-                        desktop: DesktopBridge::default(),
-                        unserve: chan_library::UnserveMode::Unsupported,
-                        control_identity: None,
-                        bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                        client_sessions: chan_library::client_sessions::ClientSessions::new(),
+                let mut artifacts = build_terminal_app(
+                    library,
+                    chan_library::TerminalTenantOptions {
+                        program: None,
+                        session_dir: None,
+                        drafts_store_root: None,
+                        cwd: None,
+                        token_file,
                     },
                     &config(no_token),
+                    DesktopBridge::default(),
+                    chan_library::UnserveMode::Unsupported,
+                    None,
+                    crate::bulk_transfer::BulkTransferLane::new(),
                 )
                 .await
                 .expect("build terminal app");
@@ -3929,22 +1725,20 @@ mod terminal_router_tests {
             settings_disabled: false,
             verbose: false,
         };
-        let mut artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: Some(home.path().to_path_buf()),
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Unsupported,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut artifacts = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: Some(home.path().to_path_buf()),
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Unsupported,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .expect("build terminal app");
@@ -4009,22 +1803,20 @@ mod terminal_router_tests {
             settings_disabled: false,
             verbose: false,
         };
-        let mut artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: None,
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Unsupported,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut artifacts = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: None,
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Unsupported,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .expect("build terminal app");

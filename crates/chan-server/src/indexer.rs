@@ -31,7 +31,9 @@ use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+#[path = "indexer/reports.rs"]
 pub(crate) mod reports;
+#[path = "indexer/spine.rs"]
 pub(crate) mod spine;
 
 const VCS_BURST_REBUILD_THRESHOLD: usize = 64;
@@ -351,6 +353,55 @@ impl Indexer {
     /// to `Building` when the worker picks the request up.
     pub fn request_rebuild(&self) {
         self.rebuild_requester.request();
+    }
+}
+
+#[cfg(test)]
+impl Indexer {
+    /// An indexer that does nothing, for a test that needs a cell filled
+    /// over a workspace it holds bare: it knows no workspace, so it installs
+    /// no recovery driver and a rebuild asked of it reaches nothing, and its
+    /// two tasks have no work. It needs no runtime, so a test with none can
+    /// build it.
+    pub(crate) fn test_inert() -> Self {
+        // A task with nothing to do, on the caller's runtime or, for a
+        // caller with none, on one dropped at once: the handle outlives it.
+        fn idle_task() -> JoinHandle<()> {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => runtime.spawn(async {}),
+                Err(_) => tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("a runtime for an idle task")
+                    .spawn(async {}),
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (events_tx, _) = broadcast::channel(1);
+        let (tx, _) = mpsc::unbounded_channel();
+        Self {
+            spine: Arc::default(),
+            reports: reports::Jobs::new(events_tx, cancel.clone()),
+            status: Arc::new(Mutex::new(IndexStatus::Idle {
+                indexed_docs: 0,
+                indexed_vectors: 0,
+                model: chan_workspace::DEFAULT_MODEL.to_owned(),
+                embedding: None,
+            })),
+            telemetry: Arc::new(Mutex::new(IndexerTelemetry {
+                queue_depth: 0,
+                last_event_at: None,
+                last_settled_at: None,
+                coalesced_rebuild: false,
+            })),
+            rebuild_requester: RebuildRequester {
+                workspace: Weak::new(),
+            },
+            cancel,
+            workspace: Weak::new(),
+            recovery_driver: Arc::new(CoordinatorDriver { tx }),
+            _watcher_task: idle_task(),
+            _coordinator_task: idle_task(),
+        }
     }
 }
 
@@ -2076,6 +2127,7 @@ fn publish_idle_status(workspace: &Workspace, shared: &IndexerShared) -> bool {
 }
 
 #[cfg(test)]
+#[path = "indexer/source_error_tests.rs"]
 mod source_error_tests;
 
 #[cfg(test)]
@@ -3896,8 +3948,8 @@ mod tests {
 
     // `install_workspace_cell` spawns a second indexer over the same workspace
     // when a reset or import drain fails, and a handler's clone of the first
-    // `Arc<Indexer>` (`AppState::try_indexer`) can drop after that. The first
-    // indexer's drop must leave the second one's driver installed.
+    // `Arc<Indexer>` (`TenantWorkspace::snapshot`) can drop after that. The
+    // first indexer's drop must leave the second one's driver installed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_an_earlier_indexer_keeps_a_later_ones_driver() {
         let (_cfg, dir, workspace) = setup_workspace();

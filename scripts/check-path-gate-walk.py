@@ -188,8 +188,9 @@ The walk reads every Rust file of the server crate without compiling it:
 - Path-taking wrappers: a pinned write (a matched exception or a matched
   wrapper call) whose destination names a path parameter of its fn, other
   than `self` (declared `&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`,
-  `impl AsRef<Path>` or a generic bounded by `AsRef<Path>`), directly or
-  through those bindings followed transitively, makes the fn a wrapper.
+  `FilesystemUpload`, `&FilesystemUpload`, `impl AsRef<Path>` or a generic
+  bounded by `AsRef<Path>`), directly or through those bindings followed
+  transitively, makes the fn a wrapper.
   Parameter types and bounds are read where the fn is declared, so an
   import or type alias of a path type counts as one. A call of a wrapper is
   a path call whose callee resolves to it, however it is spelled (a
@@ -4992,9 +4993,8 @@ _RECEIVER_KEYWORDS = frozenset({"self", "Self", "super", "crate", "await"})
 # Expressions that end at their block, so a `match` branch holding one needs
 # no comma before the next branch.
 _BLOCK_EXPRESSIONS = frozenset({"if", "match", "loop", "while", "for", "unsafe", "async"})
-# Declared parameter types that carry a path: `&Path`, `PathBuf`, `&PathBuf`
-# and `&WorkspacePaths` (a path list), by their last segment.
-_PATH_TYPES = {"Path": True, "PathBuf": False, "WorkspacePaths": True}
+# Path-bearing parameter types by last segment. True requires a reference.
+_PATH_TYPES = {"Path": True, "PathBuf": False, "WorkspacePaths": True, "FilesystemUpload": False}
 
 
 def joined_text(trees: list) -> str:
@@ -6236,8 +6236,8 @@ def path_generics(generics: list, where: list, scope: Optional[TypeScope] = None
 
 
 def is_path_type(ty: list, generic_paths: frozenset, scope: Optional[TypeScope] = None) -> bool:
-    """`&Path`, `PathBuf`, `&PathBuf`, `&WorkspacePaths`, `impl AsRef<Path>`
-    or a generic bounded by `AsRef<Path>`, by reference or by value. With
+    """A type in `_PATH_TYPES`, `impl AsRef<Path>` or a generic bounded
+    by `AsRef<Path>`, by reference or by value as the type allows. With
     `scope`, a type's names are also read as what they resolve to there,
     and a type alias of anything else as its aliased type where the alias
     is written."""
@@ -6822,7 +6822,7 @@ def collision_names(policy: "PolicyConfig") -> frozenset:
 # Policy
 # ---------------------------------------------------------------------------
 
-# Base classes of the `impl Workspace` public methods.
+# The classes of the `impl Workspace` public methods.
 INVENTORY_CONTENT = (
     "stage_atomic_stream", "commit_staged", "commit_staged_create_only", "stage_create_stream",
     "commit_staged_create_new", "commit_staged_judged", "publish_staged_text_judged",
@@ -6832,12 +6832,22 @@ INVENTORY_CONTENT = (
     "remove", "remove_if_empty", "trash_restore", "trash_purge", "trash_empty", "import_contacts",
     "import_contacts_with", "rename", "copy", "rename_with_link_rewrite",
     "rename_with_link_rewrite_checked", "rename_with_link_rewrite_with", "promote_draft",
+    "create_file_in_existing", "create_file_in_existing_reported", "write_text_reported", "make_folder",
+    "remove_owned_folder", "feed_stage", "sync_staged_create", "sync_staged_replace", "sync_staged_judged",
+    "rename_planned", "stage_copy", "publish_staged_copy", "discard_removal", "remove_planned",
+    "stage_removal", "discard_staged", "remove_staged", "recopy_drifted", "remove_verified",
+    "release_leftovers", "stage_promotion", "publish_promotion", "settle_promotion",
+    "discard_promotion", "apply_contact", "rewrite_candidate",
     # A write preflight: it creates missing parent folders and an atomic temporary.
     "ensure_writable",
 )
 INVENTORY_SIDECAR = (
     "create_draft", "keep_recovered_draft", "create_draft_dir", "discard_draft",
     "discard_broken_draft", "put_session", "delete_session",
+    "retire_promoted_draft",
+    # A recovered original's stage published as a draft, and a kept draft's
+    # files synced and proven again.
+    "publish_recovered_original", "reprove_recovered_draft",
 )
 INVENTORY_SETTINGS = (
     "set_semantic_enabled", "set_semantic_model", "clear_semantic_index", "set_reports_enabled",
@@ -6848,6 +6858,7 @@ INVENTORY_DERIVED = (
     "reindex", "reindex_with", "reindex_with_aggression", "run_full_rebuild_pass", "index_file",
     "index_file_or_source_error", "forget_file", "forget_subtree", "replay_pending_writes",
     "reconcile", "boot", "refresh_persisted_report_if_owed", "prepare_report",
+    "record_renames", "forget_removed",
 )
 INVENTORY_RECOVERY = (
     "stop_open_recovery", "set_recovery_driver", "clear_recovery_driver", "request_recovery",
@@ -6857,6 +6868,11 @@ INVENTORY_HANDLES = (
     "draft_files", "pin_draft", "begin_draft_lifecycle", "editor_sessions", "graph",
     "listed_files", "scope_policy", "read_bytes_bounded", "read_bytes_bounded_slice",
     "read_cold_text",
+    "open_stage_in_existing", "open_create_stage_in_existing", "copy_source", "copy_folder",
+    "reserve_removal", "try_begin_draft_lifecycle",
+    # It writes a recovered original's stage beside the drafts and answers
+    # it for its caller to publish or drop.
+    "stage_recovered_original",
 )
 INVENTORY_RAW_PATHS = (
     "root", "canonical_root", "resolve_physical_path", "resolve_write_target",
@@ -6868,6 +6884,16 @@ INVENTORY_MAINTENANCE = (
     "report_for_files_cancelable", "report_for_dir", "language_page",
     # It sweeps expired trash entries before it lists.
     "trash_list",
+)
+# Trusted-only reads that plan a write or check one.
+INVENTORY_PLANS = (
+    "missing_folders", "plan_rename", "plan_removal", "verify_removal", "rewrite_candidates",
+    "plan_promotion", "plan_contacts_import", "verify_promotion_source",
+    # A look at one side of a choice; the handles it keeps open are the
+    # ones a recovered original's stage copies the side through.
+    "classify_side",
+    # A move's link rewrite planned; it changes no file, graph row or log.
+    "preview_rewrite",
 )
 INVENTORY_READS = (
     "bootstrap", "bootstrap_dir", "classify_workspace_path", "contacts", "contacts_filtered",
@@ -6900,11 +6926,11 @@ INVENTORY_TABLE = (
     ("handles", INVENTORY_HANDLES),
     ("raw-paths", INVENTORY_RAW_PATHS),
     ("maintenance", INVENTORY_MAINTENANCE),
+    ("plans", INVENTORY_PLANS),
     ("reads", INVENTORY_READS),
 )
-# Every class an inventory entry may carry; `plans` (trusted-only reads that
-# plan a write) joins the table once such methods exist.
-INVENTORY_CLASSES = tuple(name for name, _ in INVENTORY_TABLE) + ("plans",)
+# Every class an inventory entry may carry.
+INVENTORY_CLASSES = tuple(name for name, _ in INVENTORY_TABLE)
 
 TARGET_OSES = ("linux", "macos", "windows")
 # chan-server's feature sets: none, the default `embeddings`, and the
@@ -7051,6 +7077,7 @@ COLLISION_METHODS = (
     ("create_atomic_stream", "MiniWorkspace::create_atomic_stream"),
     ("resolve_write_target", "MiniWorkspace::resolve_write_target"),
     ("create_draft", "DraftStore::create_draft"),
+    ("report", "chan_revtunnel::server::ControlAttach::report"),
 )
 # The path forms of collision names walked code may write without a site:
 # each an external owner's fn or module, never the facade, the raw workspace,
@@ -7155,12 +7182,14 @@ OUTPUT_EXCEPTIONS = (
                "path", "a published file, renamed into place", source="tmp"),
     _exception("atomic_file.rs", "set_unix_mode", ".set_permissions", "file",
                "a published file's temporary, its unix mode"),
-    # The terminal tenant's external upload; the base has no `Outside`
-    # destination, and its downloads write nothing.
-    _exception("routes/transfer.rs", "terminal_upload_stream_sync", "tempfile::NamedTempFile::new_in", "abs_dir",
-               "a terminal upload's temporary in its destination directory"),
-    _exception("routes/transfer.rs", "terminal_upload_stream_sync", ".persist_noclobber", "&target",
-               "a terminal upload, renamed into place without clobbering", source="temp"),
+    # The external no-clobber upload writer, shared by the terminal tenant's
+    # `cs upload` lane and a workspace tenant's upload to a directory in no
+    # registered workspace (the `Outside` arm, whose caller is trusted); the
+    # wrapper calls below pin both. Its downloads write nothing.
+    _exception("routes/transfer.rs", "write_filesystem_upload", "tempfile::NamedTempFile::new_in", "abs_dir",
+               "a filesystem upload's temporary in its destination directory"),
+    _exception("routes/transfer.rs", "write_filesystem_upload", ".persist_noclobber", "&publication",
+               "a filesystem upload, renamed into place without clobbering", source="temp"),
 )
 
 
@@ -7176,7 +7205,10 @@ def _site(file: str, fn: str, receiver: str, name: str, output: str) -> Collisio
 # upload, `attach_once` for attachment). The standalone binary reads
 # (`read_bytes_bounded`, `read_bytes_bounded_slice`) move behind the trusted
 # body projection and the standalone store's construction moves into
-# `path_gate::host`, so neither has an entry.
+# `path_gate::host`, so neither has an entry. The rest remove entries from
+# std maps, sets, queues and strings, strip http headers, register notify
+# watches, and call the chan-library client, devserver and gateway
+# registries, the systemd fd store and a tunnel's control attach.
 COLLISION_SITES = (
     _site("routes/extensions.rs", "strip_request_headers", "headers", "remove",
           "a private header stripped from a request before it is proxied"),
@@ -7210,6 +7242,97 @@ COLLISION_SITES = (
           "the standalone promote's target, resolved in the capability root"),
     _site("control_socket.rs", "standalone_open_target", "fs", "create_file",
           "the empty file a standalone window opens on a missing path"),
+    _site("bulk_transfer.rs", "SharedLane::cancel", "inner.queue", "remove",
+          "a cancelled job, taken out of its bulk transfer lane's queue"),
+    _site("bulk_transfer.rs", "SharedLane::withdraw_queued", "inner.queue", "remove",
+          "a queued job, withdrawn from its bulk transfer lane's queue"),
+    _site("bus.rs", "ScopeRegistry::unsubscribe", "sub.dirs", "remove",
+          "a directory a subscriber stops watching"),
+    _site("bus.rs", "ScopeRegistry::unregister", "inner.subscribers", "remove",
+          "a disconnected subscriber of the scope registry"),
+    _site("bus.rs", "ScopeRegistry::drop_scope_member", "set", "remove",
+          "a subscriber leaving one directory's scope"),
+    _site("bus.rs", "ScopeRegistry::drop_scope_member", "inner.scopes", "remove",
+          "a directory scope whose last member left"),
+    _site("config_watch.rs", "start", "watcher", "watch",
+          "the chan config directory's notify watch"),
+    _site("control_client_sessions.rs", "handle_client_self", "registry", "rename",
+          "a client's name in the chan-library client sessions"),
+    _site("devserver.rs", "StartupCoordinator::open_tenant",
+          "self.inner.lock().unwrap_or_else(|e|e.into_inner()).closed", "remove",
+          "a tenant prefix the startup coordinator stops refusing"),
+    _site("devserver.rs", "StartupCoordinator::settle", "inner.pending", "remove",
+          "a settled mount attempt of the startup coordinator"),
+    _site("devserver.rs", "DevserverState::remove_finished_tombstone", "workspaces", "remove",
+          "a forgotten workspace's finished tombstone among the devserver's mounts"),
+    _site("devserver.rs", "DevserverState::forget_workspace", "workspaces", "remove",
+          "a forgotten workspace's record among the devserver's mounts"),
+    _site("devserver/fdstore.rs", "ParkerHook::remove_all", "self.store", "remove",
+          "a parked session's fds, taken out of the systemd fd store by name"),
+    _site("devserver/fdstore.rs", "StartupRestore::from_inherited", "ring_fd_by_name", "remove",
+          "an inherited ring fd, claimed for its session"),
+    _site("devserver/fdstore.rs", "StartupRestore::from_inherited", "fd_by_name", "remove",
+          "an inherited PTY master fd, claimed for its session or cleaned up"),
+    _site("path_locks.rs", "PathGuard::drop", "locks", "remove",
+          "a path lock with no holder or waiter left"),
+    _site("round_trip_bus.rs", "RoundTripBus::cancel",
+          'self.pending.lock().expect("round-trip bus poisoned")', "remove",
+          "an abandoned round trip's reply sender"),
+    _site("round_trip_bus.rs", "RoundTripBus::complete",
+          'self.pending.lock().expect("round-trip bus poisoned")', "remove",
+          "a round trip's reply sender, taken to answer it"),
+    _site("routes/extensions.rs", "rewrite_location", "headers", "remove",
+          "a redirect's loopback `Location` header, stripped from a proxied response"),
+    _site("routes/extensions.rs", "apply_extension_response_policy", "headers", "remove",
+          "the cookie and credentials headers, stripped from an extension's response"),
+    _site("routes/library.rs", "resolve_command_capability", "capabilities", "remove",
+          "a library command capability whose invoking window is gone"),
+    _site("routes/library.rs", "handle_remove_devserver", "reg", "remove",
+          "a devserver entry of the devserver registry"),
+    _site("routes/library.rs", "handle_remove_gateway", "reg", "remove",
+          "a gateway entry of the gateway registry"),
+    _site("routes/mod.rs", "at_editor_socket_end",
+          "TEST_EDITOR_SOCKET_END_HOLDS.lock().unwrap_or_else(|error|error.into_inner())", "remove",
+          "a test's hold on a document socket's end, in a `cfg(test)` block"),
+    _site("routes/sessions.rs", "api_delete_session", "ephemeral_map_lock(&state,app)", "remove",
+          "a deleted session's blob in the tenant's in-memory session map"),
+    _site("routes/transfer.rs", "TransferRegistration::drop",
+          "self.registry.entries.lock().unwrap_or_else(|e|e.into_inner())", "remove",
+          "a finished transfer's cancel registration"),
+    _site("routes/tunnel.rs", "serve_tunnel_control", "attach", "report",
+          "a tunnel's ready or failed answer, reported to the waiting `cs tunnel`"),
+    _site("standalone_mutations.rs", "MutationTicket::drop", "inner.tickets", "remove",
+          "a dropped mutation ticket still in flight"),
+    _site("standalone_mutations.rs", "StandaloneMutationBus::cancel", "self.lock().tickets", "remove",
+          "a failed mutation's echo suppression"),
+    _site("standalone_watch.rs", "ActorState::try_attach", "self.pending", "remove",
+          "a standalone directory, out of the pending set once attached"),
+    _site("standalone_watch.rs", "ActorState::try_attach", "self.watcher", "watch",
+          "a standalone directory's notify watch"),
+    _site("standalone_watch.rs", "ActorState::release_scope", "self.scopes", "remove",
+          "a released standalone directory scope"),
+    _site("standalone_watch.rs", "ActorState::release_scope", "self.watches", "remove",
+          "a standalone directory's watch with no scope left"),
+    _site("standalone_watch.rs", "ActorState::detach", "self.desired", "remove",
+          "a detached standalone directory, out of the desired set"),
+    _site("standalone_watch.rs", "ActorState::detach", "self.pending", "remove",
+          "a detached standalone directory, out of the pending set"),
+    _site("survey.rs", "SurveyBus::finish_turn", "queue", "remove",
+          "a finished turn of a survey queue"),
+    _site("survey.rs", "SurveyBus::finish_turn", "queues", "remove",
+          "an emptied survey queue"),
+    _site("util.rs", "slugify_for_filename", "out", "remove",
+          "a leading `-` of a filename slug"),
+    _site("window_bus.rs", "WindowBus::retire_identification", "self.lock_identifications()", "remove",
+          "a retired window identification"),
+    _site("window_bus.rs", "WindowBus::retire_export", "self.lock_exports()", "remove",
+          "an export job retired with its upload awaited"),
+    _site("window_bus.rs", "WindowBus::retire_export_now", "self.lock_exports()", "remove",
+          "an export job retired as its handler is dropped"),
+    _site("window_bus.rs", "WindowBus::retire_export_if_quiet_elapsed", "self.lock_exports()", "remove",
+          "an export job retired once its quiet period elapsed"),
+    _site("window_bus.rs", "WindowBus::complete", "self.lock_exports()", "remove",
+          "an export job its window answered"),
 )
 
 
@@ -7263,20 +7386,23 @@ WRAPPERS = (
     # No walked caller: the desktop shell starts the desktop listener.
     _wrapper("handoff.rs", "start_listener", "socket_path"),
     _wrapper("devserver.rs", "start_registry_reload_watcher", "registry_path"),
-    # Model caches and the terminal upload.
+    # Model caches and the external upload writer.
     _wrapper("routes/index.rs", "create_model_cache", "cache_dir"),
+    _wrapper("routes/transfer.rs", "write_filesystem_upload", "requested_dir"),
     _wrapper("routes/transfer.rs", "terminal_upload_stream_sync", "abs_dir"),
     _wrapper("routes/transfer.rs", "stream_terminal_upload", "abs_dir"),
+    # Only the trusted upload resolver calls this, on its Outside arm.
+    _wrapper("routes/transfer.rs", "stream_resolved_upload", "upload"),
 )
 
 # Walked calls of the wrappers, each with its destination. A free fn is
 # matched by its resolved path, a method by its name and argument count, so
 # a method of another type with the same name and arity is listed as well.
-# The token loads at lib.rs:816 (`load_or_create_token(workspace.paths())`)
-# and lib.rs:824 (`load_or_create_token_at(path)`), the MCP bridge start at
-# lib.rs:1037 and the session blob deletes at lib.rs:1232 and 1234 sit in
-# `build_tenant_app`, which moves into `path_gate::host` and leaves the walk,
-# so they have no entry.
+# The token loads (`load_or_create_token(workspace.paths())`,
+# `load_or_create_token_at(path)`), the MCP bridge start and the session
+# blob deletes of a discarded window sit in `build_tenant_app`
+# (path_gate/host/tenant.rs), which the walk trusts, so they have no entry.
+# The control socket's two starts stay in lib.rs's `start_control_socket`.
 WRAPPER_CALLS = (
     _wrapper_call("config.rs", "ServerConfig::save", ".save_to", "&default_path()"),
     _wrapper_call("config.rs", "ServerConfig::save_to", "crate::store::save_toml", "path"),
@@ -7327,9 +7453,16 @@ WRAPPER_CALLS = (
     _wrapper_call("devserver.rs", "run_devserver_body", "start_registry_reload_watcher",
                   "host.library().config_path()"),
     _wrapper_call("routes/index.rs", "api_semantic_download", "create_model_cache", "&cache_dir"),
+    # The external upload writer: the terminal tenant's `cs upload` lane,
+    # from the directory its request names, and a workspace tenant's upload
+    # classed in no registered workspace, through the directory the request
+    # named (the writer publishes where it resolved and refuses a change).
+    _wrapper_call("routes/transfer.rs", "terminal_upload_stream_sync", "write_filesystem_upload", "abs_dir"),
     _wrapper_call("routes/transfer.rs", "stream_terminal_upload", "terminal_upload_stream_sync", "&abs_dir"),
     _wrapper_call("routes/transfer.rs", "filesystem_upload_response", "stream_terminal_upload",
                   "abs_from_terminal_path(&destination.dir)"),
+    _wrapper_call("routes/transfer.rs", "stream_resolved_upload", "write_filesystem_upload",
+                  "upload.requested_dir()"),
 )
 
 

@@ -9,9 +9,8 @@ use axum::Json;
 use serde::Serialize;
 
 use super::preferences::{preferences_view, PreferencesView};
-use crate::collab_sessions::{DraftCause, RecoveryNotice};
 use crate::error::{err, err_state};
-use crate::routes::files::{FileIdentity, FileRoot};
+use crate::path_gate::read::{ReadRefused, WorkspaceReadView, WorkspaceWarning};
 use crate::routes::{blocking_response, run_blocking};
 use crate::state::AppState;
 
@@ -34,32 +33,20 @@ struct WorkspaceInfo {
     warnings: Vec<WorkspaceWarning>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct WorkspaceWarning {
-    pub(crate) kind: &'static str,
-    pub(crate) path: String,
-    pub(crate) message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) source: Option<FileIdentity>,
-    /// Keep the scan's bare name for row matching even when the store path
-    /// has a different spelling through a symlinked parent.
-    #[serde(skip)]
-    pub(crate) draft_name: Option<String>,
-}
-
 pub async fn api_get_workspace(State(state): State<Arc<AppState>>) -> Response {
     workspace_info_response(state, "workspace info").await
 }
 
 async fn workspace_info_response(state: Arc<AppState>, label: &'static str) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    let result = run_blocking(label, move || workspace_info(&state, &workspace)).await;
+    let result = run_blocking(label, move || workspace_info(&state, &view)).await;
     match result {
         Ok(Ok(info)) => Json(info).into_response(),
-        Ok(Err(message)) => err(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Ok(Err(ReadRefused::Stale(error))) => err_state(&error),
+        Ok(Err(ReadRefused::Failed(message))) => err(StatusCode::INTERNAL_SERVER_ERROR, message),
         Err(failed) => failed.into_response(),
     }
 }
@@ -75,11 +62,11 @@ async fn workspace_info_response(state: Arc<AppState>, label: &'static str) -> R
 /// and must not block the async runtime (a large workspace is a non-
 /// trivial stat sweep).
 pub async fn api_workspace_bootstrap(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let view = match state.workspace.read_view() {
+        Ok(view) => view,
         Err(error) => return err_state(&error),
     };
-    match run_blocking("bootstrap", move || workspace.bootstrap()).await {
+    match run_blocking("bootstrap", move || view.bootstrap()).await {
         Ok(Ok(tree)) => Json(tree).into_response(),
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(failed) => failed.into_response(),
@@ -115,162 +102,50 @@ pub async fn api_cloud_workspaces() -> Response {
     .await
 }
 
-/// Build a `WorkspaceInfo` from current registry state.
+/// Build a `WorkspaceInfo` from current registry state. A view that is no
+/// longer the cell's own by the time one of its reads has run is the
+/// refusal; a preferences view that cannot be built is the failure.
 fn workspace_info(
     state: &AppState,
-    workspace: &chan_workspace::Workspace,
-) -> Result<WorkspaceInfo, String> {
-    let workspaces = state.library.list_workspaces();
-    let workspace_root = workspace.root();
-    let entry = workspaces
-        .iter()
-        .find(|d| d.root_path.as_path() == workspace_root);
-    let root = workspace_root.to_string_lossy().into_owned();
+    view: &WorkspaceReadView,
+) -> Result<WorkspaceInfo, ReadRefused<String>> {
+    let entry = state
+        .workspace
+        .workspace_entry(view)
+        .map_err(ReadRefused::Stale)?;
     Ok(WorkspaceInfo {
-        root,
-        label: entry
-            .and_then(|e| e.root_path.file_name())
-            .and_then(|name| name.to_str())
-            .map(str::to_string),
-        metadata_key: entry.map(|e| e.metadata_key.clone()),
-        preferences: preferences_view(state).map_err(|e| e.to_string())?,
-        warnings: workspace_warnings(workspace)
+        root: entry.root,
+        label: entry.label,
+        metadata_key: entry.metadata_key,
+        preferences: preferences_view(state).map_err(|e| ReadRefused::Failed(e.to_string()))?,
+        warnings: view
+            .workspace_warnings()
+            .map_err(ReadRefused::Stale)?
             .into_iter()
-            .chain(recovery_warnings(state, workspace))
+            .chain(view.recovery_warnings().map_err(ReadRefused::Stale)?)
             .collect(),
     })
 }
 
-/// What the open-time loads of editor recovery records turned into that the
-/// person must be told, as warnings: unsaved text from before a restart that
-/// conflicts with its file (kind `recovered_conflict`, the path the editor
-/// opens), that was kept as a draft because its file is gone (kind
-/// `recovered_draft`, naming the draft as its source), or that is in a
-/// record this reader cannot use, set aside in the chan home (kind
-/// `unusable_recovery`, its message naming that file and why). The text a
-/// conflict resolution replaced and kept as a draft is a `recovered_draft`
-/// warning too, alike but for its message, which the notice's
-/// [`DraftCause`] picks. A client that knows none of these kinds shows them
-/// as any other warning. A warning lasts while what it tells of is there: a
-/// draft the person deleted warns no more. Blocking: it looks at the disk of
-/// `workspace`.
-pub(crate) fn recovery_warnings(
-    state: &AppState,
-    workspace: &chan_workspace::Workspace,
-) -> Vec<WorkspaceWarning> {
-    state
-        .doc_sessions
-        .recovery_notices_on_disk(workspace)
-        .into_iter()
-        .chain(state.scene_sessions.recovery_notices_on_disk(workspace))
-        .map(|notice| match notice {
-            RecoveryNotice::Conflict { path } => WorkspaceWarning {
-                kind: "recovered_conflict",
-                message: "unsaved text recovered after a restart conflicts with the file on \
-                          disk; open it to choose which text to keep"
-                    .into(),
-                source: Some(FileIdentity {
-                    root: FileRoot::Workspace,
-                    path: path.clone(),
-                    draft_id: None,
-                }),
-                path,
-                draft_name: None,
-            },
-            RecoveryNotice::Draft {
-                path,
-                draft,
-                draft_id,
-                cause,
-            } => WorkspaceWarning {
-                kind: "recovered_draft",
-                message: match cause {
-                    DraftCause::Recovery => format!(
-                        "unsaved text of {path} recovered after a restart was kept as this \
-                         draft, because the file is gone"
-                    ),
-                    DraftCause::Resolution => format!(
-                        "the text of {path} that resolving its conflict replaced was kept as \
-                         this draft"
-                    ),
-                },
-                source: Some(FileIdentity {
-                    root: FileRoot::Draft,
-                    path: draft.clone(),
-                    draft_id: Some(draft_id),
-                }),
-                path,
-                draft_name: Some(draft),
-            },
-            RecoveryNotice::Unusable {
-                path,
-                record,
-                reason,
-            } => WorkspaceWarning {
-                kind: "unusable_recovery",
-                message: format!(
-                    "a recovery copy of unsaved text of {path} cannot be used ({reason}); it \
-                     was set aside at {record}, and an Everything reset or a forget of this \
-                     workspace refuses until that file is removed"
-                ),
-                source: None,
-                path,
-                draft_name: None,
-            },
-        })
-        .collect()
-}
-
-pub(crate) fn workspace_warnings(workspace: &chan_workspace::Workspace) -> Vec<WorkspaceWarning> {
-    let drafts_dir = workspace.drafts_dir();
-    // A refused store can retain a symlink-spelled parent while a ready
-    // store canonicalizes it. Canonicalize only the parent: `Drafts` itself
-    // may be the symlink that preflight is warning about.
-    let warning_dir = drafts_dir
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .map(|parent| parent.join("Drafts"))
-        .unwrap_or_else(|| drafts_dir.to_path_buf());
-    match workspace.draft_preflight() {
-        Ok(issues) => issues
-            .into_iter()
-            .map(|issue| {
-                let source = issue.source.map(|source| FileIdentity {
-                    root: FileRoot::Draft,
-                    path: issue.name.clone(),
-                    draft_id: source.draft_id,
-                });
-                WorkspaceWarning {
-                    kind: if issue.name.is_empty() {
-                        "draft_preflight_failed"
-                    } else {
-                        "broken_draft"
-                    },
-                    path: if issue.name.is_empty() {
-                        warning_dir.to_string_lossy().into_owned()
-                    } else {
-                        warning_dir.join(&issue.name).to_string_lossy().into_owned()
-                    },
-                    message: issue.message,
-                    source,
-                    draft_name: (!issue.name.is_empty()).then_some(issue.name),
-                }
-            })
-            .collect(),
-        Err(e) => vec![WorkspaceWarning {
-            kind: "draft_preflight_failed",
-            path: warning_dir.to_string_lossy().into_owned(),
-            message: e.to_string(),
-            source: None,
-            draft_name: None,
-        }],
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{recovery_warnings, workspace_warnings, FileRoot};
-    use crate::collab_sessions::{DraftCause, RecoveryNotice};
+    use crate::path_gate::collab_sessions::{DraftCause, RecoveryNotice};
+    use crate::path_gate::read::WorkspaceWarning;
+    use crate::path_gate::TenantWorkspace;
+    use crate::routes::files::FileRoot;
+
+    /// The draft store warnings of a bare `workspace`, a row of `library`,
+    /// read through a view of a tenant of its own.
+    fn workspace_warnings(
+        library: chan_workspace::Library,
+        workspace: &std::sync::Arc<chan_workspace::Workspace>,
+    ) -> Vec<WorkspaceWarning> {
+        TenantWorkspace::test_over(library, workspace.clone())
+            .read_view()
+            .unwrap()
+            .workspace_warnings()
+            .unwrap()
+    }
 
     /// The warnings a page reads from `GET /api/workspace` include what the
     /// open-time loads of both registries recovered as a conflict or a
@@ -294,12 +169,14 @@ mod tests {
             workspace,
         ));
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .test_note_recovery(RecoveryNotice::Conflict {
                 path: "a.md".into(),
             });
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .test_note_recovery(RecoveryNotice::Draft {
                 path: "gone/b.md".into(),
                 draft: "recovered-gone-b.md".into(),
@@ -307,7 +184,8 @@ mod tests {
                 cause: DraftCause::Recovery,
             });
         state
-            .scene_sessions
+            .workspace
+            .test_scenes()
             .test_note_recovery(RecoveryNotice::Draft {
                 path: "gone/c.excalidraw".into(),
                 draft: "recovered-gone-c".into(),
@@ -365,7 +243,8 @@ mod tests {
             ],
             "{info}"
         );
-        let warnings = recovery_warnings(&state, &state.try_workspace().unwrap());
+        let view = state.workspace.read_view().unwrap();
+        let warnings = view.recovery_warnings().unwrap();
         assert!(warnings[1].message.contains("gone/b.md"));
     }
 
@@ -395,7 +274,8 @@ mod tests {
             ("b.md", "recovered-b.md", &id_b, DraftCause::Resolution),
         ] {
             state
-                .doc_sessions
+                .workspace
+                .test_docs()
                 .test_note_recovery(RecoveryNotice::Draft {
                     path: path.into(),
                     draft: draft.into(),
@@ -403,7 +283,10 @@ mod tests {
                     cause,
                 });
         }
-        let shapes: Vec<_> = recovery_warnings(&state, &state.try_workspace().unwrap())
+        let view = state.workspace.read_view().unwrap();
+        let shapes: Vec<_> = view
+            .recovery_warnings()
+            .unwrap()
             .into_iter()
             .map(|warning| {
                 (
@@ -459,7 +342,7 @@ mod tests {
         std::fs::create_dir_all(draft.abs.join("media")).unwrap();
         std::fs::write(draft.abs.join("media/pasted.png"), [1, 2, 3]).unwrap();
 
-        let warnings = workspace_warnings(&workspace);
+        let warnings = workspace_warnings(lib, &workspace);
 
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].kind, "broken_draft");
@@ -490,7 +373,7 @@ mod tests {
         std::fs::write(workspace.drafts_dir().join("stray"), "not a draft").unwrap();
         std::os::unix::fs::symlink(outside.path(), workspace.drafts_dir().join("alias")).unwrap();
 
-        let warnings = workspace_warnings(&workspace);
+        let warnings = workspace_warnings(lib, &workspace);
         for name in ["alias", "stray"] {
             let warning = warnings
                 .iter()
@@ -515,7 +398,7 @@ mod tests {
         std::os::unix::fs::symlink(root.path(), &sidecar).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
 
-        let warnings = workspace_warnings(&workspace);
+        let warnings = workspace_warnings(lib, &workspace);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].kind, "draft_preflight_failed");
         let canonical_sidecar = sidecar
@@ -554,7 +437,8 @@ mod tests {
             workspace,
         ));
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .test_note_recovery(RecoveryNotice::Draft {
                 path: "a.md".into(),
                 draft: "recovered-a.md".into(),
@@ -565,7 +449,8 @@ mod tests {
         std::fs::create_dir(&sealed).unwrap();
         std::fs::write(sealed.join("b.md.json"), "{}").unwrap();
         state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .test_note_recovery(RecoveryNotice::Unusable {
                 path: "b.md".into(),
                 record: sealed.join("b.md.json").to_string_lossy().into_owned(),

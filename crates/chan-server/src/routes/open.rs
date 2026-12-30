@@ -6,13 +6,18 @@
 //! (the SPA owns the link parser); anything else absolutizes -- a relative
 //! target resolves against the workspace root, an absolute one passes
 //! verbatim. The shared escape probe routes an outside path through the host
-//! to its standalone window. An in-workspace path rides
-//! [`crate::control_socket::open_path`]: directory -> file browser,
+//! to its standalone window. An in-workspace path is opened by
+//! [`TenantWorkspace::op_open_path`](crate::path_gate::TenantWorkspace::op_open_path):
+//! directory -> file browser,
 //! editable/sniffed text -> editor tab, missing -> create empty and open,
 //! binary -> file browser reveal. Local and graph commands ride `/ws` back to
 //! the submitting window. The HTTP reply carries the queued acknowledgment,
 //! plus `window` for a routed open, or a refusal. A missing file is created
 //! under the same path admission as a file created through the file routes.
+//!
+//! The row's resolver ([`crate::path_gate::http::open`]) judges the request and
+//! picks one of those three ways, probing the target against the workspace
+//! once; the handler below answers the way the resolver took.
 //!
 //! `must_exist` is the terminal link menu's mode: a path that does not exist
 //! answers 404 `{error}` before anything is routed, both openers are told to
@@ -31,7 +36,6 @@
 //! Standalone-terminal tenants never mount this block, so those surfaces have
 //! no `/api/open` at all (and the launcher hides the command there).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -39,11 +43,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use chan_shell::GRAPH_LINK_PREFIX;
-
 use crate::error::err;
 use crate::extract::Json;
-use crate::routes::run_blocking;
+use crate::path_gate::{endpoint, OpenArms, OpenRoutingError, Row};
 use crate::state::AppState;
 
 /// Body of `POST /api/open` (Contract C). `window_id` is the submitting
@@ -63,145 +65,55 @@ pub struct OpenRequest {
 /// A 200 carries `message`, plus `window` when routed. A refusal answers 400,
 /// a missing path under `must_exist` 404. A create can also return a path
 /// admission or editor refusal. A failed blocking task answers 500.
+///
+/// The request's body goes to the row's resolver, and this answers the arm
+/// the resolver picked: a path in the workspace is opened by
+/// [`TenantWorkspace::op_open_path`](crate::path_gate::TenantWorkspace::op_open_path)
+/// on the admit that holds what the resolver found of it, a graph link is
+/// queued for the asking window, and a path outside the workspace was
+/// handed to the host inside the resolver, whose answer this spells.
 pub async fn api_open(
+    row: Row<endpoint::PostOpen>,
     State(state): State<Arc<AppState>>,
     Json(req): Json<OpenRequest>,
 ) -> Response {
-    let window_id = req.window_id.trim().to_string();
-    if window_id.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "window_id is required".into());
-    }
-    if let Err(error) =
-        crate::control_socket::require_connected_window(&state.session_registry, &window_id)
-    {
-        return err(StatusCode::BAD_REQUEST, error);
-    }
-    let target = req.target.trim().to_string();
-    if target.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "target is required".into());
-    }
-    if target.starts_with(GRAPH_LINK_PREFIX) {
-        return match crate::control_socket::open_graph_link(
-            &window_id,
-            &target,
-            None,
-            true,
-            &state.session_registry,
-            &state.events_tx,
-        ) {
+    match row.resolve(req).await {
+        OpenArms::Workspace(admit) => match state.workspace.op_open_path(&state, admit).await {
             Ok(message) => ok_message(message),
-            Err(error) => err(StatusCode::BAD_REQUEST, error),
-        };
-    }
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(e) => return crate::error::err_state(&e),
-    };
-    // Relative targets resolve against the workspace root (the launcher has
-    // no cwd, unlike `cs open`); absolute ones pass verbatim. A link's `~/`
-    // is the home of the user the server runs as, as its shell would read it.
-    let requested = match home_relative(&target).filter(|_| req.must_exist) {
-        Some(rest) => match dirs::home_dir() {
-            Some(home) => home.join(rest),
-            None => {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    "the server has no home directory to expand ~ against".into(),
-                );
-            }
+            Err(error) => error.into_response(),
         },
-        None => PathBuf::from(&target),
-    };
-    let requested = if requested.is_absolute() {
-        requested
-    } else {
-        workspace.root().join(requested)
-    };
-    // Under must_exist neither opener, the workspace's or the routed
-    // standalone window's, creates anything: each refuses, with its own
-    // reason, a path it cannot lstat (one that is missing, escapes its root,
-    // or was removed after the check below). The check itself refuses a
-    // special file.
-    let missing = if req.must_exist {
-        chan_library::MissingPath::Refuse
-    } else {
-        chan_library::MissingPath::Create
-    };
-    if req.must_exist {
-        // A path that does not exist answers 404 before anything is routed,
-        // and one that is neither a file nor a directory (a FIFO, a device,
-        // a socket, reached directly or through a symlink) is refused: a link
-        // opens a file or a folder.
-        let probe = requested.clone();
-        match run_blocking("open", move || std::fs::metadata(probe)).await {
-            Err(failed) => return failed.into_response(),
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return err(
-                    StatusCode::NOT_FOUND,
-                    format!("not found: {}", requested.display()),
-                );
+        OpenArms::GraphLink { window_id, link } => {
+            match crate::control_socket::open_graph_link(
+                &window_id,
+                &link,
+                None,
+                true,
+                &state.session_registry,
+                &state.events_tx,
+            ) {
+                Ok(message) => ok_message(message),
+                Err(error) => err(StatusCode::BAD_REQUEST, error),
             }
-            Ok(Ok(meta)) if !meta.is_file() && !meta.is_dir() => {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "cannot open {}: not a regular file or directory",
-                        requested.display()
-                    ),
-                );
-            }
-            Ok(_) => {}
         }
-    }
-    match crate::control_socket::route_open_if_outside_workspace(
-        &state.unserve,
-        workspace.root(),
-        &requested,
-        &window_id,
-        true,
-        missing,
-        &state.session_registry,
-        &state.events_tx,
-    )
-    .await
-    {
-        Ok(Some(routed)) => {
-            return Json(serde_json::json!({"message": routed.message, "window": routed.window}))
-                .into_response();
+        OpenArms::HostOpen(Ok(routed)) => {
+            Json(serde_json::json!({"message": routed.message, "window": routed.window}))
+                .into_response()
         }
-        Ok(None) => {}
-        Err(error) => {
+        OpenArms::HostOpen(Err(error)) => {
             let status = match &error {
-                crate::control_socket::OpenRoutingError::Refused(_) => StatusCode::BAD_REQUEST,
-                crate::control_socket::OpenRoutingError::ProbeFailed(_) => {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
+                OpenRoutingError::Refused(_) => StatusCode::BAD_REQUEST,
+                OpenRoutingError::ProbeFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            return err(status, error.to_string());
+            err(status, error.to_string())
         }
-    }
-    match crate::control_socket::open_path(
-        &workspace,
-        || Some(Arc::clone(&state)),
-        &window_id,
-        &requested,
-        None,
-        true,
-        missing,
-        &state.session_registry,
-        &state.events_tx,
-    )
-    .await
-    {
-        Ok(message) => ok_message(message),
-        Err(error) => error.into_response(),
+        OpenArms::Refused(refusal) => refusal,
     }
 }
 
 /// The part of `target` under the home directory when it starts with `~/` or
 /// is `~` alone; None otherwise. `~user` names another user's home, which
 /// the server does not look up, so it stays a relative name.
-fn home_relative(target: &str) -> Option<&str> {
+pub(crate) fn home_relative(target: &str) -> Option<&str> {
     if target == "~" {
         Some("")
     } else {
@@ -214,7 +126,10 @@ fn ok_message(message: String) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use tempfile::TempDir;
@@ -239,7 +154,10 @@ mod tests {
         (cfg, root, rx, crate::router(state), guard)
     }
 
-    fn test_state() -> (
+    /// The state [`test_router`] serves: a tenant over a tempdir workspace
+    /// whose bearer is `secret`, a live `/ws` events subscription, the root
+    /// for seeding files, and the window `w-1` joined live.
+    pub(crate) fn test_state() -> (
         TempDir,
         TempDir,
         broadcast::Receiver<String>,
@@ -417,12 +335,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn open_creation_alone_waits_for_the_parent_and_leaf() {
         let (_cfg, root, mut rx, state, _guard) = test_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let router = crate::router(Arc::clone(&state));
         workspace.write_text("notes/old.md", "original").unwrap();
         let path = "notes/new.md";
-        let parent = state.gate.test_hold_key("notes").await;
-        let attempts = state.gate.test_attempts();
+        let parent = state.workspace.test_gate().test_hold_key("notes").await;
+        let attempts = state.workspace.test_gate().test_attempts();
         let (status, body) = post_open_existing(router.clone(), path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert!(rx.try_recv().is_err());
@@ -433,11 +351,11 @@ mod tests {
             assert_eq!(existing.0, StatusCode::OK, "{}", existing.1);
             assert_eq!(next_frame(&mut rx)["path"], "notes/old.md");
         }
-        assert_eq!(state.gate.test_attempts(), attempts);
+        assert_eq!(state.workspace.test_gate().test_attempts(), attempts);
         drop(parent);
 
         for key in ["notes", path] {
-            let held = state.gate.test_hold_key(key).await;
+            let held = state.workspace.test_gate().test_hold_key(key).await;
             let response = post_open_response(
                 router.clone(),
                 serde_json::json!({"window_id":"w-1","target":"./notes//new.md"}),
@@ -452,8 +370,8 @@ mod tests {
             assert!(!root.path().join(path).exists());
             assert!(rx.try_recv().is_err());
             assert!(!state.self_writes.should_suppress(path));
-            assert!(state.gate.fences().is_empty());
-            assert_eq!(state.gate.test_keys_in_use(), 0);
+            assert!(state.workspace.test_gate().fences().is_empty());
+            assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
         }
     }
 
@@ -461,13 +379,22 @@ mod tests {
     async fn open_creation_never_makes_a_parent_lost_before_admission() {
         let (_cfg, root, mut rx, state, _guard) = test_state();
         let parent = root.path().join("notes");
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "notes/new.md";
         workspace.write_text(path, "old").unwrap();
         let stat = workspace.stat(path).unwrap();
-        let id =
-            crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"old", stat.mtime_ns, 7);
-        state.doc_sessions.load_recoveries(&workspace).await;
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            path,
+            b"old",
+            stat.mtime_ns,
+            7,
+        );
+        state
+            .workspace
+            .test_docs()
+            .load_recoveries(&workspace)
+            .await;
         workspace.remove(path).unwrap();
         crate::routes::files::create_plan_hold::set(
             root.path(),
@@ -484,7 +411,7 @@ mod tests {
         );
         assert!(!root.path().join("notes").exists());
         assert_eq!(
-            crate::doc_sessions::cold_authority(&workspace, path, "old", &stat),
+            crate::path_gate::doc_sessions::cold_authority(&workspace, path, "old", &stat),
             Some((id, 7)),
             "the missing parent must stop creation before history retirement"
         );
@@ -515,11 +442,12 @@ mod tests {
     #[tokio::test]
     async fn open_creation_preserves_a_deleted_documents_unwritten_edit() {
         let (_cfg, root, mut rx, state, _guard) = test_state();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "dirty.md";
         workspace.write_text(path, "base").unwrap();
         let page = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, path, "w-1", None)
             .await
             .unwrap();
@@ -527,7 +455,7 @@ mod tests {
             Ok(&workspace),
             0,
             None,
-            vec![crate::doc_sessions::changes::UpdateJson {
+            vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                 client_id: "c".into(),
                 changes: serde_json::from_value(serde_json::json!([4, [0, "!"]])).unwrap(),
             }],
@@ -556,15 +484,26 @@ mod tests {
 
         let (_cfg, _root, mut rx, state, _guard) = test_state();
         let router = crate::router(Arc::clone(&state));
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "notes/n.md";
         workspace.write_text(path, "").unwrap();
         let stat = workspace.stat(path).unwrap();
-        let id = crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"", stat.mtime_ns, 7);
-        let history = || crate::doc_sessions::cold_authority(&workspace, path, "", &stat);
-        state.doc_sessions.load_recoveries(&workspace).await;
+        let id = crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            path,
+            b"",
+            stat.mtime_ns,
+            7,
+        );
+        let history =
+            || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "", &stat);
+        state
+            .workspace
+            .test_docs()
+            .load_recoveries(&workspace)
+            .await;
         workspace.remove(path).unwrap();
-        let frozen = state.doc_sessions.freeze();
+        let frozen = state.workspace.test_docs().freeze();
         let (status, body) = post_open(router.clone(), path).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(history(), Some((id, 7)));
@@ -580,8 +519,8 @@ mod tests {
             move || {
                 let keys = ["notes", path];
                 *seen.lock().unwrap() = Some((
-                    keys.map(|key| state.gate.test_users(key)),
-                    keys.map(|key| state.gate.fences().covers(key)),
+                    keys.map(|key| state.workspace.test_gate().test_users(key)),
+                    keys.map(|key| state.workspace.test_gate().fences().covers(key)),
                     state.self_writes.origin(path),
                 ));
             }
@@ -595,8 +534,8 @@ mod tests {
             seen.lock().unwrap().take(),
             Some(([1, 1], [false, true], SelfWriteOrigin::Window("w-1".into())))
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     #[tokio::test]
@@ -796,7 +735,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no window command may queue");
     }
 
-    fn guidance(path: &std::path::Path) -> String {
+    pub(crate) fn guidance(path: &std::path::Path) -> String {
         format!(
             "path escapes workspace root, and this host serves no filesystem to open it in. \
              Run 'chan serve {}' to load it as a workspace window.",

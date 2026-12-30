@@ -9,19 +9,24 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use chan_workspace::{Position, TeamConfig, Workspace};
+use chan_workspace::{Position, TeamConfig};
 use portable_pty::PtySize;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::broadcast;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::desktop_window_ops::{CloseOpPolicy, CloseOutcome, DesktopWindowOp};
 use crate::handover_bus::{HandoverBus, HandoverReply};
+use crate::path_gate::op::{Admit, WriteTeamConfig};
+use crate::path_gate::read::WorkspaceReadView;
+use crate::path_gate::{
+    cell_refusal, dispatch_workspace, ControlAdapter, WindowHost, WorkspaceCommand,
+    WorkspaceRelError,
+};
 use crate::session_presence::{HandoverError, ParticipantState, SessionRegistry};
-use crate::state::{AppState, StateAccessError, WorkspaceCell};
+use crate::state::{AppState, StateAccessError};
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::terminal_sessions::{AttachHandle, CreateOptions, RestartOverrides};
 use crate::{
@@ -45,7 +50,7 @@ pub use chan_shell::{ControlRequest, ControlResponse};
 // TeamOp tags the `cs terminal team` op (new | load).
 use crate::routes::transfer::TransferRoot;
 use chan_shell::{
-    submit_writes, Identity, PaneOp, PastePrefer, ServeKind, SubmitAgent, SurveyReply, SurveySpec,
+    submit_writes, PaneOp, PastePrefer, ServeKind, SubmitAgent, SurveyReply, SurveySpec,
     TabDestination, TeamOp, MAX_CLIPBOARD_BYTES, MAX_CONTROL_REQUEST_BYTES,
     MAX_TERMINAL_WRITE_BYTES,
 };
@@ -54,7 +59,7 @@ use chan_shell::{
 // command string the SPA's `handleWindowCommand` matches on.
 #[derive(Debug, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
-enum WindowCommand {
+pub(crate) enum WindowCommand {
     SessionIdentify {
         request_id: String,
     },
@@ -299,7 +304,7 @@ enum WindowCommand {
 /// `open_survey` pushed it: the spec under `survey`, and `tabName` when the
 /// survey targets one terminal (absent for a group survey's window-wide slot).
 #[derive(Debug, Serialize)]
-struct SurveySyncEntry {
+pub(crate) struct SurveySyncEntry {
     survey: SurveySpec,
     #[serde(rename = "tabName", skip_serializing_if = "Option::is_none")]
     tab_name: Option<String>,
@@ -307,7 +312,7 @@ struct SurveySyncEntry {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum SurveyCloseReason {
+pub(crate) enum SurveyCloseReason {
     Cancelled,
     TimedOut,
     AnsweredElsewhere,
@@ -320,7 +325,7 @@ enum SurveyCloseReason {
 /// config grid coordinate when the spawn honors the config layout (absent in
 /// tabs mode, where every member stacks in one pane).
 #[derive(Debug, Clone, Serialize)]
-struct SpawnedMember {
+pub(crate) struct SpawnedMember {
     tab_name: String,
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -778,11 +783,10 @@ mod tenant_gate_tests {
     }
 }
 
-// `UnserveScope` lives in chan-library; its `Host` variant carries a
-// `Weak<dyn HostControl>`, so the control socket reaches the host (unserve)
-// without naming the concrete `WorkspaceHost` -- the handler upgrades the weak
-// and calls the trait-object method directly.
-use chan_library::UnserveScope;
+/// The close of what a bare scope serves, for this file's tests and the
+/// devserver's that hold a scope and no tenant.
+#[cfg(test)]
+pub(crate) use crate::path_gate::control::handle_unserve;
 
 #[path = "control_client_sessions.rs"]
 mod client_session_commands;
@@ -794,7 +798,6 @@ use client_session_commands::handle_client_self;
 #[derive(Clone)]
 pub struct ControlSocketCtx {
     pub library_id: Option<String>,
-    pub workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
     /// The tenant's `/ws` event broadcast, which window commands ride to the
     /// SPA window they target.
     pub events_tx: broadcast::Sender<String>,
@@ -816,8 +819,11 @@ pub struct ControlSocketCtx {
     /// shared title map. The lifecycle verbs send ops down the channel.
     pub desktop: crate::desktop_window_ops::DesktopBridge,
     pub tenant: ControlTenant,
-    /// How `ControlRequest::Close` tears this process's workspace(s) down.
-    pub unserve: UnserveScope,
+    /// The tenant's workspace and scope as the socket reaches them: the
+    /// commands that need the workspace, how `ControlRequest::Close` tears
+    /// this process's workspace(s) down, the process's identity, and the
+    /// host's windows and tunnels.
+    pub(crate) adapter: ControlAdapter,
     /// The standalone filesystem surface this tenant mounted, when it has one.
     /// `cs open` and `cs terminal new PATH` reach the server machine's disk
     /// through it on a workspace-less tenant; `None` means terminals only, and
@@ -827,6 +833,44 @@ pub struct ControlSocketCtx {
     /// `[tunnel] max_live` when this tenant started and handed to the
     /// registry at each `cs tunnel` admission.
     pub tunnel_max_live: usize,
+}
+
+/// What a workspace command's body needs of the socket's context beside the
+/// workspace: borrowed parts of one [`ControlSocketCtx`].
+#[derive(Clone, Copy)]
+pub(crate) struct ControlDeps<'a> {
+    /// The tenant's adapter, the socket's one way to its workspace: a
+    /// command's view is taken of its tenant and a command's admit minted
+    /// by its dispatch, so both are of the context the body reads its
+    /// windows, events and state from.
+    pub(crate) adapter: &'a ControlAdapter,
+    /// The tenant's `/ws` event broadcast.
+    pub(crate) events_tx: &'a broadcast::Sender<String>,
+    /// The tenant's windows.
+    pub(crate) session_registry: &'a Arc<SessionRegistry>,
+    /// The tenant's state, once it is installed and while it lives.
+    pub(crate) app_state: &'a OnceLock<std::sync::Weak<AppState>>,
+    /// Where a blocked window query parks its reply.
+    pub(crate) window_bus: &'a Arc<crate::window_bus::WindowBus>,
+    /// The terminal registry, once the tenant has built it.
+    pub(crate) terminal_registry: Option<&'a Arc<TerminalRegistry>>,
+    /// The desktop's window operations, where a desktop is attached.
+    pub(crate) desktop: &'a crate::desktop_window_ops::DesktopBridge,
+}
+
+impl ControlSocketCtx {
+    /// The parts of this context a workspace command's body reads.
+    fn deps(&self) -> ControlDeps<'_> {
+        ControlDeps {
+            adapter: &self.adapter,
+            events_tx: &self.events_tx,
+            session_registry: &self.session_registry,
+            app_state: &self.app_state,
+            window_bus: &self.window_bus,
+            terminal_registry: self.terminal_registry.get(),
+            desktop: &self.desktop,
+        }
+    }
 }
 
 /// Bind the control socket at `socket_path` and start accepting connections
@@ -1114,12 +1158,12 @@ where
             // The handler must still acknowledge its caller. Retain only the
             // teardown scope and reply half, with no tenant context. Bound
             // the host call, then bound the reply write if the client stalls.
-            let scope = ctx.unserve.clone();
+            let close = ctx.adapter.close_handle();
             drop(ctx);
             drop(reader);
             let unsaved = chan_workspace::UnsavedText::discard_if(discard_unsaved);
             let _ = tokio::spawn(async move {
-                let response = handle_unserve(&scope, &path, remove, unsaved).await;
+                let response = close.unserve(&path, remove, unsaved).await;
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     write_response(&mut write, &response),
@@ -1339,6 +1383,17 @@ async fn handle_request(req: ControlRequest, ctx: &ControlSocketCtx) -> ControlR
     handle_request_until_client_eof(req, ctx, &mut client_eof).await
 }
 
+/// One request through the socket's own dispatch, as a connection runs it:
+/// for the tests of the workspace commands' dispatch
+/// ([`crate::path_gate::control`]).
+#[cfg(test)]
+pub(crate) async fn test_request(
+    request: ControlRequest,
+    ctx: &ControlSocketCtx,
+) -> ControlResponse {
+    crate::path_gate::top_level(handle_request(request, ctx)).await
+}
+
 /// The client-lifetime future and deadline passed to a blocked handler. The
 /// ordinary dispatcher supplies a future that never resolves; an opted-in
 /// connection supplies its EOF future.
@@ -1359,9 +1414,8 @@ where
 {
     let ControlSocketCtx {
         library_id,
-        workspace_cell,
         events_tx,
-        app_state,
+        app_state: _,
         terminal_registry,
         survey_bus,
         window_bus,
@@ -1370,7 +1424,7 @@ where
         handover_bus,
         desktop,
         tenant,
-        unserve,
+        adapter,
         standalone_files,
         tunnel_max_live: _,
     } = ctx;
@@ -1421,57 +1475,16 @@ where
                 .await;
                 return into_response(result.unwrap_or_else(|_| Err("open task failed".into())));
             }
-            let workspace = match workspace_from_cell(workspace_cell) {
-                Ok(workspace) => workspace,
-                Err(message) => return ControlResponse::Error { message },
-            };
-            // A path that leaves this workspace is not an error, it is a
-            // routing fact: the machine that owns it is already serving a
-            // surface that can show it. Probed BEFORE the connected-window
-            // check, because the escape goes to a different window than the
-            // caller's, and before any resolution, which is the standalone
-            // tenant's job -- a workspace tenant never learns what a machine
-            // path means.
-            match route_open_if_outside_workspace(
-                unserve,
-                workspace.root(),
-                &path,
-                &window_id,
-                focus,
-                chan_library::MissingPath::Create,
-                session_registry,
-                events_tx,
+            dispatch_workspace(
+                ctx.deps(),
+                WorkspaceCommand::Open {
+                    window_id,
+                    path,
+                    destination,
+                    focus,
+                },
             )
             .await
-            {
-                Ok(Some(routed)) => {
-                    return ControlResponse::Ok {
-                        message: routed.message,
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return ControlResponse::Error {
-                        message: error.to_string(),
-                    }
-                }
-            }
-            if let Err(message) = require_connected_window(session_registry, &window_id) {
-                return ControlResponse::Error { message };
-            }
-            let result = open_path(
-                &workspace,
-                || app_state.get()?.upgrade(),
-                &window_id,
-                &path,
-                destination,
-                focus,
-                chan_library::MissingPath::Create,
-                session_registry,
-                events_tx,
-            )
-            .await;
-            into_response(result.map_err(|error| error.message))
         }
         ControlRequest::OpenGraphLink {
             window_id,
@@ -1482,20 +1495,16 @@ where
             if let Err(message) = require_window_id(&window_id) {
                 return ControlResponse::Error { message };
             }
-            if let Err(message) = workspace_from_cell(workspace_cell).map(|_| ()) {
-                return ControlResponse::Error { message };
-            }
-            if let Err(message) = require_connected_window(session_registry, &window_id) {
-                return ControlResponse::Error { message };
-            }
-            into_response(open_graph_link(
-                &window_id,
-                &link,
-                destination,
-                focus,
-                session_registry,
-                events_tx,
-            ))
+            dispatch_workspace(
+                ctx.deps(),
+                WorkspaceCommand::Read(ReadCommand::GraphLink {
+                    window_id,
+                    link,
+                    destination,
+                    focus,
+                }),
+            )
+            .await
         }
         ControlRequest::OpenGraph {
             window_id,
@@ -1506,22 +1515,16 @@ where
             if let Err(message) = require_window_id(&window_id) {
                 return ControlResponse::Error { message };
             }
-            let workspace = match workspace_from_cell(workspace_cell) {
-                Ok(workspace) => workspace,
-                Err(message) => return ControlResponse::Error { message },
-            };
-            if let Err(message) = require_connected_window(session_registry, &window_id) {
-                return ControlResponse::Error { message };
-            }
-            into_response(open_graph(
-                &workspace,
-                &window_id,
-                path.as_deref(),
-                destination,
-                focus,
-                session_registry,
-                events_tx,
-            ))
+            dispatch_workspace(
+                ctx.deps(),
+                WorkspaceCommand::Read(ReadCommand::Graph {
+                    window_id,
+                    path,
+                    destination,
+                    focus,
+                }),
+            )
+            .await
         }
         ControlRequest::OpenTermNew {
             window_id,
@@ -1574,25 +1577,22 @@ where
                     ))
                 }
                 ControlTenant::Workspace => {
-                    let workspace = match workspace_from_cell(workspace_cell) {
-                        Ok(workspace) => workspace,
-                        Err(message) => return ControlResponse::Error { message },
-                    };
-                    into_response(open_term_new(
-                        &workspace,
-                        &window_id,
-                        path.as_deref(),
-                        TerminalOpenSpec {
-                            tab_name,
-                            tab_group,
-                            command,
-                            env,
-                            destination,
-                            focus,
-                        },
-                        session_registry,
-                        events_tx,
-                    ))
+                    dispatch_workspace(
+                        ctx.deps(),
+                        WorkspaceCommand::Read(ReadCommand::TermNew {
+                            window_id,
+                            path,
+                            spec: TerminalOpenSpec {
+                                tab_name,
+                                tab_group,
+                                command,
+                                env,
+                                destination,
+                                focus,
+                            },
+                        }),
+                    )
+                    .await
                 }
             }
         }
@@ -1631,11 +1631,11 @@ where
                     into_response(upload_path_standalone(&window_id, &path, events_tx))
                 }
                 ControlTenant::Workspace => {
-                    let workspace = match workspace_from_cell(workspace_cell) {
-                        Ok(workspace) => workspace,
-                        Err(message) => return ControlResponse::Error { message },
-                    };
-                    into_response(upload_path(&workspace, &window_id, &path, events_tx))
+                    dispatch_workspace(
+                        ctx.deps(),
+                        WorkspaceCommand::Read(ReadCommand::Upload { window_id, path }),
+                    )
+                    .await
                 }
             }
         }
@@ -1648,11 +1648,11 @@ where
                     into_response(download_path_standalone(&window_id, &path, events_tx))
                 }
                 ControlTenant::Workspace => {
-                    let workspace = match workspace_from_cell(workspace_cell) {
-                        Ok(workspace) => workspace,
-                        Err(message) => return ControlResponse::Error { message },
-                    };
-                    into_response(download_path(&workspace, &window_id, &path, events_tx))
+                    dispatch_workspace(
+                        ctx.deps(),
+                        WorkspaceCommand::Read(ReadCommand::Download { window_id, path }),
+                    )
+                    .await
                 }
             }
         }
@@ -1701,13 +1701,10 @@ where
             // so the listing can name each session's owning window + kind +
             // liveness. A standalone serve has no host, so the set is empty and
             // every session reads back `orphaned` -- honest, not wrong.
-            let windows = match unserve {
-                UnserveScope::Host(weak) => weak
-                    .upgrade()
-                    .map(|host| host.assemble_window_records())
-                    .unwrap_or_default(),
-                UnserveScope::Standalone { .. } | UnserveScope::Unsupported => Vec::new(),
-            };
+            let windows = adapter
+                .window_host()
+                .map(|host| host.assemble_window_records())
+                .unwrap_or_default();
             into_response(term_list(registry, &windows))
         }
         ControlRequest::TermRestart {
@@ -1766,13 +1763,10 @@ where
             // launcher, and `cs window list` all reconcile to, so they never
             // disagree. A standalone `chan serve` serve has no host and thus no
             // library window set -- the honest answer is empty.
-            let records = match unserve {
-                UnserveScope::Host(weak) => weak
-                    .upgrade()
-                    .map(|host| host.assemble_window_records())
-                    .unwrap_or_default(),
-                UnserveScope::Standalone { .. } | UnserveScope::Unsupported => Vec::new(),
-            };
+            let records = adapter
+                .window_host()
+                .map(|host| host.assemble_window_records())
+                .unwrap_or_default();
             into_response(
                 serde_json::to_string(&records).map_err(|e| format!("encoding window list: {e}")),
             )
@@ -1849,58 +1843,32 @@ where
             handle_session_takeover(session_registry, events_tx, window_id, force)
         }
         ControlRequest::Identify => {
-            // Classify this serving process for `chan ps`. `unserve` separates a
-            // standalone `serve` (its own shutdown signal) from a hosted tenant;
-            // among hosted tenants, an active desktop window-ops channel marks
-            // chan-desktop, its absence a headless devserver.
-            let kind = if matches!(unserve, UnserveScope::Standalone { .. }) {
+            // Classify this serving process for `chan ps`. The tenant's scope
+            // separates a standalone `serve` (its own shutdown signal) from a
+            // hosted tenant; among hosted tenants, an active desktop window-ops
+            // channel marks chan-desktop, its absence a headless devserver.
+            let kind = if adapter.serves_standalone() {
                 ServeKind::Standalone
             } else if desktop.window_ops.is_some() {
                 ServeKind::Desktop
             } else {
                 ServeKind::Devserver
             };
-            // Waits for a held cell, without a thread: the CLI finds the
-            // process that serves a workspace by the root and key answered
-            // here, so a busy answer, or one with no workspace, would hide
-            // this process for as long as a reset or an import lasts.
-            let workspace_identity = {
-                let guard = workspace_cell.read().await;
-                guard.as_ref().map(|cell| {
-                    (
-                        cell.workspace.canonical_root().to_path_buf(),
-                        cell.workspace.metadata_key().to_string(),
-                    )
-                })
-            };
-            let identity = Identity {
-                kind,
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                // Lets a caller that reached this socket by name-scanning
-                // (stable devserver sockets carry no pid in the filename)
-                // confirm which process it landed on.
-                pid: std::process::id(),
-                library_id: library_id.clone(),
-                workspace_root: workspace_identity.as_ref().map(|(root, _)| root.clone()),
-                metadata_key: workspace_identity.map(|(_, key)| key),
-            };
+            // Waits for a held cell, without a thread, and so takes no view
+            // of the workspace: a busy answer, or one with no workspace,
+            // would hide this process from the CLI for as long as a reset or
+            // an import lasts.
+            let identity = adapter.identity(kind, library_id.clone()).await;
             into_response(
                 serde_json::to_string(&identity).map_err(|e| format!("encoding identity: {e}")),
             )
         }
         ControlRequest::WorkspaceSearch { request } => {
-            let workspace = match workspace_from_cell(workspace_cell) {
-                Ok(workspace) => workspace,
-                Err(message) => return ControlResponse::Error { message },
-            };
-            match tokio::task::spawn_blocking(move || workspace_search_json(&workspace, &request))
-                .await
-            {
-                Ok(result) => into_response(result),
-                Err(error) => ControlResponse::Error {
-                    message: format!("workspace search task failed: {error}"),
-                },
-            }
+            dispatch_workspace(
+                ctx.deps(),
+                WorkspaceCommand::Read(ReadCommand::Search { request }),
+            )
+            .await
         }
         ControlRequest::Export {
             session_id,
@@ -2037,9 +2005,24 @@ where
         ControlRequest::ClipboardPaste { window_id, prefer } => {
             handle_clipboard_paste(window_id, prefer, events_tx, window_bus).await
         }
-        ControlRequest::WindowNew { focus } => {
-            handle_window_new(desktop, workspace_cell, tenant, session_registry, focus).await
-        }
+        ControlRequest::WindowNew { focus } => match tenant {
+            ControlTenant::TerminalOnly => {
+                handle_window_new(
+                    desktop,
+                    crate::desktop_window_ops::NewWindowKind::Terminal,
+                    session_registry,
+                    focus,
+                )
+                .await
+            }
+            ControlTenant::Workspace => {
+                dispatch_workspace(
+                    ctx.deps(),
+                    WorkspaceCommand::Read(ReadCommand::WindowNew { focus }),
+                )
+                .await
+            }
+        },
         ControlRequest::WindowOpen { id } => into_response(
             desktop
                 .dispatch(|reply| DesktopWindowOp::Open {
@@ -2056,8 +2039,8 @@ where
         } => {
             handle_window_close(
                 desktop,
-                unserve,
-                workspace_cell,
+                adapter,
+                ctx.deps(),
                 tenant,
                 library_id.as_deref(),
                 id,
@@ -2069,19 +2052,20 @@ where
         ControlRequest::WindowHide {
             id,
             cancel_on_eof: _,
-        } => handle_window_hide(desktop, unserve, library_id.as_deref(), id, client_eof).await,
+        } => handle_window_hide(desktop, adapter, library_id.as_deref(), id, client_eof).await,
         ControlRequest::Close {
             path,
             remove,
             discard_unsaved,
         } => {
-            handle_unserve(
-                unserve,
-                &path,
-                remove,
-                chan_workspace::UnsavedText::discard_if(discard_unsaved),
-            )
-            .await
+            adapter
+                .close_handle()
+                .unserve(
+                    &path,
+                    remove,
+                    chan_workspace::UnsavedText::discard_if(discard_unsaved),
+                )
+                .await
         }
         // `cs tunnel` is served by `serve_connection` instead: the tunnel's
         // lifetime is the connection's, so its handler needs both halves and
@@ -2094,439 +2078,148 @@ where
     }
 }
 
-/// Builds the JSON refusal body the `chan` CLI parses for the live-terminal
-/// count.
-fn live_terminals_body(active_terminals: usize) -> String {
-    format!(r#"{{"error":"live_terminals","active_terminals":{active_terminals}}}"#)
+/// A command that reads the tenant's workspace, from the point where it
+/// first needs it: what its arm of the dispatch has left once the checks
+/// that come before the workspace have passed.
+pub(crate) enum ReadCommand {
+    /// `cs open` of a graph link.
+    GraphLink {
+        window_id: String,
+        link: String,
+        destination: Option<TabDestination>,
+        focus: bool,
+    },
+    /// `cs graph`, of the whole graph or of `path`.
+    Graph {
+        window_id: String,
+        path: Option<PathBuf>,
+        destination: Option<TabDestination>,
+        focus: bool,
+    },
+    /// `cs terminal new` on a workspace tenant, in `path` where one is named.
+    TermNew {
+        window_id: String,
+        path: Option<PathBuf>,
+        spec: TerminalOpenSpec,
+    },
+    /// `cs upload` on a workspace tenant.
+    Upload { window_id: String, path: PathBuf },
+    /// `cs download` on a workspace tenant.
+    Download { window_id: String, path: PathBuf },
+    /// `cs search`.
+    Search {
+        request: chan_workspace::WorkspaceSearchRequest,
+    },
+    /// `cs terminal team load` of the team saved at `dir`.
+    TeamLoad {
+        dir: String,
+        script: bool,
+        tabs: bool,
+        window_id: Option<String>,
+        destination: Option<TabDestination>,
+        focus: bool,
+    },
+    /// `cs window new` on a workspace tenant.
+    WindowNew { focus: bool },
 }
 
-/// How long the control socket waits for a host's close or removal of a
-/// workspace before it answers that the workspace is still releasing: as
-/// long as the desktop handoff waits for a removal, the tenant tasks' grace,
-/// the teardown's release wait and the two hops the host bounds that may
-/// ask the workspace's filesystem, the hold on the editors and the
-/// unregister, with three seconds for the rest. A close or a removal whose
-/// hops each answer within their own bounds answers with its own outcome.
-const HOST_UNSERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
-    chan_library::tenant::TENANT_TASK_SHUTDOWN_GRACE.as_secs()
-        + chan_library::host::WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT.as_secs()
-        + 2 * chan_library::host::REMOVAL_HOP_TIMEOUT.as_secs()
-        + 3,
-);
-
-#[cfg(test)]
-tokio::task_local! {
-    static HOST_UNSERVE_TEST_BOUND: std::time::Duration;
-}
-
-/// A test can shorten one control-socket host call without shortening other
-/// calls running in the same process.
-#[cfg(test)]
-fn host_unserve_bound() -> std::time::Duration {
-    HOST_UNSERVE_TEST_BOUND
-        .try_with(|bound| *bound)
-        .unwrap_or(HOST_UNSERVE_TIMEOUT)
-}
-
-#[cfg(not(test))]
-fn host_unserve_bound() -> std::time::Duration {
-    HOST_UNSERVE_TIMEOUT
-}
-
-/// Tear down whatever this process serves for `path`, the server side of
-/// `chan close`. The scope (built at mount time) decides: a standalone
-/// `chan serve` serve of that root fires its graceful-shutdown signal so the
-/// process exits and the flock releases; a multi-tenant host unmounts just
-/// that tenant; an opt-out process refuses. The response still flushes before
-/// a standalone process drains and exits.
+/// The body of a reading command on `view`, the one look at the tenant's
+/// cell its dispatch took.
 ///
-/// `remove` carries `chan workspace forget` through to a HOST: it then also
-/// UNREGISTERS the workspace from its library + overlay (so a devserver-served
-/// workspace disappears from the launcher and does not survive a restart), not
-/// just unmounts it. The host's removal refuses, keeping the registration,
-/// while the workspace's editor recovery store holds a record or its drafts a
-/// draft that holds text, unless `unsaved` discards that text; the answer
-/// names the store, what it holds and the discard. A mounted workspace's
-/// removal refuses before it lets the workspace go, so a CLI one release
-/// behind, which deletes the workspace's metadata itself after a refusal once
-/// the writer lock is free, finds the lock held and stops.
-/// Before either closes anything, the editors' hold refuses while a session's
-/// text reached neither its file nor its record. A standalone serve holds its
-/// editors the same way, refusing over such text unless a forget discards it,
-/// keeps the hold to its exit, and otherwise exits; the caller forgets the
-/// local registry.
-///
-/// A host call has fifteen seconds to answer. At that bound the host future
-/// is dropped, releasing any root lock it holds, and the client receives
-/// the same retry answer as a still-releasing workspace. Key resolution, a
-/// blocking lookup or unregister, and a mounted close's teardown hop already
-/// started by the host can finish after that answer.
-pub(crate) async fn handle_unserve(
-    scope: &UnserveScope,
-    path: &Path,
-    remove: bool,
-    unsaved: chan_workspace::UnsavedText,
+/// The view is taken by value: a command that goes on to wait for the
+/// desktop, for a window's reply or for a team's terminals lets it go once
+/// it has read what it needs, so the wait pins no workspace.
+pub(crate) async fn read_command(
+    view: WorkspaceReadView,
+    deps: ControlDeps<'_>,
+    command: ReadCommand,
 ) -> ControlResponse {
-    match scope {
-        UnserveScope::Standalone {
-            root,
-            shutdown_tx,
-            editors,
-        } => {
-            if !same_path(root, path) {
-                return ControlResponse::Error {
-                    message: format!(
-                        "this server does not serve {} (it serves {})",
-                        path.display(),
-                        root.display()
-                    ),
-                };
-            }
-            let doing = if remove { "removing" } else { "unmounting" };
-            // The editors are held as a host's close holds them, and the hold
-            // is kept to the process's exit, so the shutdown's own close finds
-            // every session as this look left it. Only a forget that
-            // discards the unsaved text goes ahead over text that reached
-            // neither its file nor its record.
-            if let Some(cell) = editors.cell() {
-                let still_writing = || ControlResponse::Error {
-                    message: format!(
-                        "{doing} {}: {}",
-                        path.display(),
-                        chan_library::Error::EditorsStillWriting
-                    ),
-                };
-                // Another close's hold in flight answers at once.
-                let Some(hold) = cell.hold_editors() else {
-                    return still_writing();
-                };
-                // The hold runs as a task of its own, so one that outlives
-                // the bound still ends, letting its freeze and claim go.
-                let held = tokio::time::timeout(
-                    chan_library::host::REMOVAL_HOP_TIMEOUT,
-                    tokio::spawn(hold),
-                )
-                .await;
-                let (hold, unrecorded) = match held {
-                    Ok(Ok(Ok(held))) => held,
-                    Ok(Ok(Err(error))) => {
-                        return ControlResponse::Error {
-                            message: format!("{doing} {}: {error}", path.display()),
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        return ControlResponse::Error {
-                            message: format!("{doing} {}: {error}", path.display()),
-                        }
-                    }
-                    Err(_) => return still_writing(),
-                };
-                let discards = remove && matches!(unsaved, chan_workspace::UnsavedText::Discard);
-                if !unrecorded.is_empty() && !discards {
-                    return ControlResponse::Error {
-                        message: format!(
-                            "{doing} {}: {}",
-                            path.display(),
-                            crate::routes::unwritten_text_sentence(
-                                &chan_library::Error::UnwrittenText { paths: unrecorded },
-                                Some(path)
-                            )
-                        ),
-                    };
-                }
-                editors.keep(hold);
-            }
-            // The serve exits because its workspace is closed: its pages'
-            // live editing ends.
-            editors.stop().close();
-            let _ = shutdown_tx.send(true);
-            ControlResponse::Ok {
-                message: format!("unserving {}", path.display()),
-            }
-        }
-        UnserveScope::Host(weak) => match weak.upgrade() {
-            None => ControlResponse::Error {
-                message: "host is shutting down".into(),
-            },
-            // `--remove` routes through the host's registry+overlay removal (the
-            // `DELETE /api/library/workspaces/{id}` equivalent), so the host's
-            // own library + persisted overlay reflect it; a plain close just
-            // unmounts the tenant and keeps the registration.
-            Some(host) => {
-                let (outcome, done, held, doing) = if remove {
-                    let outcome = tokio::time::timeout(
-                        host_unserve_bound(),
-                        host.remove_workspace_for_root(path, false, unsaved),
-                    )
-                    .await;
-                    (outcome, "removed", "registered", "removing")
-                } else {
-                    let outcome = tokio::time::timeout(
-                        host_unserve_bound(),
-                        host.close_workspace_for_root(path, false),
-                    )
-                    .await;
-                    (outcome, "unmounted", "mounted", "unmounting")
-                };
-                match outcome {
-                    Ok(Ok(chan_library::WorkspaceLifecycleOutcome::Completed)) => {
-                        ControlResponse::Ok {
-                            message: format!("{done} {}", path.display()),
-                        }
-                    }
-                    Ok(Ok(chan_library::WorkspaceLifecycleOutcome::NotFound)) => {
-                        ControlResponse::Error {
-                            message: format!("no workspace {held} for {}", path.display()),
-                        }
-                    }
-                    Ok(Ok(chan_library::WorkspaceLifecycleOutcome::Refused {
-                        active_terminals,
-                    })) => ControlResponse::Error {
-                        message: live_terminals_body(active_terminals),
-                    },
-                    // An earlier call still holds the root, this close's own
-                    // teardown is held, or this handler's bound expired.
-                    Ok(Err(chan_library::Error::Core(
-                        chan_workspace::ChanError::WorkspaceAlreadyOpen,
-                    )))
-                    | Err(_) => ControlResponse::Error {
-                        message: format!(
-                            "{doing} {}: {}",
-                            path.display(),
-                            chan_library::WORKSPACE_STILL_RELEASING
-                        ),
-                    },
-                    // The removal's wipe refused over the recovery store or
-                    // the drafts.
-                    Ok(Err(chan_library::Error::Core(
-                        error @ chan_workspace::ChanError::UnsavedRecoveryText { .. },
-                    ))) => ControlResponse::Error {
-                        message: format!(
-                            "{doing} {}: {}",
-                            path.display(),
-                            crate::routes::held_records_sentence(&error, &[], Some(path))
-                        ),
-                    },
-                    // The hold refused over text in neither its file nor
-                    // its record.
-                    Ok(Err(error @ chan_library::Error::UnwrittenText { .. })) => {
-                        ControlResponse::Error {
-                            message: format!(
-                                "{doing} {}: {}",
-                                path.display(),
-                                crate::routes::unwritten_text_sentence(&error, Some(path))
-                            ),
-                        }
-                    }
-                    Ok(Err(e)) => ControlResponse::Error {
-                        message: format!("{doing} {}: {e}", path.display()),
-                    },
-                }
-            }
-        },
-        UnserveScope::Unsupported => ControlResponse::Error {
-            message: format!(
-                "cannot unserve {} from here: this process exposes no control-socket teardown",
-                path.display()
-            ),
-        },
-    }
-}
-
-/// Whether two paths denote the same workspace root, comparing canonical
-/// forms and falling back to the literal path when the filesystem can't
-/// canonicalize (a root that moved or went missing still matches itself).
-fn same_path(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    canon(a) == canon(b)
-}
-
-/// `handle_team`'s dispatch payload: the `ControlRequest::TerminalTeam`
-/// variant's fields, bundled at the dispatch site. The wire enum itself
-/// stays flat (serde shape frozen).
-struct TeamRequest {
-    focus: bool,
-    dir: String,
-    op: TeamOp,
-    config_toml: Option<String>,
-    /// The brief text (`cs terminal team new --brief <file>`, read client-side)
-    /// folded verbatim into the generated `bootstrap.md`. `new`-only; ignored
-    /// by `load`, whose script keeps an existing bootstrap.
-    brief_content: Option<String>,
-    script: bool,
-    /// The caller's window ($CHAN_WINDOW_ID), when present: every spawned
-    /// agent session binds to it so the agents carry $CHAN_WINDOW_ID and the
-    /// window-targeting `cs` commands work from inside an agent. The same
-    /// window receives the `TeamSpawned` surfacing push.
-    window_id: Option<String>,
-    destination: Option<TabDestination>,
-    /// `--tabs`: stack every member in one pane even when the config's
-    /// members carry grid positions (the layout opt-out).
-    tabs: bool,
-}
-
-/// The `cs terminal team new|load` path. `new` parses the supplied
-/// config.toml text, stamps `created_at` when omitted, validates, then
-/// either emits the paste-and-run bootstrap script (`--script`) or writes
-/// `config.toml` + the regenerated `bootstrap.md` + the dir tree through
-/// the Workspace sandbox, as one operation of the tenant's path gate
-/// (`routes::team_config::write_team`), AND brings the team up server-side
-/// via the terminal registry (lead first). `load` reads + validates
-/// `{dir}/config.toml`, then emits the script (`--script`) or a one-line
-/// summary. All the config logic lives in `routes::team_config` so the CLI
-/// path and the HTTP route share one source of truth (the bootstrap is
-/// never regenerated client-side).
-///
-/// async because the non-`--script` path waits for each spawned agent's
-/// terminal readiness before poking its identity prompt.
-async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlResponse {
     use crate::routes::team_config::{
-        ensure_created_at, generate_bootstrap_script, read_team_config, team_grid_shape,
-        validate_team_config, write_team, TeamWrite,
+        generate_bootstrap_script, read_team_config, team_grid_shape,
     };
 
-    let TeamRequest {
-        focus,
-        dir,
-        op,
-        config_toml,
-        brief_content,
-        script,
-        window_id,
-        destination,
-        tabs,
-    } = req;
-    // The registry is a set-once cell that may be filled after the socket
-    // starts; resolve it per request.
-    let terminal_registry = ctx.terminal_registry.get();
-    let workspace_cell = &ctx.workspace_cell;
-    let events_tx = &ctx.events_tx;
-
-    // Mirror the route's dir guard so a bad dir is a clean message, not a
-    // sandbox error deeper in the write path.
-    let dir = dir.trim();
-    if dir.is_empty() {
-        return ControlResponse::Error {
-            message: "team directory is required".into(),
-        };
-    }
-    if dir.starts_with('/') {
-        return ControlResponse::Error {
-            message: format!("team directory must be workspace-relative, not absolute: {dir}"),
-        };
-    }
-
-    // The workspace is resolved lazily: `new --script` is a pure generator
-    // (no filesystem I/O), so only the write (`new`) and read (`load`)
-    // paths touch the cell.
-    match op {
-        TeamOp::New => {
-            let Some(toml_text) = config_toml else {
-                return ControlResponse::Error {
-                    message: "cs terminal team new needs a config (--config <file> or --stdin)"
-                        .into(),
-                };
-            };
-            let mut config: TeamConfig = match toml::from_str(&toml_text) {
-                Ok(config) => config,
-                Err(e) => {
-                    return ControlResponse::Error {
-                        message: format!("invalid team config TOML: {e}"),
-                    }
-                }
-            };
-            ensure_created_at(&mut config);
-            if let Err(message) = validate_team_config(&config) {
+    let ControlDeps {
+        events_tx,
+        session_registry,
+        terminal_registry,
+        desktop,
+        ..
+    } = deps;
+    match command {
+        ReadCommand::GraphLink {
+            window_id,
+            link,
+            destination,
+            focus,
+        } => {
+            if let Err(message) = require_connected_window(session_registry, &window_id) {
                 return ControlResponse::Error { message };
             }
-            if script {
-                return ControlResponse::Ok {
-                    message: generate_bootstrap_script(
-                        dir,
-                        &config,
-                        brief_content.as_deref(),
-                        false,
-                    ),
-                };
-            }
-            let workspace = match workspace_from_cell(workspace_cell) {
-                Ok(workspace) => workspace,
-                Err(message) => return ControlResponse::Error { message },
-            };
-            // The grid precondition runs BEFORE the write so a refusal
-            // leaves nothing on disk: the caller cleans up the window (or
-            // opts out) and reruns the same `new`. Skipped without a
-            // registry (nothing will spawn) and with an explicit `--pane`
-            // (the caller named the seed pane to carve).
-            if terminal_registry.is_some()
-                && !tabs
-                && team_grid_shape(&config).is_some()
-                && !explicit_pane(destination.as_ref())
-            {
-                if let Some(window_id) = window_id.as_deref() {
-                    if let Err(message) = require_single_pane_window(window_id, ctx).await {
-                        return ControlResponse::Error { message };
-                    }
-                }
-            }
-            // The write is admitted by the tenant's path gate, which only a
-            // live tenant has: unset before recovery or gone at a close,
-            // nothing is written.
-            let Some(state) = ctx.app_state.get().and_then(std::sync::Weak::upgrade) else {
-                return ControlResponse::Error {
-                    message: crate::error::WORKSPACE_BUSY.to_string(),
-                };
-            };
-            let write = TeamWrite {
-                dir: dir.to_owned(),
-                config: config.clone(),
-                brief: brief_content,
-                keep_config: false,
-                keep_bootstrap: false,
-            };
-            let written = write_team(state, Arc::clone(&workspace), write, window_id.clone()).await;
-            let written = match written {
-                Ok(written) => written,
-                Err(refusal) => {
-                    return ControlResponse::Error {
-                        message: refusal.into_message(),
-                    }
-                }
-            };
-            // The reply and the spawn name the directory as the write did.
-            let dir = written.as_str();
-            // The config + bootstrap.md + tree are on disk. Without a
-            // terminal registry (a server with terminals disabled) there is
-            // nothing to spawn into, so report the write and stop.
-            let Some(registry) = terminal_registry else {
-                return ControlResponse::Ok {
-                    message: format!(
-                        "team {:?} written to {dir} ({} member(s)); no terminal registry to spawn into",
-                        config.team_name,
-                        config.members.len()
-                    ),
-                };
-            };
-            spawn_and_poke_team(
-                registry,
-                workspace.root(),
-                dir,
-                &config,
-                tabs,
-                window_id.as_deref(),
+            into_response(open_graph_link(
+                &window_id,
+                &link,
                 destination,
                 focus,
-                &ctx.session_registry,
+                session_registry,
                 events_tx,
-            )
-            .await
+            ))
         }
-        TeamOp::Load => {
-            let workspace = match workspace_from_cell(workspace_cell) {
-                Ok(workspace) => workspace,
-                Err(message) => return ControlResponse::Error { message },
-            };
-            let config = match read_team_config(&workspace, dir) {
+        ReadCommand::Graph {
+            window_id,
+            path,
+            destination,
+            focus,
+        } => {
+            if let Err(message) = require_connected_window(session_registry, &window_id) {
+                return ControlResponse::Error { message };
+            }
+            into_response(open_graph(
+                &view,
+                &window_id,
+                path.as_deref(),
+                destination,
+                focus,
+                session_registry,
+                events_tx,
+            ))
+        }
+        ReadCommand::TermNew {
+            window_id,
+            path,
+            spec,
+        } => into_response(open_term_new(
+            &view,
+            &window_id,
+            path.as_deref(),
+            spec,
+            session_registry,
+            events_tx,
+        )),
+        ReadCommand::Upload { window_id, path } => {
+            into_response(upload_path(&view, &window_id, &path, events_tx))
+        }
+        ReadCommand::Download { window_id, path } => {
+            into_response(download_path(&view, &window_id, &path, events_tx))
+        }
+        ReadCommand::Search { request } => {
+            match tokio::task::spawn_blocking(move || workspace_search_json(&view, &request)).await
+            {
+                Ok(result) => into_response(result),
+                Err(error) => ControlResponse::Error {
+                    message: format!("workspace search task failed: {error}"),
+                },
+            }
+        }
+        ReadCommand::TeamLoad {
+            dir,
+            script,
+            tabs,
+            window_id,
+            destination,
+            focus,
+        } => {
+            let dir = dir.as_str();
+            let config = match read_team_config(dir, |rel| view.read_text(rel)) {
                 Ok(config) => config,
                 Err(message) => return ControlResponse::Error { message },
             };
@@ -2559,30 +2252,338 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
                     ),
                 };
             };
+            // The root's spelling is the last the load reads of the
+            // workspace: the identity pokes print it and nothing opens it.
+            // The view goes before the waits on the window's pane reply and
+            // on the team's terminals.
+            let root = view.root_display();
+            drop(view);
             // Same grid precondition as `new`; `load` mutates nothing, so
             // it runs right before the spawn.
             if !tabs && team_grid_shape(&config).is_some() && !explicit_pane(destination.as_ref()) {
                 if let Some(window_id) = window_id.as_deref() {
-                    if let Err(message) = require_single_pane_window(window_id, ctx).await {
+                    if let Err(message) = require_single_pane_window(window_id, deps).await {
                         return ControlResponse::Error { message };
                     }
                 }
             }
             spawn_and_poke_team(
                 registry,
-                workspace.root(),
+                Path::new(&root),
                 dir,
                 &config,
                 tabs,
                 window_id.as_deref(),
                 destination,
                 focus,
-                &ctx.session_registry,
+                session_registry,
                 events_tx,
             )
             .await
         }
+        ReadCommand::WindowNew { focus } => {
+            // The window's key is the last the command reads of the
+            // workspace: the view goes before the wait on the desktop.
+            let key = view.root_display();
+            drop(view);
+            handle_window_new(
+                desktop,
+                crate::desktop_window_ops::NewWindowKind::Workspace { key },
+                session_registry,
+                focus,
+            )
+            .await
+        }
     }
+}
+
+/// `handle_team`'s dispatch payload: the `ControlRequest::TerminalTeam`
+/// variant's fields, bundled at the dispatch site. The wire enum itself
+/// stays flat (serde shape frozen).
+struct TeamRequest {
+    focus: bool,
+    dir: String,
+    op: TeamOp,
+    config_toml: Option<String>,
+    /// The brief text (`cs terminal team new --brief <file>`, read client-side)
+    /// folded verbatim into the generated `bootstrap.md`. `new`-only; ignored
+    /// by `load`, whose script keeps an existing bootstrap.
+    brief_content: Option<String>,
+    script: bool,
+    /// The caller's window ($CHAN_WINDOW_ID), when present: every spawned
+    /// agent session binds to it so the agents carry $CHAN_WINDOW_ID and the
+    /// window-targeting `cs` commands work from inside an agent. The same
+    /// window receives the `TeamSpawned` surfacing push.
+    window_id: Option<String>,
+    destination: Option<TabDestination>,
+    /// `--tabs`: stack every member in one pane even when the config's
+    /// members carry grid positions (the layout opt-out).
+    tabs: bool,
+}
+
+/// The `cs terminal team new|load` path. `new` parses the supplied
+/// config.toml text, stamps `created_at` when omitted, validates, then
+/// either emits the paste-and-run bootstrap script (`--script`) or writes
+/// `config.toml` + the regenerated `bootstrap.md` + the dir tree through
+/// the Workspace sandbox, as one operation of the tenant's path gate
+/// (`TenantWorkspace::op_write_team_config`, run by [`team_new`] on the
+/// admit the command's dispatch mints), AND brings the team up server-side
+/// via the terminal registry (lead first). `load` reads + validates
+/// `{dir}/config.toml`, then emits the script (`--script`) or a one-line
+/// summary. All the config logic lives in `routes::team_config` so the CLI
+/// path and the HTTP route share one source of truth (the bootstrap is
+/// never regenerated client-side).
+///
+/// async because the non-`--script` path waits for each spawned agent's
+/// terminal readiness before poking its identity prompt.
+async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlResponse {
+    use crate::routes::team_config::{
+        ensure_created_at, generate_bootstrap_script, validate_team_config, TeamWrite,
+    };
+
+    let TeamRequest {
+        focus,
+        dir,
+        op,
+        config_toml,
+        brief_content,
+        script,
+        window_id,
+        destination,
+        tabs,
+    } = req;
+
+    // Mirror the route's dir guard so a bad dir is a clean message, not a
+    // sandbox error deeper in the write path.
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return ControlResponse::Error {
+            message: "team directory is required".into(),
+        };
+    }
+    if dir.starts_with('/') {
+        return ControlResponse::Error {
+            message: format!("team directory must be workspace-relative, not absolute: {dir}"),
+        };
+    }
+
+    // The workspace is reached lazily: `new --script` is a pure generator
+    // (no filesystem I/O), so only the write (`new`) and read (`load`)
+    // paths are dispatched to it.
+    match op {
+        TeamOp::New => {
+            let Some(toml_text) = config_toml else {
+                return ControlResponse::Error {
+                    message: "cs terminal team new needs a config (--config <file> or --stdin)"
+                        .into(),
+                };
+            };
+            let mut config: TeamConfig = match toml::from_str(&toml_text) {
+                Ok(config) => config,
+                Err(e) => {
+                    return ControlResponse::Error {
+                        message: format!("invalid team config TOML: {e}"),
+                    }
+                }
+            };
+            ensure_created_at(&mut config);
+            if let Err(message) = validate_team_config(&config) {
+                return ControlResponse::Error { message };
+            }
+            if script {
+                return ControlResponse::Ok {
+                    message: generate_bootstrap_script(
+                        dir,
+                        &config,
+                        brief_content.as_deref(),
+                        false,
+                    ),
+                };
+            }
+            let write = TeamWrite {
+                dir: dir.to_owned(),
+                config: config.clone(),
+                brief: brief_content,
+                keep_config: false,
+                keep_bootstrap: false,
+            };
+            dispatch_workspace(
+                ctx.deps(),
+                WorkspaceCommand::TeamNew {
+                    write,
+                    window: window_id.clone(),
+                    spawn: Box::new(TeamSpawnPlan {
+                        config,
+                        tabs,
+                        window_id,
+                        destination,
+                        focus,
+                    }),
+                },
+            )
+            .await
+        }
+        TeamOp::Load => {
+            dispatch_workspace(
+                ctx.deps(),
+                WorkspaceCommand::Read(ReadCommand::TeamLoad {
+                    dir: dir.to_owned(),
+                    script,
+                    tabs,
+                    window_id,
+                    destination,
+                    focus,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+/// How `cs terminal team new` brings its team up once the team is written:
+/// the config whose members it spawns, whether they stack in one pane
+/// (`--tabs`), the window they are bound to and surfaced in, where in that
+/// window their tabs go, and whether those tabs take the focus.
+pub(crate) struct TeamSpawnPlan {
+    config: TeamConfig,
+    tabs: bool,
+    window_id: Option<String>,
+    destination: Option<TabDestination>,
+    focus: bool,
+}
+
+/// The body of `cs terminal team new`, from the admit of its write on.
+/// `admit` is the one the command's dispatch minted, on the checked write
+/// and the requesting window; `root` is the workspace root's spelling, which
+/// the identity pokes print and nothing opens; `plan` is how the team comes
+/// up.
+///
+/// The write is the tenant's typed operation, on the workspace that
+/// operation reads, and it takes the tenant's state, which is held for the
+/// write alone: the wait on the team's terminals keeps no tenant alive.
+///
+/// An admit that is not one this context's dispatch minted for the team's
+/// write runs nothing of the body, whether a route, another tenant's
+/// dispatch or a dispatch under another command's name minted it: the body
+/// asks first ([`Admit::check_control_for`]), before its grid check asks a
+/// window for its panes. The operation serves the write route too, so it
+/// takes a route's admit; the grid check and the spawn are the control
+/// socket's alone.
+pub(crate) async fn team_new(
+    admit: Admit<WriteTeamConfig>,
+    root: String,
+    plan: TeamSpawnPlan,
+    deps: ControlDeps<'_>,
+) -> ControlResponse {
+    use crate::routes::team_config::team_grid_shape;
+
+    if admit.check_control_for(deps.adapter).is_err() {
+        return ControlResponse::Error {
+            message: "operation identity mismatch".to_owned(),
+        };
+    }
+    let TeamSpawnPlan {
+        config,
+        tabs,
+        window_id,
+        destination,
+        focus,
+    } = plan;
+    let ControlDeps {
+        events_tx,
+        session_registry,
+        app_state,
+        terminal_registry,
+        ..
+    } = deps;
+    // The grid precondition runs BEFORE the write so a refusal
+    // leaves nothing on disk: the caller cleans up the window (or
+    // opts out) and reruns the same `new`. Skipped without a
+    // registry (nothing will spawn) and with an explicit `--pane`
+    // (the caller named the seed pane to carve).
+    if terminal_registry.is_some()
+        && !tabs
+        && team_grid_shape(&config).is_some()
+        && !explicit_pane(destination.as_ref())
+    {
+        if let Some(window_id) = window_id.as_deref() {
+            if let Err(message) = require_single_pane_window(window_id, deps).await {
+                return ControlResponse::Error { message };
+            }
+        }
+    }
+    // The write is admitted by the tenant's path gate, which only a
+    // live tenant has: unset before recovery or gone at a close,
+    // nothing is written, and the admit is dropped unused.
+    let Some(state) = app_state.get().and_then(std::sync::Weak::upgrade) else {
+        return ControlResponse::Error {
+            message: crate::error::WORKSPACE_BUSY.to_string(),
+        };
+    };
+    let written = state.workspace.op_write_team_config(&state, admit).await;
+    drop(state);
+    let written = match written {
+        Ok(written) => written,
+        Err(refusal) => {
+            let message = refusal.into_message();
+            // The cell can empty between the dispatch's look and the
+            // write's (the grid check waits there). An empty cell owed no
+            // reopen is answered as the dispatch answers it, so the socket
+            // has one sentence for it whichever look met it.
+            if message == StateAccessError::Missing.to_string() {
+                return cell_refusal(StateAccessError::Missing);
+            }
+            return ControlResponse::Error { message };
+        }
+    };
+    // The reply and the spawn name the directory as the write did.
+    let dir = written.as_str();
+    // The config + bootstrap.md + tree are on disk. Without a
+    // terminal registry (a server with terminals disabled) there is
+    // nothing to spawn into, so report the write and stop.
+    let Some(registry) = terminal_registry else {
+        return ControlResponse::Ok {
+            message: format!(
+                "team {:?} written to {dir} ({} member(s)); no terminal registry to spawn into",
+                config.team_name,
+                config.members.len()
+            ),
+        };
+    };
+    spawn_and_poke_team(
+        registry,
+        Path::new(&root),
+        dir,
+        &config,
+        tabs,
+        window_id.as_deref(),
+        destination,
+        focus,
+        session_registry,
+        events_tx,
+    )
+    .await
+}
+
+/// [`team_new`] on `ctx` as the dispatch runs it, for a test that hands the
+/// body an admit of its own: the team of `config` comes up from
+/// `window_id`, in its grid where it has one, its tabs taking no focus.
+#[cfg(test)]
+pub(crate) async fn test_team_new(
+    admit: Admit<WriteTeamConfig>,
+    root: String,
+    config: TeamConfig,
+    window_id: Option<String>,
+    ctx: &ControlSocketCtx,
+) -> ControlResponse {
+    let plan = TeamSpawnPlan {
+        config,
+        tabs: false,
+        window_id,
+        destination: None,
+        focus: false,
+    };
+    crate::path_gate::top_level(team_new(admit, root, plan, ctx.deps())).await
 }
 
 /// Whether the caller named the exact seed pane (`--pane`), which replaces
@@ -2601,13 +2602,13 @@ fn explicit_pane(destination: Option<&TabDestination>) -> bool {
 /// uses (the server itself holds no layout state); the carve races a
 /// concurrent layout change only within the push-to-apply window, which the
 /// SPA's own destination validation already bounds.
-async fn require_single_pane_window(window_id: &str, ctx: &ControlSocketCtx) -> Result<(), String> {
+async fn require_single_pane_window(window_id: &str, deps: ControlDeps<'_>) -> Result<(), String> {
     let response = pane_round_trip(
         window_id,
         |request_id| WindowCommand::PaneQuery { request_id },
-        &ctx.events_tx,
-        &ctx.window_bus,
-        &ctx.session_registry,
+        deps.events_tx,
+        deps.window_bus,
+        deps.session_registry,
     )
     .await;
     let payload = match response {
@@ -4207,7 +4208,7 @@ fn handover_error_message(error: HandoverError) -> String {
     }
 }
 
-/// `cs window new`: ask the desktop to spawn a window whose kind is
+/// `cs window new`: ask the desktop to spawn a window of `kind`, which is
 /// derived from the calling tenant -- a terminal tenant spawns a terminal
 /// window, a workspace tenant spawns another window of that workspace.
 /// Replies with the new window id once that window's event socket is live,
@@ -4215,27 +4216,13 @@ fn handover_error_message(error: HandoverError) -> String {
 /// ([`crate::NO_DESKTOP`]) when no desktop is attached.
 async fn handle_window_new(
     desktop: &crate::desktop_window_ops::DesktopBridge,
-    workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
-    tenant: ControlTenant,
+    kind: crate::desktop_window_ops::NewWindowKind,
     session_registry: &SessionRegistry,
     focus: bool,
 ) -> ControlResponse {
-    use crate::desktop_window_ops::{DesktopWindowOp, NewWindowKind};
     const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 
-    let kind = match tenant {
-        ControlTenant::TerminalOnly => NewWindowKind::Terminal,
-        ControlTenant::Workspace => {
-            let workspace = match workspace_from_cell(workspace_cell) {
-                Ok(workspace) => workspace,
-                Err(message) => return ControlResponse::Error { message },
-            };
-            NewWindowKind::Workspace {
-                key: workspace.root().to_string_lossy().into_owned(),
-            }
-        }
-    };
     let window_id = match desktop
         .dispatch(|reply| DesktopWindowOp::New { kind, focus, reply })
         .await
@@ -4275,45 +4262,27 @@ fn live_terminals_close_error(id: &str, live: usize) -> ControlResponse {
     }
 }
 
+/// What a window close answers once neither the desktop nor the host had
+/// a window to remove. On a workspace tenant, for a window whose saved
+/// layout the workspace may hold, the layout is looked for and deleted
+/// through the workspace commands' dispatch, whose answer this is. Any
+/// other close has nothing by the id.
 async fn delete_stale_layout_or_missing(
-    workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
+    deps: ControlDeps<'_>,
     tenant: ControlTenant,
     allow_blob_fallback: bool,
     id: &str,
     bare_id: &str,
 ) -> ControlResponse {
     if allow_blob_fallback && tenant == ControlTenant::Workspace {
-        match try_workspace_from_cell(workspace_cell) {
-            Ok(workspace) => {
-                let key = bare_id.to_owned();
-                let had_blob = tokio::task::spawn_blocking(move || {
-                    let existed = workspace
-                        .get_session(&key)
-                        .map(|blob| blob.is_some())
-                        .unwrap_or(false);
-                    if existed {
-                        let _ = workspace.delete_session(&key);
-                    }
-                    existed
-                })
-                .await
-                .unwrap_or(false);
-                if had_blob {
-                    return ControlResponse::Ok {
-                        message: format!("deleted saved layout for {id} (no live window)"),
-                    };
-                }
-            }
-            // A held cell hides whether the window left a saved layout.
-            // With no window closed either, that is not an answer that
-            // nothing by this id exists.
-            Err(StateAccessError::Busy) => {
-                return ControlResponse::Error {
-                    message: crate::error::WORKSPACE_BUSY.to_string(),
-                };
-            }
-            Err(_) => {}
-        }
+        return dispatch_workspace(
+            deps,
+            WorkspaceCommand::StaleLayout {
+                id: id.to_owned(),
+                key: bare_id.to_owned(),
+            },
+        )
+        .await;
     }
     ControlResponse::Error {
         message: format!("no window or saved layout for {id}"),
@@ -4363,7 +4332,7 @@ fn validate_standalone_window_id<'a>(
 /// tears down when the caller disconnects.
 async fn handle_window_hide<F>(
     desktop: &crate::desktop_window_ops::DesktopBridge,
-    unserve: &UnserveScope,
+    adapter: &ControlAdapter,
     library_id: Option<&str>,
     id: String,
     client_eof: &mut F,
@@ -4371,10 +4340,7 @@ async fn handle_window_hide<F>(
 where
     F: std::future::Future<Output = ()> + Unpin,
 {
-    let host = match unserve {
-        UnserveScope::Host(weak) => weak.upgrade(),
-        UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
-    };
+    let host = adapter.window_host();
     if let Some(host) = host.as_ref() {
         if let Err(err) = host.resolve_window_target(&id) {
             return ControlResponse::Error {
@@ -4399,7 +4365,7 @@ where
 }
 
 async fn reap_control_headless(
-    host: &Arc<dyn chan_library::HostControl>,
+    host: &WindowHost,
     id: &str,
     bare_id: &str,
     expected: ExpectedControlTenant,
@@ -4435,8 +4401,8 @@ async fn reap_control_headless(
 #[allow(clippy::too_many_arguments)]
 async fn handle_window_close<F>(
     desktop: &crate::desktop_window_ops::DesktopBridge,
-    unserve: &UnserveScope,
-    workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
+    adapter: &ControlAdapter,
+    deps: ControlDeps<'_>,
     tenant: ControlTenant,
     library_id: Option<&str>,
     id: String,
@@ -4446,10 +4412,7 @@ async fn handle_window_close<F>(
 where
     F: std::future::Future<Output = ()> + Unpin,
 {
-    let host = match unserve {
-        UnserveScope::Host(weak) => weak.upgrade(),
-        UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
-    };
+    let host = adapter.window_host();
 
     let target = match host.as_ref() {
         Some(host) => match host.resolve_window_target(&id) {
@@ -4594,14 +4557,7 @@ where
                     Ok(DiscardWindowOutcome::NotFound) | Err(_) => {}
                 }
             }
-            delete_stale_layout_or_missing(
-                workspace_cell,
-                tenant,
-                allow_blob_fallback,
-                &id,
-                bare_id,
-            )
-            .await
+            delete_stale_layout_or_missing(deps, tenant, allow_blob_fallback, &id, bare_id).await
         }
         Err(message) if message == crate::NO_DESKTOP => {
             if is_remote {
@@ -4631,14 +4587,7 @@ where
                     Ok(DiscardWindowOutcome::NotFound) | Err(_) => {}
                 }
             }
-            delete_stale_layout_or_missing(
-                workspace_cell,
-                tenant,
-                allow_blob_fallback,
-                &id,
-                bare_id,
-            )
-            .await
+            delete_stale_layout_or_missing(deps, tenant, allow_blob_fallback, &id, bare_id).await
         }
         Err(message) => ControlResponse::Error { message },
     }
@@ -4747,10 +4696,7 @@ async fn handle_tunnel<R, W>(
 
     // The registry lives on the host, which is also what makes a tunnel
     // possible at all: a standalone `chan serve` has no window a desktop owns.
-    let host = match &ctx.unserve {
-        UnserveScope::Host(weak) => weak.upgrade(),
-        UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
-    };
+    let host = ctx.adapter.window_host();
     let Some(host) = host else {
         if let Some(status) = status.take() {
             status.tunnel_failed(false);
@@ -4990,55 +4936,16 @@ async fn wait_for_client_eof<R: AsyncRead + Unpin>(reader: &mut R) {
     }
 }
 
-/// Run the shared bounded retrieval contract against this tenant's live
-/// workspace and return the core result unchanged.
+/// Run the shared bounded retrieval contract against the workspace `view`
+/// pins and return the core result unchanged.
 fn workspace_search_json(
-    workspace: &Workspace,
+    view: &WorkspaceReadView,
     request: &chan_workspace::WorkspaceSearchRequest,
 ) -> Result<String, String> {
-    let result = workspace
+    let result = view
         .workspace_search(request)
         .map_err(|error| format!("workspace search: {error}"))?;
     serde_json::to_string(&result).map_err(|error| format!("serialize workspace search: {error}"))
-}
-
-/// The workspace a command works on, taken from the tenant's cell without
-/// waiting for it.
-///
-/// A storage reset or a metadata import holds the cell's write guard for as
-/// long as its drain, its operation and its reopen take, and a command's
-/// handler runs on a runtime worker, which a wait for the cell would keep
-/// from every other request for that long. A held cell is answered
-/// [`StateAccessError::Busy`] at once, as the HTTP handlers answer it.
-fn try_workspace_from_cell(
-    workspace_cell: &RwLock<Option<WorkspaceCell>>,
-) -> Result<Arc<Workspace>, StateAccessError> {
-    let Ok(cell) = workspace_cell.try_read() else {
-        return Err(StateAccessError::Busy);
-    };
-    // Every caller reaches here only on a workspace tenant: the
-    // workspace-only commands are refused upstream by
-    // `terminal_tenant_refusal`, and the dual-tenant commands
-    // (upload/download/terminal-new/window-new/close) call this only in their
-    // `Workspace` arm. A workspace tenant's cell is empty only transiently
-    // (the storage-reset swap window).
-    cell.as_ref()
-        .map(|cell| cell.workspace.clone())
-        .ok_or(StateAccessError::Missing)
-}
-
-/// [`try_workspace_from_cell`] for a command that answers the failure as
-/// its error: the sentence the HTTP handlers answer
-/// ([`WORKSPACE_BUSY`](crate::error::WORKSPACE_BUSY)) for a held cell, and
-/// what is wrong with the cell otherwise.
-fn workspace_from_cell(
-    workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
-) -> Result<Arc<Workspace>, String> {
-    try_workspace_from_cell(workspace_cell).map_err(|error| match error {
-        StateAccessError::Busy => crate::error::WORKSPACE_BUSY.to_string(),
-        StateAccessError::Missing => "workspace cell unavailable".to_string(),
-        StateAccessError::Reopening => crate::error::WORKSPACE_REOPENING.to_string(),
-    })
 }
 
 fn send_window_command(
@@ -5110,7 +5017,7 @@ pub(crate) fn session_identify_sync_frame(
 /// The `terminal_broadcast` frame for `POST /api/terminals/{session}/broadcast`,
 /// the one chan-server route that sends a window command on `events_tx`
 /// itself (`POST /api/open` also produces window commands, but it hands
-/// the build and the send to `open_path` and `open_graph_link` here). Going
+/// the build and the send to `queue_open` and `open_graph_link` here). Going
 /// through the typed frame keeps it on the `type, window_id` prefix the `/ws`
 /// pump scans, so it reaches the owning window's socket and no other.
 pub(crate) fn terminal_broadcast_frame(
@@ -5134,7 +5041,7 @@ pub(crate) fn terminal_broadcast_frame(
 /// (`resolveWindowCommandDestination` in store.svelte.ts) but not in the CLI's
 /// exit code, since the opener has already returned; making it CLI-visible
 /// would take a blocking round-trip like `pane_round_trip`.
-fn send_window_command_if_live(
+pub(crate) fn send_window_command_if_live(
     session_registry: &SessionRegistry,
     window_id: &str,
     command: WindowCommand,
@@ -5152,27 +5059,24 @@ fn send_window_command_if_live(
 /// whether it is a directory. `None` / the workspace root resolve to
 /// `(None, _)`, which the SPA treats as "no specific target".
 fn resolve_optional_rel(
-    workspace: &Workspace,
+    view: &WorkspaceReadView,
     requested: Option<&Path>,
 ) -> Result<Option<(String, bool)>, String> {
     let Some(requested) = requested else {
         return Ok(None);
     };
-    let rel = abs_to_workspace_rel(workspace.root(), requested).map_err(|e| e.to_string())?;
+    let rel = view.workspace_rel(requested).map_err(|e| e.to_string())?;
     if rel.is_empty() {
         return Ok(None);
     }
-    let is_dir = workspace
-        .stat(&rel)
-        .map(|stat| stat.is_dir)
-        .unwrap_or(false);
+    let is_dir = view.stat(&rel).map(|stat| stat.is_dir).unwrap_or(false);
     Ok(Some((rel, is_dir)))
 }
 
 /// Category 1: open the documentation graph in the originating window,
 /// optionally focused on a file or directory.
 fn open_graph(
-    workspace: &Workspace,
+    view: &WorkspaceReadView,
     window_id: &str,
     requested: Option<&Path>,
     destination: Option<TabDestination>,
@@ -5180,7 +5084,7 @@ fn open_graph(
     session_registry: &SessionRegistry,
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
-    let resolved = resolve_optional_rel(workspace, requested)?;
+    let resolved = resolve_optional_rel(view, requested)?;
     let (path, is_dir) = match &resolved {
         Some((rel, is_dir)) => (Some(rel.clone()), *is_dir),
         None => (None, false),
@@ -5205,7 +5109,8 @@ fn open_graph(
 /// Category 1: open a graph tab from a serialized `chan://graph?...` link.
 /// The SPA owns the graph-link parser already, so the control socket forwards
 /// the exact link instead of duplicating query decoding server-side.
-/// pub(crate): shared with `routes::open` like [`open_path`].
+/// pub(crate): shared with `routes::open`, as [`queue_open`] is with the
+/// workspace's open of a path ([`crate::path_gate::control`]).
 pub(crate) fn open_graph_link(
     window_id: &str,
     link: &str,
@@ -5232,7 +5137,7 @@ pub(crate) fn open_graph_link(
 /// command and environment overrides, and the optional pane and side the tab
 /// lands in. The cwd is not here because each path resolves it against a
 /// different root.
-struct TerminalOpenSpec {
+pub(crate) struct TerminalOpenSpec {
     focus: bool,
     tab_name: Option<String>,
     tab_group: Option<String>,
@@ -5244,7 +5149,7 @@ struct TerminalOpenSpec {
 /// Category 1: open a new terminal tab in the originating window. A
 /// requested file resolves to its parent directory as the cwd.
 fn open_term_new(
-    workspace: &Workspace,
+    view: &WorkspaceReadView,
     window_id: &str,
     requested: Option<&Path>,
     spec: TerminalOpenSpec,
@@ -5259,7 +5164,7 @@ fn open_term_new(
         env,
         destination,
     } = spec;
-    let cwd = match resolve_optional_rel(workspace, requested)? {
+    let cwd = match resolve_optional_rel(view, requested)? {
         Some((rel, true)) => Some(rel),
         Some((rel, false)) => {
             let parent = parent_rel(&rel);
@@ -5382,19 +5287,19 @@ fn open_dashboard(
 /// root) targets the root, mirroring the workspace-root Inspector pill. Reuses
 /// the SPA's `fileOps.uploadFilesTo` (no parallel upload path).
 fn upload_path(
-    workspace: &Workspace,
+    view: &WorkspaceReadView,
     window_id: &str,
     requested: &Path,
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
-    let rel = match abs_to_workspace_rel(workspace.root(), requested) {
+    let rel = match view.workspace_rel(requested) {
         Ok(rel) => rel,
         Err(WorkspaceRelError::Escape) => {
             return upload_path_standalone(window_id, requested, events_tx)
         }
         Err(error) => return Err(error.to_string()),
     };
-    let dir = if rel.is_empty() || workspace.stat(&rel).map(|s| s.is_dir).unwrap_or(false) {
+    let dir = if rel.is_empty() || view.stat(&rel).map(|s| s.is_dir).unwrap_or(false) {
         rel
     } else {
         parent_rel(&rel)
@@ -5420,12 +5325,12 @@ fn upload_path(
 /// zip). The workspace root is downloadable (is_dir, like the workspace-root
 /// Inspector pill). Reuses the SPA's `fileOps.downloadPathWithProgress`.
 fn download_path(
-    workspace: &Workspace,
+    view: &WorkspaceReadView,
     window_id: &str,
     requested: &Path,
     events_tx: &broadcast::Sender<String>,
 ) -> Result<String, String> {
-    let rel = match abs_to_workspace_rel(workspace.root(), requested) {
+    let rel = match view.workspace_rel(requested) {
         Ok(rel) => rel,
         Err(WorkspaceRelError::Escape) => {
             return download_path_standalone(window_id, requested, events_tx)
@@ -5435,8 +5340,7 @@ fn download_path(
     let is_dir = if rel.is_empty() {
         true
     } else {
-        workspace
-            .stat(&rel)
+        view.stat(&rel)
             .map_err(|e| format!("stat {rel}: {e}"))?
             .is_dir
     };
@@ -5829,243 +5733,6 @@ fn term_list(registry: &TerminalRegistry, windows: &[WindowRecord]) -> Result<St
     serde_json::to_string(&payload).map_err(|e| format!("encode terminal list: {e}"))
 }
 
-/// The control socket reports a sentence. HTTP also carries the file route's
-/// exact refusal, including its retry hint and error code.
-#[derive(Debug)]
-pub(crate) struct OpenError {
-    message: String,
-    response: Box<Response>,
-}
-
-impl OpenError {
-    fn with_response(message: impl Into<String>, response: Response) -> Self {
-        Self {
-            message: message.into(),
-            response: Box::new(response),
-        }
-    }
-
-    /// The socket reports the route's own sentence, so the gate's busy
-    /// answer, descriptor pressure and a failed look at the folders stay
-    /// apart. The body is the small JSON error a file route builds.
-    async fn admission(response: Response) -> Self {
-        let (parts, body) = response.into_parts();
-        let bytes = axum::body::to_bytes(body, usize::MAX)
-            .await
-            .unwrap_or_default();
-        let message = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|body| Some(body.get("error")?.as_str()?.to_owned()))
-            .unwrap_or_else(|| format!("cannot admit file creation: {}", parts.status));
-        let response = Response::from_parts(parts, axum::body::Body::from(bytes));
-        Self::with_response(message, response)
-    }
-
-    fn frozen() -> Self {
-        Self::with_response(
-            crate::error::WORKSPACE_BUSY,
-            crate::routes::editors_frozen_response("create"),
-        )
-    }
-
-    fn create(rel: &str, error: chan_workspace::ChanError) -> Self {
-        let message = format!("create {rel}: {error}");
-        match error {
-            // The launcher's Open refuses a binary name with a 400.
-            chan_workspace::ChanError::NotEditableText(_) => message.into(),
-            _ => Self::with_response(message, crate::error::err_from(&error)),
-        }
-    }
-}
-
-impl From<String> for OpenError {
-    fn from(message: String) -> Self {
-        let response = crate::error::err(axum::http::StatusCode::BAD_REQUEST, message.clone());
-        Self::with_response(message, response)
-    }
-}
-
-impl From<crate::routes::BlockingTaskFailed> for OpenError {
-    fn from(failed: crate::routes::BlockingTaskFailed) -> Self {
-        Self::with_response("open task failed", failed.into_response())
-    }
-}
-
-impl IntoResponse for OpenError {
-    fn into_response(self) -> Response {
-        *self.response
-    }
-}
-
-/// The same content sniff as the editor's read route, both at first look
-/// and when someone else has created the file we were about to create.
-fn existing_open_target(workspace: &Workspace, rel: &str) -> chan_workspace::Result<OpenTarget> {
-    if workspace.stat(rel)?.is_dir {
-        Ok(OpenTarget::Browser(rel.to_owned()))
-    } else if chan_workspace::fs_ops::is_editable_text(rel) || workspace.sniff_is_text(rel) {
-        Ok(OpenTarget::Editor(rel.to_owned()))
-    } else {
-        Ok(OpenTarget::Reveal {
-            dir: parent_rel(rel),
-            select: rel.to_owned(),
-        })
-    }
-}
-
-/// Shared by `POST /api/open` and `cs open`. Only a missing file that the
-/// caller wants created needs a live tenant and a path admission.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_path(
-    workspace: &Arc<Workspace>,
-    state: impl FnOnce() -> Option<Arc<AppState>>,
-    window_id: &str,
-    requested: &Path,
-    destination: Option<TabDestination>,
-    focus: bool,
-    missing: chan_library::MissingPath,
-    session_registry: &Arc<SessionRegistry>,
-    events_tx: &broadcast::Sender<String>,
-) -> Result<String, OpenError> {
-    enum Plan {
-        Open(OpenTarget),
-        Create(String),
-    }
-    let plan = crate::routes::run_blocking("open", {
-        let workspace = Arc::clone(workspace);
-        let requested = requested.to_owned();
-        move || {
-            let rel =
-                abs_to_workspace_rel(workspace.root(), &requested).map_err(|e| e.to_string())?;
-            if rel.is_empty() {
-                return Ok(Plan::Open(OpenTarget::Root));
-            }
-            let rel = crate::routes::session_path(&rel).map_err(|e| e.to_string())?;
-            match existing_open_target(&workspace, &rel) {
-                Ok(target) => Ok(Plan::Open(target)),
-                Err(chan_workspace::ChanError::NotFound(_))
-                    if missing == chan_library::MissingPath::Create =>
-                {
-                    Ok(Plan::Create(rel))
-                }
-                Err(error) => Err(format!("cannot open {rel}: {error}")),
-            }
-        }
-    })
-    .await??;
-    match plan {
-        Plan::Open(target) => queue_open(
-            target,
-            window_id,
-            destination,
-            focus,
-            session_registry,
-            events_tx,
-        )
-        .map_err(OpenError::from),
-        Plan::Create(rel) => {
-            let state = state().ok_or_else(|| crate::error::WORKSPACE_BUSY.to_owned())?;
-            let workspace = Arc::clone(workspace);
-            let window_id = window_id.to_owned();
-            let session_registry = Arc::clone(session_registry);
-            let events_tx = events_tx.clone();
-            // Once we start creating a file, a disconnect must not leave
-            // the command that opens it behind.
-            crate::routes::run_to_end("open", async move {
-                let target = create_for_open(&state, workspace, rel, &window_id).await?;
-                queue_open(
-                    target,
-                    &window_id,
-                    destination,
-                    focus,
-                    &session_registry,
-                    &events_tx,
-                )
-                .map_err(OpenError::from)
-            })
-            .await?
-        }
-    }
-}
-
-async fn create_for_open(
-    state: &Arc<AppState>,
-    workspace: Arc<Workspace>,
-    rel: String,
-    window_id: &str,
-) -> Result<OpenTarget, OpenError> {
-    use crate::doc_sessions::Destination;
-    use chan_workspace::ChanError;
-
-    let (paths, folders) = match crate::routes::admit_create(state, &workspace, &rel).await {
-        Ok(admitted) => admitted,
-        Err(response) => return Err(OpenError::admission(response).await),
-    };
-    if crate::routes::editors_closing(state) {
-        return Err(OpenError::frozen());
-    }
-    // Open resolved the parent. If it has gone away, leave its history
-    // alone and do not recreate it.
-    if !folders.missing.is_empty() {
-        return Err(OpenError::create(
-            &rel,
-            ChanError::NotFound(format!("not found: {}", parent_rel(&rel))),
-        ));
-    }
-    match state
-        .doc_sessions
-        .prepare_destination(&rel, &workspace, &paths.lease)
-        .await
-    {
-        Err(ChanError::PathAlreadyExists(_)) => {}
-        Err(error) => return Err(OpenError::create(&rel, error)),
-        Ok(Destination::Occupied) => {
-            return Err(OpenError::create(
-                &rel,
-                crate::doc_sessions::DocRegistry::removal_unsettled(),
-            ));
-        }
-        Ok(Destination::Frozen) => return Err(OpenError::frozen()),
-        Ok(Destination::Ready) => {
-            let reservation = state.self_writes.reserve_from(&rel, Some(window_id));
-            let created = crate::routes::run_blocking("open", {
-                let state = Arc::clone(state);
-                let workspace = Arc::clone(&workspace);
-                let rel = rel.clone();
-                let cover = paths.lease.share();
-                move || {
-                    let _cover = cover;
-                    #[cfg(test)]
-                    open_tests::open_path_before_create(workspace.root(), &rel);
-                    if crate::routes::editors_closing(&state) {
-                        return None;
-                    }
-                    Some(workspace.create_file_in_existing(&rel, ""))
-                }
-            })
-            .await;
-            if !matches!(created, Ok(Some(Ok(())))) {
-                state.self_writes.cancel(reservation);
-            }
-            match created? {
-                Some(Ok(())) => return Ok(OpenTarget::Editor(rel)),
-                Some(Err(ChanError::PathAlreadyExists(_))) => {}
-                Some(Err(error)) => return Err(OpenError::create(&rel, error)),
-                None => return Err(OpenError::frozen()),
-            }
-        }
-    }
-    // A competing create can win before preparation or at publication.
-    // Re-stat the winner as it is, never replace it or claim its event.
-    let cover = paths.lease.share();
-    let target = crate::routes::run_blocking("open", move || {
-        let _cover = cover;
-        existing_open_target(&workspace, &rel)
-            .map_err(|error| format!("cannot open {rel}: {error}"))
-    })
-    .await??;
-    Ok(target)
-}
-
 /// Where to open a path, relative to the root of the surface that resolved it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpenTarget {
@@ -6204,9 +5871,10 @@ fn open_command(
     }
 }
 
-/// [`open_path`] over the standalone filesystem surface: the same decision
-/// tree, resolved through the `/`-rooted capability instead of a workspace
-/// root, then sent to the calling window.
+/// The workspace's open of a path ([`crate::path_gate::control`]) over the
+/// standalone filesystem surface: the same decision tree, resolved through
+/// the `/`-rooted capability instead of a workspace root, then sent to the
+/// calling window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_path_standalone(
     files: &crate::state::StandaloneFilesState,
@@ -6229,7 +5897,7 @@ pub(crate) fn open_path_standalone(
     )
 }
 
-fn queue_open(
+pub(crate) fn queue_open(
     target: OpenTarget,
     window_id: &str,
     destination: Option<TabDestination>,
@@ -6242,91 +5910,10 @@ fn queue_open(
     Ok(format!("open request queued for {summary}"))
 }
 
-/// A host-routed open's acknowledgment and destination.
-#[derive(Debug)]
-pub(crate) struct RoutedOpen {
-    pub(crate) message: String,
-    pub(crate) window: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum OpenRoutingError {
-    #[error("{0}")]
-    Refused(String),
-    #[error("open task panicked: {0}")]
-    ProbeFailed(tokio::task::JoinError),
-}
-
-/// Probe on the blocking pool, then route an escaping path through the host.
-/// `None` leaves resolution to the workspace opener, including errors other
-/// than an escape. A hostless tenant refuses with `chan serve PATH` guidance.
-/// `missing` reaches the tenant that resolves the path.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn route_open_if_outside_workspace(
-    unserve: &UnserveScope,
-    workspace_root: &Path,
-    path: &Path,
-    caller_window_id: &str,
-    focus: bool,
-    missing: chan_library::MissingPath,
-    session_registry: &SessionRegistry,
-    events_tx: &broadcast::Sender<String>,
-) -> Result<Option<RoutedOpen>, OpenRoutingError> {
-    let root = workspace_root.to_path_buf();
-    let requested = path.to_path_buf();
-    let probe = tokio::task::spawn_blocking(move || abs_to_workspace_rel(&root, &requested))
-        .await
-        .map_err(OpenRoutingError::ProbeFailed)?;
-    if probe != Err(WorkspaceRelError::Escape) {
-        return Ok(None);
-    }
-    let host = match unserve {
-        UnserveScope::Host(weak) => weak.upgrade(),
-        UnserveScope::Standalone { .. } | UnserveScope::Unsupported => None,
-    };
-    let Some(host) = host else {
-        return Err(OpenRoutingError::Refused(escape_guidance(path)));
-    };
-    match host
-        .open_outside_workspace(path, caller_window_id, missing, focus)
-        .await
-    {
-        Ok(ack) => {
-            // A browser-origin window without a live page is offered by the
-            // page that asked for it: a tab is the browser surface, and only the
-            // page knows its own origin (behind a gateway the server does
-            // not). Best effort -- the ack already names the window, and the
-            // launcher lists it either way.
-            if let Some(target) = &ack.open_in_browser {
-                let _ = send_window_command_if_live(
-                    session_registry,
-                    caller_window_id,
-                    WindowCommand::OpenWindow {
-                        focus,
-                        window: ack.window_id.clone(),
-                        prefix: target.prefix.clone(),
-                        token: target.token.clone(),
-                        path: ack.path.clone(),
-                    },
-                    events_tx,
-                );
-            }
-            Ok(Some(RoutedOpen {
-                message: describe_outside_open(&ack),
-                window: ack.window_id,
-            }))
-        }
-        Err(chan_library::Error::Config(_)) => {
-            Err(OpenRoutingError::Refused(escape_guidance(path)))
-        }
-        Err(error) => Err(OpenRoutingError::Refused(error.to_string())),
-    }
-}
-
 /// What `cs` prints for a routed open. It names the window, because the file
 /// did NOT land where the command was typed, and says when that window is
 /// still opening, because the user is about to look for it.
-fn describe_outside_open(ack: &chan_library::OpenOutsideAck) -> String {
+pub(crate) fn describe_outside_open(ack: &chan_library::OpenOutsideAck) -> String {
     let mut message = format!(
         "open request queued for {} in standalone window {}",
         ack.path, ack.window_id
@@ -6374,15 +5961,6 @@ pub(crate) async fn open_path_for_handoff(
     }
 }
 
-/// The refusal for an escaping path with no surface to route it to.
-fn escape_guidance(path: &Path) -> String {
-    format!(
-        "path escapes workspace root, and this host serves no filesystem to open it in. \
-         Run 'chan serve {}' to load it as a workspace window.",
-        path.display()
-    )
-}
-
 /// The tenant's standalone filesystem surface, as chan-library reaches it.
 /// Resolving stays HERE, on the tenant that mounted the capability; the host
 /// only routes, and never learns what a machine path means.
@@ -6423,85 +6001,17 @@ impl chan_library::StandaloneFiles for StandaloneFilesResolver {
     }
 }
 
-/// Why an absolute path could not be expressed relative to a workspace root.
-///
-/// [`Escape`](Self::Escape) is separated from the rest because it is the one
-/// failure that is not a failure: the path is fine, it just belongs to another
-/// surface. Workspace Open over HTTP and the control socket routes it there;
-/// other resolution failures stay with the workspace opener.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum WorkspaceRelError {
-    /// The CLI absolutizes before sending; a relative path is a caller error.
-    NotAbsolute,
-    /// The path (or its parent, for a name that does not exist yet) is real
-    /// and canonical, and sits outside this workspace root.
-    Escape,
-    /// The path, its parent, or the root itself could not be canonicalized.
-    Unresolvable(String),
-}
-
-impl std::fmt::Display for WorkspaceRelError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotAbsolute => formatter.write_str("control path must be absolute"),
-            Self::Escape => formatter.write_str("path escapes workspace root"),
-            Self::Unresolvable(message) => formatter.write_str(message),
-        }
-    }
-}
-
-fn abs_to_workspace_rel(root: &Path, requested: &Path) -> Result<String, WorkspaceRelError> {
-    if !requested.is_absolute() {
-        return Err(WorkspaceRelError::NotAbsolute);
-    }
-    let root_canon = root.canonicalize().map_err(|e| {
-        WorkspaceRelError::Unresolvable(format!("canonicalize workspace root: {e}"))
-    })?;
-    // A file that appears while we resolve its parent must still be
-    // opened by its own name.
-    let exists = requested.exists();
-    let existing_or_parent = if exists {
-        requested
-    } else {
-        requested
-            .parent()
-            .ok_or_else(|| WorkspaceRelError::Unresolvable("path has no parent".to_string()))?
-    };
-    let canon = existing_or_parent
-        .canonicalize()
-        .map_err(|e| WorkspaceRelError::Unresolvable(format!("canonicalize path: {e}")))?;
-    if !canon.starts_with(&root_canon) {
-        return Err(WorkspaceRelError::Escape);
-    }
-    let candidate =
-        if exists {
-            canon
-        } else {
-            canon.join(requested.file_name().ok_or_else(|| {
-                WorkspaceRelError::Unresolvable("path has no file name".to_string())
-            })?)
-        };
-    let rel = candidate
-        .strip_prefix(&root_canon)
-        .map_err(|_| WorkspaceRelError::Escape)?;
-    Ok(path_to_posix(rel))
-}
-
-fn path_to_posix(path: &Path) -> String {
-    path.components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn parent_rel(rel: &str) -> String {
+pub(crate) fn parent_rel(rel: &str) -> String {
     rel.rsplit_once('/')
         .map(|(parent, _)| parent.to_string())
         .unwrap_or_default()
 }
+
+// A cell of a test's own is built only by this file's unit tests and the
+// test modules beside it, which run on unix only and name it through
+// `use super::*`.
+#[cfg(all(test, unix))]
+use crate::path_gate::TestCell;
 
 #[cfg(all(test, unix))]
 #[path = "control_socket_status_tests.rs"]
@@ -6515,7 +6025,7 @@ mod request_status_tests;
 pub(crate) use tests::{machine_path, standalone_host, standalone_windows, FakeHost};
 
 #[cfg(test)]
-mod open_tests {
+pub(crate) mod open_tests {
     use super::*;
 
     type CreateHooks = std::collections::HashMap<(PathBuf, String), Box<dyn FnOnce() + Send>>;
@@ -6534,7 +6044,7 @@ mod open_tests {
             .insert((root.to_owned(), rel.to_owned()), Box::new(step));
     }
 
-    pub(super) fn open_path_before_create(root: &Path, rel: &str) {
+    pub(crate) fn open_path_before_create(root: &Path, rel: &str) {
         let step = BEFORE_CREATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -6544,7 +6054,7 @@ mod open_tests {
         }
     }
 
-    pub(super) fn open_state() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
+    pub(crate) fn open_state() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
         let cfg = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
@@ -6561,7 +6071,6 @@ mod open_tests {
     fn open_context(state: &Arc<AppState>) -> ControlSocketCtx {
         ControlSocketCtx {
             library_id: None,
-            workspace_cell: state.workspace_cell.clone(),
             events_tx: state.events_tx.clone(),
             app_state: Arc::new(OnceLock::new()),
             terminal_registry: Arc::new(OnceLock::new()),
@@ -6572,7 +6081,7 @@ mod open_tests {
             handover_bus: state.handover_bus.clone(),
             desktop: crate::desktop_window_ops::DesktopBridge::default(),
             tenant: ControlTenant::Workspace,
-            unserve: UnserveScope::Unsupported,
+            adapter: ControlAdapter::test_of(&state.workspace),
             standalone_files: None,
             tunnel_max_live: crate::config::TunnelConfig::default().max_live(),
         }
@@ -6649,7 +6158,7 @@ mod open_tests {
         }
     }
 
-    fn ready_open_context(state: &Arc<AppState>) -> ControlSocketCtx {
+    pub(crate) fn ready_open_context(state: &Arc<AppState>) -> ControlSocketCtx {
         let ctx = open_context(state);
         ctx.app_state.set(Arc::downgrade(state)).unwrap();
         ctx
@@ -6672,7 +6181,7 @@ mod open_tests {
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
         let path = "note.md";
-        let held = state.gate.test_hold_key(path).await;
+        let held = state.workspace.test_gate().test_hold_key(path).await;
         let response = request_open(&ctx, root.path().join(path)).await;
         drop(held);
         let ControlResponse::Error { message } = response else {
@@ -6685,8 +6194,8 @@ mod open_tests {
             frames.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     #[tokio::test]
@@ -6695,7 +6204,7 @@ mod open_tests {
         let ctx = ready_open_context(&state);
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("notes").unwrap();
         let path = "notes/new.md";
         at_open_path_create(workspace.root(), path, {
@@ -6717,8 +6226,8 @@ mod open_tests {
             frames.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     #[tokio::test]
@@ -6727,14 +6236,14 @@ mod open_tests {
         let ctx = ready_open_context(&state);
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "new.md";
         let (tx, frozen) = std::sync::mpsc::channel();
         at_open_path_create(workspace.root(), path, {
             let state = Arc::clone(&state);
             move || {
                 assert!(state.self_writes.should_suppress(path));
-                tx.send(state.scene_sessions.freeze()).unwrap();
+                tx.send(state.workspace.test_scenes().freeze()).unwrap();
             }
         });
         let response = request_open(&ctx, root.path().join(path)).await;
@@ -6751,8 +6260,8 @@ mod open_tests {
             frames.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     /// A create whose destination's preparation meets a close of the
@@ -6770,14 +6279,22 @@ mod open_tests {
         let ctx = ready_open_context(&state);
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "n.md";
         workspace.write_text(path, "same").unwrap();
         let stat = workspace.stat(path).unwrap();
-        crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"same", stat.mtime_ns, 7);
-        let stored = || crate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
+        crate::path_gate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            path,
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        let stored =
+            || crate::path_gate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
         let mut page = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, path, "w-page", None)
             .await
             .unwrap();
@@ -6788,7 +6305,7 @@ mod open_tests {
         let store = workspace.editor_sessions().unwrap().root().to_path_buf();
         let closes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observing = stages::observe({
-            let (docs, closes) = (Arc::clone(&state.doc_sessions), Arc::clone(&closes));
+            let (docs, closes) = (Arc::clone(state.workspace.test_docs()), Arc::clone(&closes));
             move |at, named, reached| {
                 if at == store.as_path()
                     && named == "lineage/f/n.md/record"
@@ -6816,7 +6333,8 @@ mod open_tests {
             opened += usize::from(frame["command"] == "open_file");
         }
         let registered = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get(path)
             .is_some_and(|live| Arc::ptr_eq(&live, page.session()));
         let mut told = false;
@@ -6851,8 +6369,8 @@ mod open_tests {
              socket reports, a file at the name, the name noted, the open commands sent, the \
              session removed, its page told, the session still registered, the history stored)"
         );
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 
     #[test]
@@ -6867,7 +6385,7 @@ mod open_tests {
             let ctx = ready_open_context(&state);
             let _guard = ctx.session_registry.join("w-open", true, None).guard;
             let mut frames = ctx.events_tx.subscribe();
-            let workspace = state.try_workspace().unwrap();
+            let workspace = state.workspace.test_workspace().unwrap();
             let path = "note.md";
             // The escape probe also uses the pool. Observe the create itself.
             let (tx, published) = std::sync::mpsc::channel();
@@ -6876,8 +6394,11 @@ mod open_tests {
                 move || {
                     tx.send((
                         std::thread::current().id(),
-                        state.gate.test_users(crate::path_gate::ROOT_KEY),
-                        state.gate.fences().covers(path),
+                        state
+                            .workspace
+                            .test_gate()
+                            .test_users(crate::path_gate::ROOT_KEY),
+                        state.workspace.test_gate().fences().covers(path),
                         state.self_writes.origin(path),
                     ))
                     .unwrap();
@@ -6905,8 +6426,8 @@ mod open_tests {
             assert_eq!(frame["command"], "open_file");
             assert_eq!(frame["path"], path);
             assert_eq!(frame["window_id"], "w-open");
-            assert_eq!(state.gate.test_keys_in_use(), 0);
-            assert!(state.gate.fences().is_empty());
+            assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+            assert!(state.workspace.test_gate().fences().is_empty());
         });
     }
 
@@ -6918,7 +6439,7 @@ mod open_tests {
         let ctx = ready_open_context(&state);
         let _guard = ctx.session_registry.join("w-open", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let path = "note.md";
         let (entered, ready) = tokio::sync::oneshot::channel();
         let (resume, wait) = std::sync::mpsc::channel();
@@ -6931,7 +6452,7 @@ mod open_tests {
             response = request_open(&ctx, root.path().join(path)) => panic!("{response:?}"),
             result = tokio::time::timeout(Duration::from_secs(5), ready) => result.unwrap().unwrap(),
         }
-        assert!(state.gate.fences().covers(path));
+        assert!(state.workspace.test_gate().fences().covers(path));
         assert!(!workspace.exists(path));
         resume.send(()).unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
@@ -6942,8 +6463,8 @@ mod open_tests {
         assert_eq!(frame["command"], "open_file");
         assert_eq!(frame["path"], path);
         assert_eq!(workspace.read_text(path).unwrap(), "");
-        assert_eq!(state.gate.test_keys_in_use(), 0);
-        assert!(state.gate.fences().is_empty());
+        assert_eq!(state.workspace.test_gate().test_keys_in_use(), 0);
+        assert!(state.workspace.test_gate().fences().is_empty());
     }
 }
 
@@ -6952,7 +6473,14 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    use chan_library::UnserveScope;
+    use chan_shell::Identity;
     use serde_json::Value;
+
+    use crate::path_gate::control::{
+        escape_guidance, host_unserve_bound, route_open_if_outside_workspace, test_open_path,
+        OpenRoutingError, RoutedOpen, HOST_UNSERVE_TEST_BOUND, HOST_UNSERVE_TIMEOUT,
+    };
 
     #[test]
     fn creator_window_commands_serialize_background_focus_default() {
@@ -7201,8 +6729,8 @@ mod tests {
         ] {
             let (cfg, root, cell) = bound_cell_with_shell_team("saved-team");
             let (_terminal_root, registry) = empty_registry();
-            let ctx = test_ctx(cell, ControlTenant::Workspace);
-            let _tenant = team_tenant(&cfg, &root, &ctx);
+            let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+            let _tenant = team_tenant(&cfg, &root, &mut ctx);
             ctx.terminal_registry
                 .set(Arc::new(registry))
                 .expect("terminal registry");
@@ -7302,7 +6830,7 @@ mod tests {
         drop(before);
         let error = start_stable(
             path.clone(),
-            test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace),
+            test_ctx(TestCell::empty(), ControlTenant::Workspace),
         )
         .expect_err("overlong path cannot bind");
         assert_eq!(error.to_string(), "path must be shorter than SUN_LEN");
@@ -7316,7 +6844,7 @@ mod tests {
         assert_eq!(next.metadata().unwrap().ino(), inode);
         let owned = start_stable(
             path.clone(),
-            test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace),
+            test_ctx(TestCell::empty(), ControlTenant::Workspace),
         )
         .expect_err("the retained inode is still the ownership lock");
         assert_eq!(owned.kind(), std::io::ErrorKind::AddrInUse);
@@ -7344,10 +6872,7 @@ mod tests {
         let dir = private_tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let path = dir.path().join("chan-control-untrusted.sock");
-        let result = start(
-            path,
-            test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace),
-        );
+        let result = start(path, test_ctx(TestCell::empty(), ControlTenant::Workspace));
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("bind accepted a world-writable directory"),
@@ -7373,7 +6898,7 @@ mod tests {
             .into_temp_path();
         let result = start(
             path.to_path_buf(),
-            test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace),
+            test_ctx(TestCell::empty(), ControlTenant::Workspace),
         );
         let error = match result {
             Err(error) => error,
@@ -7805,7 +7330,12 @@ mod tests {
                     guarded_upload(&state, &id, ("dir", dir), "other.pdf", "%PDF-other").await;
                 let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let _hook = late.then(|| {
-                    let target = state.try_workspace().unwrap().root().join("notes/out.pdf");
+                    let target = state
+                        .workspace
+                        .test_workspace()
+                        .unwrap()
+                        .root()
+                        .join("notes/out.pdf");
                     let (fired, path) = (Arc::clone(&fired), root.path().join("notes/out.pdf"));
                     chan_workspace::judged_publish_hooks::set(&target, move || {
                         fired.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8460,14 +7990,14 @@ mod tests {
 
     /// Fresh ControlSocketCtx around the given workspace cell: empty
     /// terminal-registry cell, fresh buses, fresh presence map.
-    pub(super) fn test_ctx(
-        workspace_cell: Arc<RwLock<Option<WorkspaceCell>>>,
-        tenant: ControlTenant,
-    ) -> ControlSocketCtx {
+    pub(super) fn test_ctx(workspace_cell: TestCell, tenant: ControlTenant) -> ControlSocketCtx {
         let (events_tx, _) = broadcast::channel(1);
         ControlSocketCtx {
             library_id: None,
-            workspace_cell,
+            // The tenant behind the adapter is one of its own around the
+            // cell, in no scope: unit tests that exercise a close or a host
+            // put a scope in.
+            adapter: ControlAdapter::test_over_cell(workspace_cell),
             events_tx,
             app_state: Arc::new(OnceLock::new()),
             terminal_registry: Arc::new(std::sync::OnceLock::new()),
@@ -8480,8 +8010,6 @@ mod tests {
             // the title map stays empty.
             desktop: crate::desktop_window_ops::DesktopBridge::default(),
             tenant,
-            // Unit tests don't exercise unserve; refuse it explicitly.
-            unserve: UnserveScope::Unsupported,
             // No filesystem surface: the tests that need one build it.
             standalone_files: None,
             tunnel_max_live: crate::config::TunnelConfig::default().max_live(),
@@ -8596,18 +8124,19 @@ mod tests {
         .await
         .expect("workspace tenant starts");
         let state = app.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .unwrap();
         let _frames = doc.take_frames();
         drop(workspace);
         let edit = |at: u64, text: &str| {
-            vec![crate::doc_sessions::changes::UpdateJson {
+            vec![crate::path_gate::doc_sessions::changes::UpdateJson {
                 client_id: "c1".into(),
                 changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
             }]
@@ -8623,7 +8152,7 @@ mod tests {
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             handle_unserve(
-                &state.unserve,
+                state.workspace.test_scope(),
                 &root,
                 false,
                 chan_workspace::UnsavedText::Refuse,
@@ -8633,12 +8162,13 @@ mod tests {
         .expect("the close answered");
         let shut = *state.shutdown_rx.borrow();
         let held = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .get("note.md")
             .map(|session| session.http_read_view().content);
         let pushed = doc
             .push(
-                match state.try_workspace() {
+                match state.workspace.test_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
@@ -8663,7 +8193,10 @@ mod tests {
             (
                 shut,
                 held.as_deref(),
-                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded))
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::NotRecorded)
+                )
             ),
             (false, Some("hello unkept"), true),
             "(shutdown sent, the held text, the next edit refused not-recorded by the \
@@ -8707,11 +8240,12 @@ mod tests {
         .await
         .expect("workspace tenant starts");
         let state = app.state.clone();
-        let workspace = state.try_workspace().unwrap();
+        let workspace = state.workspace.test_workspace().unwrap();
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         let mut doc = state
-            .doc_sessions
+            .workspace
+            .test_docs()
             .attach(&workspace, "note.md", "window-1", None)
             .await
             .unwrap();
@@ -8728,7 +8262,7 @@ mod tests {
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             handle_unserve(
-                &state.unserve,
+                state.workspace.test_scope(),
                 &root,
                 true,
                 chan_workspace::UnsavedText::Discard,
@@ -8738,7 +8272,7 @@ mod tests {
         .expect("the forget answered");
         let shut = *state.shutdown_rx.borrow();
         app.tasks.shutdown().await;
-        let frozen = state.doc_sessions.freezes().held();
+        let frozen = state.workspace.test_docs().freezes().held();
         mode(&root, 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -8835,7 +8369,7 @@ mod tests {
                 other => panic!("expected Ok identity, got {other:?}"),
             }
         }
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
 
         // Hosted tenant, no desktop window-ops channel => devserver.
         let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
@@ -8856,11 +8390,11 @@ mod tests {
         // A standalone `serve` (its own shutdown scope) => standalone.
         let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
         let (tx, _rx) = tokio::sync::watch::channel(false);
-        ctx.unserve = UnserveScope::Standalone {
+        ctx.adapter = ctx.adapter.test_with_scope(UnserveScope::Standalone {
             root: std::path::PathBuf::from("/tmp/standalone"),
             shutdown_tx: Arc::new(tx),
             editors: Arc::default(),
-        };
+        });
         assert_eq!(kind_of(&ctx).await, ServeKind::Standalone);
 
         // A hosted tenant WITH a live desktop window-ops channel => desktop.
@@ -8954,7 +8488,7 @@ mod tests {
             let mut listener = transport::bind(&socket).unwrap();
             let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let conn = listener.accept().await.unwrap();
-            let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             client.writable().await.unwrap();
             tokio::time::pause();
             let mut serving = Box::pin(serve_connection(conn, ctx));
@@ -9007,7 +8541,7 @@ mod tests {
         use std::time::Duration;
         tokio::time::timeout(Duration::from_secs(3), async {
             let dir = private_tempdir().unwrap();
-            let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let handle = start(dir.path().join("control.sock"), ctx).unwrap();
             assert!(matches!(
                 identify_round_trip(handle.socket_path()).await,
@@ -9028,7 +8562,7 @@ mod tests {
             let mut listener = transport::bind(&socket).unwrap();
             let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let conn = listener.accept().await.unwrap();
-            let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let _leader = ctx.session_registry.join("leader", true, None).guard;
             let _follower = ctx.session_registry.join("follower", false, None).guard;
             let mut events = ctx.events_tx.subscribe();
@@ -9068,7 +8602,7 @@ mod tests {
     async fn control_unmount_ends_a_parked_handover() {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             let dir = private_tempdir().unwrap();
-            let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let _leader = ctx.session_registry.join("leader", true, None).guard;
             let _follower = ctx.session_registry.join("follower", false, None).guard;
             let mut events = ctx.events_tx.subscribe();
@@ -9135,7 +8669,7 @@ mod tests {
         let stored = lib.register_workspace(root.path()).unwrap().root_path;
         let (record, store) = {
             let workspace = lib.open_workspace(root.path()).unwrap();
-            let record = crate::doc_sessions::leave_dirty_record_in(
+            let record = crate::path_gate::doc_sessions::leave_dirty_record_in(
                 &workspace,
                 "a.md",
                 serde_json::json!([5, [0, "Y"]]),
@@ -9493,8 +9027,10 @@ mod tests {
             let dir = private_tempdir().unwrap();
             let fake = Arc::new(FakeHost::new(0));
             let host: Arc<dyn chan_library::HostControl> = fake.clone();
-            let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
+            ctx.adapter = ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
             let handle = start(dir.path().join("control.sock"), ctx).unwrap();
             let mut client = tokio::net::UnixStream::connect(handle.socket_path())
                 .await
@@ -9535,7 +9071,7 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&path).expect("stale node"));
         assert!(path.exists(), "the stale node survives its listener");
 
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let handle = start_stable(
             path.clone(),
             test_ctx(cell.clone(), ControlTenant::Workspace),
@@ -9561,7 +9097,7 @@ mod tests {
     async fn stable_bind_refuses_to_clobber_a_live_server() {
         let dir = private_tempdir().expect("socket dir");
         let path = dir.path().join(stable_socket_name("lib-test", "/blog"));
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let _live = start_stable(
             path.clone(),
             test_ctx(cell.clone(), ControlTenant::Workspace),
@@ -9617,7 +9153,7 @@ mod tests {
             holder.take();
         }));
 
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let _handle = start_stable(path.clone(), test_ctx(cell, ControlTenant::Workspace))
             .expect("takeover absorbs a holder that vanishes within the retry budget");
         assert!(matches!(
@@ -9630,44 +9166,6 @@ mod tests {
     fn parent_rel_returns_empty_for_root_file() {
         assert_eq!(parent_rel("a.png"), "");
         assert_eq!(parent_rel("notes/a.png"), "notes");
-    }
-
-    #[test]
-    fn abs_to_workspace_rel_bounds_paths_to_the_workspace_root() {
-        // A workspace transfer must stay within the workspace root: in-root
-        // paths relativize, an escape is rejected, and the root itself (where
-        // `.` resolves) is the empty rel.
-        let root = private_tempdir().unwrap();
-        std::fs::create_dir(root.path().join("notes")).unwrap();
-        std::fs::write(root.path().join("notes/a.md"), b"x").unwrap();
-
-        assert_eq!(
-            abs_to_workspace_rel(root.path(), &root.path().join("notes/a.md")).unwrap(),
-            "notes/a.md"
-        );
-        assert_eq!(abs_to_workspace_rel(root.path(), root.path()).unwrap(), "");
-
-        let outside = private_tempdir().unwrap();
-        std::fs::write(outside.path().join("secret"), b"x").unwrap();
-        let err = abs_to_workspace_rel(root.path(), &outside.path().join("secret")).unwrap_err();
-        // Typed, so `cs open` can route an escape instead of refusing it -- and
-        // still the exact string every other caller has always sent.
-        assert_eq!(err, WorkspaceRelError::Escape);
-        assert_eq!(err.to_string(), "path escapes workspace root");
-
-        // A relative path is refused -- the CLI always absolutizes first.
-        assert_eq!(
-            abs_to_workspace_rel(root.path(), std::path::Path::new("notes/a.md")).unwrap_err(),
-            WorkspaceRelError::NotAbsolute
-        );
-        // A missing PARENT is unresolvable, not an escape: there is nothing to
-        // route, so this stays an error on every surface.
-        let missing =
-            abs_to_workspace_rel(root.path(), &root.path().join("nope/x.md")).unwrap_err();
-        assert!(
-            matches!(missing, WorkspaceRelError::Unresolvable(ref m) if m.contains("canonicalize path")),
-            "{missing:?}"
-        );
     }
 
     /// How long a [`HeldCell`] keeps the write guard when nobody lets it go.
@@ -9689,8 +9187,8 @@ mod tests {
     }
 
     impl HeldCell {
-        fn hold(cell: &Arc<RwLock<Option<WorkspaceCell>>>) -> Self {
-            let cell = Arc::clone(cell);
+        fn hold(cell: &TestCell) -> Self {
+            let cell = cell.clone();
             let (ready, held) = std::sync::mpsc::sync_channel(0);
             let (release, released) = std::sync::mpsc::channel();
             let writer = std::thread::spawn(move || {
@@ -9739,7 +9237,7 @@ mod tests {
     /// cannot fire.
     async fn answer_beside_a_held_cell(request: ControlRequest) -> ControlResponse {
         let (_cfg, _root, cell) = bound_empty_cell();
-        let ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+        let ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
         let held = HeldCell::hold(&cell);
         let answer = tokio::spawn(async move { handle_request(request, &ctx).await });
         let progress = tokio::time::timeout(PROGRESS_WITHIN, unrelated_progress()).await;
@@ -9812,14 +9310,13 @@ mod tests {
     {
         let (_cfg, _root, cell) = bound_empty_cell();
         let (root, key) = {
-            let cell = cell.try_read().unwrap();
-            let workspace = &cell.as_ref().expect("a bound cell").workspace;
+            let workspace = cell.workspace();
             (
                 workspace.canonical_root().to_string_lossy().into_owned(),
                 workspace.metadata_key().to_string(),
             )
         };
-        let ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+        let ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
         let held = HeldCell::hold(&cell);
         let answer =
             tokio::spawn(async move { handle_request(ControlRequest::Identify, &ctx).await });
@@ -9886,8 +9383,7 @@ mod tests {
         // A standalone terminal tenant has no workspace BY DESIGN; the
         // refusal must say that (pinned wording) instead of the
         // transient-sounding "workspace cell unavailable".
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
 
         let response = handle_request(
             ControlRequest::WorkspaceSearch {
@@ -9922,8 +9418,7 @@ mod tests {
         // into; instead of the generic refusal, handle_request surfaces the
         // friendly `chan serve PATH` guidance (the gate runs before any
         // workspace resolution).
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
 
         let response = handle_request(
             ControlRequest::OpenPath {
@@ -9955,8 +9450,7 @@ mod tests {
         let file = dir.path().join("note.txt");
         std::fs::write(&file, b"x").unwrap();
 
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _window = ctx
             .session_registry
             .join("terminal-win-0", true, None)
@@ -10026,8 +9520,7 @@ mod tests {
         let canonical_str = dir.path().to_string_lossy().to_string();
         let stripped = canonical_str.trim_start_matches('/').to_string();
 
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _window = ctx
             .session_registry
             .join("terminal-win-0", true, None)
@@ -10108,8 +9601,7 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _window = ctx
             .session_registry
             .join("terminal-win-0", true, None)
@@ -10196,7 +9688,7 @@ mod tests {
             (ControlTenant::Workspace, workspace_cell, "workspace-win"),
             (
                 ControlTenant::TerminalOnly,
-                Arc::new(RwLock::new(None)),
+                TestCell::empty(),
                 "terminal-win",
             ),
         ] {
@@ -10226,8 +9718,7 @@ mod tests {
         // the host handle (`assemble_window_records`). A control socket with
         // no host (a standalone serve, or any host-less tenant) has no library
         // window set, so the honest answer is an empty array -- not a refusal.
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
 
         let response = handle_request(ControlRequest::WindowList, &ctx).await;
 
@@ -10246,8 +9737,7 @@ mod tests {
         // window: it's window routing, not a workspace op. A live /ws
         // subscriber stands in for the connected SPA window so
         // send_window_command succeeds.
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _window = ctx
             .session_registry
             .join("terminal-win-0", true, None)
@@ -10290,8 +9780,7 @@ mod tests {
     #[tokio::test]
     async fn open_term_new_with_path_on_a_terminal_tenant_rejects() {
         // This standalone terminal serves no filesystem for resolving PATH. Reject with the pinned message instead of silently dropping the requested cwd.
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
 
         let response = handle_request(
             ControlRequest::OpenTermNew {
@@ -10326,8 +9815,7 @@ mod tests {
 
     #[tokio::test]
     async fn queued_opener_requires_the_exact_target_window() {
-        let workspace_cell: Arc<RwLock<Option<WorkspaceCell>>> = Arc::new(RwLock::new(None));
-        let ctx = test_ctx(workspace_cell, ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let _other = ctx.session_registry.join("window-other", true, None).guard;
         let mut rx = ctx.events_tx.subscribe();
 
@@ -10367,9 +9855,8 @@ mod tests {
         missing: chan_library::MissingPath,
     ) -> Result<String, String> {
         let _guard = state.session_registry.join("window-a", true, None).guard;
-        let workspace = state.try_workspace().unwrap();
-        crate::path_gate::top_level(open_path(
-            &workspace,
+        crate::path_gate::top_level(test_open_path(
+            state,
             || {
                 assert_eq!(missing, chan_library::MissingPath::Create);
                 Some(Arc::clone(state))
@@ -10379,11 +9866,8 @@ mod tests {
             destination,
             focus,
             missing,
-            &state.session_registry,
-            &state.events_tx,
         ))
         .await
-        .map_err(|error| error.message)
     }
 
     #[tokio::test]
@@ -10403,7 +9887,7 @@ mod tests {
 
         assert!(err.starts_with("cannot open fresh.md:"), "{err}");
         assert!(
-            !state.try_workspace().unwrap().exists("fresh.md"),
+            !state.workspace.test_workspace().unwrap().exists("fresh.md"),
             "nothing created"
         );
         assert!(rx.try_recv().is_err(), "no window command may queue");
@@ -10429,7 +9913,11 @@ mod tests {
         .expect("open path");
 
         assert!(message.contains("notes/new.md"));
-        assert!(state.try_workspace().unwrap().exists("notes/new.md"));
+        assert!(state
+            .workspace
+            .test_workspace()
+            .unwrap()
+            .exists("notes/new.md"));
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
             .expect("window command json");
         assert_eq!(frame["type"], "window_command");
@@ -10641,10 +10129,15 @@ mod tests {
         .expect("open path");
 
         assert!(message.contains("notes/foo.log"));
-        assert!(state.try_workspace().unwrap().exists("notes/foo.log"));
+        assert!(state
+            .workspace
+            .test_workspace()
+            .unwrap()
+            .exists("notes/foo.log"));
         assert_eq!(
             state
-                .try_workspace()
+                .workspace
+                .test_workspace()
                 .unwrap()
                 .read_text("notes/foo.log")
                 .expect("read"),
@@ -10670,17 +10163,21 @@ mod tests {
             let mut rx = state.events_tx.subscribe();
             let path = root.path().join(rel);
             let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            open_tests::at_open_path_create(state.try_workspace().unwrap().root(), rel, {
-                let fired = Arc::clone(&fired);
-                let path = path.clone();
-                move || {
-                    fired.store(true, std::sync::atomic::Ordering::SeqCst);
-                    match entry {
-                        "text" => std::fs::write(&path, "# theirs\n").expect("text"),
-                        _ => std::fs::create_dir(&path).expect("directory"),
+            open_tests::at_open_path_create(
+                state.workspace.test_workspace().unwrap().root(),
+                rel,
+                {
+                    let fired = Arc::clone(&fired);
+                    let path = path.clone();
+                    move || {
+                        fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                        match entry {
+                            "text" => std::fs::write(&path, "# theirs\n").expect("text"),
+                            _ => std::fs::create_dir(&path).expect("directory"),
+                        }
                     }
-                }
-            });
+                },
+            );
 
             let opened = open_for_test(
                 &state,
@@ -10751,18 +10248,22 @@ mod tests {
             let mut rx = state.events_tx.subscribe();
             let path = root.path().join(rel);
             let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            open_tests::at_open_path_create(state.try_workspace().unwrap().root(), rel, {
-                let fired = Arc::clone(&fired);
-                let path = path.clone();
-                move || {
-                    fired.store(true, std::sync::atomic::Ordering::SeqCst);
-                    match entry {
-                        "directory" => std::fs::create_dir(&path).expect("directory"),
-                        "binary" => std::fs::write(&path, [0u8, 1, 2, 3]).expect("binary"),
-                        _ => {}
+            open_tests::at_open_path_create(
+                state.workspace.test_workspace().unwrap().root(),
+                rel,
+                {
+                    let fired = Arc::clone(&fired);
+                    let path = path.clone();
+                    move || {
+                        fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                        match entry {
+                            "directory" => std::fs::create_dir(&path).expect("directory"),
+                            "binary" => std::fs::write(&path, [0u8, 1, 2, 3]).expect("binary"),
+                            _ => {}
+                        }
                     }
-                }
-            });
+                },
+            );
 
             let opened = open_for_test(
                 &state,
@@ -10862,10 +10363,14 @@ mod tests {
         );
 
         let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        open_tests::at_open_path_create(state.try_workspace().unwrap().root(), "fresh.md", {
-            let fired = Arc::clone(&fired);
-            move || fired.store(true, std::sync::atomic::Ordering::SeqCst)
-        });
+        open_tests::at_open_path_create(
+            state.workspace.test_workspace().unwrap().root(),
+            "fresh.md",
+            {
+                let fired = Arc::clone(&fired);
+                move || fired.store(true, std::sync::atomic::Ordering::SeqCst)
+            },
+        );
         open_for_test(
             &state,
             &root.path().join("fresh.md"),
@@ -10879,7 +10384,10 @@ mod tests {
             !fired.load(std::sync::atomic::Ordering::SeqCst),
             "a refused open reached the create"
         );
-        open_tests::open_path_before_create(state.try_workspace().unwrap().root(), "fresh.md");
+        open_tests::open_path_before_create(
+            state.workspace.test_workspace().unwrap().root(),
+            "fresh.md",
+        );
         assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!root.path().join("fresh.md").exists());
         assert_eq!(
@@ -10889,7 +10397,9 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no window command may queue");
     }
 
-    fn test_workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {
+    /// A view of a workspace over an empty root, taken from a tenant of its
+    /// own, for the tests that call a reading helper directly.
+    fn test_workspace() -> (tempfile::TempDir, tempfile::TempDir, WorkspaceReadView) {
         let cfg = private_tempdir().expect("config dir");
         let root = private_tempdir().expect("workspace root");
         let lib =
@@ -10897,7 +10407,10 @@ mod tests {
         lib.register_workspace(root.path())
             .expect("register workspace");
         let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        (cfg, root, workspace)
+        let view = crate::path_gate::TenantWorkspace::test_over(lib, workspace)
+            .read_view()
+            .expect("a filled cell");
+        (cfg, root, view)
     }
 
     fn live_window(
@@ -10939,13 +10452,13 @@ mod tests {
 
     #[test]
     fn open_graph_focus_is_forwarded_for_a_directory() {
-        let (_cfg, root, workspace) = test_workspace();
+        let (_cfg, root, view) = test_workspace();
         std::fs::create_dir_all(root.path().join("notes/sub")).expect("sub dir");
         let (tx, mut rx) = broadcast::channel(4);
         let (session_registry, _guard) = live_window("window-a");
 
         let message = open_graph(
-            &workspace,
+            &view,
             "window-a",
             Some(&root.path().join("notes/sub")),
             None,
@@ -10966,20 +10479,12 @@ mod tests {
 
     #[test]
     fn open_graph_without_a_path_targets_the_whole_graph() {
-        let (_cfg, _root, workspace) = test_workspace();
+        let (_cfg, _root, view) = test_workspace();
         let (tx, mut rx) = broadcast::channel(4);
         let (session_registry, _guard) = live_window("window-a");
 
-        open_graph(
-            &workspace,
-            "window-a",
-            None,
-            None,
-            false,
-            &session_registry,
-            &tx,
-        )
-        .expect("open graph");
+        open_graph(&view, "window-a", None, None, false, &session_registry, &tx)
+            .expect("open graph");
 
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
             .expect("window command json");
@@ -11007,14 +10512,14 @@ mod tests {
 
     #[test]
     fn open_term_new_focus_is_forwarded_with_parent_directory_for_a_file() {
-        let (_cfg, root, workspace) = test_workspace();
+        let (_cfg, root, view) = test_workspace();
         std::fs::create_dir_all(root.path().join("notes")).expect("notes dir");
         std::fs::write(root.path().join("notes/today.md"), "x").expect("write file");
         let (tx, mut rx) = broadcast::channel(4);
         let (session_registry, _guard) = live_window("window-a");
 
         open_term_new(
-            &workspace,
+            &view,
             "window-a",
             Some(&root.path().join("notes/today.md")),
             TerminalOpenSpec {
@@ -11924,11 +11429,13 @@ mod tests {
     }
 
     async fn run_window_rm(live: usize, force: bool) -> (ControlResponse, Arc<FakeHost>) {
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let fake = Arc::new(FakeHost::new(live));
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
         let resp = handle_request(
             ControlRequest::WindowClose {
                 id: "w-1".into(),
@@ -11995,11 +11502,13 @@ mod tests {
         force: bool,
         answer: Result<CloseOutcome, String>,
     ) -> (ControlResponse, Arc<FakeHost>, Option<bool>) {
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let fake = Arc::new(fake);
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop = crate::desktop_window_ops::DesktopBridge {
             window_ops: Some(ops_tx),
@@ -12121,8 +11630,7 @@ mod tests {
 
         let (_cfg, _root, cell) = bound_empty_cell();
         {
-            let guard = cell.read().await;
-            let ws = &guard.as_ref().unwrap().workspace;
+            let ws = cell.workspace();
             ws.put_session("w-1", br#"{"tabs":[]}"#).unwrap();
         }
         let mut remote_row = window_record("w-1", crate::WindowKind::Terminal, false, false);
@@ -12133,8 +11641,10 @@ mod tests {
             ..FakeHost::new(0)
         });
         let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+        let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop.window_ops = Some(ops_tx);
         let desktop = tokio::spawn(async move {
@@ -12160,16 +11670,7 @@ mod tests {
             !fake.discarded.load(std::sync::atomic::Ordering::SeqCst),
             "remote NotFound must not invoke local discard"
         );
-        let blob_still_present = {
-            let guard = cell.read().await;
-            guard
-                .as_ref()
-                .unwrap()
-                .workspace
-                .get_session("w-1")
-                .unwrap()
-                .is_some()
-        };
+        let blob_still_present = cell.workspace().get_session("w-1").unwrap().is_some();
         assert!(
             blob_still_present,
             "remote NotFound must not delete local workspace blobs"
@@ -12183,7 +11684,7 @@ mod tests {
             (false, CloseOpPolicy::InteractiveCheckTerminals),
             (true, CloseOpPolicy::ForceDrainOnly),
         ] {
-            let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
             ctx.desktop.window_ops = Some(ops_tx);
             let desktop = tokio::spawn(async move {
@@ -12234,8 +11735,7 @@ mod tests {
         {
             let (_cfg_ws, _root, cell) = bound_empty_cell();
             {
-                let guard = cell.read().await;
-                let ws = &guard.as_ref().unwrap().workspace;
+                let ws = cell.workspace();
                 for key in blob_keys {
                     ws.put_session(key, br#"{"tabs":[]}"#).unwrap();
                 }
@@ -12250,8 +11750,10 @@ mod tests {
             host.install_devserver_feed(Arc::new(RemoteFeed(vec![remote_row])));
 
             let control_host: Arc<dyn chan_library::HostControl> = host.clone();
-            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+            let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
+            ctx.adapter = ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
             let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
             ctx.desktop.window_ops = Some(ops_tx);
 
@@ -12310,8 +11812,7 @@ mod tests {
                     .any(|row| row.window_id == local_row.window_id),
                 "hosted local row must survive refused targets"
             );
-            let guard = cell.read().await;
-            let ws = &guard.as_ref().unwrap().workspace;
+            let ws = cell.workspace();
             for key in blob_keys {
                 assert!(
                     ws.get_session(key).unwrap().is_some(),
@@ -12327,14 +11828,13 @@ mod tests {
         {
             let (_cfg_ws, _root, cell) = bound_empty_cell();
             {
-                let guard = cell.read().await;
-                let ws = &guard.as_ref().unwrap().workspace;
+                let ws = cell.workspace();
                 for key in blob_keys {
                     ws.put_session(key, br#"{"tabs":[]}"#).unwrap();
                 }
             }
-            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Unsupported;
+            let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
+            ctx.adapter = ctx.adapter.test_with_scope(UnserveScope::Unsupported);
             ctx.desktop.window_ops = None;
 
             let rejected = [
@@ -12400,8 +11900,7 @@ mod tests {
                 }
             }
 
-            let guard = cell.read().await;
-            let ws = &guard.as_ref().unwrap().workspace;
+            let ws = cell.workspace();
             for key in blob_keys {
                 assert!(
                     ws.get_session(key).unwrap().is_some(),
@@ -12441,8 +11940,10 @@ mod tests {
         assert_eq!(host.live_terminal_count("control-terminal-ds1"), 0);
 
         let control_host: Arc<dyn chan_library::HostControl> = host.clone();
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
         ctx.desktop.window_ops = Some(ops_tx);
 
@@ -12592,8 +12093,10 @@ mod tests {
         .expect("mint /control-1");
 
         let control_host: Arc<dyn chan_library::HostControl> = host.clone();
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(&control_host)));
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
         ctx.desktop.window_ops = Some(ops_tx);
 
@@ -12725,8 +12228,7 @@ mod tests {
         {
             let (_cfg, _root, cell) = bound_empty_cell();
             {
-                let guard = cell.read().await;
-                let ws = &guard.as_ref().unwrap().workspace;
+                let ws = cell.workspace();
                 ws.put_session("w-stale", br#"{"tabs":[]}"#).unwrap();
                 ws.put_session("control-terminal-ds1", br#"{"tabs":[]}"#)
                     .unwrap();
@@ -12736,8 +12238,10 @@ mod tests {
                 ..FakeHost::new(0)
             });
             let host: Arc<dyn chan_library::HostControl> = fake.clone();
-            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            let mut ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
+            ctx.adapter = ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
 
             let foreign = handle_request(
                 ControlRequest::WindowClose {
@@ -12752,16 +12256,7 @@ mod tests {
                 matches!(foreign, ControlResponse::Error { .. }),
                 "hosted foreign prefix must be refused, got {foreign:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("w-stale")
-                    .unwrap()
-                    .is_some());
-            }
+            assert!(cell.workspace().get_session("w-stale").unwrap().is_some());
 
             let control = handle_request(
                 ControlRequest::WindowClose {
@@ -12776,16 +12271,11 @@ mod tests {
                 matches!(control, ControlResponse::Error { .. }),
                 "hosted missing control-terminal must not delete workspace blobs, got {control:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("control-terminal-ds1")
-                    .unwrap()
-                    .is_some());
-            }
+            assert!(cell
+                .workspace()
+                .get_session("control-terminal-ds1")
+                .unwrap()
+                .is_some());
 
             let cleaned = handle_request(
                 ControlRequest::WindowClose {
@@ -12800,16 +12290,7 @@ mod tests {
                 matches!(&cleaned, ControlResponse::Ok { message } if message == "deleted saved layout for local::w-stale (no live window)"),
                 "hosted local::w-stale must clean stale blob, got {cleaned:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("w-stale")
-                    .unwrap()
-                    .is_none());
-            }
+            assert!(cell.workspace().get_session("w-stale").unwrap().is_none());
         }
 
         // Standalone mode (no host): strips matching library_id (default "local")
@@ -12817,13 +12298,12 @@ mod tests {
         {
             let (_cfg, _root, cell) = bound_empty_cell();
             {
-                let guard = cell.read().await;
-                let ws = &guard.as_ref().unwrap().workspace;
+                let ws = cell.workspace();
                 ws.put_session("w-stale", br#"{"tabs":[]}"#).unwrap();
                 ws.put_session("control-terminal-ds1", br#"{"tabs":[]}"#)
                     .unwrap();
             }
-            let ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+            let ctx = test_ctx(cell.clone(), ControlTenant::Workspace);
 
             let foreign = handle_request(
                 ControlRequest::WindowClose {
@@ -12838,16 +12318,7 @@ mod tests {
                 matches!(foreign, ControlResponse::Error { .. }),
                 "standalone foreign prefix must be refused, got {foreign:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("w-stale")
-                    .unwrap()
-                    .is_some());
-            }
+            assert!(cell.workspace().get_session("w-stale").unwrap().is_some());
 
             for ctrl_id in ["control-terminal-ds1", "local::control-terminal-ds1"] {
                 let ctrl_resp = handle_request(
@@ -12864,16 +12335,11 @@ mod tests {
                     "standalone {ctrl_id} must not delete workspace blobs, got {ctrl_resp:?}"
                 );
             }
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("control-terminal-ds1")
-                    .unwrap()
-                    .is_some());
-            }
+            assert!(cell
+                .workspace()
+                .get_session("control-terminal-ds1")
+                .unwrap()
+                .is_some());
 
             let cleaned = handle_request(
                 ControlRequest::WindowClose {
@@ -12888,16 +12354,7 @@ mod tests {
                 matches!(&cleaned, ControlResponse::Ok { message } if message == "deleted saved layout for local::w-stale (no live window)"),
                 "standalone local::w-stale must clean stale blob, got {cleaned:?}"
             );
-            {
-                let guard = cell.read().await;
-                assert!(guard
-                    .as_ref()
-                    .unwrap()
-                    .workspace
-                    .get_session("w-stale")
-                    .unwrap()
-                    .is_none());
-            }
+            assert!(cell.workspace().get_session("w-stale").unwrap().is_none());
         }
     }
 
@@ -12924,7 +12381,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
             ctx.desktop.window_ops = Some(ops_tx);
             let (mut client, server) = tokio::io::duplex(4096);
@@ -12980,7 +12437,7 @@ mod tests {
                 false,
             ),
         ] {
-            let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+            let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
             let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
             ctx.desktop.window_ops = Some(ops_tx);
             let (mut client, server) = tokio::io::duplex(4096);
@@ -13037,7 +12494,7 @@ mod tests {
         ControlSocketCtx,
         tokio::sync::mpsc::Receiver<crate::desktop_window_ops::DesktopWindowOp>,
     ) {
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let (ops_tx, ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop.window_ops = Some(ops_tx);
         (ctx, ops_rx)
@@ -13082,11 +12539,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn window_new_workspace_waits_for_its_window_to_connect() {
         let (_cfg, _root, cell) = bound_empty_cell();
-        let expected_key = workspace_from_cell(&cell)
-            .expect("workspace")
-            .root()
-            .to_string_lossy()
-            .into_owned();
+        let expected_key = cell.workspace().root().to_string_lossy().into_owned();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop.window_ops = Some(ops_tx);
@@ -13380,7 +12833,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn window_new_without_a_desktop_keeps_its_immediate_refusal() {
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         let mut request = std::pin::pin!(handle_request(
             ControlRequest::WindowNew { focus: false },
             &ctx
@@ -13417,7 +12870,7 @@ mod tests {
     /// exits non-zero with the guard's sentence.
     #[tokio::test]
     async fn window_hide_answers_the_desktops_refusal() {
-        let cell = Arc::new(RwLock::new(None));
+        let cell = TestCell::empty();
         let mut ctx = test_ctx(cell, ControlTenant::Workspace);
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(1);
         ctx.desktop = crate::desktop_window_ops::DesktopBridge {
@@ -13565,7 +13018,7 @@ mod tests {
             mutations,
             drafts: None,
         };
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         ctx.standalone_files = Some(Arc::new(files));
         let _guard = ctx.session_registry.join("window-a", true, None).guard;
         let mut frames = ctx.events_tx.subscribe();
@@ -13950,7 +13403,9 @@ mod tests {
             ));
             let host: Arc<dyn chan_library::HostControl> = fake.clone();
             let mut ctx = test_ctx(cell, ControlTenant::Workspace);
-            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+            ctx.adapter = ctx
+                .adapter
+                .test_with_scope(UnserveScope::Host(Arc::downgrade(&host)));
             let _guard = ctx.session_registry.join("w-caller", true, None).guard;
             let mut frames = ctx.events_tx.subscribe();
             let response = handle_request(
@@ -14106,10 +13561,6 @@ is_lead = false
 agent = "codex"
 "#;
 
-    fn empty_cell() -> Arc<RwLock<Option<WorkspaceCell>>> {
-        Arc::new(RwLock::new(None))
-    }
-
     /// A throwaway events sender for `handle_team` / `spawn_and_poke_team` in
     /// tests. The `TeamSpawned` push goes here; with no receiver the
     /// broadcast `send` is a harmless no-op, so the tests do not assert on it.
@@ -14119,7 +13570,7 @@ agent = "codex"
 
     #[tokio::test]
     async fn handle_team_rejects_empty_and_absolute_dir() {
-        let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
                 focus: false,
@@ -14166,7 +13617,7 @@ agent = "codex"
 
     #[tokio::test]
     async fn handle_team_new_requires_a_config() {
-        let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
                 focus: false,
@@ -14194,7 +13645,7 @@ agent = "codex"
     async fn handle_team_new_script_emits_bootstrap_without_a_workspace() {
         // `--script` is a pure generator: it returns the script even with
         // no workspace cell bound (no filesystem I/O on this path).
-        let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
                 focus: false,
@@ -14222,7 +13673,7 @@ agent = "codex"
 
     #[tokio::test]
     async fn handle_team_new_rejects_invalid_toml() {
-        let ctx = test_ctx(empty_cell(), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         match handle_team(
             TeamRequest {
                 focus: false,
@@ -14249,7 +13700,7 @@ agent = "codex"
     #[tokio::test]
     async fn handle_team_new_rejects_a_config_that_fails_validation() {
         // Valid TOML, but zero members -> validation fails before any write.
-        let cell = empty_cell();
+        let cell = TestCell::empty();
         let toml_text = r#"
 team_name = "alpha"
 host_name = "Neo"
@@ -14923,7 +14374,7 @@ is_lead = false
 
     #[tokio::test(start_paused = true)]
     async fn export_client_eof_retires_the_job_and_stops_its_window() {
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let _live = ctx.session_registry.join("w-export", true, None).guard;
         let mut events = ctx.events_tx.subscribe();
         let bus = Arc::clone(&ctx.window_bus);
@@ -14953,7 +14404,7 @@ is_lead = false
 
     #[tokio::test(start_paused = true)]
     async fn old_export_client_half_close_does_not_cancel_its_job() {
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let _live = ctx.session_registry.join("w-export", true, None).guard;
         let mut events = ctx.events_tx.subscribe();
         let bus = Arc::clone(&ctx.window_bus);
@@ -14989,7 +14440,7 @@ is_lead = false
     #[tokio::test]
     async fn cancel_on_eof_releases_an_open_survey_and_its_turn() {
         let (_root, registry) = single_tab_registry();
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         Arc::get_mut(&mut ctx.terminal_registry)
             .expect("unshared registry cell")
             .set(registry)
@@ -15062,7 +14513,7 @@ is_lead = false
 
     #[tokio::test]
     async fn cancel_on_eof_clears_a_pending_handover() {
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let _leader = ctx.session_registry.join("leader", true, None).guard;
         let _follower = ctx.session_registry.join("follower", false, None).guard;
         let mut events = ctx.events_tx.subscribe();
@@ -15105,7 +14556,7 @@ is_lead = false
     #[tokio::test]
     async fn missing_cancel_on_eof_keeps_a_half_closed_survey_alive() {
         let (_root, registry) = single_tab_registry();
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         Arc::get_mut(&mut ctx.terminal_registry)
             .expect("unshared registry cell")
             .set(registry)
@@ -15199,7 +14650,7 @@ is_lead = false
     }
 
     fn identify_sync_context(state: &Arc<crate::state::AppState>) -> ControlSocketCtx {
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         ctx.events_tx = state.events_tx.clone();
         ctx.window_bus = state.window_bus.clone();
         ctx.client_sessions = state.client_sessions.clone();
@@ -17171,13 +16622,10 @@ position = { row = 0, col = 1 }
     }
 
     /// A workspace cell bound over an empty temp workspace, for the
-    /// `handle_team` tests that exercise the write (`new`) path. The indexer
-    /// is real (the cell requires one) but never used here.
-    fn bound_empty_cell() -> (
-        tempfile::TempDir,
-        tempfile::TempDir,
-        Arc<RwLock<Option<WorkspaceCell>>>,
-    ) {
+    /// `handle_team` tests that exercise the write (`new`) path. Its indexer
+    /// does nothing ([`TestCell::holding`]): no command a test runs over the
+    /// cell reads the indexer.
+    fn bound_empty_cell() -> (tempfile::TempDir, tempfile::TempDir, TestCell) {
         let cfg = private_tempdir().expect("config dir");
         let root = private_tempdir().expect("workspace root");
         let lib =
@@ -17185,69 +16633,45 @@ position = { row = 0, col = 1 }
         lib.register_workspace(root.path())
             .expect("register workspace");
         let workspace = lib.open_workspace(root.path()).expect("open workspace");
-        let (index_tx, index_rx) = broadcast::channel::<chan_workspace::WatchEvent>(1);
-        // Keep the channel open for the indexer's lifetime; the test never
-        // sends on it.
-        std::mem::forget(index_tx);
-        let indexer = Arc::new(crate::indexer::Indexer::spawn(
-            workspace.clone(),
-            index_rx,
-            false,
-            chan_workspace::SearchAggression::Conservative,
-            Arc::new(chan_workspace::NoProgress),
-            tokio::sync::broadcast::channel(1).0,
-        ));
-        let cell = Arc::new(RwLock::new(Some(WorkspaceCell {
-            workspace,
-            watch_handle: None,
-            indexer,
-        })));
-        (cfg, root, cell)
+        (cfg, root, TestCell::holding(workspace))
     }
 
     /// [`bound_empty_cell`] with a SHELL_TEAM_TOML team already written under
     /// `dir`, for the `handle_team` Load tests. Both shell members spawn
     /// without an agent binary on PATH.
-    fn bound_cell_with_shell_team(
-        dir: &str,
-    ) -> (
-        tempfile::TempDir,
-        tempfile::TempDir,
-        Arc<RwLock<Option<WorkspaceCell>>>,
-    ) {
+    fn bound_cell_with_shell_team(dir: &str) -> (tempfile::TempDir, tempfile::TempDir, TestCell) {
         use crate::routes::team_config::write_team_fixture;
         let (cfg, root, cell) = bound_empty_cell();
-        let workspace = cell
-            .try_read()
-            .expect("cell lock")
-            .as_ref()
-            .expect("bound cell")
-            .workspace
-            .clone();
+        let workspace = cell.workspace();
         let config: TeamConfig = toml::from_str(SHELL_TEAM_TOML).expect("valid shell team");
         write_team_fixture(&workspace, dir, &config, None).expect("write team");
         (cfg, root, cell)
     }
 
     /// A tenant over `ctx`'s workspace cell, installed as the control
-    /// socket's state the way a served tenant installs its own, for the
-    /// `handle_team` tests whose `new` writes the team: the tenant's path
-    /// gate admits that write. Its self-write notes outlive a slow run. The
-    /// caller keeps it for as long as the test wants a live tenant.
+    /// socket's state the way a served tenant installs its own, and as the
+    /// tenant behind `ctx`'s adapter, for the `handle_team` tests whose `new`
+    /// writes the team. The write's admit is minted on the adapter's tenant
+    /// and checked by the state's, which refuses another tenant's, so the
+    /// two are one here as they are in a served tenant, and that tenant's
+    /// path gate admits the write. Its self-write notes outlive a slow run.
+    /// The caller keeps it for as long as the test wants a live tenant.
     fn team_tenant(
         cfg: &tempfile::TempDir,
         root: &tempfile::TempDir,
-        ctx: &ControlSocketCtx,
+        ctx: &mut ControlSocketCtx,
     ) -> Arc<AppState> {
         let library =
             chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let base = crate::state::test_support::base_app_state(library, root.path().to_path_buf());
         let state = Arc::new(AppState {
-            workspace_cell: Arc::clone(&ctx.workspace_cell),
+            workspace: base.workspace.test_with_cell(ctx.adapter.test_cell()),
             self_writes: Arc::new(crate::self_writes::SelfWrites::with_window(
                 std::time::Duration::from_secs(600),
             )),
-            ..crate::state::test_support::base_app_state(library, root.path().to_path_buf())
+            ..base
         });
+        ctx.adapter = ControlAdapter::test_of(&state.workspace);
         ctx.app_state
             .set(Arc::downgrade(&state))
             .expect("fresh state cell");
@@ -17277,9 +16701,9 @@ position = { row = 0, col = 1 }
     async fn handle_team_new_writes_nothing_without_a_live_tenant() {
         for gone in [false, true] {
             let (cfg, root, cell) = bound_empty_cell();
-            let ctx = test_ctx(cell, ControlTenant::Workspace);
+            let mut ctx = test_ctx(cell, ControlTenant::Workspace);
             if gone {
-                drop(team_tenant(&cfg, &root, &ctx));
+                drop(team_tenant(&cfg, &root, &mut ctx));
             }
             assert_eq!(
                 ctx.app_state.get().map(|state| state.upgrade().is_some()),
@@ -17311,8 +16735,8 @@ position = { row = 0, col = 1 }
         use crate::self_writes::SelfWriteOrigin;
 
         let (cfg, root, cell) = bound_empty_cell();
-        let ctx = test_ctx(cell, ControlTenant::Workspace);
-        let state = team_tenant(&cfg, &root, &ctx);
+        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+        let state = team_tenant(&cfg, &root, &mut ctx);
         let response = crate::path_gate::top_level(handle_team(
             new_shell_team("agents", Some("win-team")),
             &ctx,
@@ -17338,9 +16762,9 @@ position = { row = 0, col = 1 }
     #[tokio::test]
     async fn handle_team_new_reports_a_refused_write_in_the_routes_sentence() {
         let (cfg, root, cell) = bound_empty_cell();
-        let ctx = test_ctx(cell, ControlTenant::Workspace);
-        let _tenant = team_tenant(&cfg, &root, &ctx);
-        let workspace = workspace_from_cell(&ctx.workspace_cell).expect("bound cell");
+        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &mut ctx);
+        let workspace = ctx.adapter.test_cell().workspace();
         workspace
             .create_dir("agents/bootstrap.md")
             .expect("a directory at bootstrap.md");
@@ -17368,8 +16792,8 @@ position = { row = 0, col = 1 }
     #[tokio::test]
     async fn handle_team_new_reports_the_directory_in_the_spelling_it_wrote() {
         let (cfg, root, cell) = bound_empty_cell();
-        let ctx = test_ctx(cell, ControlTenant::Workspace);
-        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &mut ctx);
         let response =
             crate::path_gate::top_level(handle_team(new_shell_team("./agents/", None), &ctx)).await;
         let ControlResponse::Ok { message } = response else {
@@ -17391,7 +16815,7 @@ position = { row = 0, col = 1 }
     /// runtime's thread.
     #[test]
     fn handle_team_new_makes_and_writes_on_the_blocking_pool() {
-        use crate::collab_sessions::worked_on;
+        use crate::path_gate::collab_sessions::worked_on;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -17400,9 +16824,9 @@ position = { row = 0, col = 1 }
             .expect("runtime");
         runtime.block_on(async {
             let (cfg, root, cell) = bound_empty_cell();
-            let ctx = test_ctx(cell, ControlTenant::Workspace);
-            let _tenant = team_tenant(&cfg, &root, &ctx);
-            let workspace = workspace_from_cell(&ctx.workspace_cell).expect("bound cell");
+            let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+            let _tenant = team_tenant(&cfg, &root, &mut ctx);
+            let workspace = ctx.adapter.test_cell().workspace();
             let (tx, made) = std::sync::mpsc::channel();
             let _hook = chan_workspace::judged_publish_hooks::set(
                 &workspace.root().join("pool-control"),
@@ -17563,13 +16987,7 @@ position = { row = 0, col = 1 }
             generate_bootstrap_md, read_team_config, write_team_fixture,
         };
         let (_cfg, root, cell) = bound_empty_cell();
-        let workspace = cell
-            .try_read()
-            .expect("cell lock")
-            .as_ref()
-            .expect("bound cell")
-            .workspace
-            .clone();
+        let workspace = cell.workspace();
         let config: TeamConfig = toml::from_str(SHELL_TEAM_TOML).expect("valid shell team");
         write_team_fixture(&workspace, "saved", &config, Some("Custom brief."))
             .expect("saved team");
@@ -17611,7 +17029,8 @@ position = { row = 0, col = 1 }
             kept,
             "an existing bootstrap.md, brief included, is left as it is"
         );
-        let fresh = read_team_config(&workspace, "fresh").expect("fresh config");
+        let fresh =
+            read_team_config("fresh", |rel| workspace.read_text(rel)).expect("fresh config");
         assert_eq!(
             std::fs::read_to_string(root.path().join("fresh").join("bootstrap.md"))
                 .expect("fresh bootstrap.md"),
@@ -17763,8 +17182,8 @@ position = { row = 0, col = 1 }
         let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
-        let ctx = test_ctx(cell, ControlTenant::Workspace);
-        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &mut ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
@@ -17814,8 +17233,8 @@ position = { row = 0, col = 1 }
         let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
-        let ctx = test_ctx(cell, ControlTenant::Workspace);
-        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &mut ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
@@ -17871,8 +17290,8 @@ position = { row = 0, col = 1 }
         let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
-        let ctx = test_ctx(cell, ControlTenant::Workspace);
-        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &mut ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
@@ -17917,8 +17336,8 @@ position = { row = 0, col = 1 }
         let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
-        let ctx = test_ctx(cell, ControlTenant::Workspace);
-        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let mut ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &mut ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
@@ -18125,10 +17544,12 @@ position = { row = 0, col = 1 }
             .contains("names no spec"));
     }
 
-    /// A ctx whose unserve scope reaches `fake`, as a hosted tenant's does.
+    /// A ctx whose adapter's scope reaches `host`, as a hosted tenant's does.
     fn tunnel_ctx(host: &Arc<dyn chan_library::HostControl>) -> ControlSocketCtx {
-        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(host));
+        let mut ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
+        ctx.adapter = ctx
+            .adapter
+            .test_with_scope(UnserveScope::Host(Arc::downgrade(host)));
         ctx
     }
 
@@ -18168,7 +17589,7 @@ position = { row = 0, col = 1 }
     #[tokio::test]
     async fn a_hostless_server_says_where_tunnels_live() {
         // A standalone `chan serve` owns no window a desktop could answer for.
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::Workspace);
         let (task, mut client) =
             spawn_tunnel(ctx, tunnel_request("127.0.0.1", chan_revtunnel::Proto::Tcp));
         let mut reader = tokio::io::BufReader::new(&mut client);
@@ -18800,7 +18221,7 @@ position = { row = 0, col = 1 }
     #[cfg(unix)]
     fn closeable_terminal(name: &str) -> (Arc<crate::state::AppState>, ControlSocketCtx, String) {
         let state = crate::state::test_support::make_test_state(false);
-        let ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::TerminalOnly);
+        let ctx = test_ctx(TestCell::empty(), ControlTenant::TerminalOnly);
         assert!(ctx
             .terminal_registry
             .set(state.terminal_sessions.clone())

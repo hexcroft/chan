@@ -27,7 +27,7 @@ use tower::ServiceExt;
 
 use super::tests::{crashed_copy, fixture, Fixture};
 use super::{attach_load, changes::ChangeSetJson, flush_session, lineage, recovery};
-use crate::routes::doc::{schedule_ws, DocQuery, CAPS};
+use crate::path_gate::session::doc::{schedule_ws, DocQuery, CAPS};
 use crate::state::{test_support::workspace_app_state, AppState};
 
 const FIXTURE: &[u8] = include_bytes!("../../../../fixtures/doc-schedules/schedules.json");
@@ -572,9 +572,9 @@ fn check_push(push: &Value, peer: Option<&str>) -> Result<()> {
 }
 
 /// The keys a fixture's server frame of type `kind` names, from the wire
-/// shape of `ServerFrame` in `routes/doc.rs`: those every such frame names,
-/// then those it may name. The runner compares a frame on the keys it names
-/// alone, so a wire key outside the first list is optional.
+/// shape of `ServerFrame` in `path_gate/session/doc.rs`: those every such
+/// frame names, then those it may name. The runner compares a frame on the
+/// keys it names alone, so a wire key outside the first list is optional.
 fn frame_keys(kind: &str) -> Result<(&'static [&'static str], &'static [&'static str])> {
     let keys: (&'static [&'static str], &'static [&'static str]) = match kind {
         "snapshot" => (
@@ -633,7 +633,9 @@ fn check_fault_frame(frame: &Value) -> Result<()> {
 fn app(fx: &Fixture) -> Result<Arc<AppState>> {
     let library = Library::open_at(fx._cfg.path().join("config.toml"))?;
     let mut state = workspace_app_state(library, fx.root.path().to_owned(), fx.workspace.clone());
-    state.doc_sessions = fx.registry.clone();
+    // The routes read the document registry through the tenant, so it holds
+    // the fixture's.
+    state.workspace = state.workspace.test_with_docs(fx.registry.clone());
     Ok(Arc::new(state))
 }
 

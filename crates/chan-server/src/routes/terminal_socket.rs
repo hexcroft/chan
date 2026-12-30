@@ -181,7 +181,7 @@ impl TerminalSocket {
 
     pub(super) async fn cwd(&mut self, session: &AttachHandle) -> Result<CwdReading, ()> {
         let reading = terminal_cwd_payload_blocking(
-            self.state.try_workspace().ok(),
+            self.state.workspace.read_view().ok(),
             session.blocking_cwd_probe(),
         );
         tokio::pin!(reading);
@@ -351,7 +351,7 @@ impl InputState {
             Ok(ClientFrame::Cwd) => {
                 if self.cwd.is_none() {
                     self.cwd = Some(Box::pin(terminal_cwd_payload_blocking(
-                        state.try_workspace().ok(),
+                        state.workspace.read_view().ok(),
                         session.blocking_cwd_probe(),
                     )));
                 }

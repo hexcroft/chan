@@ -114,18 +114,22 @@ async fn graceful_serve_with_grace(
     grace: Duration,
 ) -> std::io::Result<()> {
     spawn_signal_watcher(signal_tx.clone());
+    // A stop sent before this subscribes, such as a close the control
+    // socket took while the tenant was assembled, is the value a new
+    // receiver has already seen: both waits are for the value, not for a
+    // change of it.
     let mut signal_rx = signal_tx.subscribe();
 
     let mut graceful_rx = signal_rx.clone();
     let server_future = axum::serve(crate::metrics::MeteredListener(listener), app)
         .with_graceful_shutdown(async move {
-            let _ = graceful_rx.changed().await;
+            let _ = graceful_rx.wait_for(|stop| *stop).await;
         });
 
     tokio::select! {
         res = server_future => res,
         _ = async move {
-            let _ = signal_rx.changed().await;
+            let _ = signal_rx.wait_for(|stop| *stop).await;
             tokio::time::sleep(grace).await;
         } => {
             eprintln!("chan: graceful shutdown exceeded {grace:?}; forcing exit");
@@ -164,8 +168,10 @@ fn force_exit_after_grace() -> std::io::Result<()> {
 /// reindex-cancel side task on `signal_tx` do so before calling this.
 pub async fn graceful_wait(signal_tx: Arc<tokio::sync::watch::Sender<bool>>) {
     spawn_signal_watcher(signal_tx.clone());
+    // A stop sent before this subscribes is the value a new receiver has
+    // already seen: wait for the value, not for a change of it.
     let mut signal_rx = signal_tx.subscribe();
-    let _ = signal_rx.changed().await;
+    let _ = signal_rx.wait_for(|stop| *stop).await;
 }
 
 #[cfg(test)]
@@ -212,6 +218,43 @@ mod tests {
             .await
             .expect("graceful_serve returned before the timeout")
             .expect("serve task joins");
+        assert!(res.is_ok());
+    }
+
+    /// A stop sent before the no-listener path subscribed is the value its
+    /// receiver starts from, so the call returns at once and does not wait
+    /// for another change of the signal.
+    #[tokio::test]
+    async fn graceful_wait_returns_for_a_stop_sent_before_it_subscribed() {
+        let (signal_tx, _held) = tokio::sync::watch::channel(false);
+        let signal_tx = Arc::new(signal_tx);
+        signal_tx.send(true).expect("a receiver is held");
+        tokio::time::timeout(Duration::from_secs(5), graceful_wait(signal_tx.clone()))
+            .await
+            .expect("graceful_wait did not return for a stop sent before it subscribed");
+    }
+
+    /// A stop sent before the serve subscribed is the value its receivers
+    /// start from: with no connection in flight the drain begins at once,
+    /// so the call returns well inside the timeout, which is itself inside
+    /// the grace window, so the deadline arm cannot be what returns.
+    #[tokio::test]
+    async fn graceful_serve_returns_promptly_for_a_stop_sent_before_it_subscribed() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let (signal_tx, _held) = tokio::sync::watch::channel(false);
+        let signal_tx = Arc::new(signal_tx);
+        signal_tx.send(true).expect("a receiver is held");
+        let serve = graceful_serve_with_grace(
+            listener,
+            axum::Router::new(),
+            signal_tx.clone(),
+            Duration::from_secs(10),
+        );
+        let res = tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("graceful_serve did not return for a stop sent before it subscribed");
         assert!(res.is_ok());
     }
 

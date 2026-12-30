@@ -91,8 +91,11 @@ class FixtureFile:
 ROOT_DECLARATIONS = (
     "mod atomic_file;",
     "mod auth;",
+    "mod bulk_transfer;",
+    "mod bus;",
     "mod config;",
     "mod config_watch;",
+    "mod control_client_sessions;",
     "pub(crate) mod control_socket;",
     "mod devserver;",
     "mod devserver_gateway;",
@@ -101,12 +104,19 @@ ROOT_DECLARATIONS = (
     "mod handoff;",
     "mod mcp_bridge;",
     "mod path_gate;",
+    "mod path_locks;",
     "mod preferences;",
+    "mod round_trip_bus;",
     "pub(crate) mod routes;",
+    "mod standalone_mutations;",
+    "mod standalone_watch;",
     "mod state;",
     "mod store;",
+    "mod survey;",
     "mod terminal_blob;",
     "mod upload_tests;",
+    "mod util;",
+    "mod window_bus;",
     "mod wireguard_connector;",
     "#[cfg(test)]\nmod only_tests;",
 )
@@ -115,11 +125,13 @@ ROUTE_DECLARATIONS = (
     "mod extensions;",
     "mod files;",
     "mod index;",
+    "mod library;",
     "mod preflight;",
     "mod sessions;",
     "mod standalone_drafts;",
     "mod standalone_fs;",
     "mod transfer;",
+    "mod tunnel;",
     "#[cfg(all(test, unix))]\nmod backslash_name_tests;",
     f"{PROBE_CFG}\nmod gate_probe;",
 )
@@ -146,6 +158,25 @@ fn start_control_socket(
             (path, bound)
         }
     }
+}
+"""
+
+
+# The routes module's own fn: a test's hold on a document socket's end, whose
+# map entry a `cfg(test)` block inside the walked fn removes.
+ROUTES_BODY = """\
+#[cfg(test)]
+static TEST_EDITOR_SOCKET_END_HOLDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) async fn at_editor_socket_end(state: &crate::state::AppState) {
+    #[cfg(test)]
+    {
+        let root = state.name.clone();
+        let gate = TEST_EDITOR_SOCKET_END_HOLDS.lock().unwrap_or_else(|error|error.into_inner()).remove(&root);
+        let _ = gate;
+    }
+    #[cfg(not(test))]
+    let _ = state;
 }
 """
 
@@ -177,6 +208,18 @@ SESSIONS_RS = f"{SERVER}/routes/sessions.rs"
 STANDALONE_FS_RS = f"{SERVER}/routes/standalone_fs.rs"
 STANDALONE_DRAFTS_RS = f"{SERVER}/routes/standalone_drafts.rs"
 TRANSFER_RS = f"{SERVER}/routes/transfer.rs"
+LIBRARY_RS = f"{SERVER}/routes/library.rs"
+TUNNEL_RS = f"{SERVER}/routes/tunnel.rs"
+BULK_TRANSFER_RS = f"{SERVER}/bulk_transfer.rs"
+BUS_RS = f"{SERVER}/bus.rs"
+CONTROL_CLIENT_SESSIONS_RS = f"{SERVER}/control_client_sessions.rs"
+PATH_LOCKS_RS = f"{SERVER}/path_locks.rs"
+ROUND_TRIP_BUS_RS = f"{SERVER}/round_trip_bus.rs"
+STANDALONE_MUTATIONS_RS = f"{SERVER}/standalone_mutations.rs"
+STANDALONE_WATCH_RS = f"{SERVER}/standalone_watch.rs"
+SURVEY_RS = f"{SERVER}/survey.rs"
+UTIL_RS = f"{SERVER}/util.rs"
+WINDOW_BUS_RS = f"{SERVER}/window_bus.rs"
 
 # Small models of the files the default collision, output exception and
 # wrapper tables name: the same fn and type names, parameters, calls and
@@ -564,8 +607,33 @@ fn rotate_persisted_devserver_token_in(store: &DevserverStore) -> std::io::Resul
     Ok(Some(cfg.devserver_token))
 }
 
+struct CoordinatorInner {
+    closed: std::collections::HashSet<String>,
+    pending: std::collections::HashSet<u64>,
+}
+
+struct StartupCoordinator {
+    inner: std::sync::Mutex<CoordinatorInner>,
+}
+
+impl StartupCoordinator {
+    fn open_tenant(&self, prefix: &str) {
+        self.inner.lock().unwrap_or_else(|e|e.into_inner()).closed.remove(prefix);
+    }
+
+    fn settle(&self, attempt: &u64) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending.remove(attempt)
+    }
+}
+
+struct MountRecord {
+    forgotten: bool,
+}
+
 struct DevserverState {
     store: DevserverStore,
+    workspaces: std::sync::Mutex<std::collections::HashMap<String, MountRecord>>,
 }
 
 impl DevserverState {
@@ -573,6 +641,27 @@ impl DevserverState {
         let cfg = PersistedConfig::default();
         if let Err(e) = self.store.save(&cfg) {
             drop(e);
+        }
+    }
+
+    fn remove_finished_tombstone(&self, prefix: &str) {
+        let mut workspaces = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+        if workspaces.get(prefix).is_some_and(|record| record.forgotten) {
+            workspaces.remove(prefix);
+        }
+    }
+
+    fn forget_workspace(&self, prefix: &str, starting: bool) {
+        if !starting {
+            let mut workspaces = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+            if workspaces.get(prefix).is_some() {
+                workspaces.remove(prefix);
+            }
+        } else {
+            let mut workspaces = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+            if workspaces.get(prefix).is_some_and(|record| !record.forgotten) {
+                workspaces.remove(prefix);
+            }
         }
     }
 }
@@ -634,12 +723,50 @@ mod linux {
         }
     }
 
+    trait StoreOps: Send + Sync {
+        fn remove(&self, name: &str);
+    }
+
+    struct ParkerHook {
+        store: std::sync::Arc<dyn StoreOps>,
+    }
+
+    impl ParkerHook {
+        fn remove_all(&self, fd_names: &[&str]) {
+            for name in fd_names {
+                self.store.remove(name);
+            }
+        }
+    }
+
     pub(crate) struct StartupRestore {
         manifest_path: PathBuf,
         restored: usize,
     }
 
     impl StartupRestore {
+        pub(crate) fn from_inherited(
+            mut fd_by_name: std::collections::HashMap<String, i32>,
+            mut ring_fd_by_name: std::collections::HashMap<String, i32>,
+            sessions: Vec<(String, Option<String>, bool)>,
+        ) -> Vec<(i32, Option<i32>)> {
+            let mut restored = Vec::new();
+            for (fd_name, ring_fd_name, matches) in sessions {
+                let ring_fd = ring_fd_name.and_then(|name| ring_fd_by_name.remove(&name));
+                if !matches {
+                    if fd_by_name.remove(&fd_name).is_some() {
+                        continue;
+                    }
+                    continue;
+                }
+                let Some(master_fd) = fd_by_name.remove(&fd_name) else {
+                    continue;
+                };
+                restored.push((master_fd, ring_fd));
+            }
+            restored
+        }
+
         pub(crate) fn apply(self, state: &crate::devserver::DevserverState) {
             let _ = state;
             let StartupRestore {
@@ -1001,14 +1128,18 @@ pub fn start<DF>(socket_path: PathBuf, workspace_for: DF) -> std::io::Result<Bri
         """\
 use std::sync::Arc;
 
+use notify::{RecursiveMode, Watcher};
+
 pub struct Tenants;
 pub struct ServerConfigHook;
 
-fn start(tenants: Arc<Tenants>, hook: Option<ServerConfigHook>) -> std::io::Result<()> {
+fn start(tenants: Arc<Tenants>, hook: Option<ServerConfigHook>) -> notify::Result<notify::RecommendedWatcher> {
     let dir = chan_workspace::paths::config_dir();
     let _ = std::fs::create_dir_all(&dir);
     let _ = (tenants, hook);
-    Ok(())
+    let mut watcher = notify::recommended_watcher(|_event: notify::Result<notify::Event>| {})?;
+    watcher.watch(&dir, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
 }
 """,
     ),
@@ -1077,7 +1208,7 @@ pub(crate) async fn model_decision(choice: String) -> Result<(), String> {
         EXTENSIONS_RS,
         walk.CLASS_WALKED,
         """\
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap};
 
 fn strip_request_headers(headers: &mut HeaderMap) {
     strip_hop_by_hop(headers);
@@ -1096,6 +1227,22 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
         headers.remove(name);
     }
 }
+
+fn rewrite_location(headers: &mut HeaderMap, upstream_location: &str) {
+    if targets_loopback(upstream_location) {
+        headers.remove(header::LOCATION);
+    }
+}
+
+fn targets_loopback(location: &str) -> bool {
+    location.starts_with("http://127.0.0.1")
+}
+
+fn apply_extension_response_policy(headers: &mut HeaderMap) {
+    strip_hop_by_hop(headers);
+    headers.remove(header::SET_COOKIE);
+    headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+}
 """,
     ),
     FixtureFile(
@@ -1112,6 +1259,11 @@ fn standalone_blob_dir(state: &AppState) -> Option<PathBuf> {
     None
 }
 
+fn ephemeral_map_lock(state: &AppState, app: Option<u8>) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<u8>>> {
+    let _ = app;
+    state.ephemeral_sessions.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub async fn api_put_session(state: Arc<AppState>, key: String, body: Vec<u8>) -> bool {
     if let Some(dir) = standalone_blob_dir(&state) {
         let write = move || match crate::terminal_blob::put(&dir, &key, &body) {
@@ -1123,7 +1275,7 @@ pub async fn api_put_session(state: Arc<AppState>, key: String, body: Vec<u8>) -
     false
 }
 
-pub async fn api_delete_session(state: Arc<AppState>, key: String) -> bool {
+pub async fn api_delete_session(state: Arc<AppState>, key: String, app: Option<u8>) -> bool {
     if let Some(dir) = standalone_blob_dir(&state) {
         let delete = move || match crate::terminal_blob::delete(&dir, &key) {
             Ok(()) => true,
@@ -1131,6 +1283,7 @@ pub async fn api_delete_session(state: Arc<AppState>, key: String) -> bool {
         };
         return delete();
     }
+    ephemeral_map_lock(&state,app).remove(&key);
     false
 }
 """,
@@ -1263,6 +1416,7 @@ pub async fn api_standalone_promote_draft(
         walk.CLASS_WALKED,
         """\
 use std::path::{Path, PathBuf};
+use crate::path_gate::FilesystemUpload;
 
 pub struct Response;
 pub struct BulkCancel;
@@ -1274,6 +1428,21 @@ pub struct Receiver;
 pub struct UploadDestination {
     dir: String,
     filename: String,
+}
+
+struct TransferRegistry {
+    entries: std::sync::Mutex<std::collections::HashMap<u64, u64>>,
+}
+
+pub(crate) struct TransferRegistration {
+    registry: std::sync::Arc<TransferRegistry>,
+    key: u64,
+}
+
+impl Drop for TransferRegistration {
+    fn drop(&mut self) {
+        self.registry.entries.lock().unwrap_or_else(|e|e.into_inner()).remove(&self.key);
+    }
 }
 
 fn abs_from_terminal_path(dir: &str) -> PathBuf {
@@ -1317,18 +1486,529 @@ fn stream_terminal_upload(
     Response
 }
 
+pub(crate) async fn stream_resolved_upload(
+    bulk: &BulkTransferTenant,
+    events: Option<String>,
+    tracking: Option<TransferTracking>,
+    upload: FilesystemUpload,
+    limit: u64,
+    field: Field,
+) -> Response {
+    let _ = (bulk, events, tracking, field);
+    let run = move |cancel: &BulkCancel, rx: Receiver| {
+        write_filesystem_upload(upload.requested_dir(), upload.leaf(), Some(upload.resolved_dir()), rx, limit, cancel)
+    };
+    let _ = run;
+    Response
+}
+
 fn terminal_upload_stream_sync(
     abs_dir: &Path,
     original_name: &str,
+    rx: Receiver,
+    limit: u64,
+    cancel: &BulkCancel,
+) -> std::io::Result<()> {
+    let leaf = String::from(original_name);
+    write_filesystem_upload(abs_dir, &leaf, None, rx, limit, cancel)
+}
+
+fn write_filesystem_upload(
+    requested_dir: &Path,
+    leaf: &str,
+    resolved_dir: Option<&Path>,
     mut rx: Receiver,
     limit: u64,
     cancel: &BulkCancel,
 ) -> std::io::Result<()> {
-    let target = abs_dir.join(original_name);
+    let abs_dir = resolved_dir.unwrap_or(requested_dir);
+    let target = requested_dir.join(leaf);
+    let publication = abs_dir.join(leaf);
     let mut temp = tempfile::NamedTempFile::new_in(abs_dir)?;
-    let _ = (&mut rx, limit, cancel, &mut temp);
-    temp.persist_noclobber(&target).map_err(|error| error.error)?;
+    let _ = (&mut rx, limit, cancel, &mut temp, &target);
+    temp.persist_noclobber(&publication).map_err(|error| error.error)?;
     Ok(())
+}
+""",
+    ),
+    FixtureFile(
+        LIBRARY_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use chan_library::host::WorkspaceHost;
+
+pub struct Response;
+
+pub struct LibraryCommandState {
+    capabilities: Mutex<HashMap<String, String>>,
+}
+
+fn resolve_command_capability(state: &LibraryCommandState, host: &WorkspaceHost, token: &str) -> Result<String, &'static str> {
+    let mut capabilities = state.capabilities.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(window_id) = capabilities.get(token).cloned() else {
+        return Err("invalid or expired library command capability");
+    };
+    if !host.tenant_has_live_window(&window_id) {
+        capabilities.remove(token);
+        return Err("the invoking window is no longer live");
+    }
+    Ok(window_id)
+}
+
+async fn handle_remove_devserver(host: WorkspaceHost, id: String) -> Response {
+    let Some(reg) = host.devserver_registry() else {
+        return Response;
+    };
+    match reg.remove(&id) {
+        Ok(_) => Response,
+        Err(_msg) => Response,
+    }
+}
+
+async fn handle_remove_gateway(host: WorkspaceHost, id: String) -> Response {
+    let Some(reg) = host.gateway_registry() else {
+        return Response;
+    };
+    match reg.remove(&id) {
+        Ok(_) => Response,
+        Err(_msg) => Response,
+    }
+}
+""",
+    ),
+    FixtureFile(
+        TUNNEL_RS,
+        walk.CLASS_WALKED,
+        """\
+use chan_revtunnel::server::{ControlAttach, ReadyReport};
+
+pub enum ControlFrame {
+    Ready { bound: u16 },
+    Failed { message: String },
+}
+
+pub struct Socket;
+
+impl Socket {
+    async fn recv(&mut self) -> Option<ControlFrame> {
+        None
+    }
+}
+
+async fn serve_tunnel_control(mut socket: Socket, attach: ControlAttach) {
+    loop {
+        tokio::select! {
+            frame = socket.recv() => match frame {
+                Some(ControlFrame::Ready { bound }) => {
+                    attach.report(ReadyReport::Ready { bound });
+                }
+                Some(ControlFrame::Failed { message }) => {
+                    attach.report(ReadyReport::Failed { message });
+                }
+                None => return,
+            }
+        }
+    }
+}
+""",
+    ),
+    FixtureFile(
+        BULK_TRANSFER_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard};
+
+struct QueuedJob {
+    id: u64,
+}
+
+struct LaneInner {
+    queue: VecDeque<QueuedJob>,
+}
+
+struct SharedLane {
+    inner: Mutex<LaneInner>,
+}
+
+impl SharedLane {
+    fn lock(&self) -> MutexGuard<'_, LaneInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cancel(&self, id: u64) -> bool {
+        let mut inner = self.lock();
+        let removed = inner.queue.iter().position(|job| job.id == id).and_then(|pos| inner.queue.remove(pos));
+        removed.is_some()
+    }
+
+    fn withdraw_queued(&self, id: u64) -> bool {
+        let removed = {
+            let mut inner = self.lock();
+            inner.queue.iter().position(|job| job.id == id).and_then(|pos| inner.queue.remove(pos))
+        };
+        removed.is_some()
+    }
+}
+""",
+    ),
+    FixtureFile(
+        BUS_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard};
+
+type SubId = u64;
+
+struct Subscriber {
+    dirs: HashSet<String>,
+}
+
+struct ScopeInner {
+    subscribers: HashMap<SubId, Subscriber>,
+    scopes: HashMap<String, HashSet<SubId>>,
+}
+
+pub struct ScopeRegistry {
+    inner: Mutex<ScopeInner>,
+}
+
+impl ScopeRegistry {
+    fn lock(&self) -> MutexGuard<'_, ScopeInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn unsubscribe(&self, id: SubId, dir: &str) -> bool {
+        let dir = dir.to_string();
+        let mut inner = self.lock();
+        if let Some(sub) = inner.subscribers.get_mut(&id) {
+            sub.dirs.remove(&dir);
+        }
+        Self::drop_scope_member(&mut inner, &dir, id)
+    }
+
+    pub fn unregister(&self, id: SubId) -> bool {
+        let mut inner = self.lock();
+        let Some(sub) = inner.subscribers.remove(&id) else {
+            return false;
+        };
+        sub.dirs.iter().any(|dir| Self::drop_scope_member(&mut inner, dir, id))
+    }
+
+    fn drop_scope_member(inner: &mut ScopeInner, dir: &str, id: SubId) -> bool {
+        if let Some(set) = inner.scopes.get_mut(dir) {
+            set.remove(&id);
+            if set.is_empty() {
+                inner.scopes.remove(dir);
+                return true;
+            }
+        }
+        false
+    }
+}
+""",
+    ),
+    FixtureFile(
+        CONTROL_CLIENT_SESSIONS_RS,
+        walk.CLASS_WALKED,
+        """\
+use chan_library::client_sessions::{ClientInfo, ClientSessions};
+
+pub struct ControlCtx {
+    registry: ClientSessions,
+}
+
+fn handle_client_self(ctx: &ControlCtx, selected: String, name: Option<String>) -> Result<ClientInfo, String> {
+    let registry = &ctx.registry;
+    let changing = name.is_some();
+    let result = (|| {
+        let client = if changing {
+            registry.rename(&selected, name.as_deref())?
+        } else {
+            registry.info(&selected)?
+        };
+        Ok(client)
+    })();
+    result
+}
+""",
+    ),
+    FixtureFile(
+        PATH_LOCKS_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+struct LockEntry {
+    users: usize,
+}
+
+pub(crate) struct PathLocks {
+    inner: Mutex<HashMap<String, LockEntry>>,
+}
+
+impl PathLocks {
+    fn map(&self) -> MutexGuard<'_, HashMap<String, LockEntry>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(crate) struct PathGuard {
+    locks: Arc<PathLocks>,
+    path: String,
+    guard: Option<u64>,
+}
+
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        let mut locks = self.locks.map();
+        drop(self.guard.take());
+        if let Some(entry) = locks.get_mut(&self.path) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                locks.remove(&self.path);
+            }
+        }
+    }
+}
+""",
+    ),
+    FixtureFile(
+        ROUND_TRIP_BUS_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use tokio::sync::oneshot;
+
+pub(crate) struct RoundTripBus<T> {
+    pending: Mutex<HashMap<String, oneshot::Sender<T>>>,
+}
+
+impl<T> RoundTripBus<T> {
+    pub(crate) fn cancel(&self, id: &str) {
+        self.pending.lock().expect("round-trip bus poisoned").remove(id);
+    }
+
+    pub(crate) fn complete(&self, id: &str, reply: T) -> bool {
+        let sender = self.pending.lock().expect("round-trip bus poisoned").remove(id);
+        match sender {
+            Some(tx) => tx.send(reply).is_ok(),
+            None => false,
+        }
+    }
+}
+""",
+    ),
+    FixtureFile(
+        STANDALONE_MUTATIONS_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+struct TicketState {
+    in_flight: bool,
+}
+
+struct BusInner {
+    tickets: HashMap<u64, TicketState>,
+}
+
+pub struct MutationTicket {
+    id: u64,
+    inner: Weak<Mutex<BusInner>>,
+}
+
+impl Drop for MutationTicket {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.tickets.get(&self.id).is_some_and(|state| state.in_flight) {
+                inner.tickets.remove(&self.id);
+            }
+        }
+    }
+}
+
+pub struct StandaloneMutationBus {
+    inner: Arc<Mutex<BusInner>>,
+}
+
+impl StandaloneMutationBus {
+    fn lock(&self) -> MutexGuard<'_, BusInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn cancel(&self, ticket: MutationTicket) {
+        self.lock().tickets.remove(&ticket.id);
+    }
+}
+""",
+    ),
+    FixtureFile(
+        STANDALONE_WATCH_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use notify::Watcher;
+
+struct Watch {
+    scopes: usize,
+    watched: PathBuf,
+}
+
+struct ActorState {
+    watcher: notify::RecommendedWatcher,
+    desired: HashSet<String>,
+    pending: HashSet<String>,
+    scopes: HashMap<String, PathBuf>,
+    watches: HashMap<PathBuf, Watch>,
+}
+
+impl ActorState {
+    fn try_attach(&mut self, dir: &str, abs: PathBuf, canonical: PathBuf) {
+        if let Some(watch) = self.watches.get_mut(&canonical) {
+            watch.scopes += 1;
+            self.pending.remove(dir);
+            self.scopes.insert(dir.to_string(), canonical);
+            return;
+        }
+        match self.watcher.watch(&abs, notify::RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                self.pending.remove(dir);
+                self.watches.insert(canonical.clone(), Watch { scopes: 1, watched: abs });
+                self.scopes.insert(dir.to_string(), canonical);
+            }
+            Err(_error) => {}
+        }
+    }
+
+    fn release_scope(&mut self, dir: &str) {
+        let Some(canonical) = self.scopes.remove(dir) else {
+            return;
+        };
+        let Some(watch) = self.watches.get_mut(&canonical) else {
+            return;
+        };
+        watch.scopes = watch.scopes.saturating_sub(1);
+        if watch.scopes == 0 {
+            if let Some(watch) = self.watches.remove(&canonical) {
+                let _ = self.watcher.unwatch(&watch.watched);
+            }
+        }
+    }
+
+    fn detach(&mut self, dir: &str) {
+        self.desired.remove(dir);
+        self.pending.remove(dir);
+        self.release_scope(dir);
+    }
+}
+""",
+    ),
+    FixtureFile(
+        SURVEY_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+struct Turn {
+    ticket: u64,
+}
+
+pub struct SurveyBus {
+    queues: Mutex<HashMap<String, VecDeque<Turn>>>,
+}
+
+impl SurveyBus {
+    fn finish_turn(&self, key: &String, ticket: u64) {
+        let mut queues = self.queues.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(queue) = queues.get_mut(key) else {
+            return;
+        };
+        let Some(pos) = queue.iter().position(|turn| turn.ticket == ticket) else {
+            return;
+        };
+        queue.remove(pos);
+        if queue.is_empty() {
+            queues.remove(key);
+        }
+    }
+}
+""",
+    ),
+    FixtureFile(
+        UTIL_RS,
+        walk.CLASS_WALKED,
+        """\
+pub(crate) fn slugify_for_filename(input: &str) -> String {
+    let mut out: String = input.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    while out.starts_with('-') {
+        out.remove(0);
+    }
+    out
+}
+""",
+    ),
+    FixtureFile(
+        WINDOW_BUS_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
+pub struct ExportJob;
+
+pub struct WindowBus {
+    identifications: Mutex<HashMap<String, u64>>,
+    exports: Mutex<HashMap<String, ExportJob>>,
+}
+
+impl WindowBus {
+    fn lock_identifications(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        self.identifications.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_exports(&self) -> MutexGuard<'_, HashMap<String, ExportJob>> {
+        self.exports.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn retire_identification(&self, id: &str) {
+        self.lock_identifications().remove(id);
+    }
+
+    pub async fn retire_export(&self, id: &str) -> bool {
+        let job = self.lock_exports().remove(id);
+        job.is_some()
+    }
+
+    pub(crate) fn retire_export_now(&self, id: &str) -> bool {
+        let job = self.lock_exports().remove(id);
+        job.is_some()
+    }
+
+    pub(crate) async fn retire_export_if_quiet_elapsed(&self, id: &str) -> bool {
+        self.lock_exports().remove(id);
+        true
+    }
+
+    pub(crate) fn complete(&self, request_id: &str) -> bool {
+        self.lock_exports().remove(request_id);
+        true
+    }
 }
 """,
     ),
@@ -1340,7 +2020,8 @@ SERVER_FILES = (
     FixtureFile(
         GATE_MOD_RS,
         walk.CLASS_TRUSTED,
-        "mod host;\npub(crate) mod read;\n\npub(crate) use host::GateTicket;\npub(crate) use read::ReadView;\n",
+        "mod host;\npub(crate) mod read;\n\npub(crate) use host::GateTicket;\npub(crate) use read::ReadView;\n"
+        "pub(crate) struct FilesystemUpload;\n",
     ),
     FixtureFile(
         HOST_RS,
@@ -1400,7 +2081,7 @@ impl ReadView {
 }
 """,
     ),
-    FixtureFile(ROUTES_RS, walk.CLASS_WALKED, "\n".join(ROUTE_DECLARATIONS) + "\n"),
+    FixtureFile(ROUTES_RS, walk.CLASS_WALKED, "\n".join(ROUTE_DECLARATIONS) + "\n\n" + ROUTES_BODY),
     FixtureFile(
         FILES_RS,
         walk.CLASS_WALKED,
@@ -3095,13 +3776,13 @@ class InventoryTests(FixtureCase):
         for klass in walk.DEFAULT_POLICY.inventory.values():
             counts[klass] = counts.get(klass, 0) + 1
         self.assertEqual(counts, {
-            "content": 33, "sidecar": 7, "settings": 10, "derived": 13, "recovery": 9,
-            "handles": 10, "raw-paths": 8, "maintenance": 11, "reads": 85,
+            "content": 59, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
+            "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 10, "reads": 85,
         })
-        self.assertEqual(len(walk.DEFAULT_POLICY.inventory), 186)
+        self.assertEqual(len(walk.DEFAULT_POLICY.inventory), 234)
 
 
-# The writer inventory's base classes, name by class, written out from its
+# The writer inventory's classes, name by class, written out from its
 # specification rather than read from the checker. The checker's table must
 # equal it whole, and the member seeds take their classes from it, so a name
 # moved from one class to another in the checker fails here instead of
@@ -3115,10 +3796,17 @@ WRITTEN_INVENTORY = {
         "create_dir_new", "remove", "remove_if_empty", "trash_restore", "trash_purge", "trash_empty", "import_contacts",
         "import_contacts_with", "rename", "copy", "rename_with_link_rewrite", "rename_with_link_rewrite_checked",
         "rename_with_link_rewrite_with", "promote_draft", "ensure_writable",
+        "create_file_in_existing", "create_file_in_existing_reported", "write_text_reported", "make_folder",
+        "remove_owned_folder", "feed_stage", "sync_staged_create", "sync_staged_replace", "sync_staged_judged",
+        "rename_planned", "stage_copy", "publish_staged_copy", "discard_removal", "remove_planned", "stage_removal",
+        "discard_staged", "remove_staged", "recopy_drifted", "remove_verified", "release_leftovers",
+        "stage_promotion", "publish_promotion", "settle_promotion", "discard_promotion", "apply_contact",
+        "rewrite_candidate",
     ),
     "sidecar": (
         "create_draft", "keep_recovered_draft", "create_draft_dir", "discard_draft", "discard_broken_draft",
-        "put_session", "delete_session",
+        "put_session", "delete_session", "retire_promoted_draft", "publish_recovered_original",
+        "reprove_recovered_draft",
     ),
     "settings": (
         "set_semantic_enabled", "set_semantic_model", "clear_semantic_index", "set_reports_enabled",
@@ -3128,7 +3816,7 @@ WRITTEN_INVENTORY = {
     "derived": (
         "reindex", "reindex_with", "reindex_with_aggression", "run_full_rebuild_pass", "index_file",
         "index_file_or_source_error", "forget_file", "forget_subtree", "replay_pending_writes", "reconcile", "boot",
-        "refresh_persisted_report_if_owed", "prepare_report",
+        "refresh_persisted_report_if_owed", "prepare_report", "record_renames", "forget_removed",
     ),
     "recovery": (
         "stop_open_recovery", "set_recovery_driver", "clear_recovery_driver", "request_recovery",
@@ -3136,7 +3824,9 @@ WRITTEN_INVENTORY = {
     ),
     "handles": (
         "draft_files", "pin_draft", "begin_draft_lifecycle", "editor_sessions", "graph", "listed_files", "scope_policy",
-        "read_bytes_bounded", "read_bytes_bounded_slice", "read_cold_text",
+        "read_bytes_bounded", "read_bytes_bounded_slice", "read_cold_text", "open_stage_in_existing",
+        "open_create_stage_in_existing", "copy_source", "copy_folder", "reserve_removal",
+        "try_begin_draft_lifecycle", "stage_recovered_original",
     ),
     "raw-paths": (
         "root", "canonical_root", "resolve_physical_path", "resolve_write_target", "resolve_physical_dir", "paths",
@@ -3146,6 +3836,11 @@ WRITTEN_INVENTORY = {
         "ensure_root_available", "report", "report_cancelable", "report_if_available", "report_for_prefix",
         "report_for_prefix_cancelable", "report_for_files", "report_for_files_cancelable", "report_for_dir",
         "language_page", "trash_list",
+    ),
+    "plans": (
+        "missing_folders", "plan_rename", "plan_removal", "verify_removal", "rewrite_candidates",
+        "plan_promotion", "plan_contacts_import", "verify_promotion_source", "classify_side",
+        "preview_rewrite",
     ),
     "reads": (
         "bootstrap", "bootstrap_dir", "classify_workspace_path", "contacts", "contacts_filtered", "dashboard_snapshot",
@@ -3194,11 +3889,11 @@ class WrittenInventoryTests(unittest.TestCase):
         self.assertEqual(
             {klass: len(names) for klass, names in WRITTEN_INVENTORY.items()},
             {
-                "content": 33, "sidecar": 7, "settings": 10, "derived": 13, "recovery": 9,
-                "handles": 10, "raw-paths": 8, "maintenance": 11, "reads": 85,
+                "content": 59, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
+                "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 10, "reads": 85,
             },
         )
-        self.assertEqual(len(written_inventory()), 186)
+        self.assertEqual(len(written_inventory()), 234)
 
     def test_checker_inventory_equals_the_written_inventory(self) -> None:
         written = written_inventory()
@@ -3225,8 +3920,8 @@ class NestedImplInventoryTests(FixtureCase):
     SEARCH_RS = f"{WORKSPACE}/workspace_search.rs"
 
     def assertExtraUnlisted(self, result: walk.WalkResult) -> None:
-        self.assertEqual(len(FIXTURE_INVENTORY), 186)
-        self.assertEqual(len(result.inventory), 187)
+        self.assertEqual(len(FIXTURE_INVENTORY), 234)
+        self.assertEqual(len(result.inventory), 235)
         line = line_of(self.tree.read(self.SEARCH_RS), "pub fn extra")
         finding = self.assertFinding(result, "inventory-unlisted", self.SEARCH_RS, line)
         self.assertIn("`pub fn extra`", finding.message)
@@ -3287,7 +3982,7 @@ class NestedImplInventoryTests(FixtureCase):
         )
         result = self.tree.walk(walk.MODE_INVENTORY)
         self.assertClean(result)
-        self.assertEqual(len(result.inventory), 186)
+        self.assertEqual(len(result.inventory), 234)
 
     def test_nested_block_that_cannot_be_read_is_a_finding(self) -> None:
         self.tree.append(
@@ -3361,7 +4056,7 @@ class WorkspaceAliasInventoryTests(FixtureCase):
         )
         result = self.tree.walk(walk.MODE_INVENTORY)
         self.assertClean(result)
-        self.assertEqual(len(result.inventory), 186)
+        self.assertEqual(len(result.inventory), 234)
 
 
 class OpNameFreeFnTests(FixtureCase):
@@ -4455,14 +5150,15 @@ WRITTEN_TABLES = {
     },
     # Inventory names that types other than the raw workspace also have:
     # `remove`, `rename`, `copy`, `list`, `watch`, `root` and `paths` on std,
-    # http, tokio, notify, chan-library and crate types, and the
-    # `MiniWorkspace` and `DraftStore` methods the standalone handlers call.
+    # http, tokio, notify, chan-library and crate types, `report` on a
+    # tunnel's control attach, and the `MiniWorkspace` and `DraftStore`
+    # methods the standalone handlers call.
     # `reconcile` and `boot` belong to no other type, so they stay denied
     # outright; `list` is a read, so it is never denied either way.
     "collision_names": {
         "remove", "rename", "copy", "list", "watch", "root", "paths",
         "create_dir", "create_file", "ensure_writable", "write_text", "write_text_if_unchanged",
-        "write_atomic_stream_judged", "create_atomic_stream", "resolve_write_target", "create_draft",
+        "write_atomic_stream_judged", "create_atomic_stream", "resolve_write_target", "create_draft", "report",
     },
 }
 
@@ -4528,7 +5224,7 @@ def nth_of(entry) -> int:
 TWO_OPERAND_OUTPUTS = {
     (DEVSERVER_RS, "DevserverStore::load_for_start", "std::fs::rename"): ("&self.path", "&aside"),
     (ATOMIC_FILE_RS, "write_inner_with_byte_producer", "chan_workspace::fs_ops::persist_tempfile"): ("tmp", "path"),
-    (TRANSFER_RS, "terminal_upload_stream_sync", ".persist_noclobber"): ("temp", "&target"),
+    (TRANSFER_RS, "write_filesystem_upload", ".persist_noclobber"): ("temp", "&publication"),
 }
 # The last path segment or method name of every write that takes a source
 # and a destination.
@@ -4563,7 +5259,16 @@ def wrapper_call_lines(entry: walk.WrapperCall) -> list[int]:
 
 
 def site_lines(entry: walk.CollisionSite) -> list[int]:
-    return lines_in_fn(entry.file, entry.fn, (f"{entry.receiver}.{entry.name}(",))
+    """The lines of the site's fn holding a call of its name on its
+    receiver. A receiver that ends a longer one is not it: `fd_by_name` is
+    not the receiver of `ring_fd_by_name.remove(..)`."""
+    call = re.compile(rf"(?<![\w.]){re.escape(entry.receiver)}\.{re.escape(entry.name)}\(")
+    text = FIXTURE[entry.file]
+    start, end = fn_lines(text, entry.fn)
+    found = [number for number, line in enumerate(text.splitlines()[start - 1 : end], start) if call.search(line)]
+    if not found:
+        raise AssertionError(f"no call of {entry.name} on {entry.receiver} in fn {entry.fn} of {entry.file}")
+    return found
 
 
 def def_line(rel: str, fn: str) -> int:
@@ -4644,8 +5349,10 @@ WRAPPER_ARGUMENTS = {
     ("handoff.rs", "start_listener"): "{call}({dest}, handler)",
     ("devserver.rs", "start_registry_reload_watcher"): "{call}(&host, {dest})",
     ("routes/index.rs", "create_model_cache"): "{call}({dest})",
+    ("routes/transfer.rs", "write_filesystem_upload"): '{call}({dest}, "n", None, rx, 1, &cancel)',
     ("routes/transfer.rs", "terminal_upload_stream_sync"): '{call}({dest}, "n", rx, 1, &cancel)',
     ("routes/transfer.rs", "stream_terminal_upload"): "{call}(&bulk, None, None, {dest}, name, 1, field)",
+    ("routes/transfer.rs", "stream_resolved_upload"): "{call}(&bulk, None, None, {dest}, 1, field)",
 }
 # How a fn outside every chain reaches each wrapper.
 WRAPPER_CALLEES = {
@@ -4680,8 +5387,10 @@ WRAPPER_CALLEES = {
     ("handoff.rs", "start_listener"): "crate::handoff::start_listener",
     ("devserver.rs", "start_registry_reload_watcher"): "crate::devserver::start_registry_reload_watcher",
     ("routes/index.rs", "create_model_cache"): "crate::routes::index::create_model_cache",
+    ("routes/transfer.rs", "write_filesystem_upload"): "crate::routes::transfer::write_filesystem_upload",
     ("routes/transfer.rs", "terminal_upload_stream_sync"): "crate::routes::transfer::terminal_upload_stream_sync",
     ("routes/transfer.rs", "stream_terminal_upload"): "crate::routes::transfer::stream_terminal_upload",
+    ("routes/transfer.rs", "stream_resolved_upload"): "crate::routes::transfer::stream_resolved_upload",
 }
 
 
@@ -4727,7 +5436,9 @@ UNDERIVED_BY_CALL = {
     ("devserver_handoff.rs", "start_listener"): "start_listener",
     ("handoff.rs", "claim_endpoint_at"): "claim_endpoint_at",
     ("handoff.rs", "start_listener"): "start_listener",
+    ("routes/transfer.rs", "terminal_upload_stream_sync"): "terminal_upload_stream_sync",
     ("routes/transfer.rs", "stream_terminal_upload"): "stream_terminal_upload",
+    ("routes/transfer.rs", "stream_resolved_upload"): "stream_resolved_upload",
 }
 # Removing one of these output exceptions leaves its fn, a listed wrapper,
 # with no other pinned write reaching its parameter.
@@ -4755,7 +5466,7 @@ PINNED_OUTPUTS = {
     ("handoff.rs", "start_listener_with_peer_uid_and_cancel", "std::fs::set_permissions"): "handoff.rs:1333",
     ("atomic_file.rs", "set_unix_mode", ".set_permissions"): "atomic_file.rs:64",
     ("atomic_file.rs", "write_inner_with_byte_producer", "tempfile::NamedTempFile::new_in"): "atomic_file.rs:50",
-    ("routes/transfer.rs", "terminal_upload_stream_sync", "tempfile::NamedTempFile::new_in"): "routes/transfer.rs:1149",
+    ("routes/transfer.rs", "write_filesystem_upload", "tempfile::NamedTempFile::new_in"): "routes/transfer.rs:1286",
     ("devserver_handoff.rs", "ensure_unix_discovery_dir", "std::fs::DirBuilder::new"): "devserver_handoff.rs:270",
     ("handoff.rs", "ensure_owner_dir_at", "std::fs::DirBuilder::new"): "handoff.rs:611",
 }
@@ -4858,6 +5569,7 @@ class PinHelperTests(unittest.TestCase):
         for text, expected in {
             "&Path": True, "&std::path::Path": True, "&'a Path": True, "PathBuf": True, "&PathBuf": True,
             "&mut PathBuf": True, "std::path::PathBuf": True, "&WorkspacePaths": True, "impl AsRef<Path>": True,
+            "FilesystemUpload": True, "&FilesystemUpload": True,
             "P": True, "&R": True, "Path": False, "WorkspacePaths": False, "Option<&Path>": False, "&str": False,
             "impl AsRef<str>": False, "Q": False, "&[u8]": False,
         }.items():
@@ -4935,7 +5647,7 @@ class PinGreenControlTests(PinCase):
         policy = walk.DEFAULT_POLICY
         self.assertEqual(
             (len(policy.collision_sites), len(policy.output_exceptions), len(policy.wrappers), len(policy.wrapper_calls)),
-            (16, 38, 32, 41),
+            (59, 38, 34, 43),
         )
         # Every listed wrapper has a way in for the seeds below.
         self.assertEqual({wrapper_key(entry) for entry in policy.wrappers}, set(WRAPPER_ARGUMENTS))
@@ -4945,6 +5657,11 @@ class PinGreenControlTests(PinCase):
 class CollisionRuleTests(PinCase):
     def test_ensure_writable_on_a_workspace_receiver_in_a_route(self) -> None:
         self.assertMarked([Edit(DRAFTS_RS, f'let _ = state.workspace.ensure_writable("a.md"); {EXPECT}\n', fn="promote")], "collision-site")
+
+    def test_report_on_a_workspace_receiver_in_a_route(self) -> None:
+        # `report` is a collision name for the tunnel's control attach; on a
+        # workspace receiver no site lists, it still fails.
+        self.assertMarked([Edit(DRAFTS_RS, f"let _ = state.workspace.report(); {EXPECT}\n", fn="promote")], "collision-site")
 
     def test_unlisted_collision_site(self) -> None:
         self.assertMarked(
@@ -4982,6 +5699,10 @@ class CollisionRuleTests(PinCase):
                 "let ws = crate::path_gate::host::live_workspace(state); // expect denied-name\nlet held = ws.clone();\n"
                 "let _ = held.remove(\"a\"); // expect\n",
                 "held",
+            ),
+            "a report on a let binding": (
+                "let ws = crate::path_gate::host::live_workspace(state); // expect denied-name\nlet _ = ws.report(); // expect\n",
+                "ws",
             ),
             "if let binding": (
                 "if let Some(ws) = crate::path_gate::host::live_workspace(state) { // expect denied-name\n"
@@ -5106,6 +5827,15 @@ class OutputExceptionTests(PinCase):
 
 
 class WrapperTests(PinCase):
+    def test_only_the_upload_resolver_calls_stream_resolved_upload(self) -> None:
+        body = (
+            "use crate::routes::transfer::stream_resolved_upload as stream;\n"
+            "fn another_route() {\n"
+            "    let _ = stream(&bulk, None, None, upload, limit, field); // expect\n"
+            "}\n"
+        )
+        self.assertMarked([Edit(FILES_RS, body, at_end=True)], "wrapper-call")
+
     def test_each_wrapper_called_from_an_unlisted_fn(self) -> None:
         for wrapper in walk.DEFAULT_POLICY.wrappers:
             key = wrapper_key(wrapper)
@@ -5136,6 +5866,7 @@ class WrapperTests(PinCase):
                 ("devserver_gateway.rs", "write_preshared_key_file"),
                 ("mcp_bridge.rs", "start"),
                 ("handoff.rs", "start_listener"),
+                ("routes/transfer.rs", "stream_resolved_upload"),
             },
         )
 

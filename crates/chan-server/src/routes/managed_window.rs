@@ -4,6 +4,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use crate::error::{err, err_code};
+use crate::path_gate::MembershipUnavailable;
 use crate::state::AppState;
 
 /// `true` means a confirmed missing row or wrong library/tenant. A legacy or
@@ -27,24 +28,18 @@ pub(super) fn discarded(
             "managed window requires a library and window id".into(),
         )));
     };
-    let unavailable = || {
-        Box::new(err_code(
+    match state
+        .workspace
+        .managed_window_membership(library_id, &state.prefix, window_id)
+    {
+        Ok(exists) => Ok(!exists),
+        Err(MembershipUnavailable) => Err(Box::new(err_code(
             StatusCode::SERVICE_UNAVAILABLE,
             "window membership unavailable; retry".into(),
             "managed_window_unavailable",
             serde_json::json!({}),
-        ))
-    };
-    let chan_library::UnserveScope::Host(host) = &state.unserve else {
-        return Err(unavailable());
-    };
-    let host = host.upgrade().ok_or_else(unavailable)?;
-    host.managed_window_exists(library_id, &state.prefix, window_id)
-        .map(|exists| !exists)
-        .map_err(|error| {
-            tracing::warn!(%error, "checking managed window membership");
-            unavailable()
-        })
+        ))),
+    }
 }
 
 pub(super) fn refusal() -> Response {
@@ -79,8 +74,10 @@ pub(super) mod test_support {
         check: impl Fn(&str, &str, &str) -> Result<bool, Error> + Send + Sync + 'static,
     ) -> Arc<dyn HostControl> {
         let host: Arc<dyn HostControl> = Arc::new(MembershipHost(Box::new(check)));
-        Arc::get_mut(state).unwrap().unserve =
-            chan_library::UnserveScope::Host(Arc::downgrade(&host));
+        let scope = chan_library::UnserveScope::Host(Arc::downgrade(&host));
+        let state = Arc::get_mut(state).unwrap();
+        // The route asks the tenant, so the tenant is served by the host.
+        state.workspace = state.workspace.test_with_scope(scope);
         host
     }
 

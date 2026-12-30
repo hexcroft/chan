@@ -37,7 +37,7 @@ impl Fixture {
             Arc::new(chan_workspace::NoProgress),
             state.events_tx.clone(),
         ));
-        *state.workspace_cell.try_write().unwrap() = Some(crate::state::WorkspaceCell {
+        *state.workspace.cell.try_write().unwrap() = Some(crate::path_gate::WorkspaceCell {
             workspace: workspace.clone(),
             watch_handle: None,
             indexer,
@@ -189,7 +189,12 @@ fn expected(paths: &[&str]) -> Vec<Value> {
 #[tokio::test]
 async fn indexing_activity_brackets_a_watcher_apply_without_an_early_graph_invalidation() {
     let fixture = Fixture::new();
-    let indexer = fixture.state.try_indexer().unwrap();
+    let indexer = fixture
+        .state
+        .workspace
+        .test_snapshot()
+        .map(|(_, indexer)| indexer)
+        .unwrap();
     drop(indexer.spine.acquire(true).await);
     let mut rx = fixture.state.events_tx.subscribe();
     let (applied, after_apply) = oneshot::channel();
@@ -595,7 +600,7 @@ async fn socket_fanout(state: Arc<AppState>, path: &str) {
         .expect("socket entered its pump");
         sockets.push(socket);
     }
-    let workspace = state.try_workspace().unwrap();
+    let workspace = state.workspace.test_workspace().unwrap();
     let (settled_tx, settled_rx) = oneshot::channel();
     test_hooks::on_drain_settled(workspace.root(), move || {
         let _ = settled_tx.send(());
@@ -731,7 +736,8 @@ async fn graph_applied_from_built_and_reinstalled_tenants_reaches_every_socket()
     drop(
         built
             .state
-            .workspace_cell
+            .workspace
+            .cell
             .try_write()
             .unwrap()
             .as_mut()
@@ -760,7 +766,8 @@ async fn graph_applied_from_built_and_reinstalled_tenants_reaches_every_socket()
     drop(
         built
             .state
-            .workspace_cell
+            .workspace
+            .cell
             .try_write()
             .unwrap()
             .as_mut()

@@ -124,17 +124,31 @@ fn permanent_exception(
     }
     // A WebSocket extractor rejects before a handler can upgrade; the
     // browser WebSocket API exposes the failed connection, never its body.
-    ((*method == Method::GET && WEBSOCKETS.contains(&path))
+    if ((*method == Method::GET && WEBSOCKETS.contains(&path))
         || path.starts_with("/_chan/extensions/"))
         && WEBSOCKET_REJECTIONS
             .iter()
             .any(|&(_, code, text)| status.as_u16() == code && body == text.as_bytes())
+    {
+        return true;
+    }
+    // A HEAD of a document's or a drawing's socket route is refused by the
+    // route's mint, with the upgrade's 405 for a method other than GET and
+    // nothing else. The server strips the words from a HEAD's answer after
+    // this check has run.
+    *method == Method::HEAD
+        && HEAD_REFUSED_SOCKETS.contains(&path)
+        && status == StatusCode::METHOD_NOT_ALLOWED
+        && body == METHOD_NOT_GET.as_bytes()
 }
+
+// The upgrade's words for a method other than GET.
+const METHOD_NOT_GET: &str = "Request method must be `GET`";
 
 // axum::extract::ws::rejection types have fixed response bodies. A handler's
 // own refusal on an upgrade route must still satisfy the JSON contract.
 const WEBSOCKET_REJECTIONS: &[(&str, u16, &str)] = &[
-    ("MethodNotGet", 405, "Request method must be `GET`"),
+    ("MethodNotGet", 405, METHOD_NOT_GET),
     ("MethodNotConnect", 405, "Request method must be `CONNECT`"),
     (
         "InvalidConnectionHeader",
@@ -179,6 +193,9 @@ const WEBSOCKETS: &[&str] = &[
     "/api/library/tunnel/control",
     "/api/library/tunnel/conn",
 ];
+
+// The socket routes whose mint answers a HEAD itself.
+const HEAD_REFUSED_SOCKETS: &[&str] = &["/api/doc/ws", "/api/scene/ws"];
 
 #[cfg(test)]
 mod tests {
@@ -440,6 +457,54 @@ mod tests {
         assert!(
             admitted.is_empty(),
             "converted tenant refusals admitted without envelopes: {admitted:#?}"
+        );
+    }
+
+    /// The one refusal of a HEAD that need not be the envelope is the answer
+    /// of a document's or a drawing's socket route's mint: the upgrade's 405
+    /// in its own words, on those two routes. Any other refusal of a HEAD
+    /// that is not the envelope fails the check, another of the upgrade's
+    /// rejections and another socket route included.
+    #[tokio::test]
+    async fn a_head_refusal_outside_the_envelope_is_the_socket_mints_405_alone() {
+        const NOT_GET: &str = "Request method must be `GET`";
+        const NO_UPGRADE: &str = "Connection header did not include 'upgrade'";
+        for path in ["/api/doc/ws", "/api/scene/ws"] {
+            assert!(
+                accepts_refusal("HEAD", path, StatusCode::METHOD_NOT_ALLOWED, NOT_GET, None).await,
+                "{path}: the mint's answer"
+            );
+            for (status, body) in [
+                (StatusCode::BAD_REQUEST, NO_UPGRADE),
+                (StatusCode::BAD_REQUEST, NOT_GET),
+                (StatusCode::METHOD_NOT_ALLOWED, "handler-authored refusal"),
+            ] {
+                assert!(
+                    !accepts_refusal("HEAD", path, status, body, None).await,
+                    "{path}: a HEAD answered {status} {body:?}"
+                );
+            }
+            assert!(
+                accepts_refusal("GET", path, StatusCode::BAD_REQUEST, NO_UPGRADE, None).await,
+                "{path}: a GET meets the upgrade's rejections"
+            );
+        }
+        for path in ["/ws", "/api/terminal/ws", "/api/library/windows/watch"] {
+            assert!(
+                !accepts_refusal("HEAD", path, StatusCode::METHOD_NOT_ALLOWED, NOT_GET, None).await,
+                "{path}: no mint answers a HEAD of this socket route"
+            );
+        }
+        assert!(
+            !accepts_refusal(
+                "HEAD",
+                "/api/fs/probe.md",
+                StatusCode::CONFLICT,
+                "handler-authored refusal",
+                None
+            )
+            .await,
+            "a HEAD of a route that is no socket"
         );
     }
 
