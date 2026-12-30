@@ -714,23 +714,39 @@ impl SceneRegistry {
                 .await
                 .map_err(|_| failed(format!("drawing recovery busy at {path}")))?;
             let ws = Arc::clone(workspace);
-            let mut loaded = tokio::task::spawn_blocking(move || {
+            let loaded = tokio::task::spawn_blocking(move || {
                 let _lease = lease;
                 load_recovery(&ws, &path, gone, true)
             })
             .await
             .map_err(failed)??;
-            if let Some(scene) = loaded.session {
-                staged.push(Arc::new(scene));
-            }
-            // A draft already exists even if a later step fails. Only
-            // conflict notices have to wait for their session to exist.
-            loaded
-                .notices
-                .retain(|notice| notice.conflict_baseline.is_none());
-            self.keep_notices(loaded.notices);
+            staged.extend(self.stage_loaded(loaded));
         }
         Ok(staged)
+    }
+
+    fn stage_loaded(&self, mut loaded: LoadedRecovery) -> Option<Arc<SceneSession>> {
+        // A draft already exists even if a later step fails. Only
+        // conflict notices have to wait for their session to exist.
+        loaded
+            .notices
+            .retain(|notice| notice.conflict_baseline.is_none());
+        self.keep_notices(loaded.notices);
+        loaded.session.map(Arc::new)
+    }
+
+    pub(in crate::path_gate) fn refresh_recovered(
+        &self,
+        ws: &Arc<Workspace>,
+        path: &str,
+    ) -> Result<(), ChanError> {
+        if self.get(path).is_none() {
+            let loaded = load_recovery(ws, path, GoneFiles::Draft, true)?;
+            if let Some(session) = self.stage_loaded(loaded) {
+                self.register_staged(&[session])?;
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::path_gate) fn register_staged(

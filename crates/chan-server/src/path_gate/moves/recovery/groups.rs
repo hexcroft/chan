@@ -190,11 +190,19 @@ impl Group {
         ws: &Arc<Workspace>,
         generation: u64,
     ) -> Option<Self> {
-        if self.claim.is_none() && self.claim(tenant, generation, false).is_err() {
-            for member in &mut self.members {
-                member.stall();
+        if self.claim.is_none() {
+            // A failed opening handoff still has filter coverage but no
+            // fence to exclude a change of generation during this retry.
+            let lease = tenant
+                .gate
+                .admit(Op::Recover, generation, vec![], None)
+                .await;
+            if lease.is_err() || self.claim(tenant, generation, false).is_err() {
+                for member in &mut self.members {
+                    member.stall();
+                }
+                return Some(self);
             }
-            return Some(self);
         }
         let mut fenced = self.claim.take()?;
         let mut left: Vec<Member> = Vec::new();
@@ -207,9 +215,14 @@ impl Group {
                         .iter()
                         .any(|p| member.keys.iter().any(|q| under(p, q) || under(q, p)))
                 });
+            let remaining = left
+                .iter()
+                .chain(members.as_slice())
+                .flat_map(|m| m.keys.iter().cloned())
+                .collect::<Vec<_>>();
             if waits
                 || member
-                    .advance(tenant, ws, &fenced, generation)
+                    .advance(tenant, ws, &fenced, generation, &remaining)
                     .await
                     .is_err()
             {
@@ -217,11 +230,6 @@ impl Group {
                 left.push(member);
                 continue;
             }
-            let remaining = left
-                .iter()
-                .chain(members.as_slice())
-                .flat_map(|m| m.keys.iter().cloned())
-                .collect::<Vec<_>>();
             let partition = Arc::get_mut(&mut fenced).expect("all move jobs joined");
             partition
                 .claim_mut()
@@ -255,6 +263,7 @@ impl Member {
         ws: &Arc<Workspace>,
         fenced: &Arc<FencedPaths>,
         generation: u64,
+        remaining: &[String],
     ) -> Result<(), Busy> {
         let (src, dst) = (self.inventory.src(), self.inventory.dst());
         let grant = fenced.grant(src, dst, &self.keys[2..])?;
@@ -301,32 +310,61 @@ impl Member {
         }
         match &mut self.action {
             Action::Install(landing) => landing.finish(&item).await.map_err(|_| Busy),
-            Action::Refresh => {
-                let docs = tenant.docs.clone();
-                let gate = tenant.gate.clone();
-                let paths: Vec<_> = self
-                    .inventory
-                    .lineages()
-                    .flat_map(|(from, _, to)| [from.to_owned(), to.to_owned()])
-                    .collect();
-                let ws = ws.clone();
-                let fenced = fenced.clone();
-                tokio::task::spawn_blocking(move || {
-                    for path in paths {
-                        if gate.filter.coverage(&path).is_some() {
-                            continue;
-                        }
-                        if let Some(session) = docs.refresh_recovered(&ws, &path, fenced.claim())? {
-                            docs.register_doc(&session)?;
-                        }
-                    }
-                    Ok::<_, chan_workspace::ChanError>(())
-                })
-                .await
-                .map_err(|_| Busy)?
-                .map_err(|_| Busy)
-            }
+            Action::Refresh => refresh(&item, &self.keys[..2], remaining).await,
             Action::Prove => Err(Busy),
         }
     }
+}
+
+/// The opening scan skipped both subtrees. Reprove their current records,
+/// including drawings and later occupants absent from the move's manifest.
+/// Leave shared paths for the last member with a claim on them.
+async fn refresh(item: &Item<'_>, endpoints: &[String], remaining: &[String]) -> Result<(), Busy> {
+    use crate::path_gate::doc_sessions::recovery::{list_for_repair, RecoveryKind};
+
+    let ready = |path: &str| {
+        !remaining.iter().any(|key| under(path, key))
+            && item.tenant.gate.filter.coverage(path).is_none()
+    };
+    for path in item.fenced.claim().deferred_paths(endpoints) {
+        if !ready(&path) {
+            continue;
+        }
+        let lease = item.share(vec![path.clone()]).await.map_err(|_| Busy)?;
+        let docs = item.tenant.docs.clone();
+        let ws = item.ws.clone();
+        let fenced = item.fenced.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            if let Some(session) = docs.refresh_recovered(&ws, &path, fenced.claim())? {
+                docs.register_doc(&session)?;
+                docs.recovered(&[session]);
+            }
+            Ok::<_, chan_workspace::ChanError>(())
+        })
+        .await
+        .map_err(|_| Busy)?
+        .map_err(|_| Busy)?;
+    }
+    let ws = item.ws.clone();
+    let drawings = tokio::task::spawn_blocking(move || list_for_repair(&ws, RecoveryKind::Scene))
+        .await
+        .map_err(|_| Busy)?
+        .map_err(|_| Busy)?;
+    for path in drawings {
+        if !endpoints.iter().any(|key| under(&path, key)) || !ready(&path) {
+            continue;
+        }
+        let lease = item.share(vec![path.clone()]).await.map_err(|_| Busy)?;
+        let scenes = item.tenant.scenes.clone();
+        let ws = item.ws.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            scenes.refresh_recovered(&ws, &path)
+        })
+        .await
+        .map_err(|_| Busy)?
+        .map_err(|_| Busy)?;
+    }
+    Ok(())
 }

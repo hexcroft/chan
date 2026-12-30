@@ -769,6 +769,102 @@ async fn a_pending_redirect_chain_releases_only_its_reproved_prefixes() {
     assert_eq!(probe(&state, "a.md", &epoch).await["to"], "c.md");
 }
 
+#[tokio::test]
+async fn an_uncertain_publication_retries_its_proof_without_a_second_rename() {
+    let (_cfg, _root, state) = divert_app();
+    let ws = state.workspace.test_workspace().unwrap();
+    let _volume = move_hooks::volume(ws.root());
+    let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+    let epoch = page.session().epoch();
+    let log = move_hooks::log(&[ws.root()]);
+    let _uncertain = move_hooks::fail_at(ws.root(), "a.md", Point::Published, 1);
+    let _first = move_hooks::fail_at(ws.root(), "a.md", Point::ReplaySourceLook, 1);
+    let (status, reply) = http(&state, "POST", "/api/move", MOVE).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let hits = |point| log.entries().iter().filter(|(p, _)| *p == point).count();
+    assert_eq!(hits(Point::NativeRename), 1);
+    assert_eq!(hits(Point::ReplaySourceLook), 2);
+    assert_eq!(
+        settled(&ws, 1)[0].intent_id(),
+        reply["items"][0]["intent_id"].as_str().unwrap()
+    );
+    assert_eq!(probe(&state, "a.md", &epoch).await["to"], "b.md");
+    assert_eq!(
+        state
+            .workspace
+            .docs
+            .get("b.md")
+            .unwrap()
+            .http_read_view()
+            .content,
+        "helloY"
+    );
+}
+
+#[tokio::test]
+async fn a_delayed_folder_proof_loads_the_drawing_and_both_reused_prefixes() {
+    use super::scene_divert_tests::{elem, scene_body};
+    use crate::path_gate::{session, top_level};
+    use crate::state::test_support::workspace_app_state;
+    use chan_workspace::sidecar_store::stages::Stage;
+
+    let (cfg, root, state) = divert_app();
+    let ws = state.workspace.test_workspace().unwrap();
+    let _volume = move_hooks::volume(ws.root());
+    let original = "a/board.excalidraw";
+    let moved = "b/board.excalidraw";
+    ws.write_text(original, &scene_body(json!([]))).unwrap();
+    let mut canvas = state
+        .workspace
+        .scenes
+        .attach(&ws, original, "draw")
+        .await
+        .unwrap();
+    let _frames = canvas.take_frames();
+    canvas
+        .push(vec![elem("mine", 1, 1, "a1")], None, None)
+        .unwrap();
+    let (status, reply) = http(&state, "POST", "/api/move", r#"{"from":"a","to":"b"}"#).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(!ws.read_text(moved).unwrap().contains("mine"));
+    // Neither edit was present when the folder moved. Only a scan of
+    // the skipped inventory can find them when the proof finally lands.
+    let (first, _a) = confirmed_unwritten_edit(&state, "a/new.md").await;
+    let (second, _b) = confirmed_unwritten_edit(&state, "b/new.md").await;
+    let fresh = workspace_app_state(
+        chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap(),
+        root.path().to_owned(),
+        ws.clone(),
+    );
+    let tenant = &fresh.workspace;
+    {
+        let store = ws.editor_sessions().unwrap().root();
+        let _missed = move_hooks::fail_at(store, "moves", Point::Store(Stage::ProveDirSync), 1);
+        top_level(session::load_recoveries(tenant, &ws)).await;
+    }
+    tenant.recovery.open(tenant);
+    assert!(tenant.gate.fences().covers(moved));
+    assert!(tenant.scenes.get(moved).is_none());
+    for path in ["a/new.md", "b/new.md"] {
+        assert!(tenant.gate.fences().covers(path));
+        assert!(tenant.docs.get(path).is_none());
+    }
+    top_level(tenant.recovery.tick(tenant)).await;
+    assert!(tenant.gate.fences().is_empty());
+    assert!(tenant
+        .scenes
+        .get(moved)
+        .unwrap()
+        .authority_view()
+        .0
+        .contains("mine"));
+    for (path, prior) in [("a/new.md", first), ("b/new.md", second)] {
+        let loaded = tenant.docs.get(path).unwrap();
+        assert_eq!(loaded.epoch(), prior.session().epoch());
+        assert_eq!(loaded.http_read_view().content, "helloY");
+    }
+}
+
 mod restart {
     use super::*;
     use crate::path_gate::doc_sessions::{changes::Effect, recovery};
@@ -785,21 +881,27 @@ mod restart {
     // opens use a fresh process, with no live move cursor or cached image.
     #[tokio::test]
     async fn an_interrupted_move_recovers_the_accepted_edit_on_two_cold_opens() {
-        let cases = [
-            (Point::Planned, false, None),
-            (Point::Durable(Transition::Sealed), false, None),
-            (Point::NativeRename, false, None),
-            (Point::Published, true, None),
-            (Point::RootInstalled, true, None),
-            (Point::PartInstalled, true, None),
-            (Point::Durable(Transition::Installed), true, None),
-            (Point::SourcesRemoved, true, None),
-            (Point::Durable(Transition::Completed), true, None),
-            (Point::Published, true, Some("hello")),
-            (Point::Published, true, Some("other")),
+        let cuts = [
+            (Point::Planned, false),
+            (Point::Durable(Transition::Sealed), false),
+            (Point::NativeRename, false),
+            (Point::Published, true),
+            (Point::RootInstalled, true),
+            (Point::PartInstalled, true),
+            (Point::Durable(Transition::Installed), true),
+            (Point::SourcesRemoved, true),
+            (Point::Durable(Transition::Completed), true),
         ];
+        let cases: Vec<_> = cuts
+            .into_iter()
+            .flat_map(|(point, landed)| [false, true].map(|folder| (point, landed, folder, None)))
+            .chain([
+                (Point::Published, true, true, Some("hello")),
+                (Point::Published, true, true, Some("other")),
+            ])
+            .collect();
         if let Ok(case) = std::env::var(CASE) {
-            let (point, landed, replacement) = cases[case.parse::<usize>().unwrap()];
+            let (point, landed, folder, replacement) = cases[case.parse::<usize>().unwrap()];
             let dir = std::env::var_os("CHAN_TEST_MOVE_SERVER_DIR").unwrap();
             let root = Path::new(&dir).join("notes");
             let lib =
@@ -807,7 +909,7 @@ mod restart {
             let ws = lib.open_workspace(&root).unwrap();
             let _volume = move_hooks::volume(ws.root());
             let state = Arc::new(workspace_app_state(lib, root, ws.clone()));
-            let (from, to, body) = if replacement.is_some() {
+            let (from, to, body) = if folder {
                 ("a/n.md", "b/n.md", r#"{"from":"a","to":"b"}"#)
             } else {
                 ("a.md", "b.md", MOVE)
@@ -904,7 +1006,7 @@ mod restart {
         let (_, module) = module_path!().split_once("::").unwrap();
         let test =
             format!("{module}::an_interrupted_move_recovers_the_accepted_edit_on_two_cold_opens");
-        for (case, (point, _, replacement)) in cases.into_iter().enumerate() {
+        for (case, (point, _, folder, replacement)) in cases.into_iter().enumerate() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("notes");
             std::fs::create_dir(&root).unwrap();
@@ -930,7 +1032,7 @@ mod restart {
                 assert_eq!(
                     output.status.code(),
                     Some(if pass == 0 { CUT } else { 0 }),
-                    "{point:?} {replacement:?} pass {pass}: {stdout}\n{stderr}"
+                    "{point:?} folder={folder} {replacement:?} pass {pass}: {stdout}\n{stderr}"
                 );
                 if pass == 0 {
                     let epoch = stdout

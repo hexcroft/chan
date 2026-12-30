@@ -741,7 +741,19 @@ async fn an_open_whose_source_cannot_be_observed_holds_both_names_at_startup() {
         assert_eq!(tenant.recovery.notices().len(), usize::from(attempt == 3));
         assert!(gate.fences().covers(src) && gate.fences().covers(dst));
     }
+    let owner = tenant.recovery.clone();
+    let root = ws.root().to_owned();
+    let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = observed.clone();
+    let _during = move_hooks::observe(move |at| {
+        if at.scope == root && at.point == move_hooks::Point::ReplaySourceLook {
+            assert_eq!(owner.notices().len(), 1, "retry has not succeeded yet");
+            seen.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    });
     crate::path_gate::top_level(tenant.recovery.tick(tenant)).await;
+    assert!(observed.load(Ordering::SeqCst));
     assert!(!gate.fences().covers(src) && !gate.fences().covers(dst));
     assert!(tenant.recovery.notices().is_empty());
     assert_eq!(fs::read(ws.root().join(src)).unwrap(), b"kept");

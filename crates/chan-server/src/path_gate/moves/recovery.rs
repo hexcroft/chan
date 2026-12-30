@@ -253,6 +253,9 @@ pub(in crate::path_gate) async fn inspect_publication(
 struct State {
     generation: u64,
     unreadable: Option<String>,
+    // A retry moves the queues out of the mutex for I/O. Keep the last
+    // completed pass's warnings visible until the new result is known.
+    stalled: Vec<RecoveryNotice>,
     groups: Vec<Group>,
     live: Vec<Pending>,
     held: BTreeMap<String, HeldMove>,
@@ -281,17 +284,10 @@ impl Owner {
 
     pub(in crate::path_gate) fn notices(&self) -> Vec<RecoveryNotice> {
         let state = self.lock();
-        let stalled = state
-            .live
+        state
+            .stalled
             .iter()
-            .filter(|pending| pending.stalled >= 3)
-            .map(|pending| RecoveryNotice::MoveStuck {
-                intent: pending.id.clone(),
-                path: pending.from.clone(),
-                destination: pending.to.clone(),
-            });
-        stalled
-            .chain(state.groups.iter().flat_map(Group::notices))
+            .cloned()
             .chain(
                 state
                     .unreadable
@@ -370,8 +366,28 @@ impl Owner {
         }
         for group in groups {
             if let Some(remains) = group.advance(tenant, &ws, generation).await {
-                self.lock().groups.push(remains);
+                let mut state = self.lock();
+                if state.generation == generation {
+                    state.groups.push(remains);
+                }
             }
+        }
+        {
+            let mut state = self.lock();
+            if state.generation != generation {
+                return;
+            }
+            state.stalled = state
+                .live
+                .iter()
+                .filter(|pending| pending.stalled >= 3)
+                .map(|pending| RecoveryNotice::MoveStuck {
+                    intent: pending.id.clone(),
+                    path: pending.from.clone(),
+                    destination: pending.to.clone(),
+                })
+                .chain(state.groups.iter().flat_map(Group::notices))
+                .collect();
         }
         *turn = turn.wrapping_add(1);
         for (id, held) in held {

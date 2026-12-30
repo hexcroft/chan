@@ -1597,6 +1597,12 @@ pub(super) mod index {
             })
         }
 
+        /// Inventory charged these histories while deferring selection to
+        /// the recovery owner. A reused prefix can contain newer records.
+        pub(in crate::path_gate) fn deferred_paths(&self, prefixes: &[String]) -> BTreeSet<String> {
+            covered(&self.index.lock().rows, prefixes)
+        }
+
         pub(in crate::path_gate) fn owner_pin(&self, path: &str) -> Option<Pin> {
             let mut state = self.index.lock();
             if !self.owns(path)
