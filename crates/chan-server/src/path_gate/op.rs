@@ -9,7 +9,8 @@
 //! a hosted MCP call's from the one snapshot of the tenant's cell its
 //! adapter took for it ([`Admit::from_call`]), a control command's from the
 //! dispatch that reached the command's body ([`Admit::from_dispatch`]), and
-//! an operation's first act is [`Admit::verify`].
+//! an operation's first act is [`Admit::verify`], or [`Admit::verify_on`]
+//! where it also takes its tenant's state.
 
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
@@ -31,7 +32,7 @@ use crate::routes::files::{CreateBody, MoveBody, MutationWindowQuery, TransferBo
 use crate::routes::preflight::DecisionBody;
 use crate::routes::screensaver::PatchPayload;
 use crate::routes::team_config::TeamWrite;
-use crate::state::StateAccessError;
+use crate::state::{AppState, StateAccessError};
 
 mod sealed {
     /// Seals [`TypedOp`](super::TypedOp).
@@ -880,15 +881,34 @@ impl<O: ControlOp> Admit<O> {
         }
     }
 
-    /// [`Admitted::from_control`], asked before the operation verifies the
-    /// admit, by a command body that acts ahead of its operation: `admit`
-    /// as it is where the control socket's dispatch minted it, and
-    /// [`OpRefused::Identity`] for any other, with nothing applied.
-    pub(crate) fn from_control(admit: Self) -> Result<Self, OpRefused> {
-        match admit.source {
-            Source::Control { .. } => Ok(admit),
-            Source::Http { .. } | Source::Mcp { .. } => Err(other_source::<O>(&admit.source)),
+    /// What a command body that acts ahead of its operation asks first
+    /// ([`Self::check_control_for`]): whether this admit is one `tenant`'s
+    /// control dispatch minted, for a command whose operation is `O`. The
+    /// admit is only looked at, so the operation it is kept for still
+    /// verifies it, and of the tenant only the gate is read: the check
+    /// reads no cell and pins no workspace. Any other admit is
+    /// [`OpRefused::Identity`], logged as [`Self::verify`] logs its own.
+    pub(in crate::path_gate) fn check_control_on(
+        &self,
+        tenant: &TenantWorkspace,
+    ) -> Result<(), OpRefused> {
+        let own_gate = std::ptr::eq(self.gate.as_ptr(), Arc::as_ptr(&tenant.gate));
+        let names_op = match self.source {
+            Source::Control { command, .. } => command.op() == O::ID,
+            Source::Http { .. } | Source::Mcp { .. } => false,
+        };
+        if !own_gate || !names_op {
+            tracing::error!(
+                op = ?O::ID,
+                class = ?O::ID.class(),
+                source = ?self.source,
+                nonce = self.source.nonce().0,
+                own_gate,
+                "admit refused: not this tenant's control command, or not this operation's"
+            );
+            return Err(OpRefused::Identity);
         }
+        Ok(())
     }
 }
 
@@ -956,6 +976,32 @@ impl<O: TypedOp> Admit<O> {
             expected: self.expected,
             source: self.source,
         })
+    }
+
+    /// [`Self::verify`], for an operation that runs its effects through its
+    /// tenant's state as well as through `tenant`: what each operation that
+    /// takes a state does first. It asks whether `state` is `tenant`'s own
+    /// ([`TenantWorkspace::owns_state`]) before anything of the admit is
+    /// checked or recorded: an operation handed another tenant's state
+    /// would verify its admit against one tenant and reach the workspace,
+    /// the registries and the windows of another. Such a state is
+    /// [`OpRefused::Identity`], logged once, with nothing applied.
+    pub(in crate::path_gate) fn verify_on(
+        self,
+        tenant: &TenantWorkspace,
+        state: &AppState,
+    ) -> Result<Admitted<O>, OpRefused> {
+        if !tenant.owns_state(state) {
+            tracing::error!(
+                op = ?O::ID,
+                class = ?O::ID.class(),
+                source = ?self.source,
+                nonce = self.source.nonce().0,
+                "admit refused: the state is another tenant's"
+            );
+            return Err(OpRefused::Identity);
+        }
+        self.verify(tenant)
     }
 }
 
@@ -1028,8 +1074,8 @@ fn other_source<O: TypedOp>(source: &Source) -> OpRefused {
 pub(crate) enum OpRefused {
     /// The admit was not this tenant's, not this operation's on the row,
     /// for the tool or for the command it names, or minted by a source the
-    /// entry it reached does not serve: an invariant broken, never a
-    /// caller's mistake.
+    /// entry it reached does not serve, or the operation was handed another
+    /// tenant's state: an invariant broken, never a caller's mistake.
     Identity,
     /// The gate is closed, or no longer in the generation the admit was
     /// minted in. The request can be sent again as it was.

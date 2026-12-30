@@ -213,22 +213,25 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<OpenPath>,
     ) -> Result<String, OpenError> {
-        let admitted = admit.verify(self)?;
+        let admitted = admit.verify_on(self, state)?;
         let admitted = Admitted::from_http(admitted)?;
-        open_for_http(state, admitted.input, admitted.expected).await
+        open_for_http(self, state, admitted.input, admitted.expected).await
     }
 }
 
-/// The local body of an open, for a request over HTTP: the window's
-/// command rides the tenant's events, and a create runs on the tenant's
-/// own state, which a request in hand keeps alive, admitted in the
-/// generation `expected` the request was minted in.
+/// The local body of an open, for a request over HTTP, on `tenant`, which
+/// verified the open's admit: the window's command rides the tenant's
+/// events, and a create runs on the tenant's own state, which a request in
+/// hand keeps alive, admitted in the generation `expected` the request was
+/// minted in.
 async fn open_for_http(
+    tenant: &TenantWorkspace,
     state: &Arc<AppState>,
     input: OpenInput,
     expected: u64,
 ) -> Result<String, OpenError> {
     control::open_path(
+        tenant,
         input,
         || Some(Arc::clone(state)),
         &state.session_registry,

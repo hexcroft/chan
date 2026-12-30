@@ -84,7 +84,7 @@ impl TenantWorkspace {
                 force_scm,
             },
             expected,
-        ) = match admit.verify(self) {
+        ) = match admit.verify_on(self, state) {
             Ok(Admitted {
                 input, expected, ..
             }) => (input, expected),

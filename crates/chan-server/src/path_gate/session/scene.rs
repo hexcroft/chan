@@ -297,7 +297,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<SceneSocket>,
     ) -> Response {
-        let ((query, ws), expected) = match admit.verify(self) {
+        let ((query, ws), expected) = match admit.verify_on(self, state) {
             Ok(Admitted {
                 input, expected, ..
             }) => (input, expected),

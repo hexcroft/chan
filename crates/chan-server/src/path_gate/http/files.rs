@@ -804,7 +804,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<ReadFile>,
     ) -> Response {
-        let (input, expected) = match admit.verify(self).and_then(Admitted::from_http) {
+        let (input, expected) = match admit.verify_on(self, state).and_then(Admitted::from_http) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -1074,7 +1074,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<ReadDraft>,
     ) -> Response {
-        let admitted = match admit.verify(self) {
+        let admitted = match admit.verify_on(self, state) {
             Ok(admitted) => admitted,
             Err(refused) => return refused.into_response(),
         };
@@ -1329,7 +1329,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<ResolveConflict>,
     ) -> Response {
-        let (body, expected) = match admit.verify(self) {
+        let (body, expected) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -5216,7 +5216,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<WriteFile>,
     ) -> Response {
-        let (input, expected) = match admit.verify(self).and_then(Admitted::from_http) {
+        let (input, expected) = match admit.verify_on(self, state).and_then(Admitted::from_http) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -5735,7 +5735,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DraftWrite>,
     ) -> Response {
-        let admitted = match admit.verify(self) {
+        let admitted = match admit.verify_on(self, state) {
             Ok(admitted) => admitted,
             Err(refused) => return refused.into_response(),
         };
@@ -6920,7 +6920,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<CreatePath>,
     ) -> Response {
-        let ((window, mut body), expected) = match admit.verify(self) {
+        let ((window, mut body), expected) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -7726,7 +7726,7 @@ impl TenantWorkspace {
                 source_w,
             },
             expected,
-        ) = match admit.verify(self) {
+        ) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -7821,7 +7821,7 @@ impl TenantWorkspace {
                 mut registration,
             },
             expected,
-        ) = match admit.verify(self) {
+        ) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -14069,7 +14069,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DeletePath>,
     ) -> Response {
-        let ((query, path), expected) = match admit.verify(self) {
+        let ((query, path), expected) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -18958,7 +18958,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<MovePaths>,
     ) -> Response {
-        let ((window, body), expected) = match admit.verify(self) {
+        let ((window, body), expected) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -19121,7 +19121,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<TransferPaths>,
     ) -> Response {
-        let ((window, headers, body), expected) = match admit.verify(self) {
+        let ((window, headers, body), expected) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -68201,6 +68201,39 @@ mod typed_op_tests {
             );
         }
 
+        /// Two tenants in one generation, each holding the file: a file
+        /// read's admit the tenant minted itself, handed to its own
+        /// operation with the other tenant's state, is refused as an
+        /// invariant broken before the file is looked at: no content is
+        /// answered and neither gate admits a read. The same admit's like,
+        /// with the tenant's own state, reads the tenant's file under one
+        /// read admission of its gate. No route hands an operation another
+        /// tenant's state; the test does.
+        #[tokio::test]
+        async fn a_file_read_runs_on_no_other_tenants_state() {
+            let (_cfg, root, ours) = divert_app();
+            let (_their_cfg, their_root, theirs) = divert_app();
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
+            std::fs::write(root.path().join("note.md"), "ours\n").unwrap();
+            std::fs::write(their_root.path().join("note.md"), "theirs\n").unwrap();
+            let own = file_admit(&ours).await;
+            let response = top_level(ours.workspace.op_read_file(&theirs, own)).await;
+            assert_identity_refused(response).await;
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+
+            let own = file_admit(&ours).await;
+            let response = top_level(ours.workspace.op_read_file(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_json(response).await["content"], "ours\n");
+            assert_eq!(
+                admissions(&ours),
+                [admission(Op::Read, &["note.md"], generation)]
+            );
+            assert_eq!(admissions(&theirs), []);
+        }
+
         /// A draft read's admit another tenant minted is refused with the
         /// draft not pinned; the tenant's own pins the draft once and reads
         /// its file.
@@ -68899,6 +68932,43 @@ mod typed_op_tests {
         let response = top_level(ours.workspace.op_create_path(&ours, own)).await;
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(read(&root, "made/new.md").as_deref(), Some("hello\n"));
+    }
+
+    /// Two tenants in one generation: a create's admit the tenant minted
+    /// itself, handed to its own operation with the other tenant's state,
+    /// is refused as an invariant broken before anything of the create
+    /// runs: no folder and no file is made in either workspace and nothing
+    /// is admitted at either gate. The same admit's like, with the tenant's
+    /// own state, makes both. No route hands an operation another tenant's
+    /// state; the test does.
+    #[tokio::test]
+    async fn a_create_runs_on_no_other_tenants_state() {
+        let (_cfg, root, ours) = divert_app();
+        let (_their_cfg, their_root, theirs) = divert_app();
+        let generation = ours.workspace.gate.test_generation();
+        assert_eq!(generation, theirs.workspace.gate.test_generation());
+        let own = minted_admit::<PostFs>(&ours, "/api/fs", create_input()).await;
+        let response = top_level(ours.workspace.op_create_path(&theirs, own)).await;
+        assert_identity_refused(response).await;
+        assert_eq!(entries_in(root.path()), Some(Vec::new()));
+        assert_eq!(entries_in(their_root.path()), Some(Vec::new()));
+        assert_eq!(admissions(&ours), []);
+        assert_eq!(admissions(&theirs), []);
+
+        let own = minted_admit::<PostFs>(&ours, "/api/fs", create_input()).await;
+        let response = top_level(ours.workspace.op_create_path(&ours, own)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(read(&root, "made/new.md").as_deref(), Some("hello\n"));
+        assert_eq!(
+            admissions(&ours),
+            [admission(
+                Op::Create,
+                &["", "made", "made/new.md"],
+                generation
+            )]
+        );
+        assert_eq!(entries_in(their_root.path()), Some(Vec::new()));
+        assert_eq!(admissions(&theirs), []);
     }
 
     /// The create route's body limit, 16 MiB, written out here so the test

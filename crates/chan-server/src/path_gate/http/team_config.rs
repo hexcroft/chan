@@ -59,7 +59,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<WriteTeamConfig>,
     ) -> Result<String, TeamRefusal> {
-        let ((write, window), expected) = match admit.verify(self) {
+        let ((write, window), expected) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return Err(TeamRefusal::whole(refused.into_response()).await),
         };

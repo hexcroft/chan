@@ -288,7 +288,7 @@ impl TenantWorkspace {
         admit: Admit<ReadFile>,
     ) -> Result<HostedPage, HostedTextError> {
         let admitted = admit
-            .verify(self)
+            .verify_on(self, state)
             .and_then(Admitted::from_mcp)
             .map_err(admit_refused)?;
         let HostedRead { frame, offset } = match admitted.input {
@@ -320,7 +320,7 @@ impl TenantWorkspace {
         admit: Admit<WriteFile>,
     ) -> Result<HostedWritten, HostedTextError> {
         let admitted = admit
-            .verify(self)
+            .verify_on(self, state)
             .and_then(Admitted::from_mcp)
             .map_err(admit_refused)?;
         let HostedWrite {
@@ -7055,6 +7055,67 @@ mod tests {
                 "the write's admissions: {writes:?}"
             );
             assert_eq!(admissions(&theirs), []);
+        }
+
+        /// Two tenants in one generation, each holding the note: a hosted
+        /// read's admit and a hosted write's that the tenant's own adapter
+        /// minted, handed to its own operations with the other tenant's
+        /// state, are refused as an invariant broken before the call looks
+        /// at anything: nothing is admitted at either gate, no cold read
+        /// runs, and neither text nor either store changes. The same
+        /// admits' likes, with the tenant's own state, read the tenant's
+        /// note and write it. No call hands an operation another tenant's
+        /// state; the test does.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_operation_runs_on_no_other_tenants_state() {
+            let (ours, theirs) = (fixture(), fixture());
+            let tenant = &ours.state.workspace;
+            let generation = tenant.gate.test_generation();
+            assert_eq!(generation, theirs.state.workspace.gate.test_generation());
+            ours.put(NOTE, "ours\n");
+            theirs.put(NOTE, "theirs\n");
+            let stores = (ours.store(), theirs.store());
+
+            let own = hosted_read(&ours);
+            let read = top_level(tenant.op_hosted_read(&theirs.state, own)).await;
+            assert_eq!(read_answer(read), identity());
+            let own = hosted_write(&ours, "new\n");
+            let written = top_level(tenant.op_hosted_write(&theirs.state, own)).await;
+            assert_eq!(answer(&written), identity());
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+            assert_eq!((ours.cold_reads(NOTE), theirs.cold_reads(NOTE)), (0, 0));
+            assert_eq!(
+                (ours.text(NOTE), theirs.text(NOTE)),
+                ("ours\n".to_owned(), "theirs\n".to_owned())
+            );
+            assert!(
+                (ours.store(), theirs.store()) == stores,
+                "a refused admit left a record in a store"
+            );
+
+            let own = hosted_read(&ours);
+            let read = top_level(tenant.op_hosted_read(&ours.state, own)).await;
+            assert_eq!(
+                read.map(|page| page.content)
+                    .map_err(|error| format!("{error:?}")),
+                Ok("ours\n".to_owned())
+            );
+            let own = hosted_write(&ours, "written\n");
+            let written = top_level(tenant.op_hosted_write(&ours.state, own)).await;
+            assert!(written.is_ok(), "{written:?}");
+            assert_eq!(
+                (ours.text(NOTE), theirs.text(NOTE)),
+                ("written\n".to_owned(), "theirs\n".to_owned())
+            );
+            assert!(
+                admissions(&ours)
+                    .iter()
+                    .all(|record| record.generation == generation),
+                "the tenant's own calls admit in its generation"
+            );
+            assert_eq!(admissions(&theirs), []);
+            assert_eq!(theirs.cold_reads(NOTE), 0);
         }
 
         /// An admit the adapter minted for one tool, handed to the

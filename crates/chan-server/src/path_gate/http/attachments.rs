@@ -370,7 +370,7 @@ impl TenantWorkspace {
                 bytes,
             },
             expected,
-        ) = match admit.verify(self) {
+        ) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };
@@ -496,7 +496,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DraftAttach>,
     ) -> Response {
-        let admitted = match admit.verify(self) {
+        let admitted = match admit.verify_on(self, state) {
             Ok(admitted) => admitted,
             Err(refused) => return refused.into_response(),
         };

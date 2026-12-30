@@ -839,6 +839,11 @@ pub struct ControlSocketCtx {
 /// workspace: borrowed parts of one [`ControlSocketCtx`].
 #[derive(Clone, Copy)]
 pub(crate) struct ControlDeps<'a> {
+    /// The tenant's adapter, the socket's one way to its workspace: a
+    /// command's view is taken of its tenant and a command's admit minted
+    /// by its dispatch, so both are of the context the body reads its
+    /// windows, events and state from.
+    pub(crate) adapter: &'a ControlAdapter,
     /// The tenant's `/ws` event broadcast.
     pub(crate) events_tx: &'a broadcast::Sender<String>,
     /// The tenant's windows.
@@ -857,6 +862,7 @@ impl ControlSocketCtx {
     /// The parts of this context a workspace command's body reads.
     fn deps(&self) -> ControlDeps<'_> {
         ControlDeps {
+            adapter: &self.adapter,
             events_tx: &self.events_tx,
             session_registry: &self.session_registry,
             app_state: &self.app_state,
@@ -1470,7 +1476,6 @@ where
                 return into_response(result.unwrap_or_else(|_| Err("open task failed".into())));
             }
             dispatch_workspace(
-                adapter,
                 ctx.deps(),
                 WorkspaceCommand::Open {
                     window_id,
@@ -1491,7 +1496,6 @@ where
                 return ControlResponse::Error { message };
             }
             dispatch_workspace(
-                adapter,
                 ctx.deps(),
                 WorkspaceCommand::Read(ReadCommand::GraphLink {
                     window_id,
@@ -1512,7 +1516,6 @@ where
                 return ControlResponse::Error { message };
             }
             dispatch_workspace(
-                adapter,
                 ctx.deps(),
                 WorkspaceCommand::Read(ReadCommand::Graph {
                     window_id,
@@ -1575,7 +1578,6 @@ where
                 }
                 ControlTenant::Workspace => {
                     dispatch_workspace(
-                        adapter,
                         ctx.deps(),
                         WorkspaceCommand::Read(ReadCommand::TermNew {
                             window_id,
@@ -1630,7 +1632,6 @@ where
                 }
                 ControlTenant::Workspace => {
                     dispatch_workspace(
-                        adapter,
                         ctx.deps(),
                         WorkspaceCommand::Read(ReadCommand::Upload { window_id, path }),
                     )
@@ -1648,7 +1649,6 @@ where
                 }
                 ControlTenant::Workspace => {
                     dispatch_workspace(
-                        adapter,
                         ctx.deps(),
                         WorkspaceCommand::Read(ReadCommand::Download { window_id, path }),
                     )
@@ -1865,7 +1865,6 @@ where
         }
         ControlRequest::WorkspaceSearch { request } => {
             dispatch_workspace(
-                adapter,
                 ctx.deps(),
                 WorkspaceCommand::Read(ReadCommand::Search { request }),
             )
@@ -2018,7 +2017,6 @@ where
             }
             ControlTenant::Workspace => {
                 dispatch_workspace(
-                    adapter,
                     ctx.deps(),
                     WorkspaceCommand::Read(ReadCommand::WindowNew { focus }),
                 )
@@ -2410,7 +2408,6 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
                 keep_bootstrap: false,
             };
             dispatch_workspace(
-                &ctx.adapter,
                 ctx.deps(),
                 WorkspaceCommand::TeamNew {
                     write,
@@ -2428,7 +2425,6 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
         }
         TeamOp::Load => {
             dispatch_workspace(
-                &ctx.adapter,
                 ctx.deps(),
                 WorkspaceCommand::Read(ReadCommand::TeamLoad {
                     dir: dir.to_owned(),
@@ -2466,10 +2462,13 @@ pub(crate) struct TeamSpawnPlan {
 /// operation reads, and it takes the tenant's state, which is held for the
 /// write alone: the wait on the team's terminals keeps no tenant alive.
 ///
-/// An admit the dispatch did not mint runs nothing of the body. The
-/// operation serves the write route too, so it takes a route's admit; the
-/// grid check, which asks a window for its panes, and the spawn are the
-/// control socket's alone.
+/// An admit that is not one this context's dispatch minted for the team's
+/// write runs nothing of the body, whether a route, another tenant's
+/// dispatch or a dispatch under another command's name minted it: the body
+/// asks first ([`Admit::check_control_for`]), before its grid check asks a
+/// window for its panes. The operation serves the write route too, so it
+/// takes a route's admit; the grid check and the spawn are the control
+/// socket's alone.
 pub(crate) async fn team_new(
     admit: Admit<WriteTeamConfig>,
     root: String,
@@ -2478,11 +2477,11 @@ pub(crate) async fn team_new(
 ) -> ControlResponse {
     use crate::routes::team_config::team_grid_shape;
 
-    let Ok(admit) = Admit::from_control(admit) else {
+    if admit.check_control_for(deps.adapter).is_err() {
         return ControlResponse::Error {
             message: "operation identity mismatch".to_owned(),
         };
-    };
+    }
     let TeamSpawnPlan {
         config,
         tabs,
@@ -4269,7 +4268,6 @@ fn live_terminals_close_error(id: &str, live: usize) -> ControlResponse {
 /// through the workspace commands' dispatch, whose answer this is. Any
 /// other close has nothing by the id.
 async fn delete_stale_layout_or_missing(
-    adapter: &ControlAdapter,
     deps: ControlDeps<'_>,
     tenant: ControlTenant,
     allow_blob_fallback: bool,
@@ -4278,7 +4276,6 @@ async fn delete_stale_layout_or_missing(
 ) -> ControlResponse {
     if allow_blob_fallback && tenant == ControlTenant::Workspace {
         return dispatch_workspace(
-            adapter,
             deps,
             WorkspaceCommand::StaleLayout {
                 id: id.to_owned(),
@@ -4560,8 +4557,7 @@ where
                     Ok(DiscardWindowOutcome::NotFound) | Err(_) => {}
                 }
             }
-            delete_stale_layout_or_missing(adapter, deps, tenant, allow_blob_fallback, &id, bare_id)
-                .await
+            delete_stale_layout_or_missing(deps, tenant, allow_blob_fallback, &id, bare_id).await
         }
         Err(message) if message == crate::NO_DESKTOP => {
             if is_remote {
@@ -4591,8 +4587,7 @@ where
                     Ok(DiscardWindowOutcome::NotFound) | Err(_) => {}
                 }
             }
-            delete_stale_layout_or_missing(adapter, deps, tenant, allow_blob_fallback, &id, bare_id)
-                .await
+            delete_stale_layout_or_missing(deps, tenant, allow_blob_fallback, &id, bare_id).await
         }
         Err(message) => ControlResponse::Error { message },
     }

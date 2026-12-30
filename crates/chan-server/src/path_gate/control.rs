@@ -57,7 +57,7 @@ use tokio::sync::broadcast;
 
 use super::http::Nonce;
 use super::op::{
-    Admit, Admitted, ControlCommand, OpRefused, OpenPath, SessionDelete, WriteTeamConfig,
+    Admit, Admitted, ControlCommand, ControlOp, OpRefused, OpenPath, SessionDelete, WriteTeamConfig,
 };
 use super::read::WorkspaceReadView;
 use super::sessions::StaleLayout;
@@ -204,6 +204,19 @@ pub(in crate::path_gate) struct Dispatched {
     _built_here: (),
 }
 
+impl<O: ControlOp> Admit<O> {
+    /// Whether this admit is one that `adapter`'s dispatch minted for a
+    /// command whose operation is `O`, asked by a command body that acts
+    /// ahead of its operation, before it acts: the source, the command and
+    /// the gate, as [`Admit::verify`] judges them, with the admit kept for
+    /// the operation. Nothing of the tenant but its gate is read, so a body
+    /// that then waits on a window holds no cell and pins no workspace. Any
+    /// other admit is [`OpRefused::Identity`], with nothing applied.
+    pub(crate) fn check_control_for(&self, adapter: &ControlAdapter) -> Result<(), OpRefused> {
+        self.check_control_on(&adapter.tenant)
+    }
+}
+
 #[cfg(test)]
 impl ControlAdapter {
     /// The adapter of `tenant`, as the tenant's builder makes it: for a test
@@ -297,8 +310,12 @@ pub(crate) enum WorkspaceCommand {
     },
 }
 
-/// Run `command` on the workspace of `adapter`'s tenant: the one entry of
-/// every command of the control socket that needs it.
+/// Run `command` on the workspace of the tenant whose adapter `deps`
+/// carries: the one entry of every command of the control socket that
+/// needs it. The view a command is given and the admit it is minted come
+/// from that adapter, and the windows, events and state its body reads
+/// from the same context, so a command's view and its body are of one
+/// tenant.
 ///
 /// A command that reads, and the open, are given one view of the tenant's
 /// cell, taken without waiting. A cell that has no view to give is the
@@ -321,10 +338,10 @@ pub(crate) enum WorkspaceCommand {
 /// ([`TenantWorkspace::op_write_team_config`]), so the team is written in
 /// the workspace the cell holds then.
 pub(crate) async fn dispatch_workspace(
-    adapter: &ControlAdapter,
     deps: ControlDeps<'_>,
     command: WorkspaceCommand,
 ) -> ControlResponse {
+    let adapter = deps.adapter;
     match command {
         WorkspaceCommand::Read(read) => match adapter.tenant.read_view() {
             Ok(view) => read_command(view, deps, read).await,
@@ -550,7 +567,14 @@ pub(crate) struct OpenInput {
 /// ([`Resolved`]) and never asks the tree where the path lies: the name the
 /// probe found is the name it stats, opens and creates, and a path the
 /// probe could not name is refused in the probe's words.
+///
+/// `tenant` is the tenant the open's admit was verified against. Only a
+/// create takes the tenant's state, once the open reaches it, and the
+/// state is held there to be `tenant`'s own before anything is admitted:
+/// another tenant's state is refused in the sentence of an invariant
+/// broken, with nothing created, admitted or queued.
 pub(in crate::path_gate) async fn open_path(
+    tenant: &TenantWorkspace,
     input: OpenInput,
     state: impl FnOnce() -> Option<Arc<AppState>>,
     session_registry: &Arc<SessionRegistry>,
@@ -601,6 +625,17 @@ pub(in crate::path_gate) async fn open_path(
         .map_err(OpenError::from),
         Plan::Create(rel) => {
             let state = state().ok_or_else(|| crate::error::WORKSPACE_BUSY.to_owned())?;
+            if !tenant.owns_state(&state) {
+                let op = crate::route_authority::OpId::OpenPath;
+                tracing::error!(
+                    op = ?op,
+                    class = ?op.class(),
+                    window = %window_id,
+                    path = %rel,
+                    "admit refused: the state is another tenant's"
+                );
+                return Err(OpenError::from(OpRefused::Identity));
+            }
             let session_registry = Arc::clone(session_registry);
             let events_tx = events_tx.clone();
             // Once we start creating a file, a disconnect must not leave
@@ -795,9 +830,16 @@ async fn open_admitted(
         .and_then(Admitted::from_control)
         .map_err(|refused| OpenError::from(refused).message)?;
     let expected = admitted.expected;
-    open_path(admitted.input, state, session_registry, events_tx, expected)
-        .await
-        .map_err(|error| error.message)
+    open_path(
+        tenant,
+        admitted.input,
+        state,
+        session_registry,
+        events_tx,
+        expected,
+    )
+    .await
+    .map_err(|error| error.message)
 }
 
 /// The local body as a test calls it with a path of its own, on `state`'s
@@ -837,6 +879,7 @@ pub(crate) async fn test_open_path(
     };
     let expected = state.workspace.gate.test_generation();
     open_path(
+        &state.workspace,
         input,
         live,
         &state.session_registry,
@@ -2043,6 +2086,66 @@ env = { CHAN_AGENT = "codex" }
         assert_eq!(window_commands(&mut events), [open_file("fresh.md")]);
     }
 
+    /// Two tenants in one generation: an open of a missing file on the
+    /// tenant's own admit, minted by its own dispatch, with the other
+    /// tenant's state at hand for the create, is refused as an invariant
+    /// broken once it comes to the create and before the create is
+    /// admitted: nothing is admitted at either gate, nothing is made in
+    /// either workspace and no window command is queued on either tenant.
+    /// The same admit's like, with the tenant's own state, makes the file.
+    /// No command hands a create another tenant's state; the test does.
+    #[tokio::test]
+    async fn a_control_open_creates_on_no_other_tenants_state() {
+        let (_cfg, root, ours) = open_state();
+        let (_their_cfg, their_root, theirs) = open_state();
+        let ctx = context(&ours);
+        let (gate, their_gate) = (&ours.workspace.gate, &theirs.workspace.gate);
+        let generation = gate.test_generation();
+        assert_eq!(
+            generation,
+            their_gate.test_generation(),
+            "fixture: both tenants are in one generation"
+        );
+        let _window = ours.session_registry.join(WINDOW, true, None).guard;
+        let _their_window = theirs.session_registry.join(WINDOW, true, None).guard;
+        let mut events = ours.events_tx.subscribe();
+        let mut their_events = theirs.events_tx.subscribe();
+        let (before, their_before) = (names_in(root.path()), names_in(their_root.path()));
+        let fresh = root.path().join("fresh.md");
+
+        let own = control_open_admit(&ctx.adapter, ControlCommand::Open, &fresh).await;
+        assert_eq!(
+            open_on(&ctx.adapter, &theirs, own).await,
+            Err("operation identity mismatch".to_owned())
+        );
+        for (gate, dir, names) in [
+            (gate, root.path(), &before),
+            (their_gate, their_root.path(), &their_before),
+        ] {
+            let log = gate.test_witness();
+            assert_eq!(log.admissions(), []);
+            assert_eq!(log.effects(), []);
+            assert_eq!(&names_in(dir), names, "nothing is made");
+        }
+        assert_eq!(window_commands(&mut events), [] as [Value; 0]);
+        assert_eq!(window_commands(&mut their_events), [] as [Value; 0]);
+
+        let own = control_open_admit(&ctx.adapter, ControlCommand::Open, &fresh).await;
+        assert_eq!(
+            open_on(&ctx.adapter, &ours, own).await,
+            Ok("open request queued for fresh.md".to_owned())
+        );
+        assert!(fresh.is_file());
+        assert_eq!(
+            gate.test_witness().admissions(),
+            [create_of("fresh.md", generation)]
+        );
+        assert_eq!(window_commands(&mut events), [open_file("fresh.md")]);
+        assert_eq!(their_gate.test_witness().admissions(), []);
+        assert_eq!(names_in(their_root.path()), their_before);
+        assert_eq!(window_commands(&mut their_events), [] as [Value; 0]);
+    }
+
     /// The path of the row that deletes a window's layout over HTTP.
     const SESSION: &str = "/api/session";
 
@@ -3225,6 +3328,87 @@ is_lead = false
         assert_eq!(log.admissions(), []);
         assert_eq!(log.effects(), []);
         assert_eq!(names_in(root.path()), before, "nothing is written");
+        assert!(
+            state.terminal_sessions.roster().is_empty(),
+            "and no member is spawned"
+        );
+    }
+
+    /// The body of `cs terminal team new` handed a control admit that is
+    /// not its context's own for the team's write runs nothing: one another
+    /// tenant's dispatch minted for a team's write, and one the tenant's
+    /// own dispatch minted under the open's name. Each answers the sentence
+    /// of an invariant broken, asks no window of either tenant for its
+    /// panes, admits nothing at either gate, writes nothing and spawns no
+    /// member. The team has a grid and the window is connected, so a body
+    /// that ran would ask the window first.
+    #[tokio::test]
+    async fn a_team_new_body_handed_another_tenants_or_commands_admit_asks_no_window() {
+        let (_cfg, root, state) = open_state();
+        let (_their_cfg, their_root, theirs) = open_state();
+        let (ctx, _window, mut events) = grid_tenant(&state);
+        let their_ctx = context(&theirs);
+        let _their_window = theirs.session_registry.join(WINDOW, true, None).guard;
+        let mut their_events = theirs.events_tx.subscribe();
+        let (gate, their_gate) = (&state.workspace.gate, &theirs.workspace.gate);
+        assert_eq!(
+            gate.test_generation(),
+            their_gate.test_generation(),
+            "fixture: both tenants are in one generation"
+        );
+        let (before, their_before) = (names_in(root.path()), names_in(their_root.path()));
+        let config: chan_workspace::TeamConfig =
+            toml::from_str(&positioned_team()).expect("a valid team");
+        let misnamed = {
+            let view = ctx.adapter.tenant.read_view().expect("a live workspace");
+            let (_, generation) = view.pinned_in();
+            let write = TeamWrite {
+                dir: TEAM_DIR.to_owned(),
+                config: config.clone(),
+                brief: None,
+                keep_config: false,
+                keep_bootstrap: false,
+            };
+            Admit::<WriteTeamConfig>::from_dispatch(
+                ctx.adapter.dispatched(ControlCommand::Open, generation),
+                (write, Some(WINDOW.to_owned())),
+            )
+        };
+        let admits = [
+            ("another tenant's", control_team_admit(&their_ctx.adapter)),
+            ("another command's", misnamed),
+        ];
+
+        for (name, admit) in admits {
+            let response = crate::control_socket::test_team_new(
+                admit,
+                root.path().display().to_string(),
+                config.clone(),
+                Some(WINDOW.to_owned()),
+                &ctx,
+            )
+            .await;
+            assert_eq!(
+                told(response),
+                "error: operation identity mismatch",
+                "{name}"
+            );
+            assert_eq!(
+                window_commands(&mut events),
+                [] as [Value; 0],
+                "{name}: no window is asked for its panes"
+            );
+        }
+        assert_eq!(window_commands(&mut their_events), [] as [Value; 0]);
+        for (gate, dir, names) in [
+            (gate, root.path(), &before),
+            (their_gate, their_root.path(), &their_before),
+        ] {
+            let log = gate.test_witness();
+            assert_eq!(log.admissions(), []);
+            assert_eq!(log.effects(), []);
+            assert_eq!(&names_in(dir), names, "nothing is written");
+        }
         assert!(
             state.terminal_sessions.roster().is_empty(),
             "and no member is spawned"

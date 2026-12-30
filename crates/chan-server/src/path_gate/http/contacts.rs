@@ -100,7 +100,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<ImportContacts>,
     ) -> Response {
-        let ((query, mut multipart), expected) = match admit.verify(self) {
+        let ((query, mut multipart), expected) = match admit.verify_on(self, state) {
             Ok(admitted) => (admitted.input, admitted.expected),
             Err(refused) => return refused.into_response(),
         };

@@ -348,7 +348,7 @@ impl TenantWorkspace {
     /// An admit that is not this tenant's own for this operation is refused
     /// before the upgrade, with no socket opened.
     pub(crate) fn op_doc_socket(&self, state: &Arc<AppState>, admit: Admit<DocSocket>) -> Response {
-        let ((query, ws), expected) = match admit.verify(self) {
+        let ((query, ws), expected) = match admit.verify_on(self, state) {
             Ok(Admitted {
                 input, expected, ..
             }) => (input, expected),
@@ -1180,7 +1180,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DocSync>,
     ) -> Response {
-        let (body, expected) = match admit.verify(self) {
+        let (body, expected) = match admit.verify_on(self, state) {
             Ok(Admitted {
                 input, expected, ..
             }) => (input, expected),
@@ -7669,6 +7669,45 @@ pub(crate) mod tests {
                     admission(Op::Flush, "a.md", generation),
                 ]
             );
+            assert_eq!(admissions(&theirs), []);
+        }
+
+        /// Two tenants in one generation, each holding the note: a sync's
+        /// admit the tenant minted itself, handed to its own operation with
+        /// the other tenant's state, is refused as an invariant broken
+        /// before the exchange begins: no session is loaded in either
+        /// registry and nothing is admitted at either gate. The same
+        /// admit's like, with the tenant's own state, runs the exchange,
+        /// which attaches and flushes on that tenant alone. No route hands
+        /// an operation another tenant's state; the test does.
+        #[tokio::test]
+        async fn a_sync_runs_on_no_other_tenants_state() {
+            let (_cfg, _root, ours) = note_state();
+            let (_their_cfg, _their_root, theirs) = note_state();
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
+            let own = minted_admit::<PostDocSync>(&ours, "/api/doc/sync", sync_input()).await;
+            let response = top_level(ours.workspace.op_doc_sync(&theirs, own)).await;
+            let status = response.status();
+            assert_identity_refused(status, &body_of(response).await);
+            assert!(ours.workspace.docs.get("a.md").is_none());
+            assert!(theirs.workspace.docs.get("a.md").is_none());
+            assert_eq!(admissions(&ours), []);
+            assert_eq!(admissions(&theirs), []);
+
+            let own = minted_admit::<PostDocSync>(&ours, "/api/doc/sync", sync_input()).await;
+            let response = top_level(ours.workspace.op_doc_sync(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let answer = body_json(response).await;
+            assert_eq!(kinds(&answer), ["hello", "snapshot", "flush"], "{answer}");
+            assert_eq!(
+                admissions(&ours),
+                [
+                    admission(Op::Attach, "a.md", generation),
+                    admission(Op::Flush, "a.md", generation),
+                ]
+            );
+            assert!(theirs.workspace.docs.get("a.md").is_none());
             assert_eq!(admissions(&theirs), []);
         }
 

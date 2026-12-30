@@ -148,7 +148,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<SessionPut>,
     ) -> Result<SessionEnd<(SessionQuery, Bytes)>, SessionRefused> {
-        let admitted = admit.verify(self)?;
+        let admitted = admit.verify_on(self, state)?;
         let expected = admitted.expected;
         #[cfg(test)]
         let nonce = admitted.source.nonce();
@@ -210,7 +210,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<SessionDelete>,
     ) -> Result<SessionEnd<SessionQuery>, SessionRefused> {
-        let admitted = admit.verify(self)?;
+        let admitted = admit.verify_on(self, state)?;
         let admitted = Admitted::from_http(admitted)?;
         let expected = admitted.expected;
         #[cfg(test)]

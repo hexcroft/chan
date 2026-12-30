@@ -100,7 +100,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<StorageReset>,
     ) -> Response {
-        let (body, expected) = match admit.verify(self) {
+        let (body, expected) = match admit.verify_on(self, state) {
             Ok(Admitted {
                 input, expected, ..
             }) => (input, expected),
@@ -6287,6 +6287,65 @@ mod tests {
             assert_eq!(ours.workspace.gate.test_generation(), generation + 1);
             assert!(ours.workspace.gate.test_open());
             assert_eq!(theirs.workspace.gate.test_generation(), generation);
+        }
+
+        /// Two tenants in one generation: a reset's admit the tenant minted
+        /// itself, handed to its own operation with the other tenant's
+        /// state, is refused as an invariant broken before the workspace is
+        /// looked for: neither tenant's gate leaves its generation, closes
+        /// or admits anything, and each cell holds the workspace it held.
+        /// The same admit's like, with the tenant's own state, resets that
+        /// tenant alone. No route hands an operation another tenant's
+        /// state; the test does.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reset_runs_on_no_other_tenants_state() {
+            let (our_test, their_test) = (reset_test_state(), reset_test_state());
+            let (ours, theirs) = (our_test.state.clone(), their_test.state.clone());
+            let generation = ours.workspace.gate.test_generation();
+            assert_eq!(generation, theirs.workspace.gate.test_generation());
+            let held = |state: &Arc<AppState>| {
+                Arc::downgrade(
+                    &state
+                        .workspace
+                        .test_workspace()
+                        .expect("the cell holds a workspace"),
+                )
+            };
+            let (our_held, their_held) = (held(&ours), held(&theirs));
+            let own =
+                minted_admit::<PostStorageReset>(&ours, "/api/storage/reset", reset_input()).await;
+            let response = top_level(ours.workspace.op_storage_reset(&theirs, own)).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                body_json(response).await,
+                json!({"error": "operation identity mismatch"})
+            );
+            for (name, state, held) in
+                [("ours", &ours, &our_held), ("theirs", &theirs, &their_held)]
+            {
+                assert_eq!(state.workspace.gate.test_generation(), generation, "{name}");
+                assert!(state.workspace.gate.test_open(), "{name}");
+                assert_eq!(admissions(state), [], "{name}");
+                assert!(
+                    held.upgrade().is_some_and(|workspace| Arc::ptr_eq(
+                        &workspace,
+                        &state
+                            .workspace
+                            .test_workspace()
+                            .expect("the cell holds a workspace")
+                    )),
+                    "{name}: the cell holds the workspace it held"
+                );
+            }
+
+            let own =
+                minted_admit::<PostStorageReset>(&ours, "/api/storage/reset", reset_input()).await;
+            let response = top_level(ours.workspace.op_storage_reset(&ours, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(ours.workspace.gate.test_generation(), generation + 1);
+            assert!(ours.workspace.gate.test_open());
+            assert_eq!(theirs.workspace.gate.test_generation(), generation);
+            assert!(theirs.workspace.gate.test_open());
         }
     }
 }

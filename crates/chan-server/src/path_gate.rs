@@ -1703,6 +1703,17 @@ impl TenantWorkspace {
         }
     }
 
+    /// Whether `state` is this tenant's own: whether the tenant it holds is
+    /// this one, told by the gate, which the tenant's builder makes one of
+    /// and every clone of the tenant shares. An operation that takes a
+    /// state runs its effects through it as well as through the tenant it
+    /// is called on, so it asks this first
+    /// ([`Admit::verify_on`](op::Admit::verify_on)); an open, which takes
+    /// the state only for a create, asks it there.
+    fn owns_state(&self, state: &crate::state::AppState) -> bool {
+        Arc::ptr_eq(&self.gate, &state.workspace.gate)
+    }
+
     /// The sorted unique paths a mutation of `prefixes` must hold: the
     /// prefixes themselves, the paths `exact` names beside them, and every
     /// indexed history at or under the prefixes, as the document index names

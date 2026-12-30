@@ -224,7 +224,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DraftCreate>,
     ) -> Response {
-        let admitted = match admit.verify(self) {
+        let admitted = match admit.verify_on(self, state) {
             Ok(admitted) => admitted,
             Err(refused) => return refused.into_response(),
         };
@@ -287,7 +287,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DiagramCreate>,
     ) -> Response {
-        let admitted = match admit.verify(self) {
+        let admitted = match admit.verify_on(self, state) {
             Ok(admitted) => admitted,
             Err(refused) => return refused.into_response(),
         };
@@ -347,7 +347,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DraftDiscard>,
     ) -> Response {
-        let admitted = match admit.verify(self) {
+        let admitted = match admit.verify_on(self, state) {
             Ok(admitted) => admitted,
             Err(refused) => return refused.into_response(),
         };
@@ -471,7 +471,7 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<PromoteDraft>,
     ) -> Response {
-        let admitted = match admit.verify(self) {
+        let admitted = match admit.verify_on(self, state) {
             Ok(admitted) => admitted,
             Err(refused) => return refused.into_response(),
         };
@@ -7090,6 +7090,41 @@ mod tests {
             let response = top_level(state.workspace.op_draft_create(state, own)).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(ours.holds(), ours.as_changed());
+        }
+
+        /// Two tenants in one generation: a create's admit the tenant
+        /// minted itself, handed to its own operation with the other
+        /// tenant's state, is refused as an invariant broken before the
+        /// cell is looked at: neither store makes a draft and neither gate
+        /// records anything. The same admit's like, with the tenant's own
+        /// state, makes the tenant's draft. No route hands an operation
+        /// another tenant's state; the test does.
+        #[tokio::test]
+        async fn a_draft_create_runs_on_no_other_tenants_state() {
+            const NEW: &str = "/api/drafts/new";
+            let (ours, theirs) = (Store::meeting(Change::Note), Store::meeting(Change::Note));
+            let (state, their_state) = (&ours.app.state, &theirs.app.state);
+            assert_eq!(
+                state.workspace.gate.test_generation(),
+                their_state.workspace.gate.test_generation()
+            );
+            let input = || {
+                (
+                    MutationWindowQuery::default(),
+                    crate::extract::Bytes::default(),
+                )
+            };
+            let own = minted_admit::<PostDraftsNew>(state, NEW, input()).await;
+            let response = top_level(state.workspace.op_draft_create(their_state, own)).await;
+            assert_identity_refused(response).await;
+            ours.assert_untouched("ours");
+            theirs.assert_untouched("theirs");
+
+            let own = minted_admit::<PostDraftsNew>(state, NEW, input()).await;
+            let response = top_level(state.workspace.op_draft_create(state, own)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(ours.holds(), ours.as_changed());
+            theirs.assert_untouched("theirs, once ours made its draft");
         }
 
         /// A diagram's admit another tenant minted is refused with no draft
