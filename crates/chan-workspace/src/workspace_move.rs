@@ -10,8 +10,8 @@ use crate::error::{ChanError, Result};
 use crate::file_identity::{dir_node, open_entry_at, EntryAt, FileJudgment, FileNumber, Opened};
 use crate::fs_ops::{self, map_cap_err, WriteFailure};
 use crate::move_intent::{
-    lineage_root, mint_id, part_rel, relocate_token, DoneMapping, Landed, LiveOwner, MoveIntent,
-    MoveStore, OpenParts, PrivateRole, RecordedPart, SourceImage, Standing,
+    lineage_root, mint_id, part_rel, relocate_token, DoneMapping, HeldMove, Landed, LiveOwner,
+    MoveIntent, MoveStore, OpenParts, PrivateRole, RecordedPart, SourceImage, Standing,
 };
 pub use crate::move_intent::{PartKind, SourceKind, SourceState};
 use crate::move_private::{
@@ -20,6 +20,7 @@ use crate::move_private::{
 };
 #[cfg(unix)]
 use crate::move_private::{make_placeholder, publish_file, OwnedPlaceholder, Placeholder};
+pub use crate::move_replay::{PendingCause, PendingMove, RestoredMove};
 use crate::move_volume::{
     classify_walks, root_matches, same_domain, stamp_proves, Classified, MoveArm, MoveClass,
     MoveWitness, RawDomain, RootFields,
@@ -386,6 +387,99 @@ impl Workspace {
             }
         }
     }
+
+    /// Replay this workspace's moves from the records its move store holds
+    /// ([`move_store`](Self::move_store)), once, and answer what was found
+    /// and done for each ([`MoveReplay`]). The caller holds the workspace's
+    /// writer lock with its gate admitting no other work, or the claims of
+    /// the owner of the workspace's recovery, for the whole call: the call
+    /// is unpaced, and assumes no other program writes the tree or the
+    /// store meanwhile.
+    ///
+    /// Every record is read first. A file of the store that cannot be read
+    /// or is no record, and a directory of it that cannot be listed, ends
+    /// the call there: nothing is decided, and the answer names them alone.
+    /// Otherwise every move a value of this process owns is left alone and
+    /// named, and the call owns every other one until it is done with it:
+    /// it reads that move's records again, and every record it read again
+    /// is proved durable at its name (read once more through one handle,
+    /// the file, its directory and the store's root synced, on Unix, and
+    /// the name looked at again) before anything is decided from it. A
+    /// record whose proof fails decides nothing.
+    ///
+    /// Then each move is settled, in the sequence the store gave the
+    /// moves. A done record is reported, and one whose move completed
+    /// seven days or more ago is removed and reported nowhere; where that
+    /// removal does not answer that the record is durably gone, it is
+    /// reported as any other, though its unlink may have been issued. A held
+    /// envelope is reported, and the open record of its move removed. A
+    /// held envelope that holds nothing back, with no open record beside
+    /// it, is removed. The open record of a move that only reserved its
+    /// private names is settled from what those names and its source hold,
+    /// every name looked at and the source observed before anything is
+    /// judged, and what was found made durable before any record is
+    /// written: each folder that holds one of the names is synced and each
+    /// name looked at again, and a source that holds the move's entry has
+    /// its folder and every directory above it up to the root synced, and
+    /// is observed again. An entry found at a private name is never
+    /// removed: it is owed in a held envelope. Every other move is pending.
+    /// Where the test hook that ends a move's replay fails, the move is
+    /// reported pending, unobserved, in the place of what was found and
+    /// done for it, which stands.
+    ///
+    /// The call writes held envelopes and removes open records, held
+    /// envelopes and done records, each by the store's own calls; it syncs
+    /// directories of the tree and of the store, and never writes, renames
+    /// or removes anything in the tree. `Err` where the store cannot be
+    /// opened, and where the call could not go on once it read the store:
+    /// nothing was then decided.
+    pub fn replay_moves(&self) -> Result<MoveReplay> {
+        let pass = crate::move_replay::replay(&self.fs, self.move_store()?)?;
+        Ok(MoveReplay {
+            unreadable: pass.unreadable,
+            live: pass.live,
+            restored: pass.restored,
+            completed: pass.completed,
+            held: pass.held,
+            pending: pass.pending,
+        })
+    }
+}
+
+/// What one replay of a workspace's moves found and did
+/// ([`Workspace::replay_moves`]). A move is in at most one of `live`,
+/// `restored`, `completed` and `pending`. `held` may also name a move that
+/// is in `restored`, whose private names owe what they hold, or in
+/// `pending` with [`PendingCause::OpenKept`], whose open record was not
+/// removed beside its envelope.
+#[derive(Debug)]
+pub struct MoveReplay {
+    /// The files of the move store that could not be read or are no
+    /// record, and its directories that could not be listed, by
+    /// store-relative name: where there is one, no move was decided and
+    /// every other list is empty.
+    pub unreadable: Vec<String>,
+    /// The ids of the moves a value of this process owns: nothing was read
+    /// into a decision or done about them.
+    pub live: Vec<String>,
+    /// The moves that never began, their entries at their sources, that the
+    /// call ended: each one's open record is gone.
+    pub restored: Vec<RestoredMove>,
+    /// What each done move did, for every done record the call proved and
+    /// did not remove: kept, or due for removal with a removal that did not
+    /// answer that the record is durably gone, its unlink perhaps issued. A
+    /// move whose replay failed at the test hook that ends it is not here
+    /// but pending, unobserved.
+    pub completed: Vec<DoneMapping>,
+    /// The held envelopes the call proved, or wrote, durable in this call:
+    /// each one it kept, and each one that holds nothing back whose removal
+    /// did not answer that it is durably gone, its unlink perhaps issued. An
+    /// envelope found or written for a move whose replay failed at the test
+    /// hook that ends it stands and is not here: the move is pending,
+    /// unobserved.
+    pub held: Vec<HeldMove>,
+    /// The moves the call did not settle, each with why.
+    pub pending: Vec<PendingMove>,
 }
 
 impl MoveClass {

@@ -83,6 +83,7 @@ mod move_intent;
 #[cfg(test)]
 mod move_kill_tests;
 mod move_private;
+mod move_replay;
 mod move_volume;
 mod no_replace;
 mod paced_lock;
@@ -220,9 +221,9 @@ pub use workspace::{
 };
 pub use workspace::{ComposedPlan, RetainedLinks};
 pub use workspace::{
-    MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveSource, MovedLineage, MovedPart,
-    PartKind, PublishedMove, Relation, SealedMove, SourceEvidence, SourceKind, SourceState,
-    VerifiedPart, VerifiedParts,
+    MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveReplay, MoveSource, MovedLineage,
+    MovedPart, PartKind, PendingCause, PendingMove, PublishedMove, Relation, RestoredMove,
+    SealedMove, SourceEvidence, SourceKind, SourceState, VerifiedPart, VerifiedParts,
 };
 pub use workspace::{Observed, Proof, PublishedFile};
 pub use workspace_search::{

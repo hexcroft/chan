@@ -156,9 +156,13 @@ pub enum Point {
     /// A seal's look at its placeholder's name, which must hold the file
     /// its handle made. Its item is the placeholder's root-relative path.
     PlaceholderCheck,
-    /// The sync of the folder that holds a visible name of a move, before
-    /// a private second name of the same entry is removed. Its item is that
-    /// folder's root-relative path, the empty string for the root.
+    /// The sync of a directory on the way to a visible name of a move: in
+    /// an unwind, the folder that holds the source's name, before the
+    /// probe name, a second name of the same entry, is removed; in a
+    /// replay, the folder that holds a source's name and then each
+    /// directory above it up to the root, with nothing removed, before the
+    /// source is observed again. Its item is that directory's root-relative
+    /// path, the empty string for the root.
     VisibleSync,
     /// The unlink of a move's probe name. Its item is that name's
     /// root-relative path.
@@ -227,9 +231,13 @@ pub enum Point {
     /// The unlink of a move's private name, once its entry has another
     /// name. Its item is the private name's root-relative path.
     PrivateRemove,
-    /// The sync of the folder a private name is in, after the name was
-    /// unlinked or found to hold nothing. Its item is that folder's
-    /// root-relative path, the empty string for the root.
+    /// The sync of the folder a private name is in: in a link's leg and in
+    /// its undoing, after the name was unlinked or found to hold nothing;
+    /// in a replay of a move that only reserved its private names, once
+    /// for each folder that holds one of them, whatever the names hold, an
+    /// entry included, with nothing removed, before each name is looked at
+    /// again. Its item is that folder's root-relative path, the empty
+    /// string for the root.
     PrivateRemoveSync,
     /// The first rename of a change of a name's stored case: the entry
     /// from its source spelling to its private name. Its item is the
@@ -291,6 +299,21 @@ pub enum Point {
     /// ([`PublishedMove::commit`](crate::PublishedMove::commit)). Its item
     /// is the move's source path.
     Finished,
+    /// A replay of a workspace's moves, once it read every record of the
+    /// store and before it takes any move for itself
+    /// ([`Workspace::replay_moves`](crate::Workspace::replay_moves)). Its
+    /// item is the empty string.
+    ReplayScanned,
+    /// A look at one private name a move's record names, before the
+    /// folder that holds it is walked to. Its item is the private name's
+    /// root-relative path.
+    PrivateLook,
+    /// A replay's observation of the name a move takes its entry from.
+    /// Its item is the move's source path.
+    ReplaySourceLook,
+    /// The end of a replay's work on one move it took for itself, reached
+    /// before it lets the move go. Its item is the move's source path.
+    IntentReplayed,
 }
 
 /// A step of a move's records in its store, as [`Point::Durable`] names it.

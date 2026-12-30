@@ -105,6 +105,19 @@ impl MoveWitness {
             entry,
         })
     }
+
+    /// Whether the live entry numbered `entry` is the one this witness
+    /// records, under a live root numbered `root_number`, by the rule that
+    /// outlives a restart ([`stamp_proves`]): the witness puts its entry on
+    /// the device of its own root, the live entry is on the live root's,
+    /// and the inode, or the whole file id, is the recorded one. No
+    /// recorded device is compared with a live one. Whether the live root
+    /// is the witness's root ([`root_matches`]) and whether the entry is of
+    /// the kind the move recorded are its caller's to ask.
+    pub(crate) fn replays(&self, root_number: &FileNumber, entry: &FileNumber) -> bool {
+        let rooted = self.entry.device() == self.root_number.device();
+        stamp_proves(&self.entry.stamp(), rooted, entry, root_number)
+    }
 }
 
 /// What one open handle says of where its entry lives: one read, as the

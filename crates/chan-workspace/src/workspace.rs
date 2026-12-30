@@ -64,9 +64,10 @@ pub use removal::{
 #[path = "workspace_move.rs"]
 mod moving;
 pub use moving::{
-    ComposedPlan, MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveSource, MovedLineage,
-    MovedPart, Observed, PartKind, Proof, PublishedFile, PublishedMove, Relation, RetainedLinks,
-    SealedMove, SourceEvidence, SourceKind, SourceState, VerifiedPart, VerifiedParts,
+    ComposedPlan, MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveReplay, MoveSource,
+    MovedLineage, MovedPart, Observed, PartKind, PendingCause, PendingMove, Proof, PublishedFile,
+    PublishedMove, Relation, RestoredMove, RetainedLinks, SealedMove, SourceEvidence, SourceKind,
+    SourceState, VerifiedPart, VerifiedParts,
 };
 
 /// Canonical editable-content threshold. It caps new `write_text` content,

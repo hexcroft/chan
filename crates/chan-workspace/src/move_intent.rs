@@ -1582,6 +1582,65 @@ impl MoveIntent {
         Some((parents.src.number(identity)?, parents.dst.number(identity)?))
     }
 
+    /// The entry this record moves, as the record witnesses it: the root
+    /// it was written under, by what names that root in a record and by
+    /// the root directory's whole number as recorded, and the entry's whole
+    /// number as recorded ([`MoveWitness`]). Every number carries the
+    /// device the record was written with. `None` only for an identity no
+    /// decoded record holds.
+    pub(crate) fn source_witness(&self) -> Option<MoveWitness> {
+        let identity = &self.wire.src_identity;
+        let root_number = match identity {
+            IdentityWire::Unix(unix) => FileNumber::unix(unix.root_dev, unix.root_ino),
+            IdentityWire::Windows(windows) => {
+                FileNumber::from_id_info(windows.serial, unhex(&windows.root_id)?)
+            }
+        };
+        Some(MoveWitness {
+            root: root_of(identity).ok()?,
+            root_number,
+            entry: self.entry()?,
+        })
+    }
+
+    /// Whether this open record is a reservation: the record of a regular
+    /// file, of the Unix shape, that witnesses no placeholder at its
+    /// private name and none at its spare where it seals one. Its move
+    /// reserved its private names and moved nothing: no placeholder it
+    /// made is proved its own, and its entry was never taken from its
+    /// source.
+    pub(crate) fn is_reservation(&self) -> bool {
+        let unix = matches!(self.wire.src_identity, IdentityWire::Unix(_));
+        let spare = self.wire.case_spare.as_ref();
+        unix && !self.is_folder()
+            && self.wire.placeholder.is_none()
+            && spare.is_none_or(|spare| spare.witness.is_none())
+    }
+
+    /// The paths a held envelope of this record holds where nothing is
+    /// decided for them, each pending with no draft: every moved lineage's
+    /// document, then every drawing whose scene the move carries, each with
+    /// the path the move gives it.
+    pub(crate) fn pending_paths(&self) -> Vec<HeldPath> {
+        let wire = &self.wire;
+        let lineages = wire.moved_lineages.iter();
+        let lineages = lineages.map(|lineage| (&lineage.path, &lineage.new_path));
+        let scenes = wire
+            .files
+            .iter()
+            .filter(|part| part.part == PartKind::Scene);
+        let scenes = scenes.map(|part| (&part.path, &part.new_path));
+        lineages
+            .chain(scenes)
+            .map(|(path, new_path)| HeldPath {
+                path: path.clone(),
+                new_path: new_path.clone(),
+                phase: HeldPhase::Pending,
+                draft: None,
+            })
+            .collect()
+    }
+
     /// Whether the record says every history the move carries landed: the
     /// installed switch.
     pub(crate) fn is_installed(&self) -> bool {
@@ -2144,59 +2203,67 @@ pub(crate) fn scan_in(store: &SidecarStore) -> Scan {
         };
         names.sort_unstable();
         for name in names {
-            if fs_ops::is_made_temp_name(&name) {
-                continue;
-            }
-            let rel = format!("{dir}/{name}");
-            let decoded = if !is_record_name(&name) {
-                Decoded::Malformed("its name is not that of a record")
-            } else {
-                match store.read_strict(&rel, RECOVERY_RECORD_LIMIT) {
-                    Ok(StrictRead::Bytes(bytes)) if dir == MOVES => {
-                        decode(&bytes).map(Found::Intent)
-                    }
-                    Ok(StrictRead::Bytes(bytes)) => decode_held(&bytes).map(Found::Held),
-                    Ok(StrictRead::Absent) => continue,
-                    Ok(StrictRead::NotRegular(_)) => Decoded::Malformed("it is not a regular file"),
-                    Ok(StrictRead::OverBound { .. }) => {
-                        Decoded::Malformed("it is longer than a record may be")
-                    }
-                    Err(error) => {
-                        tracing::warn!(file = rel, %error, "a move record cannot be read");
-                        scan.unreadable.push(rel);
-                        continue;
-                    }
-                }
-            };
-            let found = match decoded {
-                Decoded::Record(found) => found,
-                Decoded::Malformed(why) => {
-                    tracing::warn!(
-                        file = rel,
-                        why,
-                        "a file among the move records is no record"
-                    );
-                    scan.unreadable.push(rel);
-                    continue;
-                }
-            };
-            let named_for = match &found {
-                Found::Intent(intent) => intent.intent_id(),
-                Found::Held(held) => held.intent_id(),
-            };
-            if record_name(named_for) != name {
-                tracing::warn!(file = rel, "a move record is not named for its intent");
-                scan.unreadable.push(rel);
-                continue;
-            }
-            match found {
-                Found::Intent(intent) if intent.is_done() => scan.dones.push(intent),
-                Found::Intent(intent) => scan.opens.push(intent),
-                Found::Held(held) => scan.held.push(held),
-            }
+            read_record(store, dir, &name, &mut scan);
         }
     }
     scan
+}
+
+/// Read the file `name` of the record directory `dir` of `store` into
+/// `scan`, by the rules [`scan_in`] reads each file of a listing by: a name
+/// in the atomic writer's temporary grammar is never opened and never
+/// reported, a name that holds nothing is no record, and anything at any
+/// other name that is not the record of the very intent the name is for
+/// is named unreadable.
+fn read_record(store: &SidecarStore, dir: &str, name: &str, scan: &mut Scan) {
+    if fs_ops::is_made_temp_name(name) {
+        return;
+    }
+    let rel = format!("{dir}/{name}");
+    let decoded = if !is_record_name(name) {
+        Decoded::Malformed("its name is not that of a record")
+    } else {
+        match store.read_strict(&rel, RECOVERY_RECORD_LIMIT) {
+            Ok(StrictRead::Bytes(bytes)) if dir == MOVES => decode(&bytes).map(Found::Intent),
+            Ok(StrictRead::Bytes(bytes)) => decode_held(&bytes).map(Found::Held),
+            Ok(StrictRead::Absent) => return,
+            Ok(StrictRead::NotRegular(_)) => Decoded::Malformed("it is not a regular file"),
+            Ok(StrictRead::OverBound { .. }) => {
+                Decoded::Malformed("it is longer than a record may be")
+            }
+            Err(error) => {
+                tracing::warn!(file = rel, %error, "a move record cannot be read");
+                scan.unreadable.push(rel);
+                return;
+            }
+        }
+    };
+    let found = match decoded {
+        Decoded::Record(found) => found,
+        Decoded::Malformed(why) => {
+            tracing::warn!(
+                file = rel,
+                why,
+                "a file among the move records is no record"
+            );
+            scan.unreadable.push(rel);
+            return;
+        }
+    };
+    let named_for = match &found {
+        Found::Intent(intent) => intent.intent_id(),
+        Found::Held(held) => held.intent_id(),
+    };
+    if record_name(named_for) != name {
+        tracing::warn!(file = rel, "a move record is not named for its intent");
+        scan.unreadable.push(rel);
+        return;
+    }
+    match found {
+        Found::Intent(intent) if intent.is_done() => scan.dones.push(intent),
+        Found::Intent(intent) => scan.opens.push(intent),
+        Found::Held(held) => scan.held.push(held),
+    }
 }
 
 /// What in `store` stands for a move that is not done, by store-relative
@@ -2670,6 +2737,23 @@ impl MoveStore {
             live: Arc::clone(&self.live),
             id: intent_id.to_string(),
         })
+    }
+
+    /// Read again the records of the move `owner` owns, its two names
+    /// `moves/<intent id>.json` and `moves-held/<intent id>.json`, by the
+    /// very rules [`scan`](Self::scan) reads every file of the store by: a
+    /// name that holds nothing is no record, and one that holds anything
+    /// but that intent's record is named unreadable. While `owner` lives no
+    /// other value of this process writes either name, so what this reads
+    /// is what the move's records are until it is dropped. It makes
+    /// nothing, removes nothing, syncs nothing and proves nothing.
+    pub(crate) fn scan_owned(&self, owner: &LiveOwner) -> Scan {
+        let mut scan = Scan::default();
+        let name = record_name(&owner.id);
+        for dir in [MOVES, MOVES_HELD] {
+            read_record(&self.records, dir, &name, &mut scan);
+        }
+        scan
     }
 
     /// Which of a move's records its name, `moves/<intent id>.json`, holds
@@ -3241,6 +3325,50 @@ impl MoveStore {
                 Outcome::NotDone(error) | Outcome::Unknown(error) => Outcome::Unknown(error),
             },
             (None, None) => Outcome::Done(pruned),
+        }
+    }
+
+    /// Remove the done record `done` where its move completed seven days
+    /// or more before `now`, as [`prune_done`](Self::prune_done) removes
+    /// each record it finds due, for a caller that owns that one move
+    /// ([`own`](Self::own)) and read its record under that ownership: the
+    /// record is unlinked only while its name holds exactly `done`'s bytes,
+    /// and `moves/` is synced after (on Unix), also where the name was
+    /// already absent.
+    ///
+    /// `Done(true)`: the record was due and its name holds nothing, durably
+    /// on Unix ([`MoveStore`] says what `Done` means elsewhere).
+    /// `Done(false)`: the record is not due, its completion being less than
+    /// seven days before `now` or after it; nothing was read or written.
+    /// `NotDone`: nothing was removed. `Unknown`: the unlink was issued and
+    /// it, or the sync, failed. A call made while another call has the
+    /// move is `NotDone` with nothing read ([`MoveStore`]).
+    pub(crate) fn prune_owned(&self, done: &MoveIntent, now: SystemTime) -> Outcome<bool> {
+        // A clock before the epoch is before every completion.
+        let now = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        let due = done.wire.completed_at;
+        if !due.is_some_and(|completed_at| past_keeping(completed_at, now)) {
+            return Outcome::Done(false);
+        }
+        let claim = match self.claim(done.intent_id()) {
+            Ok(claim) => claim,
+            Err(busy) => return Outcome::NotDone(busy),
+        };
+        let rel = format!("{MOVES}/{}", record_name(done.intent_id()));
+        match self.drop_record(&claim, &rel, &done.bytes) {
+            Outcome::Done(()) => settled(
+                move_point!(
+                    self.records.root(),
+                    &rel,
+                    Durable(crate::move_hooks::Transition::DonePruned)
+                ),
+                &rel,
+                true,
+            ),
+            Outcome::NotDone(error) => Outcome::NotDone(error),
+            Outcome::Unknown(error) => Outcome::Unknown(error),
         }
     }
 

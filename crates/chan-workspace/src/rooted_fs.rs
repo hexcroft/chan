@@ -688,6 +688,41 @@ impl RootedFs {
         Ok(Some((folder, number)))
     }
 
+    /// Look at the private name of a move at `rel`, its root-relative path
+    /// as the move's record names it: the folder that holds it is walked to
+    /// from the root by each name's exact spelling with no link followed
+    /// ([`open_folder_exact`](Self::open_folder_exact)), and the name is
+    /// looked up in that folder with no link followed, as the volume
+    /// matches names ([`crate::move_private::look_named`]): on a volume
+    /// that folds case, an entry under another spelling of the name answers
+    /// for it. The folder's number is answered with what the name holds,
+    /// and nothing is judged of it: no folder is taken for the one a record
+    /// seals here. Nothing is changed, synced or kept open.
+    pub(crate) fn look_private(&self, rel: &str) -> PrivateLook {
+        let failed = |error: std::io::Error| {
+            let context = format!("looking at the private name {rel}");
+            PrivateLook::Unobserved(ChanError::io_with_context(error, context))
+        };
+        if let Err(error) = move_point!(self.root(), rel, PrivateLook) {
+            return failed(error);
+        }
+        let (parent, number) = match self.open_folder_exact(crate::move_private::folder_of(rel)) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return PrivateLook::NoParent,
+            Err(error) => return failed(error),
+        };
+        let at = crate::move_private::NameAt {
+            fs: self,
+            parent: &parent,
+            rel,
+        };
+        match crate::move_private::look_named(&at) {
+            Ok(None) => PrivateLook::Absent { parent: number },
+            Ok(Some(_)) => PrivateLook::Occupied { parent: number },
+            Err(error) => failed(error),
+        }
+    }
+
     /// Classify a path through the sandbox; a missing leaf is a value.
     pub(crate) fn classify_workspace_path(&self, rel: &str) -> Result<WorkspacePath> {
         let rel_path = self.rel(rel)?;
@@ -7700,6 +7735,27 @@ pub(crate) enum EntryObservation {
     /// No observation was made, with the error that says why: a step
     /// failed, two looks at one name disagreed, or the tree changed while
     /// it was observed.
+    Unobserved(ChanError),
+}
+
+/// What a look at one private name of a move found
+/// ([`RootedFs::look_private`]).
+#[derive(Debug)]
+pub(crate) enum PrivateLook {
+    /// The name holds nothing in the folder at its path, whose whole
+    /// number is `parent`.
+    Absent { parent: FileNumber },
+    /// The name holds an entry, whatever it is, in the folder at its path,
+    /// whose whole number is `parent`.
+    Occupied { parent: FileNumber },
+    /// The walk to the folder at the name's path found none
+    /// ([`RootedFs::open_folder_exact`] answered `None`): a name on the way
+    /// holds nothing, a link or anything but a directory, or a folder on
+    /// the way was replaced while it was walked. The walk answers these
+    /// three alike. The name itself was not looked at, so this is no
+    /// absence of it.
+    NoParent,
+    /// No look was made, with the error that says why.
     Unobserved(ChanError),
 }
 
