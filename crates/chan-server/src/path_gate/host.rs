@@ -976,10 +976,16 @@ mod tests {
                 "{uri}"
             );
         }
-        for app in [&built, &terminal] {
+        // Only the workspace has a move store to replay before serving.
+        let replay = crate::path_gate::witness::AdmissionRecord {
+            op: crate::path_gate::Op::Recover,
+            keys: vec![],
+            generation: 0,
+        };
+        for (app, expected) in [(&built, vec![replay]), (&terminal, vec![])] {
             let log = app.state.workspace.gate.test_witness();
             assert_eq!(log.branches(), []);
-            assert_eq!(log.admissions(), []);
+            assert_eq!(log.admissions(), expected);
             assert_eq!(log.effects(), []);
         }
         assert_eq!(workspace.read_text("note.md").unwrap(), "unchanged\n");

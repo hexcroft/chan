@@ -17603,10 +17603,14 @@ async fn rewrite_moved_links(
             cold.push((path, None));
         }
     }
+    // The composed plan omits refused targets. A later attachment cannot
+    // give an unpinned or uncertain note the proof planning lacked.
     let mut named: std::collections::HashSet<String> = live
         .iter()
         .chain(&cold)
-        .map(|(path, _)| path.clone())
+        .map(|(path, _)| path)
+        .chain(&links.conflicts)
+        .cloned()
         .collect();
     // Each note planning met live that no target names, by the object
     // planning met there, which its visit compares even so: one closed,

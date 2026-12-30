@@ -193,14 +193,17 @@ pub(in crate::path_gate) async fn run(
     tenant: TenantWorkspace,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut timer = tokio::time::interval(std::time::Duration::from_secs(30));
+    // The opening replay is the first pass. Give ordinary work a full
+    // interval before retrying a fault or pruning expired redirects.
+    let period = std::time::Duration::from_secs(30);
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => return,
             _ = timer.tick() => {}
         }
-        crate::path_gate::entry(tenant.recovery.tick(&tenant)).await;
+        crate::path_gate::top_level(tenant.recovery.tick(&tenant)).await;
     }
 }
 
