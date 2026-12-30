@@ -295,7 +295,7 @@ async fn perform_reset_with(
     // gate closes to ordinary work and begins a new generation. The tree is
     // let go before any wait below. A fence not had in time answers busy
     // before anything changed.
-    let Ok(fence) = crate::path_gate::entry(state.workspace.gate.fence(None)).await else {
+    let Ok(fence) = crate::path_gate::entry(state.workspace.gate.fence(None, None)).await else {
         return Err(ResetError::Busy);
     };
     let Some(cell) = cell_guard.take() else {
@@ -4309,6 +4309,7 @@ mod tests {
         );
         assert!(crate::path_gate::top_level(state.gate.admit(
             crate::path_gate::Op::Read,
+            state.gate.test_generation(),
             vec!["other.md".to_owned()],
             None,
         ))
@@ -4348,14 +4349,19 @@ mod tests {
         let state = test.state.clone();
         // A swap's first fence closed the gate; a lifecycle close holds a
         // path through it.
-        let fence = top_level(state.gate.fence(None))
+        let fence = top_level(state.gate.fence(None, None))
             .await
             .expect("a free tree");
         fence.close();
         drop(fence);
-        let lease = top_level(state.gate.admit(Op::Close, vec!["a.md".to_owned()], None))
-            .await
-            .expect("lifecycle work is admitted through a closed gate");
+        let lease = top_level(state.gate.admit(
+            Op::Close,
+            state.gate.test_generation(),
+            vec!["a.md".to_owned()],
+            None,
+        ))
+        .await
+        .expect("lifecycle work is admitted through a closed gate");
         let attempts = state.gate.test_attempts();
         let filling = tokio::spawn(top_level({
             let state = state.clone();
@@ -4449,6 +4455,7 @@ mod tests {
             let start = std::time::Instant::now();
             let refused = crate::path_gate::top_level(state.gate.admit(
                 crate::path_gate::Op::Write,
+                state.gate.test_generation(),
                 vec!["a.md".to_owned()],
                 None,
             ))
@@ -4465,6 +4472,7 @@ mod tests {
             assert!(state.gate.test_open(), "import {import}: open again");
             let lease = crate::path_gate::top_level(state.gate.admit(
                 crate::path_gate::Op::Read,
+                state.gate.test_generation(),
                 vec!["a.md".to_owned()],
                 None,
             ))

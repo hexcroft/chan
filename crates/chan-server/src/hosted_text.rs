@@ -663,7 +663,12 @@ impl Call {
             .state
             .workspace
             .gate
-            .admit(Op::Write, vec![self.key.clone()], Some(self.deadline))
+            .admit(
+                Op::Write,
+                self.state.workspace.gate.generation_at_call(),
+                vec![self.key.clone()],
+                Some(self.deadline),
+            )
             .await
             .and_then(|lease| in_generation(lease, Some(self.generation)))
             .map_err(|path_gate::Busy| HostedTextError::Busy)?;

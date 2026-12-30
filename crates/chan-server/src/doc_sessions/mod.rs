@@ -15277,7 +15277,13 @@ impl DocRegistry {
         cutoff: Option<tokio::time::Instant>,
         generation: Option<u64>,
     ) -> Result<DocRead, Busy> {
-        let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Read, path, cutoff)).await?;
+        let (lease, pin) = path_gate::entry(self.admit_pinned(
+            Op::Read,
+            self.gate.generation_at_call(),
+            path,
+            cutoff,
+        ))
+        .await?;
         let lease = in_generation(lease, generation)?;
         let hold = PathHold { lease, _pin: pin };
         let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
@@ -15424,18 +15430,23 @@ impl DocRegistry {
         let _ = inventory.await;
     }
 
-    /// Admit `op` to `path` with the path's history pin, which a prefix
-    /// claim over the path refuses: the gate then tries again every 10 ms
-    /// until the admission's deadline.
+    /// Admit `op` to `path` in the generation `expected` with the path's
+    /// history pin, which a prefix claim over the path refuses: the gate then
+    /// tries again every 10 ms until the admission's deadline.
     async fn admit_pinned(
         &self,
         op: Op,
+        expected: u64,
         path: &str,
         cutoff: Option<tokio::time::Instant>,
     ) -> Result<(Lease, lineage::index::Pin), Busy> {
         let plan = || Ok::<_, std::convert::Infallible>(vec![path.to_owned()]);
         let pin = |_: &[String]| Ok(self.histories.try_pin(path));
-        match self.gate.admit_fenced(op, cutoff, plan, pin).await {
+        match self
+            .gate
+            .admit_fenced(op, expected, cutoff, plan, pin)
+            .await
+        {
             Ok(admitted) => Ok(admitted),
             Err(Refused::Busy) => Err(Busy),
             Err(Refused::Failed(never)) => match never {},
@@ -15446,7 +15457,7 @@ impl DocRegistry {
     /// attach loads it.
     #[cfg(test)]
     async fn pin_path(&self, path: &str) -> (Lease, lineage::index::Pin) {
-        path_gate::entry(self.admit_pinned(Op::Attach, path, None))
+        path_gate::entry(self.admit_pinned(Op::Attach, self.gate.test_generation(), path, None))
             .await
             .expect("a test's path is admitted")
     }
@@ -15552,7 +15563,7 @@ impl DocRegistry {
         }
         loop {
             let (guard, pin) = self
-                .admit_pinned(Op::Write, path, cutoff)
+                .admit_pinned(Op::Write, self.gate.generation_at_call(), path, cutoff)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
             let guard = in_generation(guard, generation).map_err(|Busy| AttachError::Busy)?;
@@ -15594,7 +15605,13 @@ impl DocRegistry {
         cutoff: Option<tokio::time::Instant>,
         generation: Option<u64>,
     ) -> Result<PathHold, Busy> {
-        let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Write, path, cutoff)).await?;
+        let (lease, pin) = path_gate::entry(self.admit_pinned(
+            Op::Write,
+            self.gate.generation_at_call(),
+            path,
+            cutoff,
+        ))
+        .await?;
         let lease = in_generation(lease, generation)?;
         Ok(PathHold { lease, _pin: pin })
     }
@@ -15684,7 +15701,11 @@ impl DocRegistry {
             .map_err(|Busy| Refused::Busy)?;
         let plan = || Ok::<_, std::convert::Infallible>(vec![folder.to_owned(), path.to_owned()]);
         let pin = |_: &[String]| Ok(self.histories.try_pin(path));
-        let (lease, pin) = match self.gate.admit_fenced(Op::Write, cutoff, plan, pin).await {
+        let (lease, pin) = match self
+            .gate
+            .admit_fenced(Op::Write, self.gate.generation_at_call(), cutoff, plan, pin)
+            .await
+        {
             Ok(admitted) => admitted,
             Err(Refused::Busy) => return Err(Refused::Busy),
             Err(Refused::Failed(never)) => match never {},
@@ -15838,7 +15859,17 @@ impl DocRegistry {
             let plan =
                 || Ok::<_, std::convert::Infallible>(vec![folder.to_owned(), path.to_owned()]);
             let pin = |_: &[String]| Ok(self.histories.try_pin(path));
-            let (guard, pin) = match self.gate.admit_fenced(op, Some(deadline), plan, pin).await {
+            let (guard, pin) = match self
+                .gate
+                .admit_fenced(
+                    op,
+                    self.gate.generation_at_call(),
+                    Some(deadline),
+                    plan,
+                    pin,
+                )
+                .await
+            {
                 Ok(admitted) => admitted,
                 Err(Refused::Busy) => return Err(UploadAdmitError::Busy),
                 Err(Refused::Failed(never)) => match never {},
@@ -15982,7 +16013,12 @@ impl DocRegistry {
         self.ensure_inventory(workspace).await;
         loop {
             let mut guards = self
-                .admit_pinned(Op::Attach, path, request.admit_by)
+                .admit_pinned(
+                    Op::Attach,
+                    self.gate.generation_at_call(),
+                    path,
+                    request.admit_by,
+                )
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
             // A move, a folder's delete or a file's on another device holds
@@ -16171,7 +16207,10 @@ impl DocRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let (held, pin) = match self.admit_pinned(Op::Recover, &path, None).await {
+            let (held, pin) = match self
+                .admit_pinned(Op::Recover, self.gate.generation_at_call(), &path, None)
+                .await
+            {
                 Ok(admitted) => admitted,
                 Err(Busy) => {
                     tracing::warn!(
@@ -16391,7 +16430,10 @@ impl DocRegistry {
             if !(intent || due || recovery_pending) {
                 continue;
             }
-            let Some(cover) = self.gate.try_admit(Op::Flush, &session.path) else {
+            let Some(cover) =
+                self.gate
+                    .try_admit(Op::Flush, self.gate.generation_at_call(), &session.path)
+            else {
                 continue;
             };
             // A move, a folder's delete or a file's on another device holds
@@ -16451,7 +16493,10 @@ impl DocRegistry {
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
             // next pass looks again.
-            let Some(_path) = self.gate.try_admit(Op::Reap, &session.path) else {
+            let Some(_path) =
+                self.gate
+                    .try_admit(Op::Reap, self.gate.generation_at_call(), &session.path)
+            else {
                 continue;
             };
             let (Ok(_io), Ok(slot)) = (session.io_lock.try_lock(), session.record_slot.try_lock())
@@ -16676,7 +16721,12 @@ impl DocRegistry {
     async fn close_admission(&self, path: &str) -> Option<Lease> {
         match self
             .gate
-            .admit(Op::Close, vec![path.to_owned()], None)
+            .admit(
+                Op::Close,
+                self.gate.generation_at_call(),
+                vec![path.to_owned()],
+                None,
+            )
             .await
         {
             Ok(lease) => Some(lease),
@@ -16832,7 +16882,12 @@ impl DocRegistry {
     ) -> String {
         let admitted = self
             .gate
-            .admit(Op::Flush, vec![session.path.clone()], Some(cutoff))
+            .admit(
+                Op::Flush,
+                self.gate.generation_at_call(),
+                vec![session.path.clone()],
+                Some(cutoff),
+            )
             .await;
         match admitted {
             Ok(cover) => forced_flush_frame(session, workspace, self_writes, cover).await,
@@ -17074,9 +17129,14 @@ impl DocRegistry {
         path: &str,
         by: tokio::time::Instant,
     ) -> Result<Option<Leaving>, Refused<ChanError>> {
-        let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
-            .await
-            .expect("the test's move is admitted");
+        let lease = path_gate::top_level(self.gate.admit(
+            Op::Move,
+            self.gate.test_generation(),
+            vec![path.to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test's move is admitted");
         self.prepare_for_move(path, by, &lease).await
     }
 
@@ -17095,9 +17155,14 @@ impl DocRegistry {
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
     ) -> (MoveWrite, Option<Leaving>) {
-        let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
-            .await
-            .expect("the test's move is admitted");
+        let lease = path_gate::top_level(self.gate.admit(
+            Op::Move,
+            self.gate.test_generation(),
+            vec![path.to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test's move is admitted");
         let by = tokio::time::Instant::now() + path_gate::ADMISSION_WAIT;
         let leaving = match self.prepare_for_move(path, by, &lease).await {
             Ok(Some(leaving)) => leaving,
@@ -17215,10 +17280,19 @@ impl DocRegistry {
             let admitted = match wait {
                 Wait::Deadline => self
                     .gate
-                    .admit(Op::Reconcile, vec![session.path.clone()], None)
+                    .admit(
+                        Op::Reconcile,
+                        self.gate.generation_at_call(),
+                        vec![session.path.clone()],
+                        None,
+                    )
                     .await
                     .ok(),
-                Wait::Never => self.gate.try_admit(Op::Reconcile, &session.path),
+                Wait::Never => self.gate.try_admit(
+                    Op::Reconcile,
+                    self.gate.generation_at_call(),
+                    &session.path,
+                ),
             };
             let Some(cover) = admitted else {
                 session.lock_state().fold_owed = true;
@@ -17232,12 +17306,17 @@ impl DocRegistry {
         }
         let admitted = match wait {
             Wait::Deadline => self
-                .admit_pinned(Op::Reconcile, &session.path, None)
+                .admit_pinned(
+                    Op::Reconcile,
+                    self.gate.generation_at_call(),
+                    &session.path,
+                    None,
+                )
                 .await
                 .ok(),
             Wait::Never => self
                 .gate
-                .try_admit(Op::Reconcile, &session.path)
+                .try_admit(Op::Reconcile, self.gate.generation_at_call(), &session.path)
                 .and_then(|lease| Some((lease, self.histories.try_pin(&session.path)?))),
         };
         let Some(guards) = admitted else {
@@ -20635,9 +20714,15 @@ pub(crate) const GATE_BOUND: Duration = Duration::from_secs(20);
 /// leases. Shared with the drawing sessions' tests.
 #[cfg(test)]
 pub(crate) async fn test_cover(path: &str) -> Lease {
-    path_gate::top_level(PathGate::enabled().admit(Op::Flush, vec![path.to_owned()], None))
-        .await
-        .expect("a gate of the test's own admits at once")
+    let gate = PathGate::enabled();
+    path_gate::top_level(gate.admit(
+        Op::Flush,
+        gate.test_generation(),
+        vec![path.to_owned()],
+        None,
+    ))
+    .await
+    .expect("a gate of the test's own admits at once")
 }
 
 /// Run the task `start` spawns while each record write or removal of
@@ -23549,6 +23634,7 @@ mod tests {
         ws.remove("a.md").unwrap();
         let lease = path_gate::top_level(registry.gate().admit(
             Op::Delete,
+            registry.gate().test_generation(),
             vec!["a.md".to_owned()],
             None,
         ))
@@ -23579,11 +23665,12 @@ mod tests {
     /// A lease on `a.md` from `fx`'s registry's own gate, as a create's or a
     /// move's caller holds one over a destination.
     async fn destination_lease(fx: &Fixture) -> Lease {
-        path_gate::top_level(
-            fx.registry
-                .gate()
-                .admit(Op::Write, vec!["a.md".to_owned()], None),
-        )
+        path_gate::top_level(fx.registry.gate().admit(
+            Op::Write,
+            fx.registry.gate().test_generation(),
+            vec!["a.md".to_owned()],
+            None,
+        ))
         .await
         .expect("the test's admission of the destination")
     }
@@ -38358,6 +38445,7 @@ mod tests {
             }
             let held = path_gate::top_level(fx.registry.gate().admit(
                 Op::Attach,
+                fx.registry.gate().test_generation(),
                 vec!["a.md".to_owned()],
                 None,
             ))
@@ -59348,11 +59436,12 @@ mod tests {
         /// A lease on `path` in `fx`'s gate, held as another operation holds
         /// the path between its admission and its release.
         async fn hold(fx: &Fixture, path: &str) -> Lease {
-            path_gate::top_level(
-                fx.registry
-                    .gate()
-                    .admit(Op::Attach, vec![path.to_owned()], None),
-            )
+            path_gate::top_level(fx.registry.gate().admit(
+                Op::Attach,
+                fx.registry.gate().test_generation(),
+                vec![path.to_owned()],
+                None,
+            ))
             .await
             .expect("the test holds the path")
         }
@@ -59665,11 +59754,12 @@ mod tests {
         /// A move of `path` of the test's own, admitted as the seams admit
         /// theirs.
         async fn own_move(fx: &Fixture, path: &str) -> Lease {
-            path_gate::top_level(
-                fx.registry
-                    .gate
-                    .admit(Op::Move, vec![path.to_owned()], None),
-            )
+            path_gate::top_level(fx.registry.gate.admit(
+                Op::Move,
+                fx.registry.gate.test_generation(),
+                vec![path.to_owned()],
+                None,
+            ))
             .await
             .expect("the test's move is admitted")
         }

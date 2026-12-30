@@ -1147,6 +1147,7 @@ mod tests {
         let (address, server) = serve(Arc::clone(&state)).await;
         let held = crate::path_gate::top_level(state.gate.admit(
             crate::path_gate::Op::Attach,
+            state.gate.test_generation(),
             vec!["b.excalidraw".to_owned()],
             None,
         ))
@@ -2220,7 +2221,11 @@ mod tests {
         let tree_exclusive = crate::path_gate::top_level(async {
             state
                 .gate
-                .try_admit(crate::path_gate::Op::Flush, "c.md")
+                .try_admit(
+                    crate::path_gate::Op::Flush,
+                    state.gate.test_generation(),
+                    "c.md",
+                )
                 .is_none()
         })
         .await

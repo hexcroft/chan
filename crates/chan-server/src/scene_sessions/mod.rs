@@ -2648,7 +2648,12 @@ impl SceneRegistry {
             // could not represent).
             let lease = self
                 .gate
-                .admit(Op::Attach, vec![path.to_owned()], None)
+                .admit(
+                    Op::Attach,
+                    self.gate.generation_at_call(),
+                    vec![path.to_owned()],
+                    None,
+                )
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
             // A move or a delete holds the session: the canvas dials again and
@@ -2803,7 +2808,16 @@ impl SceneRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let lease = match self.gate.admit(Op::Recover, vec![path.clone()], None).await {
+            let lease = match self
+                .gate
+                .admit(
+                    Op::Recover,
+                    self.gate.generation_at_call(),
+                    vec![path.clone()],
+                    None,
+                )
+                .await
+            {
                 Ok(lease) => lease,
                 Err(Busy) => {
                     tracing::warn!(
@@ -2929,7 +2943,10 @@ impl SceneRegistry {
             if !(due || recovery_pending) {
                 continue;
             }
-            let Some(cover) = self.gate.try_admit(Op::Flush, &session.path) else {
+            let Some(cover) =
+                self.gate
+                    .try_admit(Op::Flush, self.gate.generation_at_call(), &session.path)
+            else {
                 continue;
             };
             // A move or a delete holds the session: what it owes stays in its
@@ -2970,7 +2987,10 @@ impl SceneRegistry {
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
             // next pass looks again.
-            let Some(_path) = self.gate.try_admit(Op::Reap, &session.path) else {
+            let Some(_path) =
+                self.gate
+                    .try_admit(Op::Reap, self.gate.generation_at_call(), &session.path)
+            else {
                 continue;
             };
             // Left for a later pass while a write of it is in flight, as
@@ -3161,7 +3181,12 @@ impl SceneRegistry {
     async fn close_admission(&self, path: &str) -> Option<Lease> {
         match self
             .gate
-            .admit(Op::Close, vec![path.to_owned()], None)
+            .admit(
+                Op::Close,
+                self.gate.generation_at_call(),
+                vec![path.to_owned()],
+                None,
+            )
             .await
         {
             Ok(lease) => Some(lease),
@@ -3613,9 +3638,14 @@ impl SceneRegistry {
         &self,
         path: &str,
     ) -> Result<Option<Leaving>, Refused<ChanError>> {
-        let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
-            .await
-            .expect("the test's move is admitted");
+        let lease = path_gate::top_level(self.gate.admit(
+            Op::Move,
+            self.gate.test_generation(),
+            vec![path.to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test's move is admitted");
         self.prepare_for_move(path, &lease)
     }
 
@@ -3633,9 +3663,14 @@ impl SceneRegistry {
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
     ) -> (MoveWrite, Option<Leaving>) {
-        let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
-            .await
-            .expect("the test's move is admitted");
+        let lease = path_gate::top_level(self.gate.admit(
+            Op::Move,
+            self.gate.test_generation(),
+            vec![path.to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test's move is admitted");
         let leaving = match self.prepare_for_move(path, &lease) {
             Ok(Some(leaving)) => leaving,
             Ok(None) => return (MoveWrite::Nothing, None),
@@ -3746,10 +3781,18 @@ impl SceneRegistry {
         let admitted = match wait {
             Wait::Deadline => self
                 .gate
-                .admit(Op::Reconcile, vec![session.path.clone()], None)
+                .admit(
+                    Op::Reconcile,
+                    self.gate.generation_at_call(),
+                    vec![session.path.clone()],
+                    None,
+                )
                 .await
                 .ok(),
-            Wait::Never => self.gate.try_admit(Op::Reconcile, &session.path),
+            Wait::Never => {
+                self.gate
+                    .try_admit(Op::Reconcile, self.gate.generation_at_call(), &session.path)
+            }
         };
         let Some(cover) = admitted else {
             session.lock_state().fold_owed = true;
@@ -6562,13 +6605,13 @@ mod tests {
                 while_fenced.push((refused, attaches(&fx, path).await));
             }
 
-            let root = path_gate::top_level(gate.fence(None))
+            let root = path_gate::top_level(gate.fence(None, None))
                 .await
                 .expect("fixture: a free tree");
             root.close();
             drop(root);
             let while_closed = refused_attach(&fx, path, &session).await;
-            let root = path_gate::top_level(gate.fence(None))
+            let root = path_gate::top_level(gate.fence(None, None))
                 .await
                 .expect("fixture: a free tree");
             root.open();
@@ -9876,10 +9919,14 @@ mod tests {
             .unwrap()
             .insert("strokeColor".into(), "#ff0000".into());
         fx.external_write("b.excalidraw", &body(json!([edited])));
-        let held =
-            path_gate::top_level(gate.admit(Op::Attach, vec!["b.excalidraw".to_owned()], None))
-                .await
-                .expect("the test holds the path");
+        let held = path_gate::top_level(gate.admit(
+            Op::Attach,
+            gate.test_generation(),
+            vec!["b.excalidraw".to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test holds the path");
         let start = tokio::time::Instant::now();
         fx.registry
             .reconcile_event(
@@ -10144,11 +10191,12 @@ mod tests {
         /// A move of `path` of the test's own, admitted as the seams admit
         /// theirs.
         async fn own_move(fx: &Fixture, path: &str) -> Lease {
-            path_gate::top_level(
-                fx.registry
-                    .gate
-                    .admit(Op::Move, vec![path.to_owned()], None),
-            )
+            path_gate::top_level(fx.registry.gate.admit(
+                Op::Move,
+                fx.registry.gate.test_generation(),
+                vec![path.to_owned()],
+                None,
+            ))
             .await
             .expect("the test's move is admitted")
         }
@@ -11099,9 +11147,14 @@ mod tests {
         /// A delete of `paths` of the test's own, admitted as the seams admit
         /// theirs.
         async fn own_delete(fx: &Fixture, paths: &[&str]) -> Lease {
-            path_gate::top_level(fx.registry.gate.admit(Op::Delete, owned(paths), None))
-                .await
-                .expect("the test's delete is admitted")
+            path_gate::top_level(fx.registry.gate.admit(
+                Op::Delete,
+                fx.registry.gate.test_generation(),
+                owned(paths),
+                None,
+            ))
+            .await
+            .expect("the test's delete is admitted")
         }
 
         /// `paths` as a hold takes them.

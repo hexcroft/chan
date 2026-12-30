@@ -551,6 +551,7 @@ async fn write_team_batch(
             .admit_mutation(
                 &workspace,
                 crate::path_gate::Op::Create,
+                state.workspace.gate.generation_at_call(),
                 &claims,
                 &folders.exact_keys(),
                 cutoff,

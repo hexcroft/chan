@@ -296,11 +296,13 @@ mod tests {
     async fn the_gate_records_each_admission_it_grants() {
         let gate = PathGate::enabled();
         assert_eq!(gate.test_witness().admissions(), []);
-        let waited = top_level(gate.admit(Op::Read, vec!["a.md".into()], None))
-            .await
-            .expect("admitted");
+        let waited =
+            top_level(gate.admit(Op::Read, gate.test_generation(), vec!["a.md".into()], None))
+                .await
+                .expect("admitted");
         drop(waited);
-        let tried = top_level(async { gate.try_admit(Op::Flush, "b.md") }).await;
+        let tried =
+            top_level(async { gate.try_admit(Op::Flush, gate.test_generation(), "b.md") }).await;
         assert!(tried.is_some());
         assert_eq!(
             gate.test_witness().admissions(),
@@ -319,9 +321,11 @@ mod tests {
         );
         // An admission that is refused leaves none.
         gate.test_close();
-        assert!(top_level(gate.admit(Op::Read, vec!["c.md".into()], None))
-            .await
-            .is_err());
+        assert!(
+            top_level(gate.admit(Op::Read, gate.test_generation(), vec!["c.md".into()], None))
+                .await
+                .is_err()
+        );
         assert_eq!(gate.test_witness().admissions().len(), 2);
     }
 }

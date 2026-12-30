@@ -337,7 +337,14 @@ impl AppState {
         cutoff: Option<tokio::time::Instant>,
     ) -> Result<MutationPaths, crate::path_gate::Refused<chan_workspace::ChanError>> {
         self.workspace
-            .admit_mutation(workspace, op, prefixes, exact, cutoff)
+            .admit_mutation(
+                workspace,
+                op,
+                self.gate.test_generation(),
+                prefixes,
+                exact,
+                cutoff,
+            )
             .await
     }
 }

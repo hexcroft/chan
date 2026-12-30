@@ -733,7 +733,14 @@ async fn admit_promotion(
     let (prefixes, exact) = promotion_keys(plan);
     let admitted = state
         .workspace
-        .admit_mutation(workspace, Op::Create, &prefixes, &exact, Some(deadline))
+        .admit_mutation(
+            workspace,
+            Op::Create,
+            state.workspace.gate.generation_at_call(),
+            &prefixes,
+            &exact,
+            Some(deadline),
+        )
         .await;
     match admitted {
         Ok(paths) => Ok(paths),
@@ -3400,7 +3407,8 @@ mod tests {
     async fn reads(fx: &Promo, path: &str) -> bool {
         let (gate, path) = (Arc::clone(&fx.state.gate), path.to_owned());
         crate::path_gate::top_level(async move {
-            gate.try_admit(crate::path_gate::Op::Read, &path).is_some()
+            gate.try_admit(crate::path_gate::Op::Read, gate.test_generation(), &path)
+                .is_some()
         })
         .await
     }

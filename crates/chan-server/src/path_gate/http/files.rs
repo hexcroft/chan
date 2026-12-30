@@ -1445,6 +1445,7 @@ impl TenantWorkspace {
                                     .admit_mutation(
                                         &workspace,
                                         crate::path_gate::Op::Resolve,
+                                        state.workspace.gate.generation_at_call(),
                                         std::slice::from_ref(&path),
                                         &[],
                                         Some(cutoff),
@@ -1603,6 +1604,7 @@ impl TenantWorkspace {
                         .gate
                         .admit(
                             crate::path_gate::Op::Resolve,
+                            state.workspace.gate.generation_at_call(),
                             vec![session.path.clone()],
                             None,
                         )
@@ -4192,7 +4194,12 @@ async fn open_text(
         let admitted = state
             .workspace
             .gate
-            .admit(crate::path_gate::Op::Write, keys, stage.cutoff(cutoff))
+            .admit(
+                crate::path_gate::Op::Write,
+                state.workspace.gate.generation_at_call(),
+                keys,
+                stage.cutoff(cutoff),
+            )
             .await
             .and_then(|lease| {
                 crate::path_gate::doc_sessions::in_generation(lease, stage.generation())
@@ -4912,6 +4919,7 @@ async fn take_back_written_folders(
                 .gate
                 .admit(
                     crate::path_gate::Op::Write,
+                    state.workspace.gate.generation_at_call(),
                     vec![owned.path().to_owned()],
                     None,
                 )
@@ -5492,7 +5500,12 @@ async fn unconflicted_view(
     let Ok(lease) = state
         .workspace
         .gate
-        .admit(crate::path_gate::Op::Write, vec![path.to_owned()], None)
+        .admit(
+            crate::path_gate::Op::Write,
+            state.workspace.gate.generation_at_call(),
+            vec![path.to_owned()],
+            None,
+        )
         .await
     else {
         return Err(crate::error::path_busy_response());
@@ -6156,6 +6169,7 @@ async fn write_via_session(
         .gate
         .admit(
             crate::path_gate::Op::Write,
+            state.workspace.gate.generation_at_call(),
             vec![session.path.clone()],
             None,
         )
@@ -6372,6 +6386,7 @@ pub(crate) async fn write_session_under(
             .gate
             .admit(
                 crate::path_gate::Op::Flush,
+                state.workspace.gate.generation_at_call(),
                 vec![session.path.clone()],
                 None,
             )
@@ -6742,6 +6757,7 @@ async fn write_via_scene_session(
         .gate
         .admit(
             crate::path_gate::Op::Write,
+            state.workspace.gate.generation_at_call(),
             vec![session.path.clone()],
             None,
         )
@@ -8212,6 +8228,7 @@ async fn stream_workspace_upload(
         }
         admitted = gate.admit(
             op,
+            gate.generation_at_call(),
             vec![names.folder.clone(), names.lock_key.clone()],
             None,
         ) => admitted,
@@ -16443,7 +16460,14 @@ async fn admit_mutation(
 ) -> Result<MutationPaths, Response> {
     state
         .workspace
-        .admit_mutation(workspace, op, prefixes, exact, cutoff)
+        .admit_mutation(
+            workspace,
+            op,
+            state.workspace.gate.generation_at_call(),
+            prefixes,
+            exact,
+            cutoff,
+        )
         .await
         .map_err(|refused| match refused {
             crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
@@ -23198,6 +23222,7 @@ mod doc_divert_tests {
             .unwrap();
         let held = crate::path_gate::top_level(state.gate.admit(
             crate::path_gate::Op::Attach,
+            state.gate.test_generation(),
             vec!["a.md".to_owned(), "new.md".to_owned()],
             None,
         ))
@@ -30234,7 +30259,10 @@ mod text_safety_tests {
         assert!(release.send(()).is_ok(), "the delete waits at its gap");
         let reached = held.entered();
         let other = crate::path_gate::top_level(async {
-            state.gate.try_admit(Op::Flush, "other.md").is_some()
+            state
+                .gate
+                .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                .is_some()
         })
         .await;
         let under = (
@@ -30307,6 +30335,7 @@ mod text_safety_tests {
             let (deleting, release) = held_delete(&state, "f").await;
             let other = crate::path_gate::top_level(state.gate.admit(
                 Op::Write,
+                state.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -30357,6 +30386,7 @@ mod text_safety_tests {
             let (deleting, release) = held_delete(&state, "f").await;
             let other = crate::path_gate::top_level(state.gate.admit(
                 Op::Write,
+                state.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -30571,7 +30601,10 @@ mod text_safety_tests {
         let reached = held.entered();
         let hidden = hidden_name(&workspace);
         let other = crate::path_gate::top_level(async {
-            state.gate.try_admit(Op::Flush, "other.md").is_some()
+            state
+                .gate
+                .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                .is_some()
         })
         .await;
         let at_hold = (
@@ -31149,6 +31182,7 @@ mod text_safety_tests {
             let _canvas_frames = canvas.take_frames();
             let lease = crate::path_gate::top_level(state.gate.admit(
                 Op::Delete,
+                state.gate.test_generation(),
                 vec!["f/b.excalidraw".to_owned()],
                 None,
             ))
@@ -31742,7 +31776,10 @@ mod text_safety_tests {
         staged.release();
         let reached = checked.entered();
         let other = crate::path_gate::top_level(async {
-            state.gate.try_admit(Op::Flush, "other.md").is_some()
+            state
+                .gate
+                .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                .is_some()
         })
         .await;
         let at_checks = (
@@ -32913,7 +32950,10 @@ mod text_safety_tests {
         };
         let other = || {
             crate::path_gate::top_level(async move {
-                state.gate.try_admit(Op::Flush, "other.md").is_some()
+                state
+                    .gate
+                    .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                    .is_some()
             })
         };
         let at_gap = (
@@ -33046,6 +33086,7 @@ mod text_safety_tests {
             let (deleting, release) = staged_delete_at_gap(state, "f").await;
             let other = crate::path_gate::top_level(state.gate.admit(
                 Op::Write,
+                state.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -33122,6 +33163,7 @@ mod text_safety_tests {
             let (deleting, release) = staged_delete_at_gap(state, "f").await;
             let other = crate::path_gate::top_level(state.gate.admit(
                 Op::Write,
+                state.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -33965,7 +34007,7 @@ mod text_safety_tests {
         let moved = http(state, "POST", "/api/move", r#"{"from":"s","to":"t"}"#)
             .await
             .0;
-        let fenced = crate::path_gate::top_level(state.gate.fence(None))
+        let fenced = crate::path_gate::top_level(state.gate.fence(None, None))
             .now_or_never()
             .is_some_and(|fence| fence.is_ok());
         assert_eq!(
@@ -37721,6 +37763,7 @@ mod text_safety_tests {
         let (moving, release) = held_move_answered(&state, "a.md", "new/a.md").await;
         let other = crate::path_gate::top_level(state.gate.admit(
             Op::Write,
+            state.gate.test_generation(),
             vec!["other.md".to_owned()],
             None,
         ))
@@ -43699,6 +43742,7 @@ mod text_safety_tests {
                         .gate
                         .admit(
                             crate::path_gate::Op::Flush,
+                            state.gate.test_generation(),
                             vec!["b.md".to_string()],
                             Some(cutoff),
                         )
@@ -47217,7 +47261,7 @@ mod text_safety_tests {
                 )
                 .await;
                 let (pinged, attached) = pool_probes(&state, "b.excalidraw").await;
-                let fence = crate::path_gate::top_level(state.gate.fence(None)).await;
+                let fence = crate::path_gate::top_level(state.gate.fence(None, None)).await;
                 assert_eq!(
                     (
                         pinged,
@@ -47272,7 +47316,7 @@ mod text_safety_tests {
                 drop(tx);
                 let status = put_answered(put).await;
                 let (pinged, attached) = pool_probes(&state, "b.excalidraw").await;
-                let fence = crate::path_gate::top_level(state.gate.fence(None)).await;
+                let fence = crate::path_gate::top_level(state.gate.fence(None, None)).await;
                 assert_eq!(
                     (
                         status,
@@ -47749,6 +47793,7 @@ mod text_safety_tests {
         let streaming = folders.settled_since(folders.mark(), &tasks);
         let key = crate::path_gate::top_level(state.gate.admit(
             crate::path_gate::Op::Write,
+            state.gate.test_generation(),
             tasks.clone(),
             None,
         ))
@@ -47976,6 +48021,7 @@ mod text_safety_tests {
                     .gate
                     .admit(
                         crate::path_gate::Op::Write,
+                        state.gate.test_generation(),
                         vec!["t/tasks".to_string()],
                         None,
                     )
@@ -51286,7 +51332,7 @@ mod text_safety_tests {
             .await;
         let drawing_report = start.elapsed();
         let start = tokio::time::Instant::now();
-        let fenced = crate::path_gate::top_level(state.gate.fence(None)).await;
+        let fenced = crate::path_gate::top_level(state.gate.fence(None, None)).await;
         let root_fence = (fenced.is_err(), start.elapsed());
         drop(fenced);
         let in_gap = (
@@ -51402,6 +51448,7 @@ mod text_safety_tests {
             at_move_seam("gap", "a.md", at, &mut moving).await;
             let other = crate::path_gate::top_level(state.gate.admit(
                 Op::Write,
+                state.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -51458,6 +51505,7 @@ mod text_safety_tests {
             let (moving, release) = held_move_answered(&state, "a.md", "new/sub/a.md").await;
             let other = crate::path_gate::top_level(state.gate.admit(
                 Op::Write,
+                state.gate.test_generation(),
                 vec!["other.md".to_owned()],
                 None,
             ))
@@ -51661,6 +51709,7 @@ mod text_safety_tests {
         let (moving, release) = held_move_answered(&state, "a.md", "b.md").await;
         let other = crate::path_gate::top_level(state.gate.admit(
             Op::Write,
+            state.gate.test_generation(),
             vec!["other.md".to_owned()],
             None,
         ))
@@ -51891,10 +51940,14 @@ mod text_safety_tests {
                     Arc::clone(&at_rename),
                 );
                 move || {
-                    let exclusive =
-                        tokio::runtime::Handle::current().block_on(crate::path_gate::top_level(
-                            async { state.gate.try_admit(Op::Flush, "other.md").is_none() },
-                        ));
+                    let exclusive = tokio::runtime::Handle::current().block_on(
+                        crate::path_gate::top_level(async {
+                            state
+                                .gate
+                                .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                                .is_none()
+                        }),
+                    );
                     *at_rename.lock().unwrap() = Some((
                         exclusive,
                         state.gate.test_users("a.md"),
@@ -51922,7 +51975,10 @@ mod text_safety_tests {
         for (from, at, release) in [("a.md", at_a, Some(settle_a)), ("b.md", at_b, None)] {
             at_move_seam("settle", from, at, &mut moving).await;
             let shared = crate::path_gate::top_level(async {
-                state.gate.try_admit(Op::Flush, "other.md").is_some()
+                state
+                    .gate
+                    .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                    .is_some()
             })
             .await;
             at_settle.push((
@@ -52151,7 +52207,10 @@ mod text_safety_tests {
                 let pushed = push_at_end(&page, &workspace, typed).await;
                 let waited = start.elapsed();
                 let exclusive = crate::path_gate::top_level(async {
-                    state.gate.try_admit(Op::Flush, "other.md").is_none()
+                    state
+                        .gate
+                        .try_admit(Op::Flush, state.gate.test_generation(), "other.md")
+                        .is_none()
                 })
                 .await
                     && state.gate.test_users(from) == 1;
@@ -62465,7 +62524,7 @@ mod workspace_upload_ordering_tests {
                 assert!(gate.fences().try_raise(&fence).is_some());
             }
             if arm == "the gate closed" {
-                crate::path_gate::top_level(gate.fence(None))
+                crate::path_gate::top_level(gate.fence(None, None))
                     .await
                     .expect("a free tree")
                     .close();
@@ -65709,7 +65768,7 @@ mod workspace_copy_tests {
         held.reached().await;
         let gate = &fx.state.gate;
         let (before, start) = (gate.test_attempts(), tokio::time::Instant::now());
-        let fenced = crate::path_gate::top_level(gate.fence(None)).await;
+        let fenced = crate::path_gate::top_level(gate.fence(None, None)).await;
         let during = (
             fenced.is_err(),
             start.elapsed(),

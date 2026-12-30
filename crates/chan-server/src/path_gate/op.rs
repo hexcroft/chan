@@ -1110,8 +1110,7 @@ impl TenantWorkspace {
     /// before the effect, in the job that applies it: what it took out of
     /// the cell ([`Self::with_cell_in`]) says nothing of the gate by then.
     pub(in crate::path_gate) fn open_in(&self, expected: u64) -> Result<(), OpRefused> {
-        let (generation, open) = self.gate.sampled();
-        if open && generation == expected {
+        if self.gate.open_in(expected) {
             Ok(())
         } else {
             Err(OpRefused::Busy)

@@ -514,7 +514,14 @@ impl Batch {
         match self
             .state
             .workspace
-            .admit_mutation(&self.workspace, Op::Create, claims, exact, cutoff)
+            .admit_mutation(
+                &self.workspace,
+                Op::Create,
+                self.state.workspace.gate.generation_at_call(),
+                claims,
+                exact,
+                cutoff,
+            )
             .await
         {
             Ok(paths) => Ok(paths),

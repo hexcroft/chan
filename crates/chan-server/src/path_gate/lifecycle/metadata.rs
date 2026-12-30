@@ -28,7 +28,7 @@ use crate::path_gate::indexer::Indexer;
 use crate::path_gate::op::{Admit, Admitted, MetadataImport};
 #[cfg(test)]
 use crate::path_gate::Row;
-use crate::path_gate::{Busy, PathGate, RootFence, TenantWorkspace};
+use crate::path_gate::{Busy, FenceRefused, PathGate, RootFence, TenantWorkspace};
 use crate::routes::metadata::unsaved_text_refusal;
 use crate::state::{AppState, WorkspaceCell};
 use crate::terminal_sessions::CloseReason;
@@ -241,7 +241,7 @@ async fn perform_metadata_import_with(
     // The first root fence, as a reset's: the workspace leaves the cell as the
     // gate closes and begins a new generation, and a fence not had in time
     // answers busy before anything changed.
-    let Ok(fence) = crate::path_gate::entry(state.workspace.gate.fence(None)).await else {
+    let Ok(fence) = crate::path_gate::entry(state.workspace.gate.fence(None, None)).await else {
         return Err(MetadataImportError::Busy);
     };
     let Some(cell) = cell_guard.take() else {
@@ -1282,9 +1282,11 @@ pub(super) fn workspace_search_aggression(
 /// closed only lifecycle work holds the tree, which ends.
 async fn reopening_fence(gate: &Arc<PathGate>) -> RootFence {
     loop {
-        match crate::path_gate::entry(gate.fence(None)).await {
+        match crate::path_gate::entry(gate.fence(None, None)).await {
             Ok(fence) => return fence,
-            Err(Busy) => tracing::warn!(
+            // Asked for no generation, the fence is never stale: its one
+            // refusal is busy.
+            Err(FenceRefused::Busy | FenceRefused::Stale) => tracing::warn!(
                 "the root fence that fills the workspace cell was not had in time; trying again"
             ),
         }
