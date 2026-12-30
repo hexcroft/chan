@@ -16,12 +16,9 @@
 //! whose names show neither is held. Every other move is reported pending,
 //! with what it waits for, and nothing more of it is changed.
 //!
-//! In the user's tree a pass unlinks only a placeholder its move's record
-//! witnesses at a private name, by the placeholder's number, and syncs
-//! directories; it renames and links nothing, and what else it finds at a
-//! private name is owed or kept, never unlinked. It writes held envelopes
-//! and removes open records, held envelopes that hold nothing back and
-//! done records past their keeping time, through the store's own calls.
+//! In the user's tree a pass removes witnessed placeholders and redundant
+//! links. A private entry with no visible name goes back to the source or
+//! to a recorded name beside it, without replacing anything there.
 //!
 //! [`Workspace::replay_moves`]: crate::Workspace::replay_moves
 
@@ -35,7 +32,7 @@ use crate::move_intent::{
     DoneMapping, HeldMove, HeldPath, LiveOwner, MoveIntent, MoveStore, PrivateDebt, PrivateRole,
     Scan,
 };
-use crate::move_private::{folder_of, names_gone, remove_own, NameAt};
+use crate::move_private::{folder_of, look_named, names_gone, remove_own, restore_private, NameAt};
 use crate::move_volume::{root_matches, stamp_proves};
 use crate::rooted_fs::{EntryObservation, PrivateLook, RootedFs, Unproved};
 use crate::sidecar_store::Outcome;
@@ -133,8 +130,8 @@ pub enum PendingCause {
     /// name, the source, the destination or the workspace root could not be
     /// observed; a placeholder could not be removed and proved gone; what
     /// was found could not be made durable (the syncs, and the looks and
-    /// the observations made again after them); a private name holds the
-    /// move's entry, which a replay does not take back from there; the
+    /// the observations made again after them); a private entry could
+    /// not be restored or proved durable at its visible name; the
     /// entry of a move that did more than reserve its private names is at
     /// its source, and its record names a history, a file or an entry of
     /// the editor store, which a replay does not take back, whether or not
@@ -147,11 +144,9 @@ pub enum PendingCause {
     /// no folder was found on the way to it, or the workspace root is not
     /// the one its record was written under.
     OtherParent,
-    /// A private name of the move holds an entry that is neither the
-    /// move's entry nor the placeholder its record witnesses there (the
-    /// move's entry at its spare is such an entry): the entry is kept, and
-    /// the move is reported so, with that name, by this replay and every
-    /// later one, with nothing of it removed or written.
+    /// A private name holds an unknown entry, a directory also appears at
+    /// a visible name, or no candidate beside the source was free. The
+    /// private entry stays in place and the report names it.
     PrivateUnresolved,
     /// The move's done record could not be proved durable at its name.
     DoneUncertain,
@@ -204,11 +199,12 @@ impl ReplayPass {
 }
 
 /// The private names a move's record may seal, in the sequence they are
-/// looked at and judged: the private name, the probe name and the spare.
-const PRIVATE_ROLES: [PrivateRole; 3] = [
+/// looked at and judged. The last name is visible and never unlinked.
+pub(crate) const PRIVATE_ROLES: [PrivateRole; 4] = [
     PrivateRole::PrivateLeaf,
     PrivateRole::ProbeLeaf,
     PrivateRole::CaseSpare,
+    PrivateRole::Beside,
 ];
 
 /// One private name a move's record names, as a look found it
@@ -422,8 +418,8 @@ pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
             .then_with(|| ids.0.cmp(ids.1))
     });
     let now = SystemTime::now();
-    for group in groups {
-        let (found, landed) = decide(fs, store, &group, now);
+    for mut group in groups {
+        let (found, landed) = decide(fs, store, &mut group, now);
         let landed = group.record.filter(|_| landed).map(|(open, _)| open);
         finish(fs, group.owned, found, landed, &mut pass);
     }
@@ -529,7 +525,12 @@ fn finish(
 /// their barriers alone, and answer what is reported of it, and whether its
 /// entry landed at its destination, so that it goes on to be finished with
 /// the open record the group holds.
-fn decide(fs: &RootedFs, store: &MoveStore, group: &Group, now: SystemTime) -> (ReplayPass, bool) {
+fn decide(
+    fs: &RootedFs,
+    store: &MoveStore,
+    group: &mut Group,
+    now: SystemTime,
+) -> (ReplayPass, bool) {
     let mut found = ReplayPass::default();
     let owned = &group.owned;
     let (record, held) = (&group.record, &group.held);
@@ -557,7 +558,7 @@ fn decide(fs: &RootedFs, store: &MoveStore, group: &Group, now: SystemTime) -> (
     }
 
     let mut landed = false;
-    match (record, held) {
+    match (&mut group.record, held) {
         (Some((done, _)), None) if done.is_done() => {
             match store.prune_owned(done, now) {
                 Outcome::Done(true) => {}
@@ -829,8 +830,8 @@ enum Landing {
 /// replay and every later one; the move's entry at the spare is such an
 /// entry, since no leg puts it there. Each placeholder the record
 /// witnesses is removed ([`placeholder_removed`]) and then counts as
-/// nothing. A private name that holds the move's entry keeps the move
-/// pending with nothing more done. Then each folder that holds a private
+/// nothing. The move's entry at a private name must have a durable visible
+/// name before its last private link goes. Then each folder that holds a private
 /// name is synced and each name looked at again, and must hold nothing in
 /// the folder its first look found ([`closing_barrier`]).
 ///
@@ -842,11 +843,11 @@ fn replayed(
     fs: &RootedFs,
     store: &MoveStore,
     owned: &Owned,
-    open: &MoveIntent,
+    open: &mut MoveIntent,
     root: Result<Option<FileNumber>>,
     found: &mut ReplayPass,
 ) -> bool {
-    let intent = open.intent_id();
+    let intent = owned.intent_id.as_str();
     let root_number = match root {
         Ok(Some(number)) => number,
         // Under another root nothing the record seals is judged: a private
@@ -889,6 +890,7 @@ fn replayed(
 
     let holds: Vec<(&PrivateFinding, Holds)> = findings
         .iter()
+        .filter(|finding| finding.role != PrivateRole::Beside)
         .map(|finding| (finding, private_holds(open, finding, &root_number)))
         .collect();
     if let Some((finding, _)) = holds.iter().find(|(_, held)| *held == Holds::Other) {
@@ -907,14 +909,64 @@ fn replayed(
             return false;
         }
     }
-    // A replay does not take the entry back from a private name.
-    if let Some((finding, _)) = holds
+    let mut source = visible_holds(open, &source, &root_number);
+    let mut destination = visible_holds(open, &destination, &root_number);
+    let beside = findings
         .iter()
-        .find(|(_, held)| matches!(held, Holds::Entry(_)))
-    {
-        let pending = owned.pending(PendingCause::Unobserved, Some(&finding.path));
-        found.pending.push(pending);
-        return false;
+        .find(|name| name.role == PrivateRole::Beside);
+    let mut beside = beside.map(|name| private_holds(open, name, &root_number));
+    let links: Vec<_> = holds
+        .iter()
+        .filter_map(|(finding, held)| match held {
+            Holds::Entry(number) => Some((*finding, *number)),
+            _ => None,
+        })
+        .collect();
+    if let Some((first, number)) = links.first().copied() {
+        let Some(parent) = findings.iter().find(|f| f.role == PrivateRole::PrivateLeaf) else {
+            found
+                .pending
+                .push(owned.pending(PendingCause::Unproved, None));
+            return false;
+        };
+        let mut recovery = Recovery {
+            fs,
+            store,
+            open,
+            number,
+            parent,
+        };
+        match recovery.restore(&links, source, destination, beside) {
+            Ok(()) => {}
+            Err(cause) => {
+                let name = (cause != PendingCause::Unproved).then_some(first.path.as_str());
+                found.pending.push(owned.pending(cause, name));
+                return false;
+            }
+        }
+        // Publication may have changed either spelling, including on a
+        // volume that folds the two names together.
+        let observe = |path: &str| {
+            let observation = fs.observe_entry(path, open.is_folder());
+            (!matches!(observation, EntryObservation::Unobserved(_)))
+                .then(|| visible_holds(open, &observation, &root_number))
+        };
+        let (Some(src), Some(dst)) = (observe(open.src()), observe(open.dst())) else {
+            found
+                .pending
+                .push(owned.pending(PendingCause::Unobserved, None));
+            return false;
+        };
+        (source, destination) = (src, dst);
+        if let Some(path) = open.sealed(PrivateRole::Beside) {
+            beside = observe(&path);
+            if beside.is_none() {
+                found
+                    .pending
+                    .push(owned.pending(PendingCause::Unobserved, Some(&path)));
+                return false;
+            }
+        }
     }
 
     // What the private names hold now is made durable before anything is
@@ -925,8 +977,20 @@ fn replayed(
         found.pending.push(pending);
         return false;
     }
-    let source = visible_holds(open, &source, &root_number);
-    let destination = visible_holds(open, &destination, &root_number);
+    if let Some(Holds::Entry(number)) = beside {
+        let path = open.sealed(PrivateRole::Beside);
+        if !path
+            .as_deref()
+            .is_some_and(|path| visible_durable(fs, path, open.is_folder(), number).is_ok())
+        {
+            found
+                .pending
+                .push(owned.pending(PendingCause::Unobserved, path.as_deref()));
+            return false;
+        }
+        ambiguous(store, owned, open, found);
+        return false;
+    }
     match landing(source, destination) {
         Landing::AtDestination(number) => at_destination(fs, owned, open, number, found),
         Landing::AtSource(number) => {
@@ -938,6 +1002,169 @@ fn replayed(
             false
         }
     }
+}
+
+/// One proved entry still named privately. A visible copy must survive a
+/// restart before any redundant link can go.
+struct Recovery<'a> {
+    fs: &'a RootedFs,
+    store: &'a MoveStore,
+    open: &'a mut MoveIntent,
+    number: FileNumber,
+    parent: &'a PrivateFinding,
+}
+
+impl Recovery<'_> {
+    fn restore(
+        &mut self,
+        links: &[(&PrivateFinding, FileNumber)],
+        source: Holds,
+        destination: Holds,
+        beside: Option<Holds>,
+    ) -> std::result::Result<(), PendingCause> {
+        let failed = |error: ChanError| {
+            tracing::warn!(%error, "could not restore a move's private entry");
+            PendingCause::Unobserved
+        };
+        let rename = self.open.is_folder() || cfg!(not(unix));
+        let recorded = self.open.sealed(PrivateRole::Beside);
+        let visible = if source == Holds::Entry(self.number) {
+            Some(self.open.src())
+        } else if destination == Holds::Entry(self.number) && (rename || source == Holds::Nothing) {
+            Some(self.open.dst())
+        } else if beside == Some(Holds::Entry(self.number)) {
+            recorded.as_deref()
+        } else {
+            None
+        };
+        if let Some(path) = visible {
+            if self.open.is_folder() {
+                return Err(PendingCause::PrivateUnresolved);
+            }
+            visible_durable(self.fs, path, false, self.number).map_err(failed)?;
+        } else {
+            let first = links[0].0;
+            let from = private_parent(self.fs, first).map_err(failed)?;
+            let private = NameAt {
+                fs: self.fs,
+                parent: &from,
+                rel: &first.path,
+            };
+            // The source parent is sealed by P even when Q is the only
+            // name still holding the file.
+            let dir = private_parent(self.fs, self.parent).map_err(failed)?;
+            let to = NameAt {
+                fs: self.fs,
+                parent: &dir,
+                rel: self.open.src(),
+            };
+            let restored = source == Holds::Nothing
+                && restore_private(&private, &to, self.open.is_folder(), false, self.number)
+                    .map_err(failed)?;
+            if !restored {
+                let path = if beside == Some(Holds::Nothing) {
+                    recorded.ok_or(PendingCause::Unproved)?
+                } else {
+                    self.choose_beside(&dir)?
+                };
+                let to = NameAt {
+                    fs: self.fs,
+                    parent: &dir,
+                    rel: &path,
+                };
+                if !restore_private(&private, &to, self.open.is_folder(), true, self.number)
+                    .map_err(failed)?
+                {
+                    return Err(PendingCause::Unobserved);
+                }
+            }
+            if rename {
+                return Ok(());
+            }
+        }
+        for &(finding, number) in links {
+            let dir = private_parent(self.fs, finding).map_err(failed)?;
+            let path = &finding.path;
+            let at = NameAt {
+                fs: self.fs,
+                parent: &dir,
+                rel: path,
+            };
+            move_point!(self.fs.root(), path, PrivateRemove)
+                .and_then(|()| remove_own(&at, number))
+                .map_err(|error| {
+                    failed(ChanError::io_with_context(
+                        error,
+                        format!("removing {path}"),
+                    ))
+                })?;
+            names_gone(self.fs, folder_of(path), &dir, &[path]).map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    fn choose_beside(
+        &mut self,
+        dir: &cap_std::fs::Dir,
+    ) -> std::result::Result<String, PendingCause> {
+        let leaf = self
+            .open
+            .src()
+            .rsplit('/')
+            .next()
+            .unwrap_or(self.open.src());
+        for n in 1..=16 {
+            let name = crate::rooted_fs::beside_leaf(leaf.as_ref(), n);
+            let name = name.into_string().map_err(|_| PendingCause::Unproved)?;
+            let at = NameAt {
+                fs: self.fs,
+                parent: dir,
+                rel: &name,
+            };
+            if look_named(&at)
+                .map_err(|_| PendingCause::Unobserved)?
+                .is_some()
+            {
+                continue;
+            }
+            let amended = self
+                .open
+                .with_beside(name)
+                .map_err(|_| PendingCause::Unproved)?;
+            let path = amended
+                .sealed(PrivateRole::Beside)
+                .ok_or(PendingCause::Unproved)?;
+            if !matches!(
+                self.store.record_beside(self.open, &amended),
+                Outcome::Done(())
+            ) {
+                return Err(PendingCause::Unproved);
+            }
+            *self.open = amended;
+            return Ok(path);
+        }
+        Err(PendingCause::PrivateUnresolved)
+    }
+}
+
+fn private_parent(fs: &RootedFs, finding: &PrivateFinding) -> Result<cap_std::fs::Dir> {
+    let folder = folder_of(&finding.path);
+    let opened = fs
+        .open_folder_exact(folder)
+        .map_err(|error| ChanError::io_with_context(error, format!("opening {folder}")))?;
+    if let (
+        Some((dir, number)),
+        PrivateLook::Occupied { parent, .. } | PrivateLook::Absent { parent },
+    ) = (opened, &finding.look)
+    {
+        if number == *parent {
+            return Ok(dir);
+        }
+    }
+    Err(ChanError::Io(format!(
+        "the parent of {} changed",
+        finding.path
+    )))
 }
 
 /// Whether the live entry numbered `number` is the one the open record
@@ -1090,6 +1317,7 @@ fn placeholder_removed(
 fn emptied(findings: Vec<PrivateFinding>) -> Vec<PrivateFinding> {
     let emptied = findings
         .into_iter()
+        .filter(|finding| finding.role != PrivateRole::Beside)
         .map(|PrivateFinding { role, path, look }| {
             let look = match look {
                 PrivateLook::Absent { parent } | PrivateLook::Occupied { parent, .. } => {

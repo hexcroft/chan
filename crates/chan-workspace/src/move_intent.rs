@@ -1422,6 +1422,14 @@ impl MoveIntent {
         record_of(wire)
     }
 
+    /// Select a visible name in the sealed source folder. The amended
+    /// record must still pass the same checks as a record read at startup.
+    pub(crate) fn with_beside(&self, leaf: String) -> std::result::Result<Self, &'static str> {
+        let mut wire = self.wire.clone();
+        wire.beside = Some(leaf);
+        record_of(wire)
+    }
+
     /// This open record with its spare taken as its private name: the
     /// spare's name is the private name, the spare's witness the witness
     /// of the placeholder there, and the record seals no spare. A record
@@ -1466,6 +1474,12 @@ impl MoveIntent {
             source.sha256 = hex_of(&image.sha256);
         }
         (full.order, full.created_at, full.installed) = (WIDEST, WIDEST, true);
+        // The widest of the sixteen recovery names ends in " copy 16".
+        // Its extension, including any JSON escapes, stays with the leaf.
+        if full.private_leaf.is_some() {
+            let leaf = full.src.rsplit('/').next().unwrap_or(&full.src);
+            full.beside = Some(format!("{leaf} copy 16"));
+        }
         let witness = match &full.src_identity {
             IdentityWire::Unix(_) => Stamp {
                 dev: Some(WIDEST),
@@ -2920,6 +2934,22 @@ impl MoveStore {
             self.records.root(),
             &rel,
             Durable(crate::move_hooks::Transition::Witnessed)
+        );
+        settled(reached, &rel, ())
+    }
+
+    /// A restore may publish beside the source only after this replacement
+    /// and the sync of its directory have both succeeded.
+    pub(crate) fn record_beside(&self, prior: &MoveIntent, next: &MoveIntent) -> Outcome<()> {
+        let (_claim, rel) = match self.replace_open(prior, next) {
+            Outcome::Done(held) => held,
+            Outcome::NotDone(error) => return Outcome::NotDone(error),
+            Outcome::Unknown(error) => return Outcome::Unknown(error),
+        };
+        let reached = move_point!(
+            self.records.root(),
+            &rel,
+            Durable(crate::move_hooks::Transition::BesideRecorded)
         );
         settled(reached, &rel, ())
     }

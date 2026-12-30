@@ -428,16 +428,17 @@ impl Workspace {
     /// takes none of them back; and one whose entry is at neither alone, or
     /// that is under another root and seals no private name, is held, its
     /// envelope holding every path it carries, and its open record removed.
-    /// An entry found at a private name is never removed. Every other move
+    /// A private entry is restored to the source or to a recorded name
+    /// beside it, without replacing a visible entry. A second landing
+    /// beside the source keeps the move held. Every other move
     /// is pending. Where the test hook that ends a move's replay fails, the
     /// move is reported pending, unobserved, in the place of what was found
     /// and done for it, which stands.
     ///
     /// The call writes held envelopes and removes open records, held
     /// envelopes and done records, each by the store's own calls; it syncs
-    /// directories of the tree and of the store. In the tree it unlinks a
-    /// placeholder a move's record witnesses at a private name, while the
-    /// name holds it, and nothing else; it renames and links nothing there.
+    /// directories of the tree and of the store. It removes only proved
+    /// placeholders and redundant private links from the tree.
     /// `Err` where the store cannot be opened, and where the call could not
     /// go on once it read the store: nothing was then decided.
     pub fn replay_moves(&self) -> Result<MoveReplay> {

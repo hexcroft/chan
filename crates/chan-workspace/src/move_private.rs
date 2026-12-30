@@ -420,6 +420,74 @@ fn rename_no_replace(from: &NameAt<'_>, to: &NameAt<'_>, folder: bool) -> io::Re
     }
 }
 
+/// Restore a private entry without replacing a visible one. Only a
+/// refused rename can send the caller looking for a different name.
+/// A failed sync may already have left the entry at its new name.
+pub(crate) fn restore_private(
+    from: &NameAt<'_>,
+    to: &NameAt<'_>,
+    folder: bool,
+    beside: bool,
+    number: FileNumber,
+) -> Result<bool> {
+    let fs = from.fs;
+    let error =
+        |err| ChanError::io_with_context(err, format!("restoring {} at {}", from.rel, to.rel));
+    let kind = if folder {
+        EntryKind3::Directory
+    } else {
+        EntryKind3::File
+    };
+    let reached = if beside {
+        move_point!(fs.root(), to.rel, BesidePublish)
+    } else {
+        move_point!(fs.root(), to.rel, RestoreSource)
+    };
+    reached.map_err(error)?;
+    if look_named(from).map_err(error)? != Some((number, kind)) {
+        return Err(ChanError::Io(format!(
+            "{} no longer holds the moved entry",
+            from.rel
+        )));
+    }
+    if folder || cfg!(not(unix)) {
+        match rename_no_replace(from, to, folder) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ChanError::Io(format!(
+                    "cannot restore {} by rename",
+                    from.rel
+                )))
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(err) => return Err(error(err)),
+        }
+    } else {
+        #[cfg(unix)]
+        no_replace::link_private(
+            from.parent,
+            OsStr::new(from.leaf()),
+            to.parent,
+            OsStr::new(to.leaf()),
+        )
+        .map_err(error)?;
+    }
+    let parent = folder_of(to.rel);
+    let reached = if beside {
+        move_point!(fs.root(), parent, BesidePublishSync)
+    } else {
+        move_point!(fs.root(), parent, RestoreSourceSync)
+    };
+    synced(reached, to.parent, parent)?;
+    if look_named(to).map_err(error)? != Some((number, kind)) {
+        return Err(ChanError::Io(format!(
+            "the restored entry is missing at {}",
+            to.rel
+        )));
+    }
+    Ok(true)
+}
+
 /// The closing look of a leg: what the move's names hold now, each looked
 /// at through the handle of the folder the leg's own calls acted through,
 /// so that the answer is of what this call did whatever became of the

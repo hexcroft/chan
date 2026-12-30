@@ -271,6 +271,10 @@ pub enum Point {
     /// name again, reached before that name is looked at. Its item is that
     /// folder's root-relative path, the empty string for the root.
     RestoreSourceSync,
+    /// An exclusive link or rename to the recorded path beside the source.
+    BesidePublish,
+    /// The sync of the source folder after publishing beside the source.
+    BesidePublishSync,
     /// The end of the move of the root of a move's histories in its store,
     /// reached once that root is proved at its destination's name or at
     /// none, and with nothing of the store looked at for a move that
@@ -346,6 +350,8 @@ pub enum Transition {
     /// A move's open record that holds the witness of its placeholder is at
     /// its name, in the place of the one that held none.
     Witnessed,
+    /// The open record names the visible path for a displaced entry.
+    BesideRecorded,
     /// A move's open record whose private name is the spare, with the
     /// spare's witness as its placeholder's, is at its name, in the place
     /// of the one that sealed the spare beside the private name.

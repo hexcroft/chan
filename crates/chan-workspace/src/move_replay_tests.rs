@@ -630,6 +630,15 @@ fn child_runs(child: &Child) -> ! {
         "replay" => format!("{:?}", workspace.replay_moves().map(|done| summary(&done))),
         "document" => published(&workspace, FILE, MOVED, carrying(MOVED)),
         "file" => published(&workspace, FILE, MOVED, MoveManifest::default()),
+        #[cfg(unix)]
+        "link" => {
+            let _native_off = crate::no_replace::native_off::scope();
+            published(&workspace, FILE, MOVED, MoveManifest::default())
+        }
+        "case-folder" => {
+            let _fed = move_hooks::feed_case_only(workspace.root(), FOLDER);
+            published(&workspace, FOLDER, "notes/D", MoveManifest::default())
+        }
         "folder" => published(&workspace, FOLDER, FOLDER_MOVED, MoveManifest::default()),
         other => panic!("no scenario {other}"),
     };
@@ -3035,4 +3044,392 @@ fn a_case_is_decided_only_after_its_visible_name_is_durable() {
         picked.len(),
         "the children of the rows this run takes"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_duplicate_left_by_a_killed_restore_is_removed_and_not_restored_again() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "a_duplicate_left_by_a_killed_restore_is_removed_and_not_restored_again",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+    for beside in [false, true] {
+        let (tree, id, _) = killed_move(&test, "link", &tree_at(Point::LinkDest));
+        let _volume = move_hooks::volume(&tree.key);
+        let p = tree.disk(&names(&tree, MOVED).private);
+        let file = snapshot(&p).unwrap();
+        let cut = if beside {
+            std::fs::write(tree.disk(FILE), "foreign").unwrap();
+            Point::BesidePublishSync
+        } else {
+            Point::RestoreSourceSync
+        };
+        move_kill_tests::kill(
+            &test,
+            "replay",
+            &tree_at(cut),
+            &tree.config,
+            tree.root.path(),
+        );
+        let visible = tree.disk(if beside { "notes/a copy.md" } else { FILE });
+        assert_eq!(snapshot(&p).as_ref(), Some(&file));
+        let reports =
+            move_kill_tests::restarts(&tree.config, tree.root.path(), &[], |workspace, _| {
+                let log = move_hooks::log(&[workspace.root()]);
+                let replay = workspace.replay_moves().unwrap();
+                assert!(!log
+                    .entries()
+                    .iter()
+                    .any(|(p, _)| matches!(p, Point::RestoreSource | Point::BesidePublish)));
+                assert_eq!(snapshot(&visible).as_ref(), Some(&file));
+                assert!(!p.exists());
+                if beside {
+                    assert_eq!(std::fs::read(tree.disk(FILE)).unwrap(), b"foreign");
+                }
+                (
+                    summary(&replay),
+                    replay
+                        .held
+                        .first()
+                        .and_then(|h| h.beside().map(str::to_owned)),
+                )
+            });
+        let first = if beside {
+            (held_empty(&id), Some("a copy.md".to_owned()))
+        } else {
+            (restored(&id, FILE, MOVED), None)
+        };
+        assert_eq!(reports, [first, (Summary::default(), None)]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_beside_name_is_recorded_and_proved_before_it_is_published() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "a_beside_name_is_recorded_and_proved_before_it_is_published",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+    for row in ["free", "fault", "replaced", "full"] {
+        let (tree, id, _) = killed_move(&test, "link", &tree_at(Point::LinkDest));
+        let _volume = move_hooks::volume(&tree.key);
+        let p = tree.disk(&names(&tree, MOVED).private);
+        let file = snapshot(&p).unwrap();
+        std::fs::write(tree.disk(FILE), "foreign").unwrap();
+        let copy = tree.disk("notes/a copy.md");
+        if row == "full" {
+            for n in 1..=16 {
+                std::fs::write(
+                    tree.disk("notes")
+                        .join(crate::rooted_fs::beside_leaf("a.md".as_ref(), n)),
+                    "taken",
+                )
+                .unwrap();
+            }
+        }
+        let fails: Vec<_> = matches!(row, "fault" | "replaced")
+            .then(|| Fail {
+                scope: Scope::Store,
+                item: format!("moves/{id}.json"),
+                point: Point::Store(Stage::SwapDirSync),
+            })
+            .into_iter()
+            .collect();
+        let found =
+            move_kill_tests::restarts(&tree.config, tree.root.path(), &fails, |workspace, nth| {
+                let log = move_hooks::log(&[workspace.root(), &tree.store]);
+                let replay = workspace.replay_moves().unwrap();
+                let recorded = Point::Durable(Transition::BesideRecorded);
+                let published = Point::BesidePublish;
+                let steps: Vec<_> = log
+                    .entries()
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| *p == recorded || *p == published)
+                    .collect();
+                assert_eq!(std::fs::read(tree.disk(FILE)).unwrap(), b"foreign");
+                if row == "full" {
+                    assert!(steps.is_empty());
+                    assert_eq!(snapshot(&p).as_ref(), Some(&file));
+                    return Summary {
+                        pending: vec![(
+                            id.clone(),
+                            PendingCause::PrivateUnresolved,
+                            Some(names(&tree, MOVED).private),
+                        )],
+                        ..Summary::default()
+                    } == summary(&replay);
+                }
+                if nth == 0 && !fails.is_empty() {
+                    assert!(steps.is_empty());
+                    assert!(!copy.exists());
+                    assert_eq!(snapshot(&p).as_ref(), Some(&file));
+                    let open: serde_json::Value =
+                        serde_json::from_slice(&open_bytes(&tree, &id).unwrap()).unwrap();
+                    assert_eq!(open["beside"], "a copy.md");
+                    if row == "replaced" {
+                        std::fs::write(&copy, "taken").unwrap();
+                    }
+                    assert_eq!(summary(&replay), undecided(&id, PendingCause::Unproved));
+                } else if nth == 1 && fails.is_empty() {
+                    assert!(steps.is_empty());
+                    assert_eq!(summary(&replay), Summary::default());
+                } else {
+                    let expected = if row == "fault" {
+                        vec![published]
+                    } else {
+                        vec![recorded, published]
+                    };
+                    assert_eq!(steps, expected);
+                    assert_eq!(summary(&replay), held_empty(&id));
+                    let leaf = if row == "replaced" {
+                        assert_eq!(std::fs::read(&copy).unwrap(), b"taken");
+                        "a copy 2.md"
+                    } else {
+                        "a copy.md"
+                    };
+                    assert_eq!(replay.held[0].beside(), Some(leaf));
+                    assert_eq!(
+                        snapshot(&tree.disk("notes").join(leaf)).as_ref(),
+                        Some(&file)
+                    );
+                    assert!(!p.exists());
+                }
+                true
+            });
+        assert_eq!(found, [true, true], "{row}");
+    }
+}
+
+fn restored(id: &str, src: &str, dst: &str) -> Summary {
+    Summary {
+        restored: vec![(id.to_owned(), src.to_owned(), dst.to_owned())],
+        ..Summary::default()
+    }
+}
+
+fn undecided(id: &str, cause: PendingCause) -> Summary {
+    Summary {
+        pending: vec![(id.to_owned(), cause, None)],
+        ..Summary::default()
+    }
+}
+
+fn held_empty(id: &str) -> Summary {
+    Summary {
+        held: vec![(id.to_owned(), vec![], vec![])],
+        ..Summary::default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_link_goes_only_after_its_visible_name_is_synced() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "a_private_link_goes_only_after_its_visible_name_is_synced",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+    for cut in [
+        Point::ProbeLinkSync,
+        Point::LinkDestSync,
+        Point::ProbeRemoveSync,
+    ] {
+        let (tree, id, dispatch) = killed_move(&test, "link", &tree_at(cut));
+        assert_eq!(dispatch, ["Stable", "Link"]);
+        let _volume = move_hooks::volume(&tree.key);
+        let names = names(&tree, MOVED);
+        let landed = cut == Point::LinkDestSync;
+        let (visible, hidden) = if landed {
+            ("archive", &names.private)
+        } else {
+            ("notes", &names.probe)
+        };
+        let absent = cut == Point::ProbeRemoveSync;
+        let faults: Vec<_> = absent
+            .then(|| Fail {
+                scope: Scope::Tree,
+                point: Point::PrivateRemoveSync,
+                item: "archive".into(),
+            })
+            .into_iter()
+            .collect();
+        let reports =
+            move_kill_tests::restarts(&tree.config, tree.root.path(), &faults, |workspace, nth| {
+                let log = move_hooks::log(&[workspace.root(), &tree.store]);
+                let replay = workspace.replay_moves().unwrap();
+                let steps = log.entries();
+                let position = |p, name: &str| {
+                    steps
+                        .iter()
+                        .position(|(point, item)| *point == p && item == name)
+                        .unwrap_or_else(|| panic!("missing {p:?} at {name} in {steps:?}"))
+                };
+                if nth == 0 && !absent {
+                    assert!(
+                        position(Point::VisibleSync, visible)
+                            < position(Point::PrivateRemove, hidden)
+                    );
+                }
+                if absent && nth == 1 {
+                    assert!(
+                        position(Point::PrivateRemoveSync, "archive")
+                            < position(
+                                Point::Store(Stage::DropReread),
+                                &format!("moves/{id}.json")
+                            )
+                    );
+                }
+                (summary(&replay), open_bytes(&tree, &id).is_some())
+            });
+        if landed {
+            for report in reports {
+                assert_eq!(
+                    report,
+                    (
+                        Summary {
+                            resumed: vec![(id.clone(), MoveLeg::Replayed)],
+                            ..Summary::default()
+                        },
+                        true
+                    )
+                );
+            }
+        } else if absent {
+            assert_eq!(
+                reports,
+                [
+                    (undecided(&id, PendingCause::Unobserved), true),
+                    (restored(&id, FILE, MOVED), false)
+                ]
+            );
+        } else {
+            assert_eq!(
+                reports,
+                [
+                    (restored(&id, FILE, MOVED), false),
+                    (Summary::default(), false)
+                ]
+            );
+        }
+        assert!(!tree.disk(&names.private).exists() && !tree.disk(&names.probe).exists());
+        assert_eq!(
+            std::fs::read_to_string(tree.disk(if landed { MOVED } else { FILE })).unwrap(),
+            TEXT
+        );
+    }
+}
+
+#[test]
+fn an_entry_moved_by_rename_goes_back_by_one_rename() {
+    let test = move_kill_tests::test_path(
+        module_path!(),
+        "an_entry_moved_by_rename_goes_back_by_one_rename",
+    );
+    if let Some(child) = move_kill_tests::child() {
+        child_runs(&child);
+    }
+    for row in ["free", "taken", "raced", "cut"] {
+        let (tree, id, dispatch) =
+            killed_move(&test, "case-folder", &tree_at(Point::CaseFirstSync));
+        assert_eq!(dispatch, ["Stable", "CaseOnly"]);
+        let _volume = move_hooks::volume(&tree.key);
+        let _case = move_hooks::feed_case_only(&tree.key, FOLDER);
+        let src = tree.disk(FOLDER);
+        let number = |p: &Path| FileNumber::at_path(p).unwrap().unwrap().0;
+        let record: serde_json::Value =
+            serde_json::from_slice(&open_bytes(&tree, &id).unwrap()).unwrap();
+        let private = tree.disk(&format!(
+            "notes/{}",
+            record["private_leaf"].as_str().unwrap()
+        ));
+        let original = number(&private);
+        let foreign = Arc::new(Mutex::new(None));
+        if row == "taken" {
+            std::fs::create_dir(&src).unwrap();
+            *foreign.lock().unwrap() = Some(number(&src));
+        }
+        let mut faults = Vec::new();
+        if row == "cut" {
+            move_kill_tests::kill(
+                &test,
+                "replay",
+                &tree_at(Point::RestoreSourceSync),
+                &tree.config,
+                tree.root.path(),
+            );
+            faults.push(Fail {
+                scope: Scope::Tree,
+                item: "notes".into(),
+                point: Point::PrivateRemoveSync,
+            });
+        }
+        let reports =
+            move_kill_tests::restarts(&tree.config, tree.root.path(), &faults, |workspace, nth| {
+                let (key, plant, observed) = (tree.key.clone(), src.clone(), Arc::clone(&foreign));
+                let _race = move_hooks::observe(move |step| {
+                    if row == "raced" && step.scope == key && step.point == Point::RestoreSource {
+                        std::fs::create_dir(&plant)?;
+                        *observed.lock().unwrap() = Some(FileNumber::at_path(&plant)?.unwrap().0);
+                    }
+                    Ok(())
+                });
+                let log = move_hooks::log(&[workspace.root()]);
+                let replay = workspace.replay_moves().unwrap();
+                if nth == 0 && row == "free" {
+                    let calls: Vec<_> = log
+                        .entries()
+                        .into_iter()
+                        .filter(|(p, _)| {
+                            matches!(p, Point::RestoreSource | Point::LinkDest | Point::ProbeLink)
+                        })
+                        .collect();
+                    assert_eq!(calls, [(Point::RestoreSource, FOLDER.to_string())]);
+                }
+                (
+                    summary(&replay),
+                    replay
+                        .held
+                        .first()
+                        .and_then(|held| held.beside().map(str::to_owned)),
+                    open_bytes(&tree, &id).is_some(),
+                )
+            });
+        assert!(!private.exists(), "{row}");
+        let restored = (restored(&id, FOLDER, "notes/D"), None, false);
+        let empty = (Summary::default(), None, false);
+        match row {
+            "free" => {
+                assert_eq!(reports, [restored, empty]);
+                assert_eq!(number(&src), original);
+            }
+            "cut" => {
+                assert_eq!(
+                    reports,
+                    [
+                        (undecided(&id, PendingCause::Unobserved), None, true),
+                        restored
+                    ]
+                );
+                assert_eq!(number(&src), original);
+            }
+            _ => {
+                assert_eq!(
+                    reports,
+                    [(held_empty(&id), Some("d copy".into()), false), empty]
+                );
+                assert_eq!(number(&tree.disk("notes/d copy")), original);
+                assert_eq!(Some(number(&src)), *foreign.lock().unwrap());
+                assert!(listed(&src).is_empty());
+            }
+        }
+    }
 }
