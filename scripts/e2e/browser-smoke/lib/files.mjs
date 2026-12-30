@@ -121,14 +121,65 @@ export async function readFiles(page, scope = "") {
   return state;
 }
 
+// Close only while the pill would take this click. Collapsing the whole
+// bar would also hide messages that later actions need to read.
+export async function clearStatusBarCover(page, selector, { timeout = 5_000, interval = 100 } = {}) {
+  const controls = ".app-statusbar button.section-close, .app-statusbar button.status-dismiss";
+  const read = () => page.evaluate(({ selector, controls }) => {
+    const rect = document.querySelector(selector)?.getBoundingClientRect();
+    if (!rect?.width || !rect.height) return null;
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    const pill = hit?.closest?.(".app-statusbar");
+    if (!pill) return null;
+    return {
+      text: pill.textContent.trim(),
+      count: [...document.querySelectorAll(controls)].filter((button) => button.checkVisibility()).length,
+    };
+  }, { selector, controls });
+
+  let cover = await read();
+  for (let i = 0; cover && i < 8; i++) {
+    const close = await page.$(controls);
+    if (close) {
+      try {
+        await close.click();
+      } finally {
+        await close.dispose();
+      }
+    }
+    const before = cover.count;
+    const deadline = Date.now() + (close ? 2_000 : timeout);
+    for (;;) {
+      cover = await read();
+      if (!cover) return;
+      if (close && cover.count < before) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(interval, remaining)));
+    }
+    if (!close) break;
+  }
+  if (cover) throw new Error(`status bar "${cover.text}" still covers ${selector}`);
+}
+
 export async function navigateFiles(page, directory, scope = "") {
   directory = filePath(directory);
   await showFiles(page, scope);
   scope = await paneScope(page, scope);
-  const clear = await page.$(within(scope, 'button[aria-label="Clear filter"]'));
-  if (clear) await clear.click();
+  const clearButton = within(scope, 'button[aria-label="Clear filter"]');
+  const clear = await page.$(clearButton);
+  if (clear) {
+    try {
+      await clearStatusBarCover(page, clearButton);
+      await clear.click();
+    } finally {
+      await clear.dispose();
+    }
+  }
   if ((await readFiles(page, scope)).directory !== directory) {
-    await page.click(within(scope, 'button[aria-label="Enter directory path"]'));
+    const pathButton = within(scope, 'button[aria-label="Enter directory path"]');
+    await clearStatusBarCover(page, pathButton);
+    await page.click(pathButton);
     const input = await page.waitForSelector(within(scope, 'input[aria-label="Directory path"]'), { visible: true });
     await input.click({ count: 3 });
     await page.keyboard.press("Backspace");
