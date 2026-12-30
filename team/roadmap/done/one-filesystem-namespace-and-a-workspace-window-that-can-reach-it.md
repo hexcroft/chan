@@ -4,7 +4,7 @@ Status: SHIPPED in [v0.93.0](../../release/release-v0.93.0.md). File content and
 
 ## What
 
-`cs download PATH` and `cs upload PATH` reach any path the shell's uid can reach when run from a standalone terminal window, and refuse anything outside the workspace root when run from a workspace window. The refusal is `abs_to_workspace_rel` in `crates/chan-server/src/control_socket.rs`, reported as `path escapes workspace root`.
+`cs download PATH` and `cs upload PATH` reach any path the shell's uid can reach when run from a standalone terminal window, and refuse anything outside the workspace root when run from a workspace window. The refusal is `abs_to_workspace_rel` in `crates/chan-server/src/path_gate/control.rs`, reported as `path escapes workspace root`.
 
 This was never a regression. The workspace-less transfer lane was built for standalone terminals and mounted only on the slim tenant (`crates/chan-server/src/routes/transfer.rs`, mounted in `terminal_router`); workspace windows were simply never in its scope. The result is one product with two answers to the same command, decided by which window the user happened to type it in.
 
