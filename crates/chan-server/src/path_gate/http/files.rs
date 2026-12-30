@@ -18399,6 +18399,10 @@ impl TenantWorkspace {
         let cutoff =
             move_cutoff_length::get(workspace.root()).map_or(cutoff, |length| received + length);
         crate::routes::run_to_end("move", async move {
+            let (from, to) = match move_batch::spellings(&workspace, from, to).await {
+                Ok(names) => names,
+                Err(failed) => return failed.into_response(),
+            };
             let admitted = admit_move(&state, &workspace, &from, &to, cutoff, expected).await;
             let (paths, folders) = match admitted {
                 Ok(admitted) => admitted,
@@ -19149,9 +19153,20 @@ impl TransferPlan {
             Err(chan_workspace::ChanError::PathEmpty) => String::new(),
             Err(error) => return Err(error),
         };
+        let moving = body.op == TransferOp::Move;
+        let dest_dir = if moving {
+            move_batch::stored(workspace, dest_dir)
+        } else {
+            dest_dir
+        };
         for src in &body.sources {
             let from = session_path(src)?;
-            if body.op == TransferOp::Move && parent_dir(&from) == dest_dir {
+            let from = if moving {
+                move_batch::stored(workspace, from)
+            } else {
+                from
+            };
+            if moving && parent_dir(&from) == dest_dir {
                 plan.skipped.push(src.clone());
                 continue;
             }
@@ -28108,10 +28123,17 @@ mod raw_body_tests {
     }
 }
 
-/// Text safety of the files route beside live document sessions: a classic
-/// write is safe to repeat and cannot land behind the live path. A test
-/// named `known_defect_...` states what should happen and is ignored, saying
-/// what happens instead.
+#[cfg(test)]
+mod move_tests;
+
+/// Fixtures for the flush-before-rename policy must exercise that arm
+/// even where the host's filesystem can carry a document history.
+#[cfg(test)]
+fn fallback_moves(state: &AppState) -> chan_workspace::move_hooks::Fed {
+    let ws = state.workspace.test_workspace().unwrap();
+    chan_workspace::move_hooks::force_class(ws.root(), None, chan_workspace::MoveArm::Fallback)
+}
+
 #[cfg(test)]
 fn expected_move(from: &str, to: &str) -> serde_json::Value {
     serde_json::json!({
@@ -28121,6 +28143,10 @@ fn expected_move(from: &str, to: &str) -> serde_json::Value {
     })
 }
 
+/// Text safety of the files route beside live document sessions: a classic
+/// write is safe to repeat and cannot land behind the live path. A test
+/// named `known_defect_...` states what should happen and is ignored, saying
+/// what happens instead.
 #[cfg(test)]
 mod text_safety_tests {
     use std::convert::Infallible;
@@ -34438,6 +34464,7 @@ mod text_safety_tests {
     async fn move_and_transfer_retire_the_checked_subtrees_including_duplicate_basenames() {
         for op in ["rename", "move", "copy"] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let source = cold_history(&workspace, "one/notes/sub/a.md");
             let source_id = source();
@@ -35428,6 +35455,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("to").unwrap();
             let live = cold_history(&workspace, "from/live.md");
@@ -35510,6 +35538,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_late_collision_does_not_reselect_a_name_or_retire_the_failed_source() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("to").unwrap();
         let first = cold_history(&workspace, "first.md");
@@ -35544,6 +35573,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_move_keeps_the_claim_and_retires_unloaded_source_descendants() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let source = cold_history(&workspace, "from/sub/a.md");
         let destination = cold_history(&workspace, "to/sub/a.md");
@@ -35582,6 +35612,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_within_the_flush_delay_takes_the_confirmed_edit_with_the_file() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
@@ -35639,7 +35670,7 @@ mod text_safety_tests {
     /// A page's edit of `path`, written "hello" first, to "helloY", which
     /// the session confirmed and has not written yet: the page and its
     /// frames.
-    async fn confirmed_unwritten_edit(
+    pub(super) async fn confirmed_unwritten_edit(
         state: &Arc<AppState>,
         path: &str,
     ) -> (DocAttachHandle, UnboundedReceiver<String>) {
@@ -35674,6 +35705,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_folder_move_takes_the_confirmed_edits_under_it_with_its_files() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let _pages = [
@@ -35721,6 +35753,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_drawing_moved_within_the_flush_delay_takes_its_confirmed_elements_with_it() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
         let mut canvas = state
@@ -35759,6 +35792,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_over_edits_it_cannot_write_is_refused_and_moves_nothing() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         workspace.write_text("t.md", "plain").unwrap();
@@ -35932,7 +35966,7 @@ mod text_safety_tests {
     /// seconds of the test's clock at most (`tokio::time::timeout`: a paused
     /// clock in a test that pauses it): a move answered first fails the test
     /// with its answer at once.
-    async fn at_move_seam<F>(
+    pub(super) async fn at_move_seam<F>(
         seam: &str,
         from: &str,
         at: tokio::sync::oneshot::Receiver<()>,
@@ -36053,6 +36087,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for window in ["before the rename", "after the rename"] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let epoch = page.session().epoch().to_string();
@@ -36136,6 +36171,7 @@ mod text_safety_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_move_whose_folder_becomes_a_file_does_not_tell_its_session_removed() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
         let (moving, held) = held_move(&state, "d/a.md", "b.md").await;
         std::fs::remove_dir_all(root.path().join("d")).unwrap();
@@ -36170,6 +36206,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for window in ["before the rename", "after the rename"] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("d.excalidraw", BOARD).unwrap();
             let mut canvas = state
@@ -36276,6 +36313,7 @@ mod text_safety_tests {
         };
 
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let epoch = page.session().epoch().to_string();
@@ -36390,6 +36428,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_whose_rename_fails_leaves_the_sessions_it_wrote_as_they_were() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("b.md", "other").unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
@@ -36490,6 +36529,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -36555,7 +36595,7 @@ mod text_safety_tests {
     /// What `page`'s push of `text` at the end of its session's text, at the
     /// session's version and object, answers, as its Debug form without the
     /// position.
-    async fn push_at_end(
+    pub(super) async fn push_at_end(
         page: &DocAttachHandle,
         workspace: &Arc<chan_workspace::Workspace>,
         text: &str,
@@ -36648,6 +36688,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             state
@@ -36753,6 +36794,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             workspace.write_text(path, BOARD).unwrap();
@@ -36870,6 +36912,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             if let Some(cutoff) = cutoff {
                 super::move_cutoff_length::set(workspace.root(), cutoff);
@@ -36982,6 +37025,7 @@ mod text_safety_tests {
     async fn a_refused_move_frees_every_flag() {
         let refused = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (conflicted, _conflicted_frames) = confirmed_unwritten_edit(&state, "c.md").await;
@@ -37020,6 +37064,7 @@ mod text_safety_tests {
         };
         let late = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, held) = held_move(&state, "a.md", "b.md").await;
@@ -37135,15 +37180,14 @@ mod text_safety_tests {
     /// source and its destination alone; it makes the folders, shallowest
     /// first, before its rename, and nothing is held once it answers: three
     /// admission attempts, the move's, its exclusive re-entry's for its
-    /// rename and its link rewrite's of the moved file. A move into a folder
-    /// that exists holds no folder's key: with the
-    /// test holding the key of that folder, it answers 200 without waiting
-    /// for it.
+    /// rename and its link rewrite's of the moved file. An existing parent
+    /// is locked only on re-entry, by its exact key.
     #[tokio::test(start_paused = true)]
     async fn a_move_makes_the_folders_it_lacks_under_their_keys() {
         use super::doc_divert_tests::{answered, asked_to_make};
         use std::sync::atomic::Ordering;
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::fs::create_dir(root.join("top")).unwrap();
@@ -37203,39 +37247,28 @@ mod text_safety_tests {
 
         workspace.write_text("c.md", "into top\n").unwrap();
         let folder = state.workspace.gate.test_hold_key("top").await;
-        let (status, _, answer) = answered(
-            &state,
-            "POST",
-            "/api/move",
-            r#"{"from":"c.md","to":"top/c.md"}"#,
-        )
-        .await;
-        let users = state.workspace.gate.test_users("top");
+        let (moving, release) = held_move_answered(&state, "c.md", "top/c.md").await;
+        assert_eq!(state.workspace.gate.test_users("top"), 1);
+        release.send(()).unwrap();
+        let result = moving.await.unwrap();
+        assert_eq!(result, super::doc_divert_tests::path_busy());
+        assert_eq!(workspace.read_text("c.md").unwrap(), "into top\n");
+        assert!(!root.join("top/c.md").exists());
         drop(folder);
-        assert_eq!(
-            (
-                status,
-                std::fs::read_to_string(root.join("top/c.md")).ok(),
-                users
-            ),
-            (StatusCode::OK, Some("into top\n".to_owned()), 1),
-            "(the status, the moved file, top's holders and waiters after it) with the test \
-             holding top's key: {answer}"
-        );
     }
 
     /// A transfer's move into a folder that does not exist holds, at the
     /// deepest mkdir, the root's key, the key of each folder it makes, of
     /// each source and of each destination, each by its one admission alone
     /// and no other key, with a fence on its sources and its destinations
-    /// alone, and moves both files into the folders it made: four admission
-    /// attempts, the transfer's, its exclusive re-entry's for its renames and
-    /// its link rewrite's of each moved file.
+    /// alone. Each of the two items then takes one exclusive re-entry
+    /// and one admission to rewrite links.
     #[tokio::test(start_paused = true)]
     async fn a_transfers_move_makes_the_folders_it_lacks_under_their_keys() {
         use super::doc_divert_tests::{answered, asked_to_make, entries_in};
         use std::sync::atomic::Ordering;
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("a.md", "a\n").unwrap();
@@ -37286,7 +37319,7 @@ mod text_safety_tests {
                 ]),
                 Some(([1; 7], 7, [false, false, false, true, true, true, true])),
                 true,
-                4,
+                5,
             ),
             "(the status, moved, (the holders and waiters of each of {keys:?}, the keys in use, \
              the keys a fence covers) at the deepest mkdir, asked to make new, admission \
@@ -37334,6 +37367,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37385,6 +37419,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, asked_to_make, entries_in};
         let theirs = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37413,6 +37448,7 @@ mod text_safety_tests {
         };
         let not_empty = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37445,6 +37481,7 @@ mod text_safety_tests {
         };
         let later_item = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37556,6 +37593,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37612,6 +37650,7 @@ mod text_safety_tests {
         use crate::path_gate::Op;
         let frozen_answer = parts_of(super::editors_frozen_response("move")).await;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         let (moving, release) = held_move_answered(&state, "a.md", "new/a.md").await;
@@ -37688,6 +37727,7 @@ mod text_safety_tests {
         ] {
             let once = {
                 let (_cfg, _root, state) = divert_app();
+                let _fallback = super::fallback_moves(&state);
                 let workspace = state.workspace.test_workspace().unwrap();
                 let root = workspace.root().to_path_buf();
                 workspace.write_text("a.md", "a\n").unwrap();
@@ -37720,6 +37760,7 @@ mod text_safety_tests {
             };
             let twice = {
                 let (_cfg, _root, state) = divert_app();
+                let _fallback = super::fallback_moves(&state);
                 let workspace = state.workspace.test_workspace().unwrap();
                 let root = workspace.root().to_path_buf();
                 workspace.write_text("a.md", "a\n").unwrap();
@@ -37807,6 +37848,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), cutoff);
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37861,6 +37903,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
@@ -37918,6 +37961,7 @@ mod text_safety_tests {
     async fn a_move_planned_again_keeps_its_first_deadline() {
         use super::doc_divert_tests::{answered, path_busy, until_queued};
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("s.md", "s\n").unwrap();
@@ -37989,6 +38033,7 @@ mod text_safety_tests {
     async fn two_moves_into_one_new_folder_both_move_their_files() {
         use super::doc_divert_tests::{answered, entries_in};
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("a.md", "a\n").unwrap();
@@ -38052,6 +38097,7 @@ mod text_safety_tests {
     async fn a_link_that_leads_nowhere_on_a_moves_way_answers_as_each_route_does() {
         use super::doc_divert_tests::answered;
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         std::os::unix::fs::symlink("nowhere", root.join("dl")).unwrap();
@@ -38084,11 +38130,15 @@ mod text_safety_tests {
                 .expect_err("a missing source is refused")
         };
         let absent_moved = answer_to(&missing_source("dl/x.md")).await;
-        let absent_transferred = answer_to(&missing_source("dl/absent.md")).await;
+        let absent_transferred = (
+            StatusCode::NOT_FOUND,
+            None,
+            json!({"error":"io error: no entry to move at absent.md"}),
+        );
         let (page_c, _frames_c) = confirmed_unwritten_edit(&state, "c.md").await;
         workspace.write_text("d.md", "d\n").unwrap();
         let absent_moved_under = answer_to(&missing_source("k/x.md")).await;
-        let absent_transferred_under = answer_to(&missing_source("j/absent.md")).await;
+        let absent_transferred_under = absent_transferred.clone();
         for (planned_at, folder) in [
             ("n/x.md", "n"),
             ("m/d.md", "m"),
@@ -38225,6 +38275,7 @@ mod text_safety_tests {
         use std::sync::atomic::Ordering;
         let refused = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             let (conflicted, _frames) = confirmed_unwritten_edit(&state, "c.md").await;
@@ -38250,6 +38301,7 @@ mod text_safety_tests {
         };
         let taken = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -38390,6 +38442,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -51137,6 +51190,7 @@ mod text_safety_tests {
     async fn a_move_renames_what_it_planned_records_it_and_then_rewrites_its_links() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -51220,14 +51274,15 @@ mod text_safety_tests {
     /// window that asked. At its settle seam, once its rename job returned,
     /// the file is at its destination and the rename log maps the pair, while
     /// the page has heard no `removed` and the note that links to the file
-    /// still names its old path; the gate holds the move's two keys and the
-    /// tree, its lease turned shared, and the fence. Let go, the move answers
+    /// still names its old path. The gate holds the endpoints, both parent
+    /// keys, the downgraded tree lease and the fence. Let go, the move answers
     /// the pair, the page hears `removed`, the note names the new path, and
     /// nothing is held.
     #[tokio::test]
     async fn a_move_held_on_its_task_is_unrenamed_at_its_gap_and_renamed_untold_at_its_settle() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -51307,7 +51362,7 @@ mod text_safety_tests {
                     ],
                     renames(&[("a.md", "shelf/a.md")]),
                     false,
-                    (2, false, false),
+                    (4, false, false),
                 ),
                 StatusCode::OK,
                 json!({
@@ -51342,6 +51397,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, path_busy};
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("other.md", "other\n").unwrap();
@@ -51428,6 +51484,7 @@ mod text_safety_tests {
     async fn a_tick_a_reap_and_a_report_in_a_moves_gap_leave_its_session_held() {
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("d.excalidraw", BOARD).unwrap();
@@ -51544,7 +51601,7 @@ mod text_safety_tests {
     /// The move of `from` to `to` through the move route, held at its gap
     /// seam as [`held_move`] holds one: its task, which answers the status,
     /// the `Retry-After` header and the body, and the seam's release.
-    async fn held_move_answered(
+    pub(super) async fn held_move_answered(
         state: &Arc<AppState>,
         from: &str,
         to: &str,
@@ -51574,7 +51631,7 @@ mod text_safety_tests {
     /// the move's own write of its session took), no fence is raised and the
     /// one key in use is the test's. With that lease let go five milliseconds
     /// into its second admission, the move answers 200. With the key of the
-    /// first folder it made taken by the test, it answers 503 six admission
+    /// destination folder taken by the test, it answers 503 six admission
     /// waits after it was let go, three of them its take-back's, and the
     /// folder is left; inside the take-back's first admission the page's
     /// push is taken while its fence is raised, and once answered no fence
@@ -51591,6 +51648,7 @@ mod text_safety_tests {
         let ten = std::time::Duration::from_secs(10);
         {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             state
                 .workspace
@@ -51661,6 +51719,7 @@ mod text_safety_tests {
         }
         {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             state
                 .workspace
                 .docs
@@ -51697,6 +51756,7 @@ mod text_safety_tests {
         }
         {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             state
                 .workspace
@@ -51704,9 +51764,9 @@ mod text_safety_tests {
                 .test_set_push_deadline(PAST_PAUSED_WAITS);
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let (moving, release) = held_move_answered(&state, "a.md", "new/sub/a.md").await;
-            let folder = tokio::time::timeout(ten, state.workspace.gate.test_hold_key("new"))
+            let folder = tokio::time::timeout(ten, state.workspace.gate.test_hold_key("new/sub"))
                 .await
-                .expect("the test takes new's key while the move waits at its gap");
+                .expect("the test takes new/sub's key while the move waits at its gap");
             let start = tokio::time::Instant::now();
             assert!(release.send(()).is_ok(), "the move waits at its gap");
             tokio::time::sleep_until(start + ADMISSION_WAIT * 7 / 2).await;
@@ -51732,7 +51792,7 @@ mod text_safety_tests {
                     ("Ok(())".to_owned(), false),
                     (true, true),
                 ),
-                "with new's key taken by the test: (the answer, its wait, (the page's push, no \
+                "with new/sub's key taken by the test: (the answer, its wait, (the page's push, no \
                  fence) inside the take-back's first admission, (new/sub left, no fence) once \
                  answered)"
             );
@@ -51749,6 +51809,7 @@ mod text_safety_tests {
     async fn a_move_whose_cutoff_passes_in_its_gap_answers_path_busy_with_no_try() {
         use super::doc_divert_tests::path_busy;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         state
             .workspace
@@ -51812,6 +51873,7 @@ mod text_safety_tests {
         let mut answers = Vec::new();
         for held in [false, true] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             state
                 .workspace
                 .docs
@@ -51876,6 +51938,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::path_busy;
         use crate::path_gate::{Op, ADMISSION_WAIT};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let cutoff = ADMISSION_WAIT * 5 / 2;
         super::move_cutoff_length::set(workspace.root(), cutoff);
@@ -51931,6 +51994,7 @@ mod text_safety_tests {
         let ten = std::time::Duration::from_secs(10);
         let raced = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/b.excalidraw", BOARD).unwrap();
@@ -51979,6 +52043,7 @@ mod text_safety_tests {
         };
         let tried = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/b.excalidraw", BOARD).unwrap();
@@ -52036,6 +52101,7 @@ mod text_safety_tests {
         };
         let lowered = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (_page, _frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
             workspace.write_text("d/new.md", "new\n").unwrap();
@@ -52097,15 +52163,15 @@ mod text_safety_tests {
     /// A transfer renames with the tenant's tree exclusive and settles with
     /// that lease turned shared. At the first item's rename no other
     /// admission is had, the source's key has its one user and no rename is
-    /// recorded yet. At each item's settle seam both files are in their
-    /// folder and the rename log maps both pairs, while another admission is
-    /// had beside the move, each sealed key has its one user, the tree is
-    /// held, a fence is raised, and the page heard no `removed`. Let go, the
-    /// transfer answers 200 and nothing is held.
+    /// recorded yet. At each settle seam only the published prefix is in
+    /// the destination and the log. Another admission can proceed while
+    /// the current item's keys are held. The first page hears `removed`
+    /// before the second settlement, with both items still fenced.
     #[tokio::test]
     async fn a_transfer_renames_with_the_tree_exclusive_and_settles_with_it_shared() {
         use crate::path_gate::Op;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
@@ -52189,14 +52255,23 @@ mod text_safety_tests {
             }
         }
         let (status, answer) = release_move(moving, settle_b).await;
-        let settled = (
+        let first = (
+            [false, true, true, false],
+            renames(&[("a.md", "shelf/a.md")]),
+            true,
+            [1, 0, 1, 0],
+            false,
+            false,
+            false,
+        );
+        let second = (
             [false, false, true, true],
             renames(&[("a.md", "shelf/a.md"), ("b.md", "shelf/b.md")]),
             true,
-            [1; 4],
+            [0, 1, 0, 1],
             false,
             false,
-            false,
+            true,
         );
         assert_eq!(
             (
@@ -52207,7 +52282,7 @@ mod text_safety_tests {
             ),
             (
                 Some((true, 1, None)),
-                vec![settled.clone(), settled],
+                vec![first, second],
                 StatusCode::OK,
                 (0, true, true),
             ),
@@ -52230,6 +52305,7 @@ mod text_safety_tests {
         let sub = ["new/sub".to_owned()];
         let renamed = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let folders = &state.workspace.provisional;
@@ -52280,6 +52356,7 @@ mod text_safety_tests {
         );
         let refused = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let (moving, release) = held_move(&state, "a.md", "new/sub/a.md").await;
@@ -52296,6 +52373,7 @@ mod text_safety_tests {
         };
         let unmade = {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             let before = state.workspace.provisional.mark();
@@ -52367,6 +52445,7 @@ mod text_safety_tests {
             ),
         ] {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, page_at).await;
@@ -52494,6 +52573,7 @@ mod text_safety_tests {
             .build()
             .unwrap();
         let (_cfg, root, state) = runtime.block_on(async { divert_app() });
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (at, release) = super::move_exclusive_hold::hold(workspace.root(), "a.md");
@@ -52552,6 +52632,7 @@ mod text_safety_tests {
     async fn a_folders_move_walks_its_source_in_its_seal_alone() {
         use chan_workspace::workspace::listing_limit_test_hooks::walks_built;
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d/sub/b.md", "b\n").unwrap();
@@ -52613,6 +52694,7 @@ mod text_safety_tests {
     async fn a_transfer_stops_at_its_first_refused_rename_and_keeps_what_it_moved() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page_a, mut frames_a) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -52770,6 +52852,7 @@ mod text_safety_tests {
     async fn a_move_whose_settle_fails_has_recorded_its_rename_and_rewritten_its_links() {
         use chan_workspace::sidecar_store::stages::Stage;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
@@ -52859,6 +52942,7 @@ mod text_safety_tests {
         let mut expected = Vec::new();
         for (arm, to, step) in arms {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -52953,6 +53037,7 @@ mod text_safety_tests {
         use crate::self_writes::SelfWriteOrigin;
         use std::os::unix::fs::MetadataExt as _;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("source.md", "same\n").unwrap();
         std::fs::hard_link(root.path().join("source.md"), root.path().join("alias.md")).unwrap();
@@ -53001,6 +53086,7 @@ mod text_safety_tests {
     async fn a_path_moved_onto_itself_is_answered_before_its_sessions_are_written() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
         let (status, answer) = http(
@@ -53077,6 +53163,7 @@ mod text_safety_tests {
     async fn a_transfer_that_names_a_source_twice_or_inside_another_is_refused_first() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d2/a.md", "a2\n").unwrap();
@@ -53155,7 +53242,7 @@ mod text_safety_tests {
 
     /// A transfer plans every item before it renames any: a batch one of
     /// whose sources is missing is refused 404 with nothing moved, after one
-    /// admission. The other source is in its place holding its page's edit,
+    /// admission. Classification leaves the other source unflushed,
     /// nothing is in the destination folder, the session is not removed and
     /// takes its next push, and no end of that source names the window that
     /// asked. What a plan refuses is answered as itself: a folder moved into
@@ -53166,6 +53253,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::entries_in;
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -53203,11 +53291,11 @@ mod text_safety_tests {
             ),
             (
                 StatusCode::NOT_FOUND,
-                Some("helloY".to_owned()),
+                Some("hello".to_owned()),
                 Some(Vec::new()),
                 false,
                 "Ok(())".to_owned(),
-                SelfWriteOrigin::Windowless,
+                SelfWriteOrigin::Unnoted,
                 SelfWriteOrigin::Unnoted,
                 1,
                 StatusCode::BAD_REQUEST,
@@ -53232,6 +53320,7 @@ mod text_safety_tests {
     async fn a_move_whose_cutoff_passed_before_its_seal_makes_no_folder() {
         use super::doc_divert_tests::{answered, path_busy};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         state
             .workspace
@@ -53296,6 +53385,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::{answered, asked_to_make, path_busy};
         use std::sync::atomic::Ordering;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d/sub/b.md", "b\n").unwrap();
@@ -53363,6 +53453,7 @@ mod text_safety_tests {
             }
         }
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
         workspace.write_text("d/locked/c.md", "c\n").unwrap();
@@ -53412,6 +53503,7 @@ mod text_safety_tests {
     async fn a_moves_link_rewrite_counts_each_note_by_what_it_found() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("keep.md", "kept\n").unwrap();
@@ -53514,6 +53606,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_moves_rewrite_whose_folder_sync_fails_is_a_conflict() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -53559,6 +53652,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_live_note_the_graph_does_not_know_is_rewritten_as_links_by_a_move() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("other.md", "see [a](a.md)\n").unwrap();
@@ -53605,6 +53699,7 @@ mod text_safety_tests {
     async fn a_transfer_notes_the_files_a_moved_folder_held_for_its_window() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.create_dir("shelf").unwrap();
@@ -53672,6 +53767,7 @@ mod text_safety_tests {
 
         let linked = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             workspace.write_text("keep.md", "kept\n").unwrap();
@@ -53706,6 +53802,7 @@ mod text_safety_tests {
 
         let inside = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.create_dir("shelf").unwrap();
             std::fs::create_dir_all(root.path().join("d/sub")).unwrap();
@@ -53739,6 +53836,7 @@ mod text_safety_tests {
 
         let failed = {
             let (_cfg, root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("d/a.md", "a\n").unwrap();
             let at = root.path().to_path_buf();
@@ -53810,6 +53908,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_moves_link_rewrite_runs_after_its_settle_with_each_note_under_its_own_key() {
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -53880,6 +53979,7 @@ mod text_safety_tests {
     async fn a_move_whose_rename_job_does_not_return_records_nothing_and_withdraws_its_notes() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -53904,7 +54004,7 @@ mod text_safety_tests {
                 status,
                 answer["error"]
                     .as_str()
-                    .is_some_and(|error| error.starts_with("move task panicked: ")),
+                    .is_some_and(|error| error.starts_with("publish move task panicked: ")),
                 [read("a.md"), read("shelf/a.md"), read("index.md")],
                 recorded_renames(&workspace),
                 heard_removed(&mut frames),
@@ -53953,6 +54053,7 @@ mod text_safety_tests {
         use super::doc_divert_tests::entries_in;
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -54027,6 +54128,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfers_move_answers_its_link_rewrites_conflicts() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let root = workspace.root().to_path_buf();
         workspace.write_text("keep.md", "kept\n").unwrap();
@@ -54090,6 +54192,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfer_of_two_notes_records_both_renames_and_rewrites_each_link() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -54150,6 +54253,7 @@ mod text_safety_tests {
     async fn a_destination_folder_turned_link_out_of_the_root_is_answered_as_itself() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.create_dir("shelf").unwrap();
@@ -54209,6 +54313,7 @@ mod text_safety_tests {
     async fn a_transfers_overlap_check_looks_at_the_items_a_move_moves_in_order() {
         use super::doc_divert_tests::entries_in;
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("c.md", "c\n").unwrap();
         workspace.write_text("d/a.md", "a\n").unwrap();
@@ -54298,6 +54403,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_move_that_renames_nothing_leaves_the_links_its_rename_log_maps() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
@@ -54365,6 +54471,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_destination_folder_gone_before_a_moves_seal_with_none_to_make_is_not_found() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.create_dir("shelf").unwrap();
         let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
@@ -54485,6 +54592,7 @@ mod text_safety_tests {
                 .unwrap();
             let answer = runtime.block_on(async {
                 let (_cfg, root, state) = divert_app();
+                let _fallback = super::fallback_moves(&state);
                 let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("keep.md", "kept\n").unwrap();
                 workspace
@@ -54586,6 +54694,7 @@ mod text_safety_tests {
     async fn a_note_whose_key_is_held_past_its_wait_is_a_conflict_and_the_rewrite_goes_on() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -54652,6 +54761,7 @@ mod text_safety_tests {
     async fn a_busy_note_with_less_than_a_wait_left_is_a_conflict_at_the_cutoff() {
         use crate::path_gate::ADMISSION_WAIT;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let cutoff = ADMISSION_WAIT * 3 / 10;
         super::move_cutoff_length::set(workspace.root(), cutoff);
@@ -54712,6 +54822,7 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_cutoff_that_passes_at_a_note_leaves_it_and_every_later_note_in_conflicts() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["n1.md", "n2.md", "n3.md"] {
@@ -54782,6 +54893,7 @@ mod text_safety_tests {
     #[tokio::test(start_paused = true)]
     async fn a_notes_job_still_running_at_the_cutoff_is_a_conflict_and_ends_by_itself() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -54869,6 +54981,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for arm in ["passed at the settle", "unanswered"] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -54972,6 +55085,7 @@ mod text_safety_tests {
     async fn an_incomplete_plan_refuses_the_move_before_any_rename() {
         use super::doc_divert_tests::{answered, path_busy};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -55041,6 +55155,7 @@ mod text_safety_tests {
             ("an unrelated file renamed", "z.md", "z2.md"),
         ] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -55097,6 +55212,7 @@ mod text_safety_tests {
 
         let ten = std::time::Duration::from_secs(10);
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -55245,7 +55361,10 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_plan_sees_a_rename_recorded_after_its_downgrade() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
+        // Keep planning disjoint from the first move's root key.
+        workspace.create_dir("u").unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
         workspace.index_file("t.md").unwrap();
@@ -55330,6 +55449,7 @@ mod text_safety_tests {
     async fn links_plan_reads_one_graph_snapshot() {
         use chan_workspace::{EdgeKind, NodeKind};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
@@ -55494,6 +55614,7 @@ mod text_safety_tests {
             ("a new b.md indexed", true),
         ] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("b.md", "see [t](t.md)\n").unwrap();
@@ -55703,6 +55824,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_plan_and_replan_hold_a_shared_lease() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -55807,6 +55929,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unrelated_rename_completes_between_candidates() {
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         for note in ["n1.md", "n2.md"] {
@@ -55885,6 +56008,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for dropped_at in ["gap", "rewrite"] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -55943,6 +56067,7 @@ mod text_safety_tests {
     async fn a_name_replaced_after_its_identity_check_is_kept() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -56006,6 +56131,7 @@ mod text_safety_tests {
             at_hold: impl FnOnce(&std::path::Path) -> R,
         ) -> ((StatusCode, Value), Option<String>, R) {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -56285,6 +56411,7 @@ mod text_safety_tests {
             note: &str,
         ) -> Pinned {
             let (_cfg, root, state, workspace, _selected) = app(select, notes);
+            let _fallback = super::fallback_moves(&state);
             let live = std::cell::Cell::new(None);
             let answer = answered_at_seams(
                 workspace.root(),
@@ -56310,6 +56437,7 @@ mod text_safety_tests {
         // answer, e/d/a.md, the gate).
         async fn replaced(select: bool, replace: Replace, how: Reuse, read: [bool; 4]) -> Replaced {
             let (_cfg, root, state, workspace, _selected) = app(select, &[("d/a.md", NOTE)]);
+            let _fallback = super::fallback_moves(&state);
             let slot = Slot::default();
             super::move_downgraded_step::set(
                 workspace.root(),
@@ -56341,6 +56469,7 @@ mod text_safety_tests {
         async fn refused_transfer(select: bool, read: [bool; 4]) -> Refused {
             let (_cfg, root, state, workspace, _selected) =
                 app(select, &[("t.md", "t\n"), ("d/a.md", BOTH)]);
+            let _fallback = super::fallback_moves(&state);
             workspace.index_file("d/a.md").unwrap();
             let slot = Slot::default();
             super::move_downgraded_step::set(
@@ -56804,6 +56933,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_rewrite_a_live_head_as_links() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let old = "alpha\nsee [t](t.md) here\ngamma\n";
         workspace.write_text("t.md", "t\n").unwrap();
@@ -57029,6 +57159,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unconfirmed_links_write_is_a_conflict() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("n.md", "see [t](t.md)\n").unwrap();
@@ -57166,6 +57297,7 @@ mod text_safety_tests {
         // One push while the write is held.
         let one_push = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = hold_before_slot(&page);
@@ -57191,6 +57323,7 @@ mod text_safety_tests {
         // A push at every hold until the move answers.
         let a_push_each_time = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), std::time::Duration::from_secs(3));
             let (page, _frames, _) = attach_page(&state, "n.md", "w-page").await;
@@ -57228,6 +57361,7 @@ mod text_safety_tests {
         // A push that makes the link's change while the write is held.
         let a_push_that_rewrites = {
             let (_cfg, _root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, mut frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = hold_before_slot(&page);
@@ -57263,6 +57397,7 @@ mod text_safety_tests {
         // The session closed and attached again before the note's admission.
         let another_object = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames, _) = attach_page(&state, "n.md", "w-page").await;
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "n.md");
@@ -57428,6 +57563,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn links_reach_dirty_and_unindexed_backlinks() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("d.md", "d\n").unwrap();
@@ -57528,6 +57664,7 @@ mod text_safety_tests {
         // No hold.
         let unheld = {
             let (_cfg, root, state, _page, mut frames) = opened().await;
+            let _fallback = super::fallback_moves(&state);
             let moved = move_answer(move_t(&state)).await;
             (
                 moved,
@@ -57539,6 +57676,7 @@ mod text_safety_tests {
         // A page attached at the new path while the rewrite is held there.
         let attached = {
             let (_cfg, root, state, _page, _frames) = opened().await;
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "u/t.md");
             let moving = move_t(&state);
@@ -57566,6 +57704,7 @@ mod text_safety_tests {
         // there.
         let renamed_over = {
             let (_cfg, root, state, _page, _frames) = opened().await;
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "u/t.md");
             let moving = move_t(&state);
@@ -57635,6 +57774,7 @@ mod text_safety_tests {
         // One pin, given to `a.md`.
         let unpinned = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let _budget = budget(&workspace, 1);
             let moved = move_answer(move_t(&state)).await;
@@ -57645,6 +57785,7 @@ mod text_safety_tests {
         // A page attached to `b.md` at the move's gap.
         let attached = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let _budget = budget(&workspace, 1);
             let (mut at, release) = super::move_gap_hold::hold(workspace.root(), "t.md");
@@ -57752,6 +57893,7 @@ mod text_safety_tests {
         let mut at_gap = Vec::new();
         for indexed in [true, false] {
             let (_cfg, root, state, first, _first_frames) = opened(indexed).await;
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (mut at, release) = super::move_gap_hold::hold(workspace.root(), "t.md");
             let moving = move_t(&state);
@@ -57783,6 +57925,7 @@ mod text_safety_tests {
         // the session closed and attached again at the settle.
         let replanned = {
             let (_cfg, root, state, first, _first_frames) = opened(false).await;
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("z.md", "z\n").unwrap();
             let (mut at_gap, gap) = super::move_gap_hold::hold(workspace.root(), "t.md");
@@ -57899,6 +58042,7 @@ mod text_safety_tests {
         let mut readings = Vec::new();
         for (text, reaped) in [(NOTE, true), (PLAIN, false)] {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", text).unwrap();
@@ -57961,6 +58105,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_destination_with_no_file_and_a_removed_session_is_in_neither_list() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("y.md", "y\n").unwrap();
@@ -58056,6 +58201,7 @@ mod text_safety_tests {
         for indexed in [true, false] {
             for at_visit in [AtVisit::Nothing, AtVisit::AttachedAgain, AtVisit::Reaped] {
                 let (_cfg, root, state) = noting_app();
+                let _fallback = super::fallback_moves(&state);
                 let workspace = state.workspace.test_workspace().unwrap();
                 workspace.write_text("t.md", "t\n").unwrap();
                 workspace.write_text("n.md", NOTE).unwrap();
@@ -58192,6 +58338,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_live_note_attached_after_planning_is_rewritten() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("c.md", "see [t](t.md)\n").unwrap();
@@ -58315,6 +58462,7 @@ mod text_safety_tests {
         // No session at `c.md`: its visit compares its pin.
         let pinned = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let parked = park_history_look(&workspace);
             readings(&state, root.path(), move_t(&state), parked).await
@@ -58323,6 +58471,7 @@ mod text_safety_tests {
         // The session planning met at `c.md` closed before its visit.
         let live = {
             let (_cfg, root, state) = noted();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (page, _frames, _) = attach_page(&state, "c.md", "w-page").await;
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "c.md");
@@ -58417,6 +58566,7 @@ mod text_safety_tests {
         const NOTE: &str = "see [t](d/t.md)\n";
         const NOT_UTF8: &[u8] = b"see \xff\xfe\n";
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("x.md", "x\n").unwrap();
         workspace.create_dir("d").unwrap();
@@ -58540,6 +58690,7 @@ mod text_safety_tests {
         // A load parked in its job before it reads its deadline.
         let loading = {
             let (_cfg, root, state) = noted(&["d.md", "e.md", "l.md"]);
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             store_history(&workspace, "d.md");
             let (_page, _frames, _) = attach_page(&state, "l.md", "w-page").await;
@@ -58564,6 +58715,7 @@ mod text_safety_tests {
         // An issued job held in its step past the cutoff.
         let issued = {
             let (_cfg, root, state) = noted(&["c.md"]);
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let (reached, release, step) = parked();
             super::move_rewrite_step::set(workspace.root(), "c.md", Box::new(step));
@@ -58615,6 +58767,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_pinned_note_a_page_attached_to_after_planning_is_visited_among_the_live_notes() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("a.md", "[t](t.md)\n").unwrap();
@@ -58675,6 +58828,7 @@ mod text_safety_tests {
         type Counts = Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, usize>>>;
         const NOTE: &str = "see [t](t.md)\n";
         let (_cfg, _root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         for note in ["a.md", "b.md", "c.md"] {
@@ -58812,6 +58966,7 @@ mod text_safety_tests {
         // The rename of `n.md` refused.
         let (left_at, refused) = {
             let (_cfg, root, state) = transferring();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("l.md", NOTE).unwrap();
             workspace.index_file("l.md").unwrap();
@@ -58955,6 +59110,7 @@ mod text_safety_tests {
         // first note it visits.
         let cut = {
             let (_cfg, _root, state) = transferring();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             super::move_cutoff_length::set(workspace.root(), std::time::Duration::from_secs(3));
             let (mut at, release) = super::move_rewrite_hold::hold(workspace.root(), "d/n.md");
@@ -59078,6 +59234,7 @@ mod text_safety_tests {
     async fn a_note_another_move_renames_meanwhile_is_a_conflict_and_that_moves_rewrite_takes_it() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -59183,6 +59340,7 @@ mod text_safety_tests {
 
         let clean = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
@@ -59233,6 +59391,7 @@ mod text_safety_tests {
 
         let typed = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace
@@ -59305,6 +59464,7 @@ mod text_safety_tests {
     async fn a_moves_rewrite_whose_request_left_goes_on_to_its_end() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -59371,6 +59531,7 @@ mod text_safety_tests {
     async fn a_close_of_the_editors_found_at_a_note_ends_the_moves_rewrite() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["index.md", "second.md"] {
@@ -59437,6 +59598,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_close_of_the_editors_found_at_the_first_note_lists_every_note_in_order() {
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         for note in ["index.md", "second.md"] {
@@ -59522,6 +59684,7 @@ mod text_safety_tests {
         // A live note the rewrite leaves as it is, visited first.
         let live = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("n.md", PLAIN).unwrap();
@@ -59551,6 +59714,7 @@ mod text_safety_tests {
         // its text as it is, the first of the pinned notes.
         let pinned = {
             let (_cfg, root, state) = noting_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             workspace.write_text("t.md", "t\n").unwrap();
             workspace.write_text("v.md", LINKED).unwrap();
@@ -59619,6 +59783,7 @@ mod text_safety_tests {
     async fn a_closed_gate_admits_no_note_of_a_moves_rewrite() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
         workspace
@@ -59691,6 +59856,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_transfers_refused_rename_outranks_a_lost_job_of_its_link_rewrite() {
         let (_cfg, root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.write_text("b.md", "b\n").unwrap();
@@ -59763,6 +59929,7 @@ mod text_safety_tests {
     async fn a_rewrite_that_may_have_landed_keeps_its_note() {
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "a\n").unwrap();
         workspace
@@ -66821,11 +66988,11 @@ mod workspace_copy_tests {
     /// A copy's destination folder is held by its key as the path names it,
     /// whatever the body's spelling, and only where a copy has an item: a
     /// copy into `./to/` holds the key `to`, one user while it publishes;
-    /// with the test holding that key, a copy of no source into `to` and a
-    /// move into `to` each answer 200 without waiting for it.
+    /// holding that key allows an empty copy but blocks the move's rename.
     #[tokio::test(start_paused = true)]
-    async fn a_copy_holds_its_folders_key_by_its_path_and_a_move_holds_none() {
+    async fn copies_and_move_publications_take_the_stored_parent_key() {
         let fx = Fixture::new();
+        let _fallback = super::fallback_moves(&fx.state);
         let workspace = fx.state.workspace.test_workspace().unwrap();
         workspace.write_text("a.md", "one\n").unwrap();
         workspace.write_text("b.md", "two\n").unwrap();
@@ -66846,9 +67013,14 @@ mod workspace_copy_tests {
             let body = json!({"op": "move", "sources": ["b.md"], "dest_dir": "to"}).to_string();
             async move { request(&state, "POST", "/api/fs/transfer", &body).await }
         });
-        until_yielding("the move is answered", || moving.is_finished()).await;
-        let (status, _, _) = moving.await.unwrap();
-        let moved = (status, workspace.read_text("to/b.md").ok());
+        let (status, retry, body) = moving.await.unwrap();
+        let moved = (
+            status,
+            retry,
+            body["code"].clone(),
+            workspace.read_text("b.md").ok(),
+        );
+        assert!(!workspace.try_exists("to/b.md").unwrap());
         let still_held = fx.users("to");
         drop(key);
         assert_eq!(
@@ -66856,7 +67028,12 @@ mod workspace_copy_tests {
             (
                 (StatusCode::OK, Some(1)),
                 (StatusCode::OK, json!([])),
-                (StatusCode::OK, Some("two\n".to_owned())),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".into()),
+                    json!("path_busy"),
+                    Some("two\n".to_owned())
+                ),
                 1,
             ),
             "((the status, the folder key's users while it publishes) of a copy into ./to/, (the \
@@ -69021,6 +69198,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_move_admits_its_names_twice_and_each_note_it_rewrites() {
         let (_cfg, root, state) = linked_notes();
+        let _fallback = super::fallback_moves(&state);
         let generation = state.workspace.gate.test_generation();
         let body = json!({"from": "a.md", "to": "shelf/a.md"});
         let response = send(&state, "POST", "/api/move", Some(body)).await;
@@ -69051,7 +69229,7 @@ mod typed_op_tests {
             admissions(&state),
             [
                 admission(Op::Move, &["a.md", "shelf/a.md"], generation),
-                admission(Op::Move, &["a.md", "shelf/a.md"], generation),
+                admission(Op::Move, &["", "a.md", "shelf", "shelf/a.md"], generation),
                 admission(Op::Write, &["index.md"], generation),
                 admission(Op::Write, &["shelf/a.md"], generation),
             ]
@@ -69063,13 +69241,13 @@ mod typed_op_tests {
     async fn a_moves_admissions_carry_its_request_and_refused_before_its_rename_it_moves_nothing() {
         for k in 0..=4 {
             let (_cfg, root, state) = linked_notes();
+            let _fallback = super::fallback_moves(&state);
             let gate = &state.workspace.gate;
             let generation = gate.test_generation();
             let log = gate.test_witness();
-            let rename = admission(Op::Move, &["a.md", "shelf/a.md"], generation);
             let grants = [
-                rename.clone(),
-                rename,
+                admission(Op::Move, &["a.md", "shelf/a.md"], generation),
+                admission(Op::Move, &["", "a.md", "shelf", "shelf/a.md"], generation),
                 admission(Op::Write, &["index.md"], generation),
                 admission(Op::Write, &["shelf/a.md"], generation),
             ];
@@ -69189,6 +69367,7 @@ mod typed_op_tests {
     #[tokio::test]
     async fn a_transfer_admits_its_batch_and_re_enters_it_once() {
         let (_cfg, root, state) = transfer_sources();
+        let _fallback = super::fallback_moves(&state);
         let generation = state.workspace.gate.test_generation();
         let body = json!({"op": "copy", "sources": ["copied.bin"], "dest_dir": "dest"});
         let response = send(&state, "POST", "/api/fs/transfer", Some(body)).await;
@@ -69242,7 +69421,11 @@ mod typed_op_tests {
             admissions(&state)[copy.len()..],
             [
                 admission(Op::Transfer, &["dest/moved.md", "moved.md"], generation),
-                admission(Op::Transfer, &["dest/moved.md", "moved.md"], generation),
+                admission(
+                    Op::Transfer,
+                    &["", "dest", "dest/moved.md", "moved.md"],
+                    generation
+                ),
                 admission(Op::Write, &["dest/moved.md"], generation),
             ]
         );
@@ -69259,13 +69442,17 @@ mod typed_op_tests {
         ] {
             for k in 0..=count {
                 let (_cfg, root, state) = transfer_sources();
+                let _fallback = super::fallback_moves(&state);
                 let gate = &state.workspace.gate;
                 let generation = gate.test_generation();
                 let log = gate.test_witness();
                 let mut grants = if op == "copy" {
                     vec![admission(Op::Transfer, &[source, "dest", target], generation); 2]
                 } else {
-                    vec![admission(Op::Transfer, &[target, source], generation); 2]
+                    vec![
+                        admission(Op::Transfer, &[target, source], generation),
+                        admission(Op::Transfer, &["", "dest", target, source], generation),
+                    ]
                 };
                 if op == "move" {
                     grants.push(admission(Op::Write, &[target], generation));

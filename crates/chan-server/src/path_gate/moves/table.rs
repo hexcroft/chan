@@ -121,6 +121,17 @@ impl MoveTable {
         *table = next;
     }
 
+    /// Retain the old table until the repair can no longer roll back.
+    pub(super) fn exchange(&self, staged: &Self) {
+        let mut next = std::mem::take(&mut *staged.lock());
+        {
+            let mut live = self.lock();
+            next.version = live.version.wrapping_add(1);
+            std::mem::swap(&mut *live, &mut next);
+        }
+        *staged.lock() = next;
+    }
+
     pub(in crate::path_gate) fn carried(&self, path: &str, epoch: Option<&str>) -> Option<Carried> {
         let time = now();
         self.lock()

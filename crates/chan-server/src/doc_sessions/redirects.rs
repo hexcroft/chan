@@ -34,13 +34,17 @@ impl DerefMut for Sessions<'_> {
 }
 
 impl DocRegistry {
+    pub(in crate::path_gate) fn registry_version(&self) -> u64 {
+        self.registry_version.load(Ordering::Acquire)
+    }
+
     fn versions(&self) -> [u64; 5] {
         [
             self.gate.moves.version(),
             self.gate.filter.version(),
             self.gate.fences().version(),
             self.histories.version(),
-            self.registry_version.load(Ordering::Acquire),
+            self.registry_version(),
         ]
     }
 

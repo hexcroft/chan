@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::path_gate::collab_sessions::at_or_under;
-use crate::path_gate::moves::recovery::{Debt, Pending};
+use crate::path_gate::moves::recovery::{inspect_publication, Debt, Inspection, Pending};
 use crate::path_gate::moves::transaction::{Carries, Item, Landing};
 use crate::path_gate::{doc_sessions, scene_sessions, Op};
 use crate::routes::files::MoveItem;
@@ -12,6 +12,62 @@ use chan_workspace::{
     RewritePreview, SealedMove, Workspace,
 };
 use tokio::time::Instant;
+
+/// On a folding volume the gate, the manifests and the editors all need
+/// the name the directory lists. Keep a missing tail as requested and do
+/// not resolve a link to its target. The rename itself uses the guarded
+/// workspace walk and checks the spelling again.
+pub(super) fn stored(ws: &Workspace, path: String) -> String {
+    if !cfg!(any(windows, target_os = "macos")) || path.is_empty() {
+        return path;
+    }
+    use chan_workspace::WorkspacePath;
+    let mut existing = "";
+    for (offset, _) in path
+        .match_indices('/')
+        .chain(std::iter::once((path.len(), "")))
+    {
+        let name = &path[..offset];
+        match ws.classify_workspace_path(name) {
+            Ok(WorkspacePath::Directory(_) | WorkspacePath::Regular(_)) => existing = name,
+            _ => break,
+        }
+    }
+    if !existing.is_empty() {
+        if let Some(spelling) = ws
+            .resolve_physical_path(existing)
+            .ok()
+            .and_then(|physical| ws.physical_path_to_virtual(&physical))
+            .filter(|name| name != existing && name.to_uppercase() == existing.to_uppercase())
+        {
+            return format!("{spelling}{}", &path[existing.len()..]);
+        }
+    }
+    path
+}
+
+/// A case-only rename keeps the requested spelling of the new leaf.
+pub(super) async fn spellings(
+    ws: &Arc<Workspace>,
+    from: String,
+    to: String,
+) -> Result<(String, String), BlockingTaskFailed> {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return Ok((from, to));
+    }
+    let ws = ws.clone();
+    run_blocking("resolve move names", move || {
+        let same = from == to;
+        let from = stored(&ws, from);
+        let to = if same {
+            from.clone()
+        } else {
+            join_rel(&stored(&ws, parent_dir(&to).to_owned()), basename(&to))
+        };
+        (from, to)
+    })
+    .await
+}
 
 pub(super) struct MoveBatch<'a> {
     state: &'a Arc<AppState>,
@@ -72,6 +128,7 @@ struct Attempt {
     intent: Option<String>,
     issued: bool,
     pending: Option<Debt>,
+    cleanup_passes: usize,
     moved: bool,
 }
 
@@ -186,15 +243,19 @@ impl<'a> MoveBatch<'a> {
             let prepared = plans
                 .iter()
                 .zip(&classes)
-                .map(|(plan, class)| {
-                    let moved = ws.plan_move(class, plan)?;
+                .enumerate()
+                .map(|(index, (plan, class))| {
+                    let moved = ws.plan_move(class, plan).map_err(|error| (index, error))?;
                     if class.arm() == MoveArm::Stable
                         && moved.arm() == MoveArm::Fallback
                         && plan.destination_class() == RenameDestination::Absent
                     {
-                        return Err(ChanError::WriteConflict {
-                            current_mtime_ns: None,
-                        });
+                        return Err((
+                            index,
+                            ChanError::WriteConflict {
+                                current_mtime_ns: None,
+                            },
+                        ));
                     }
                     Ok(moved)
                 })
@@ -203,7 +264,20 @@ impl<'a> MoveBatch<'a> {
         })
         .await
         .map_err(IntoResponse::into_response)?;
-        let prepared = prepared.map_err(|error| refused(&plans[0], error, true))?;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err((index, error)) => {
+                let ws = self.ws.clone();
+                let lease = hold.paths.lease.share();
+                let folders = std::mem::take(&mut hold.folders);
+                let _ = run_blocking("take back a move's folders", move || {
+                    let _lease = lease;
+                    take_back_folders(&ws, &folders, "move");
+                })
+                .await;
+                return Err(refused(&plans[index], error, true));
+            }
+        };
         hold.plans = plans;
         let preparation = hold.paths.lease.share();
         let TurnedMove {
@@ -246,6 +320,9 @@ impl<'a> MoveBatch<'a> {
         let mut release = Vec::new();
         let mut failed = None;
         let mut issued = false;
+        let mut cleanup_passes = 0;
+        let mut pending = false;
+        let mut notes = note_move_ends(&self.state.self_writes, items, self.window).into_iter();
         for (index, (movement, grant)) in prepared.into_iter().zip(grants).enumerate() {
             let plan = &plans[index];
             let source = plan.from_path();
@@ -259,7 +336,6 @@ impl<'a> MoveBatch<'a> {
             };
             let mut attempt = Attempt::default();
             let taken = flags.take(source);
-            let notes = note_move_ends(&self.state.self_writes, &items[index..=index], self.window);
             let outcome = self
                 .publish(
                     &item,
@@ -272,16 +348,14 @@ impl<'a> MoveBatch<'a> {
                 )
                 .await;
             issued |= attempt.issued;
+            cleanup_passes += attempt.cleanup_passes;
+            let item_notes = notes.next().expect("one reservation per planned move");
             if !attempt.moved && !attempt.issued {
-                withdraw_unmoved_notes(&self.state.self_writes, notes, None);
+                withdraw_unmoved_notes(&self.state.self_writes, vec![item_notes], None);
             }
             if attempt.moved {
-                for (from, to) in plan.renamed() {
+                for (from, _) in plan.renamed() {
                     links.live.remove(from);
-                    if self.op == Op::Transfer {
-                        self.state.self_writes.note_from(from, self.window);
-                        self.state.self_writes.note_from(to, self.window);
-                    }
                 }
                 answer.renamed.extend_from_slice(plan.renamed());
                 answer
@@ -290,6 +364,7 @@ impl<'a> MoveBatch<'a> {
             }
             if let Some(id) = attempt.intent {
                 if let Some(debt) = attempt.pending {
+                    pending = true;
                     let held = Arc::get_mut(&mut fenced).expect("all batch jobs have joined");
                     let (part, grant) = held
                         .split(grant)
@@ -318,16 +393,26 @@ impl<'a> MoveBatch<'a> {
                 break;
             }
         }
+        withdraw_unmoved_notes(&self.state.self_writes, notes.collect(), None);
         settle_tokens(flags.documents, flags.drawings, |_| false);
         drop(links.preview.take());
-        if !issued && !folders.is_empty() {
-            if let Ok(lease) = fenced.reenter(self.op, None).await {
-                let ws = self.ws.clone();
-                let _ = run_blocking("take back a move's folders", move || {
-                    let _lease = lease;
-                    take_back_folders(&ws, &folders, "move");
-                })
-                .await;
+        // A sealed item handed off to recovery still needs its parents.
+        // Unused empty folders can stay when bounded cleanup cannot reach
+        // them, or when doing so would require another pass.
+        if !issued && !pending && !folders.is_empty() && fenced.sealed_keys().len() <= 32 {
+            let until = self
+                .cutoff
+                .max(Instant::now() + crate::path_gate::ADMISSION_WAIT);
+            for _ in cleanup_passes..DISK_WRITE_ADMISSIONS {
+                if let Ok(lease) = fenced.reenter(self.op, Some(until)).await {
+                    let ws = self.ws.clone();
+                    let _ = run_blocking("take back a move's folders", move || {
+                        let _lease = lease;
+                        take_back_folders(&ws, &folders, "move");
+                    })
+                    .await;
+                    break;
+                }
             }
         }
         let retained = if answer.items.is_empty() {
@@ -338,7 +423,9 @@ impl<'a> MoveBatch<'a> {
             let mut retained = links.retained;
             Some(
                 run_blocking("finish move links", move || {
-                    retained.reopen_records(&ws, &|| Instant::now() >= cutoff);
+                    if Instant::now() < cutoff {
+                        retained.reopen_records(&ws, &|| Instant::now() >= cutoff);
+                    }
                     retained.mark_released(&ws);
                     retained
                 })
@@ -355,6 +442,10 @@ impl<'a> MoveBatch<'a> {
         tenant.docs.wake_docs();
         tenant.scenes.wake_scenes();
         if let Some(retained) = retained {
+            // The empty path cannot be a source. Tests use it for the
+            // interval after release and before the first link visit.
+            #[cfg(test)]
+            move_settle_hold::run(self.ws.root(), "").await;
             let composed = if Instant::now() >= self.cutoff {
                 Err(retained)
             } else {
@@ -379,9 +470,12 @@ impl<'a> MoveBatch<'a> {
                 Err(uncertain) => answer.links.conflicts = uncertain.into_conflicts(),
             }
         }
+        #[cfg(test)]
+        tests::conflicts(self.ws, &answer.links.conflicts);
         failed.map_or(Ok(answer), Err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn seal(
         &self,
         item: &Item<'_>,
@@ -390,6 +484,7 @@ impl<'a> MoveBatch<'a> {
         flags: &mut Flags,
         carries: &mut Carries,
         attempt: &mut Attempt,
+        nothing: bool,
     ) -> Result<SealedMove, Response> {
         let from = plan.from_path();
         let to = plan.to_path();
@@ -422,7 +517,7 @@ impl<'a> MoveBatch<'a> {
                     &lease,
                 )
                 .await
-                .map_err(|error| refused(plan, error, true))?
+                .map_err(|error| refused(plan, error, nothing))?
             {
                 docs.push(doc);
                 flags.documents.push(taken);
@@ -436,7 +531,7 @@ impl<'a> MoveBatch<'a> {
                 .scenes
                 .capture_move(&taken.token, &target(path), &lease)
                 .await
-                .map_err(|error| refused(plan, error, true))?
+                .map_err(|error| refused(plan, error, nothing))?
             {
                 scenes.push(scene);
                 drawings.push(taken);
@@ -453,7 +548,7 @@ impl<'a> MoveBatch<'a> {
         })
         .await
         .map_err(IntoResponse::into_response)?
-        .map_err(|error| refused(plan, error, true))?;
+        .map_err(|error| refused(plan, error, nothing))?;
         let lease = item.transition().await.map_err(busy)?;
         let ws = self.ws.clone();
         let sealed = run_blocking("seal move sources", move || {
@@ -464,13 +559,14 @@ impl<'a> MoveBatch<'a> {
         .map_err(IntoResponse::into_response)?;
         let sealed = match sealed {
             Ok(value) => value,
-            Err(MoveFault::Unsealed(error)) => return Err(refused(plan, error, true)),
+            Err(MoveFault::Unsealed(error)) => return Err(refused(plan, error, nothing)),
             Err(
                 MoveFault::Unpublished { error, sealed } | MoveFault::Uncertain { error, sealed },
             ) => {
                 attempt.intent = Some(sealed.intent_id().to_owned());
-                attempt.pending = Some(Debt::Inspect(Carries::default()));
-                return Err(refused(plan, error, true));
+                self.cleanup(item, Debt::Abort(sealed, Carries::default()), attempt)
+                    .await;
+                return Err(refused(plan, error, nothing));
             }
             Err(MoveFault::NeedsSpare(_)) => unreachable!("only a publication needs a spare"),
         };
@@ -500,31 +596,23 @@ impl<'a> MoveBatch<'a> {
         }
         .await;
         if let Err(error) = closing {
-            self.abort(item, sealed, std::mem::take(carries), attempt)
-                .await;
-            return Err(refused(plan, error, true));
+            self.cleanup(
+                item,
+                Debt::Abort(Box::new(sealed), std::mem::take(carries)),
+                attempt,
+            )
+            .await;
+            return Err(refused(plan, error, nothing));
         }
         Ok(sealed)
     }
 
-    async fn abort(
-        &self,
-        item: &Item<'_>,
-        sealed: SealedMove,
-        carries: Carries,
-        attempt: &mut Attempt,
-    ) {
-        let mut debt = Debt::Abort(Box::new(sealed), carries);
-        for _ in 0..DISK_WRITE_ADMISSIONS {
-            let lease = item
-                .fenced
-                .reenter_subset(self.op, item.grant.keys(), item.grant, None)
-                .await;
-            if let Ok(lease) = lease {
-                match debt.abort(item.tenant, self.ws, item.fenced, lease).await {
-                    Ok(()) => return,
-                    Err(remaining) => debt = remaining,
-                }
+    async fn cleanup(&self, item: &Item<'_>, mut debt: Debt, attempt: &mut Attempt) {
+        while attempt.cleanup_passes < DISK_WRITE_ADMISSIONS {
+            attempt.cleanup_passes += 1;
+            match debt.abort_pass(item).await {
+                Ok(()) => return,
+                Err(remaining) => debt = remaining,
             }
         }
         attempt.pending = Some(debt);
@@ -535,6 +623,8 @@ impl<'a> MoveBatch<'a> {
         item: &Item<'_>,
         suffix: &[RenamePlan],
         links: &mut Links,
+        remaining: &mut usize,
+        nothing: bool,
     ) -> Result<
         (
             crate::path_gate::ExclusiveLease,
@@ -542,7 +632,27 @@ impl<'a> MoveBatch<'a> {
         ),
         Response,
     > {
-        for _ in 0..DISK_WRITE_ADMISSIONS {
+        let plan = &suffix[0];
+        let ends = [plan.from_path().to_owned(), plan.to_path().to_owned()];
+        // An attach admitted before the fence rose can finish during the
+        // gap. Check the inventory outside Exclusive and only compare the
+        // two registration counters under it.
+        let registrations = || {
+            (
+                item.tenant.docs.registry_version(),
+                item.tenant.scenes.registrations(),
+            )
+        };
+        while *remaining > 0 {
+            *remaining -= 1;
+            let before = registrations();
+            if !item
+                .tenant
+                .inventory_stands(&ends, item.fenced.sealed_keys())
+                .map_err(|error| err_from(&error))?
+            {
+                return Err(changed(plan, nothing));
+            }
             let Ok(exclusive) = item
                 .fenced
                 .reenter_exclusive_subset(self.op, item.grant.keys(), item.grant, item.cutoff)
@@ -550,6 +660,10 @@ impl<'a> MoveBatch<'a> {
             else {
                 continue;
             };
+            if before != registrations() {
+                drop(exclusive);
+                continue;
+            }
             if editors_closing(self.state) {
                 return Err(editors_frozen_response("move"));
             }
@@ -563,6 +677,11 @@ impl<'a> MoveBatch<'a> {
             let plans = suffix.to_vec();
             let cutoff = self.cutoff;
             let mut preview = links.preview.take().ok_or_else(|| busy(()))?;
+            #[cfg(test)]
+            {
+                tests::replanning(self.ws, suffix);
+                move_settle_hold::run(self.ws.root(), "/replan").await;
+            }
             let (preview, live) = run_blocking("replan a move's links", move || {
                 let _lease = lease;
                 let live = planned_sessions(&registry, &[]);
@@ -580,6 +699,73 @@ impl<'a> MoveBatch<'a> {
             }
         }
         Err(busy(()))
+    }
+
+    fn retain(&self, links: &mut Links, plan: &RenamePlan, recorded: &RewritePlan) {
+        let retained = links
+            .preview
+            .as_mut()
+            .expect("reserved from this preview")
+            .retain(&mut links.retained, plan, recorded);
+        debug_assert!(retained);
+        if self.op == Op::Transfer {
+            for (from, to) in plan.renamed() {
+                self.state.self_writes.note_from(from, self.window);
+                self.state.self_writes.note_from(to, self.window);
+            }
+        }
+    }
+
+    async fn settle_fallback(
+        &self,
+        item: &Item<'_>,
+        plan: &RenamePlan,
+        flags: Flags,
+        moved: bool,
+        lease: crate::path_gate::Lease,
+    ) -> Result<(), Response> {
+        let gone = moved && plan.destination_class() == RenameDestination::Absent;
+        settle_tokens(flags.documents, flags.drawings, |_| gone);
+        if gone {
+            // The downgrade still holds the exact source key. A folder's
+            // other keys need bounded passes under the same prefix claim.
+            item.tenant
+                .docs
+                .retire_removed(plan.from_path(), self.ws, &lease)
+                .await
+                .map_err(|error| err_from(&error))?;
+            drop(lease);
+            if plan.is_folder() {
+                let paths: Vec<_> = item
+                    .fenced
+                    .sealed_keys()
+                    .iter()
+                    .filter(|path| {
+                        path.as_str() != plan.from_path() && at_or_under(path, plan.from_path())
+                    })
+                    .cloned()
+                    .collect();
+                for keys in paths.chunks(32) {
+                    let lease = item
+                        .fenced
+                        .reenter_subset(self.op, keys.to_vec(), item.grant, None)
+                        .await
+                        .map_err(busy)?;
+                    for path in keys {
+                        item.tenant
+                            .docs
+                            .retire_removed(path, self.ws, &lease)
+                            .await
+                            .map_err(|error| err_from(&error))?;
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(error) = move_settle_hold::failure(self.ws.root(), plan.from_path()) {
+            return Err(error);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -600,18 +786,35 @@ impl<'a> MoveBatch<'a> {
         }
         let mut sealed = if movement.arm() == MoveArm::Stable {
             Some(
-                self.seal(item, movement, plan, &mut flags, &mut carries, attempt)
-                    .await?,
+                self.seal(
+                    item,
+                    movement,
+                    plan,
+                    &mut flags,
+                    &mut carries,
+                    attempt,
+                    nothing,
+                )
+                .await?,
             )
         } else {
             None
         };
-        let published = loop {
-            let (exclusive, reservation) = match self.reserve(item, suffix, links).await {
+        let mut admissions = DISK_WRITE_ADMISSIONS;
+        let finish = Item {
+            cutoff: None,
+            ..*item
+        };
+        let (cursor, root_pending) = 'issue: loop {
+            let (exclusive, reservation) = match self
+                .reserve(item, suffix, links, &mut admissions, nothing)
+                .await
+            {
                 Ok(guard) => guard,
                 Err(answer) => {
                     if let Some(sealed) = sealed {
-                        self.abort(item, sealed, carries, attempt).await;
+                        self.cleanup(item, Debt::Abort(Box::new(sealed), carries), attempt)
+                            .await;
                     }
                     return Err(answer);
                 }
@@ -644,11 +847,18 @@ impl<'a> MoveBatch<'a> {
                 } else {
                     None
                 };
-                reservation.finish();
-                (lease, published, recorded)
+                // A destination whose publication is still uncertain
+                // cannot be composed into another move's links yet.
+                let outstanding = if matches!(published, Err(MoveFault::Uncertain { .. })) {
+                    Some(reservation)
+                } else {
+                    reservation.finish();
+                    None
+                };
+                (lease, published, recorded, outstanding)
             })
             .await;
-            let (lease, published, recorded) = match result {
+            let (lease, published, recorded, outstanding) = match result {
                 Ok(result) => result,
                 Err(error) => {
                     if attempt.intent.is_some() {
@@ -663,105 +873,128 @@ impl<'a> MoveBatch<'a> {
                     attempt.moved = moved;
                     attempt.issued = moved;
                     if let Some(recorded) = recorded {
-                        let retained = links
-                            .preview
-                            .as_mut()
-                            .expect("reserved from this preview")
-                            .retain(&mut links.retained, plan, &recorded);
-                        debug_assert!(retained);
+                        self.retain(links, plan, &recorded);
                     }
                     #[cfg(test)]
-                    move_settle_hold::run(self.ws.root(), plan.from_path()).await;
-                    drop(lease);
-                    break published;
+                    {
+                        tests::dispatched(
+                            self.ws,
+                            plan,
+                            published.as_ref().map(|(cursor, _)| cursor.leg()),
+                            moved,
+                        );
+                        move_settle_hold::run(self.ws.root(), plan.from_path()).await;
+                    }
+                    match published {
+                        Some(landing) => break landing,
+                        None => return self.settle_fallback(item, plan, flags, moved, lease).await,
+                    }
                 }
                 Err(MoveFault::NeedsSpare(mut next)) => {
                     let ws = self.ws.clone();
-                    let (next, result) = run_blocking("switch move spare", move || {
+                    let (next, result) = match run_blocking("switch move spare", move || {
                         let _lease = lease;
                         let result = next.switch_spare(&ws).into_result();
                         (next, result)
                     })
                     .await
-                    .map_err(IntoResponse::into_response)?;
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            attempt.pending = Some(Debt::Inspect(carries));
+                            return Err(error.into_response());
+                        }
+                    };
                     if let Err(error) = result {
-                        self.abort(item, *next, carries, attempt).await;
+                        self.cleanup(item, Debt::Abort(next, carries), attempt)
+                            .await;
                         return Err(refused(plan, error, nothing));
                     }
                     sealed = Some(*next);
                 }
                 Err(MoveFault::Unpublished { error, sealed }) => {
                     drop(lease);
-                    self.abort(item, *sealed, carries, attempt).await;
+                    self.cleanup(item, Debt::Abort(sealed, carries), attempt)
+                        .await;
                     return Err(refused(plan, error, nothing));
                 }
-                Err(MoveFault::Uncertain { sealed, .. }) => {
+                Err(MoveFault::Uncertain { sealed, error }) => {
                     drop(lease);
                     attempt.issued = true;
+                    let id = sealed.intent_id().to_owned();
+                    // Replay must acquire its own store owner. Never
+                    // retry the rename itself after an uncertain answer.
+                    drop(sealed);
+                    for wait in [50, 200] {
+                        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                        match inspect_publication(&finish, &id).await {
+                            None => continue,
+                            Some(Inspection::Landed(cursor, lease)) => {
+                                attempt.moved = true;
+                                #[cfg(test)]
+                                tests::dispatched(self.ws, plan, Some(cursor.leg()), true);
+                                let ws = self.ws.clone();
+                                let rename = plan.clone();
+                                let recorded = run_blocking("record a proved move", move || {
+                                    let _lease = lease;
+                                    let record = ws.record_renames(&[&rename]);
+                                    if let Some(reservation) = outstanding {
+                                        reservation.finish();
+                                    }
+                                    record
+                                })
+                                .await;
+                                let root = cursor.intent().declares_history();
+                                match recorded {
+                                    Ok(recorded) => self.retain(links, plan, &recorded),
+                                    Err(error) => {
+                                        attempt.pending = Some(Debt::Install(Box::new(
+                                            Landing::new(*cursor, carries, root),
+                                        )));
+                                        return Err(error.into_response());
+                                    }
+                                }
+                                break 'issue (*cursor, root);
+                            }
+                            Some(Inspection::Restored) => {
+                                self.cleanup(item, Debt::Restore(carries), attempt).await;
+                                return Err(refused(plan, error, nothing));
+                            }
+                            Some(Inspection::Held) => {
+                                return Err(crate::error::move_unverified(&id))
+                            }
+                        }
+                    }
                     attempt.pending = Some(Debt::Inspect(carries));
-                    return Err(unfinished(plan, sealed.intent_id(), false));
+                    return Err(unfinished(plan, &id, false));
                 }
                 Err(MoveFault::Unsealed(error)) => return Err(refused(plan, error, nothing)),
             }
         };
-        if let Some((cursor, root_pending)) = published {
-            let mut landing = Landing::new(cursor, carries, root_pending);
-            let finish = Item {
-                cutoff: None,
-                ..*item
-            };
-            for wait in [0, 50, 200] {
-                if wait != 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-                }
-                match landing.finish(&finish).await {
-                    Ok(()) => {
-                        #[cfg(test)]
-                        if let Some(error) =
-                            move_settle_hold::failure(self.ws.root(), plan.from_path())
-                        {
-                            return Err(error);
-                        }
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, path = %plan.from_path(), "a move's installation did not finish")
-                    }
-                }
+        let mut landing = Landing::new(cursor, carries, root_pending);
+        for wait in [0, 50, 200] {
+            if wait != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
             }
-            let id = attempt.intent.as_deref().expect("published sealed move");
-            attempt.pending = Some(Debt::Install(Box::new(landing)));
-            return Err(unfinished(plan, id, true));
-        }
-        let gone = attempt.moved && plan.destination_class() == RenameDestination::Absent;
-        settle_tokens(flags.documents, flags.drawings, |_| gone);
-        if gone {
-            let paths: Vec<_> = item
-                .fenced
-                .sealed_keys()
-                .iter()
-                .filter(|path| at_or_under(path, plan.from_path()))
-                .cloned()
-                .collect();
-            for keys in paths.chunks(32) {
-                let lease = item
-                    .fenced
-                    .reenter_subset(self.op, keys.to_vec(), item.grant, None)
-                    .await
-                    .map_err(busy)?;
-                for path in keys {
-                    item.tenant
-                        .docs
-                        .retire_removed(path, self.ws, &lease)
-                        .await
-                        .map_err(|error| err_from(&error))?;
+            match landing.finish(&finish).await {
+                Ok(()) => {
+                    #[cfg(test)]
+                    if let Some(error) = move_settle_hold::failure(self.ws.root(), plan.from_path())
+                    {
+                        return Err(error);
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %plan.from_path(), "a move's installation did not finish")
                 }
             }
         }
-        #[cfg(test)]
-        if let Some(error) = move_settle_hold::failure(self.ws.root(), plan.from_path()) {
-            return Err(error);
-        }
-        Ok(())
+        let id = attempt.intent.as_deref().expect("published sealed move");
+        attempt.pending = Some(Debt::Install(Box::new(landing)));
+        Err(unfinished(plan, id, true))
     }
 }
+
+#[cfg(test)]
+mod tests;

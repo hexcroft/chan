@@ -458,52 +458,60 @@ async fn a_cancelled_scene_flush_renews_only_after_publication() {
 
 #[tokio::test]
 async fn scene_checkpoint_overflow_at_either_spelling_takes_the_guarded_flush() {
+    let long = format!("{}.excalidraw", "d".repeat(125));
     for overflow_source in [true, false] {
+        let (from, dest) = if overflow_source {
+            (long.as_str(), A)
+        } else {
+            (A, long.as_str())
+        };
         for removed in [true, false] {
-            let fx = fixture(&[(A, &body(json!([])))]);
+            // A large baseline and a tiny authority make the encoded pair
+            // exceed the budget while the edit itself remains writable.
+            let mut large = elem("large", 1, 2, "a1");
+            large["text"] = json!("x".repeat(128 * 1024));
+            let fx = fixture(&[(from, &body(json!([large])))]);
             let _volume = move_hooks::volume(fx.workspace.root());
-            let handle = dial(&fx, A, "board").await.unwrap();
-            let mut element = elem("large", 1, 2, "a1");
-            element["text"] = json!("x".repeat(65536));
-            handle.push(vec![element], None, None).unwrap();
+            let handle = dial(&fx, from, "board").await.unwrap();
+            let mut tombstone = elem("large", 2, 3, "a1");
+            tombstone["isDeleted"] = json!(true);
+            handle.push(vec![tombstone], None, None).unwrap();
             let session = handle.session();
             session.persist_record(&fx.workspace).await.unwrap();
-            let dest = format!("{}.excalidraw", "d".repeat(200));
             {
-                // Model the cap with a small budget so both spellings can
-                // straddle the same limit without a giant scene fixture.
+                // Choose a budget between the two spellings. Checking
+                // just one name would accept exactly one of these moves.
                 let mut st = session.lock_state();
-                st.write_budget = 1;
-                let record = session.record_for(&st).unwrap();
-                let size = serde_json::to_vec(&record).unwrap().len() as u64;
-                if !overflow_source {
-                    st.write_budget = (size - recovery::record_budget(0) + 48) / 12;
-                }
                 let mut record = session.record_for(&st).unwrap();
+                record.path = A.to_owned();
+                let size = serde_json::to_vec(&record).unwrap().len() as u64;
+                st.write_budget = (size - recovery::record_budget(0) + 48) / 12;
+                let mut record = session.record_for(&st).unwrap();
+                assert!(record.authority.content.len() as u64 <= st.write_budget);
                 assert_eq!(recovery::fits(&record), !overflow_source);
-                record.path.clone_from(&dest);
-                assert!(!recovery::fits(&record));
+                record.path = dest.to_owned();
+                assert_eq!(recovery::fits(&record), overflow_source);
             }
             if removed {
-                std::fs::remove_file(fx.root.path().join(A)).unwrap();
+                std::fs::remove_file(fx.root.path().join(from)).unwrap();
             }
-            let lease = admit(&fx, A).await;
-            let leaving = fx.registry.prepare_for_move(A, &lease).unwrap().unwrap();
+            let lease = admit(&fx, from).await;
+            let leaving = fx.registry.prepare_for_move(from, &lease).unwrap().unwrap();
             let stored = fx
                 .registry
-                .checkpoint_move(&leaving, &dest, &fx.workspace, &fx.self_writes, &lease)
+                .checkpoint_move(&leaving, dest, &fx.workspace, &fx.self_writes, &lease)
                 .await
                 .unwrap();
             assert_eq!(stored, !removed);
             assert_eq!(session.holds_unwritten_text(), removed);
             assert_eq!(session.lock_state().recovery_pending, removed);
-            let saved = recovery::read(&fx.workspace, RecoveryKind::Scene, A).unwrap();
+            let saved = recovery::read(&fx.workspace, RecoveryKind::Scene, from).unwrap();
             if removed {
                 assert!(matches!(saved, recovery::Stored::Record(_)));
-                assert!(!fx.workspace.try_exists(A).unwrap());
+                assert!(!fx.workspace.try_exists(from).unwrap());
                 assert!(fx
                     .registry
-                    .capture_move(&leaving, &dest, &lease)
+                    .capture_move(&leaving, dest, &lease)
                     .await
                     .is_err());
                 drop(leaving);
@@ -512,12 +520,12 @@ async fn scene_checkpoint_overflow_at_either_spelling_takes_the_guarded_flush() 
             } else {
                 assert!(matches!(saved, recovery::Stored::Missing));
                 assert_eq!(
-                    fx.workspace.read_text(A).unwrap(),
+                    fx.workspace.read_text(from).unwrap(),
                     session.authority_view().0
                 );
                 let source = fx
                     .registry
-                    .capture_move(&leaving, &dest, &lease)
+                    .capture_move(&leaving, dest, &lease)
                     .await
                     .unwrap()
                     .unwrap();

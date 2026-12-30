@@ -1941,7 +1941,11 @@ pub(super) mod index {
                 .and_then(|r| r.selected_epoch.clone()))
         }
 
-        pub(super) fn select_epoch(&self, path: &str, epoch: Option<&str>) {
+        pub(in crate::path_gate::doc_sessions) fn select_epoch(
+            &self,
+            path: &str,
+            epoch: Option<&str>,
+        ) {
             self.lock()
                 .edit(path, |r| r.selected_epoch = epoch.map(str::to_owned));
         }

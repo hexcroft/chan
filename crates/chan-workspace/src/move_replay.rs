@@ -84,6 +84,7 @@ impl RestoredMove {
 /// stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingMove {
+    inventory: MoveIntent,
     intent_id: String,
     src: String,
     dst: String,
@@ -92,6 +93,11 @@ pub struct PendingMove {
 }
 
 impl PendingMove {
+    /// The first read supplies coverage and charges, never a decision.
+    pub fn inventory(&self) -> &MoveIntent {
+        &self.inventory
+    }
+
     /// The move's id.
     pub fn intent_id(&self) -> &str {
         &self.intent_id
@@ -292,6 +298,7 @@ pub(crate) fn root_proves(fs: &RootedFs, open: &MoveIntent) -> Result<Option<Fil
 /// One move a pass took for itself: its guard, and what the pass's first
 /// read found of its paths, which a report names it by.
 struct Owned {
+    inventory: MoveIntent,
     owner: LiveOwner,
     intent_id: String,
     src: String,
@@ -303,6 +310,7 @@ impl Owned {
     /// `private_name` the cause where one is.
     fn pending(&self, cause: PendingCause, private_name: Option<&str>) -> PendingMove {
         PendingMove {
+            inventory: self.inventory.clone(),
             intent_id: self.intent_id.clone(),
             src: self.src.clone(),
             dst: self.dst.clone(),
@@ -366,13 +374,15 @@ pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
     })?;
 
     let mut owned = Vec::new();
-    for (intent_id, src, dst) in moves_of(&scan) {
+    for inventory in moves_of(&scan) {
+        let intent_id = inventory.intent_id().to_owned();
         match store.own(&intent_id) {
             Some(owner) => owned.push(Owned {
                 owner,
                 intent_id,
-                src,
-                dst,
+                src: inventory.src().to_owned(),
+                dst: inventory.dst().to_owned(),
+                inventory: inventory.clone(),
             }),
             None => pass.live.push(intent_id),
         }
@@ -410,6 +420,46 @@ pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
         });
     }
 
+    settle(fs, store, reads, &mut pass);
+    Ok(pass)
+}
+
+/// An owner can retry exactly one move. Other records can have a
+/// different fence owner even when no storage cursor currently owns them.
+pub(crate) fn retry(fs: &RootedFs, store: &MoveStore, id: &str) -> Result<ReplayPass> {
+    if !crate::move_intent::is_id(id) {
+        return Err(ChanError::Io("invalid move id".into()));
+    }
+    let mut pass = ReplayPass::default();
+    let Some(owner) = store.own(id) else {
+        pass.live.push(id.to_owned());
+        return Ok(pass);
+    };
+    let scan = store.scan_owned(&owner);
+    if !scan.unreadable.is_empty() {
+        pass.unreadable = scan.unreadable;
+        return Ok(pass);
+    }
+    let Some(inventory) = moves_of(&scan).next().cloned() else {
+        return Ok(pass);
+    };
+    let owned = Owned {
+        owner,
+        intent_id: id.to_owned(),
+        src: inventory.src().to_owned(),
+        dst: inventory.dst().to_owned(),
+        inventory,
+    };
+    let read = Read {
+        owned,
+        record: scan.opens.into_iter().chain(scan.dones).next(),
+        held: scan.held.into_iter().next(),
+    };
+    settle(fs, store, vec![read], &mut pass);
+    Ok(pass)
+}
+
+fn settle(fs: &RootedFs, store: &MoveStore, reads: Vec<Read>, pass: &mut ReplayPass) {
     let mut groups = proved(store, reads);
     groups.sort_by(|one, other| {
         let ids = (&one.owned.intent_id, &other.owned.intent_id);
@@ -421,24 +471,16 @@ pub(crate) fn replay(fs: &RootedFs, store: &MoveStore) -> Result<ReplayPass> {
     for mut group in groups {
         let (found, landed) = decide(fs, store, &mut group, now);
         let landed = group.record.filter(|_| landed).map(|(open, _)| open);
-        finish(fs, group.owned, found, landed, &mut pass);
+        finish(fs, group.owned, found, landed, pass);
     }
-    Ok(pass)
 }
 
-/// Each move `scan` found a record of, once, by its id, with the paths its
-/// first record names, in the scan's sequence.
-fn moves_of(scan: &Scan) -> Vec<(String, String, String)> {
+/// Each move in the scan once, in scan order.
+fn moves_of(scan: &Scan) -> impl Iterator<Item = &MoveIntent> {
     let held = scan.held.iter().map(HeldMove::open);
     let records = scan.opens.iter().chain(&scan.dones).chain(held);
     let mut seen = HashSet::new();
-    records
-        .filter(|record| seen.insert(record.intent_id()))
-        .map(|record| {
-            let id = record.intent_id().to_string();
-            (id, record.src().to_string(), record.dst().to_string())
-        })
-        .collect()
+    records.filter(move |record| seen.insert(record.intent_id()))
 }
 
 /// Run the fresh barrier once over every record of `reads`, each with the

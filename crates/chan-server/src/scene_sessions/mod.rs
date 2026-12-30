@@ -150,6 +150,8 @@ pub struct SceneRegistry {
     /// flushes want sub-tick latency).
     flush_wake: Notify,
     next_attach_id: AtomicU64,
+    /// Detect a new path between a move’s inventory check and its exclusive turn.
+    registrations: AtomicU64,
     /// Held by a removal, a reset, an import and every close for its span,
     /// as the document registry's.
     freezes: Arc<Freezes>,
@@ -2609,6 +2611,7 @@ impl SceneRegistry {
             sessions: Arc::default(),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
+            registrations: AtomicU64::new(0),
             freezes: Arc::default(),
             gate,
             notices: Mutex::new(Vec::new()),
@@ -2932,6 +2935,7 @@ impl SceneRegistry {
                         )?
                         .expect("fresh session cannot be closed under the map lock");
                     map.sessions.insert(path.to_string(), session);
+                    self.registrations.fetch_add(1, Ordering::Release);
                     return Ok(handle);
                 }
             }
@@ -3604,6 +3608,12 @@ impl SceneRegistry {
             (unwritten, busy)
         })
         .await
+    }
+
+    /// An attach admitted before a folder was fenced can register
+    /// between a move's inventory check and its exclusive re-entry.
+    pub(in crate::path_gate) fn registrations(&self) -> u64 {
+        self.registrations.load(Ordering::Acquire)
     }
 
     /// The paths of the live sessions at `at` or under it as a folder: those

@@ -1603,6 +1603,7 @@ pub(super) async fn install_workspace_cell(
         return Err(LateStale);
     };
     *cell_slot = Some(cell);
+    state.workspace.recovery.open(&state.workspace);
     fence.open();
     drop(fence);
     let stopped = *state.shutdown_rx.borrow();

@@ -3627,7 +3627,9 @@ pub(crate) mod tests {
     }
 
     /// Serve the doc route over `state` on a loopback port.
-    async fn serve(state: Arc<AppState>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    pub(in crate::path_gate) async fn serve(
+        state: Arc<AppState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let app = axum::Router::new()
             .route("/api/doc/ws", axum::routing::get(api_doc_ws))
             .with_state(state);
@@ -3855,7 +3857,10 @@ pub(crate) mod tests {
         (cfg, root, state)
     }
 
-    async fn dial_query(address: std::net::SocketAddr, query: &str) -> Client {
+    pub(in crate::path_gate) async fn dial_query(
+        address: std::net::SocketAddr,
+        query: &str,
+    ) -> Client {
         let (client, _) =
             tokio_tungstenite::connect_async(format!("ws://{address}/api/doc/ws?{query}"))
                 .await
@@ -4024,7 +4029,7 @@ pub(crate) mod tests {
     /// The edit that appends `x` to the note of [`note_state`].
     const APPEND_X: &str = r#"[{"clientID":"c1","changes":[9,[0,"x"]]}]"#;
 
-    async fn next_frame(client: &mut Client) -> Value {
+    pub(in crate::path_gate) async fn next_frame(client: &mut Client) -> Value {
         let text = text_within(client, std::time::Duration::from_secs(30))
             .await
             .expect("a server frame within the deadline");
@@ -4049,7 +4054,7 @@ pub(crate) mod tests {
         assert_eq!(extra, None, "{what}");
     }
 
-    async fn send_text(client: &mut Client, frame: String) {
+    pub(in crate::path_gate) async fn send_text(client: &mut Client, frame: String) {
         use futures::SinkExt;
         client
             .send(tokio_tungstenite::tungstenite::Message::text(frame))
@@ -5129,6 +5134,11 @@ pub(crate) mod tests {
         for rename_fails in [true, false] {
             let (_cfg, root, state) = note_state();
             let workspace = state.workspace.test_workspace().unwrap();
+            let _fallback = chan_workspace::move_hooks::force_class(
+                workspace.root(),
+                None,
+                chan_workspace::MoveArm::Fallback,
+            );
             let (address, server) = serve(state.clone()).await;
             let (mut page, snapshot) = attach_note(address).await;
             let epoch = epoch_of(&snapshot);
@@ -5251,6 +5261,11 @@ pub(crate) mod tests {
         let ten = std::time::Duration::from_secs(10);
         let (_cfg, root, state) = note_state();
         let workspace = state.workspace.test_workspace().unwrap();
+        let _fallback = chan_workspace::move_hooks::force_class(
+            workspace.root(),
+            None,
+            chan_workspace::MoveArm::Fallback,
+        );
         workspace.write_text("other.md", "other\n").unwrap();
         let (address, server) = serve(state.clone()).await;
         let (mut page, snapshot) = attach_note(address).await;

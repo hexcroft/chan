@@ -1242,14 +1242,14 @@ mod tests {
         // A claim over the drawing's folder fences its cold attach too.
         let workspace = state.workspace.test_workspace().unwrap();
         state.workspace.docs.ensure_inventory(&workspace).await;
-        let prefixes = [String::new()];
+        let prefixes = [String::from("b.excalidraw")];
         let planned = state.workspace.docs.indexed_paths(&prefixes).unwrap();
         let claim = state
             .workspace
             .docs
             .try_claim(&prefixes, &planned)
             .unwrap()
-            .expect("the test claims the workspace");
+            .expect("the test claims the drawing");
         let (texts, close) = whole_exchange(address, "b.excalidraw").await;
         assert_hello_then_refusal(&texts, close, "path-busy");
         assert!(state.workspace.scenes.get("b.excalidraw").is_none());
@@ -2353,8 +2353,7 @@ mod tests {
 
     // ---- a push while a move holds the file, over a real route ------------
 
-    /// A move of `from` to `to` through the tenant's router: its status.
-    async fn post_move(state: Arc<AppState>, from: &str, to: &str) -> axum::http::StatusCode {
+    async fn move_response(state: Arc<AppState>, from: &str, to: &str) -> axum::response::Response {
         use tower::ServiceExt;
         let body = json!({ "from": from, "to": to }).to_string();
         crate::router(state)
@@ -2366,7 +2365,186 @@ mod tests {
             )
             .await
             .unwrap()
-            .status()
+    }
+
+    async fn post_move(state: Arc<AppState>, from: &str, to: &str) -> StatusCode {
+        move_response(state, from, to).await.status()
+    }
+
+    #[tokio::test]
+    async fn a_durable_move_renews_both_live_boards_and_keeps_a_failed_relationship() {
+        let (_cfg, root, state) = board_state();
+        let ws = state.workspace.test_workspace().unwrap();
+        let _volume = chan_workspace::move_hooks::volume(ws.root());
+        let (address, server) = serve(state.clone()).await;
+        let (from, to) = ("b.excalidraw", "c.excalidraw");
+        let (mut one, _) = open_board(address, "&move=1&client=one").await;
+        let (mut two, _) = open_board(address, "&move=1&client=two").await;
+        let (mut legacy, _) = open_board(address, "").await;
+        send_frame(&mut one, &add_stroke()).await;
+        expect_ack(&mut one, 1).await;
+        let scenes = &state.workspace.scenes;
+        let accepted = scenes.get(from).unwrap().authority_view().0;
+        let before = ws.read_text(from).unwrap();
+        assert_ne!(before, accepted);
+
+        let answer = move_response(state.clone(), from, to).await;
+        let status = answer.status();
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let id = body["items"][0]["intent_id"].as_str().unwrap();
+        let moved = |client: &str, done| {
+            json!({
+                "type":"moved", "from":from, "to":to, "client":client, "intent_id":id, "done":done
+            })
+        };
+        for page in [&mut two, &mut legacy] {
+            assert_eq!(next_frame(page).await["type"], "update");
+        }
+        for (page, expected) in [
+            (&mut one, moved("one", false)),
+            (&mut two, moved("two", false)),
+            (&mut legacy, json!({"type":"removed"})),
+        ] {
+            assert_eq!(next_frame(page).await, expected);
+            assert_eq!(policy_close(page).await.0, 1000);
+        }
+        assert!(scenes.get(from).is_none());
+        assert_eq!(scenes.get(to).unwrap().authority_view().0, accepted);
+        assert_eq!(ws.read_text(to).unwrap(), before);
+        scenes.flush_pass(&ws, &state.self_writes).await;
+        assert_eq!(ws.read_text(to).unwrap(), accepted);
+        let resume = |path: &str, client: &str| format!("{path}&move=1&client={client}&resume=1");
+        for client in ["one", "two"] {
+            let (frames, close) = whole_exchange(address, &resume(from, client)).await;
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0], HELLO);
+            assert_eq!(
+                serde_json::from_str::<Value>(&frames[1]).unwrap(),
+                moved(client, true)
+            );
+            assert_eq!(close.unwrap().0, 1000);
+            let mut page = dial(address, &resume(to, client)).await;
+            assert_eq!(next_frame(&mut page).await["type"], "hello");
+            let snapshot = next_frame(&mut page).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            assert_eq!(snapshot["client"], client);
+            assert_eq!(snapshot["elements"][0]["id"], "stroke");
+            assert_eq!(snapshot["version"], 1);
+            assert_eq!(snapshot["dirty"], false);
+        }
+
+        // Retain the original inode so even identical bytes cannot make
+        // the new file a continuation. Returning the original later must
+        // not make the failed relationship trustworthy on another move.
+        let parked = root.path().join("parked");
+        std::fs::rename(root.path().join(to), &parked).unwrap();
+        ws.write_text(to, &accepted).unwrap();
+        for (source, target) in [(to, "d.excalidraw"), ("d.excalidraw", "e.excalidraw")] {
+            if source != to {
+                std::fs::rename(&parked, root.path().join(source)).unwrap();
+            }
+            assert_eq!(
+                post_move(state.clone(), source, target).await,
+                StatusCode::OK
+            );
+            for client in ["one", "two"] {
+                for path in [source, target] {
+                    let (frames, close) = whole_exchange(address, &resume(path, client)).await;
+                    assert_hello_then_refusal(&frames, close, "move-unverified");
+                }
+            }
+            assert_eq!(scenes.get(target).unwrap().attach_count(), 0);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_collision_after_a_board_hint_restores_the_source_and_its_prior_redirect() {
+        let (_cfg, _root, state) = board_state();
+        let ws = state.workspace.test_workspace().unwrap();
+        let _volume = chan_workspace::move_hooks::volume(ws.root());
+        let (address, server) = serve(state.clone()).await;
+        let (first, second) = ("b.excalidraw", "c.excalidraw");
+        let (mut board, _) = open_board(address, "&move=1&client=canvas").await;
+        send_frame(&mut board, &add_stroke()).await;
+        expect_ack(&mut board, 1).await;
+        let accepted = state
+            .workspace
+            .scenes
+            .get(first)
+            .unwrap()
+            .authority_view()
+            .0;
+        for source in [first, second] {
+            let mut legacy = dial(address, source).await;
+            assert_eq!(next_frame(&mut legacy).await["type"], "hello");
+            assert_eq!(next_frame(&mut legacy).await["type"], "snapshot");
+            let (at, release) =
+                crate::path_gate::http::files::move_exclusive_hold::hold(ws.root(), source);
+            let blocked = if source == first {
+                "taken.excalidraw"
+            } else {
+                "other.excalidraw"
+            };
+            let moving = tokio::spawn(post_move(state.clone(), source, blocked));
+            tokio::time::timeout(ATTACH_WINDOW, at)
+                .await
+                .unwrap()
+                .unwrap();
+            let hint = next_frame(&mut board).await;
+            assert_eq!(hint["type"], "moved");
+            assert_eq!(hint["done"], false);
+            assert_eq!(hint["to"], blocked);
+            assert_eq!(policy_close(&mut board).await.0, 1000);
+            let outside = drawing(json!([label("taken", 1, 1)]));
+            ws.write_text(blocked, &outside).unwrap();
+            release.send(()).unwrap();
+            assert_eq!(moving.await.unwrap(), StatusCode::CONFLICT);
+            assert_eq!(ws.read_text(blocked).unwrap(), outside);
+            assert_eq!(policy_close(&mut legacy).await.0, 1000);
+            board = dial(address, &format!("{source}&move=1&client=canvas&resume=1")).await;
+            assert_eq!(next_frame(&mut board).await["type"], "hello");
+            let snapshot = next_frame(&mut board).await;
+            assert_eq!(snapshot["type"], "snapshot");
+            assert_eq!(snapshot["client"], "canvas");
+            assert_eq!(snapshot["elements"][0]["id"], "stroke");
+            if source == first {
+                assert_eq!(snapshot["dirty"], true);
+                state
+                    .workspace
+                    .scenes
+                    .flush_pass(&ws, &state.self_writes)
+                    .await;
+                assert_eq!(next_frame(&mut board).await["type"], "flush");
+                assert_eq!(ws.read_text(first).unwrap(), accepted);
+                assert_eq!(
+                    post_move(state.clone(), first, second).await,
+                    StatusCode::OK
+                );
+                assert_eq!(next_frame(&mut board).await["type"], "moved");
+                assert_eq!(policy_close(&mut board).await.0, 1000);
+                board = dial(address, &format!("{second}&move=1&client=canvas&resume=1")).await;
+                assert_eq!(next_frame(&mut board).await["type"], "hello");
+                assert_eq!(next_frame(&mut board).await["type"], "snapshot");
+            }
+        }
+        let (frames, close) =
+            whole_exchange(address, "b.excalidraw&move=1&client=canvas&resume=1").await;
+        let redirect: Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(redirect["type"], "moved");
+        assert_eq!(redirect["done"], true);
+        assert_eq!(redirect["to"], second);
+        assert_eq!(close.unwrap().0, 1000);
+        server.abort();
     }
 
     /// The types of the frames a socket hears until it is silent for 300 ms.
@@ -2403,6 +2581,11 @@ mod tests {
         for rename_fails in [true, false] {
             let (_cfg, root, state) = board_state();
             let workspace = state.workspace.test_workspace().unwrap();
+            let _fallback = chan_workspace::move_hooks::force_class(
+                workspace.root(),
+                None,
+                chan_workspace::MoveArm::Fallback,
+            );
             let (address, server) = serve(state.clone()).await;
             let mut board = dial(address, "b.excalidraw").await;
             assert_eq!(next_frame(&mut board).await["type"], "hello");
@@ -2547,6 +2730,11 @@ mod tests {
         .to_string();
         let (_cfg, root, state) = board_state();
         let workspace = state.workspace.test_workspace().unwrap();
+        let _fallback = chan_workspace::move_hooks::force_class(
+            workspace.root(),
+            None,
+            chan_workspace::MoveArm::Fallback,
+        );
         workspace
             .write_text("other.excalidraw", board_text)
             .unwrap();

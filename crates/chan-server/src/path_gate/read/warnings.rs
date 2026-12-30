@@ -76,7 +76,11 @@ fn recovery_warnings(
                 destination,
             } => WorkspaceWarning {
                 kind: "move_recovery_stuck",
-                message: format!("Move recovery stalled for {intent} ({path} to {destination})."),
+                message: if destination.is_empty() {
+                    format!("Move recovery cannot read {path}.")
+                } else {
+                    format!("Move recovery stalled for {intent} ({path} to {destination}).")
+                },
                 path,
                 draft_name: None,
                 source: None,

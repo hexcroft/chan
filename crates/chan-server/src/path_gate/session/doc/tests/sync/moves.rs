@@ -713,12 +713,19 @@ async fn an_open_whose_source_cannot_be_observed_holds_both_names_at_startup() {
     drop(sealed);
     let _fault = move_hooks::fail_at(ws.root(), src, move_hooks::Point::ReplaySourceLook, 1);
     let gate = t.docs().gate();
-    assert!(crate::path_gate::moves::load(gate, ws, gate.test_generation()).await);
+    assert!(
+        crate::path_gate::top_level(crate::path_gate::moves::load(
+            &t.state.workspace,
+            ws,
+            gate.test_generation()
+        ))
+        .await
+    );
+    t.docs().ensure_inventory(ws).await;
+    t.state.workspace.recovery.open(&t.state.workspace);
     for path in [src, dst] {
-        assert!(matches!(
-            gate.filter.coverage(path),
-            Some(Coverage::Pending(_))
-        ));
+        assert!(gate.filter.coverage(path).is_none());
+        assert!(gate.fences().covers(path));
         for wire in [Wire::Socket, Wire::Sync] {
             t.expect(wire, with(first(), "path", json!(path)), "path-busy")
                 .await;
@@ -727,4 +734,49 @@ async fn an_open_whose_source_cannot_be_observed_holds_both_names_at_startup() {
     }
     assert_eq!(fs::read(ws.root().join(src)).unwrap(), b"kept");
     assert!(!ws.try_exists(dst).unwrap());
+    let tenant = &t.state.workspace;
+    for attempt in 1..=3 {
+        let _again = move_hooks::fail_at(ws.root(), src, move_hooks::Point::ReplaySourceLook, 1);
+        crate::path_gate::top_level(tenant.recovery.tick(tenant)).await;
+        assert_eq!(tenant.recovery.notices().len(), usize::from(attempt == 3));
+        assert!(gate.fences().covers(src) && gate.fences().covers(dst));
+    }
+    crate::path_gate::top_level(tenant.recovery.tick(tenant)).await;
+    assert!(!gate.fences().covers(src) && !gate.fences().covers(dst));
+    assert!(tenant.recovery.notices().is_empty());
+    assert_eq!(fs::read(ws.root().join(src)).unwrap(), b"kept");
+}
+
+#[tokio::test]
+async fn an_unreadable_move_store_stays_busy_until_a_complete_repair() {
+    let t = Tenant::serve_note().await;
+    let tenant = &t.state.workspace;
+    let ws = &t.workspace;
+    let _volume = move_hooks::volume(ws.root());
+    let store = ws.editor_sessions().unwrap().root().join("moves");
+    fs::create_dir_all(&store).unwrap();
+    let bad = store.join(format!("{ID}.json"));
+    fs::write(&bad, b"{").unwrap();
+    let gate = t.docs().gate();
+    let loaded = crate::path_gate::top_level(crate::path_gate::moves::load(
+        tenant,
+        ws,
+        gate.test_generation(),
+    ))
+    .await;
+    assert!(!loaded);
+    assert!(gate.filter.unreadable());
+    assert_eq!(tenant.recovery.notices().len(), 1);
+    for wire in BOTH {
+        t.expect(wire, first(), "path-busy").await;
+    }
+    crate::path_gate::top_level(tenant.recovery.tick(tenant)).await;
+    assert!(gate.filter.unreadable());
+    fs::remove_file(bad).unwrap();
+    crate::path_gate::top_level(tenant.recovery.tick(tenant)).await;
+    assert!(!gate.filter.unreadable());
+    assert!(tenant.recovery.notices().is_empty());
+    assert!(t.docs().get("a.md").is_none());
+    let _peer = t.peer().await;
+    assert_eq!(t.note().attach_count(), 1);
 }

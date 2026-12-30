@@ -2,8 +2,10 @@
 //! The pair can lag a journal and knows neither a verbatim baseline nor
 //! the pending observation of an open editor.
 
+mod held;
 mod manifest;
 mod reaped;
+mod recover;
 #[cfg(test)]
 mod tests;
 

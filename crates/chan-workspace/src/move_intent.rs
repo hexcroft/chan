@@ -470,7 +470,7 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 /// Whether `text` is an id of 128 bits: 32 lowercase hex digits.
-fn is_id(text: &str) -> bool {
+pub(crate) fn is_id(text: &str) -> bool {
     unhex::<16>(text).is_some()
 }
 
@@ -1264,6 +1264,13 @@ pub struct MoveIntent {
 }
 
 impl MoveIntent {
+    /// Private paths whose occupants still have to be proved at replay.
+    pub fn private_paths(&self) -> impl Iterator<Item = String> + '_ {
+        crate::move_replay::PRIVATE_ROLES
+            .into_iter()
+            .filter_map(|role| self.sealed(role))
+    }
+
     /// The record's name under the editor store.
     pub(crate) fn record_path(&self) -> String {
         format!("{MOVES}/{}", record_name(self.intent_id()))
@@ -1665,19 +1672,23 @@ impl MoveIntent {
 
     /// The paths a held envelope of this record holds where nothing is
     /// decided for them, each pending with no draft: every moved lineage's
-    /// document, then every drawing whose scene the move carries, each with
-    /// the path the move gives it.
+    /// document, then every other recovery record the move carries. A
+    /// document written before histories can still have outstanding text.
     pub(crate) fn pending_paths(&self) -> Vec<HeldPath> {
         let wire = &self.wire;
         let lineages = wire.moved_lineages.iter();
         let lineages = lineages.map(|lineage| (&lineage.path, &lineage.new_path));
-        let scenes = wire
-            .files
-            .iter()
-            .filter(|part| part.part == PartKind::Scene);
-        let scenes = scenes.map(|part| (&part.path, &part.new_path));
+        let others = wire.files.iter().filter(|part| {
+            part.part == PartKind::Scene
+                || part.part == PartKind::Document
+                    && wire
+                        .moved_lineages
+                        .binary_search_by(|row| row.path.cmp(&part.path))
+                        .is_err()
+        });
+        let others = others.map(|part| (&part.path, &part.new_path));
         lineages
-            .chain(scenes)
+            .chain(others)
             .map(|(path, new_path)| HeldPath {
                 path: path.clone(),
                 new_path: new_path.clone(),
@@ -2112,6 +2123,15 @@ impl HeldMove {
         &self.paths
     }
 
+    /// The editor and outstanding state sealed for this source path.
+    pub fn source(&self, path: &str) -> Option<(SourceKind, SourceState)> {
+        let sources = &self.open.wire.sources;
+        let at = sources
+            .binary_search_by(|row| row.path.as_str().cmp(path))
+            .ok()?;
+        Some((sources[at].kind, sources[at].state))
+    }
+
     /// The private names the move left that are not yet accounted for.
     pub fn debts(&self) -> &[PrivateDebt] {
         &self.debts
@@ -2199,6 +2219,10 @@ impl PrivateDebt {
     /// at the name.
     pub fn is_witnessed(&self) -> bool {
         self.witness.is_some()
+    }
+
+    pub(crate) fn witness(&self) -> Option<&Stamp> {
+        self.witness.as_ref()
     }
 }
 
@@ -3562,6 +3586,15 @@ impl MoveStore {
             Durable(crate::move_hooks::Transition::HeldAdvanced)
         );
         settled(reached, &rel, next)
+    }
+
+    /// Remove only the editor files a retiring decision authorizes. The
+    /// caller owns both keys until a subsequent [`Self::release_path`].
+    /// Repeating the call after a partial removal also syncs every absence.
+    pub fn retire_parts(&self, held: &HeldMove, path: &str) -> Result<()> {
+        let _claim = self.claim(held.intent_id())?;
+        self.prove(&held.record_path(), &held.bytes).into_result()?;
+        held.remove_parts(self.records(), path)
     }
 
     /// Record that the path `path` of the held envelope `held` is released,

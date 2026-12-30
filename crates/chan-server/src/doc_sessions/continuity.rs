@@ -16,7 +16,10 @@ pub(super) struct CheckedLoad {
 
 /// Select exactly as a history switch does, without stabilizing, creating
 /// a store, quarantining an image or removing an orphaned tail.
-fn select_carried(workspace: &Workspace, path: &str) -> Result<Option<Image>, AttachError> {
+pub(super) fn select_carried(
+    workspace: &Workspace,
+    path: &str,
+) -> Result<Option<Image>, AttachError> {
     let busy = |_| AttachError::Busy;
     let stored = recovery::read(workspace, RecoveryKind::Document, path).map_err(busy)?;
     let selector = match &stored {
@@ -85,9 +88,25 @@ pub(super) fn check_load(
     request: Option<(bool, Option<&str>)>,
     recovering: bool,
 ) -> Result<CheckedLoad, AttachError> {
+    check_with(
+        workspace,
+        path,
+        |epoch| index.carried(path, epoch),
+        request,
+        recovering,
+    )
+}
+
+pub(super) fn check_with(
+    workspace: &Workspace,
+    path: &str,
+    carried: impl Fn(Option<&str>) -> Option<Carried>,
+    request: Option<(bool, Option<&str>)>,
+    recovering: bool,
+) -> Result<CheckedLoad, AttachError> {
     let (named, expected) = request.unwrap_or_default();
     let names_history = expected.is_some();
-    if index.carried(path, None).is_none() {
+    if carried(None).is_none() {
         return Ok(CheckedLoad::default());
     }
     let image = select_carried(workspace, path).map_err(|err| match err {
@@ -105,7 +124,7 @@ pub(super) fn check_load(
     };
     // A reuse can have its own acknowledged edits while a redirect for
     // an earlier occupant is still alive. Recovery belongs to that pair.
-    let Some(carried) = index.carried(path, Some(&image.id)) else {
+    let Some(carried) = carried(Some(&image.id)) else {
         return if names_history {
             Err(AttachError::MoveUnverified)
         } else {

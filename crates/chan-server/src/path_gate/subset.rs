@@ -73,6 +73,14 @@ impl FencedPaths {
         &self.claim
     }
 
+    pub(super) fn claim_mut(&mut self) -> &mut Claim {
+        &mut self.claim
+    }
+
+    pub(super) fn into_claim(self) -> Claim {
+        self.claim
+    }
+
     pub(super) fn extend(&mut self, private: &[String]) -> Result<(), Busy> {
         self.claim.extend(private)
     }
