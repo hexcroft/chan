@@ -3697,9 +3697,10 @@ struct DocState {
     /// observation would end its removal; or a whole-text write's read of a
     /// clean session's file that proved nothing and gave no text: the file
     /// gone, a look that did not answer, a read that failed or a job that
-    /// did not return ([`flush_written_under`]). The flusher's tick reconciles
-    /// the session again all the same (`reconcile_pending`), with or without
-    /// a watcher's event. Cleared when a reconcile of the session runs.
+    /// did not return ([`flush_written_under`]). The flusher's tick
+    /// reconciles the session again all the same (`reconcile_pending_in`),
+    /// with or without a watcher's event. Cleared when a reconcile of the
+    /// session runs.
     fold_owed: bool,
     /// Whether the record slot owes a look before its pair's removal
     /// ([`RecordSlot::look_owed`]), as the slot's last holder left it:
@@ -10052,7 +10053,7 @@ impl DocSession {
 
     /// Keep a disk read of `hash` at `mtime_ns` that the session did not take
     /// as its pending observation, so the tick's reconcile reads the file
-    /// again (`reconcile_pending`); one it already holds keeps its time. A
+    /// again (`reconcile_pending_in`); one it already holds keeps its time. A
     /// removed session stays removed, since an observation would end that: it
     /// is marked as owing a fold (`fold_owed`), and the tick reconciles it
     /// again all the same.
@@ -16408,11 +16409,29 @@ impl DocRegistry {
     /// (`dirty_since`) or the flush asked for (`flush_now`), the record step
     /// owed (`recovery_pending`, a look owed among it as `look_owed`), and
     /// the intent its slot holds (`intent_outstanding`).
-    pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
-        path_gate::entry(self.flush_due(workspace, self_writes)).await;
+    ///
+    /// Each try is made in the generation `expected`, the one the flusher
+    /// read with `workspace` from the workspace cell ([`read_cell`]): a gate
+    /// that has left it admits none of them, and every session keeps what it
+    /// owes for a tick that reads the cell again.
+    pub(in crate::path_gate) async fn flush_pass_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+        expected: u64,
+    ) {
+        path_gate::entry(self.flush_due(workspace, self_writes, expected)).await;
     }
 
-    async fn flush_due(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
+    /// [`Self::flush_pass_in`] in the gate's generation read at the call: the
+    /// sweep as a test runs it.
+    #[cfg(test)]
+    pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
+        self.flush_pass_in(workspace, self_writes, self.gate.test_generation())
+            .await;
+    }
+
+    async fn flush_due(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites, expected: u64) {
         for session in self.sessions_snapshot() {
             let owed = |session: &DocSession| {
                 let st = session.lock_state();
@@ -16430,10 +16449,7 @@ impl DocRegistry {
             if !(intent || due || recovery_pending) {
                 continue;
             }
-            let Some(cover) =
-                self.gate
-                    .try_admit(Op::Flush, self.gate.generation_at_call(), &session.path)
-            else {
+            let Some(cover) = self.gate.try_admit(Op::Flush, expected, &session.path) else {
                 continue;
             };
             // A move, a folder's delete or a file's on another device holds
@@ -16484,19 +16500,27 @@ impl DocRegistry {
     /// against. So is one a move, a folder's delete or a file's on another
     /// device holds ([`MoveState`]), whose token takes its hold back from the
     /// session it set it on.
-    pub fn reap_pass(&self) {
-        path_gate::entry_now(|| self.reap_detached());
+    ///
+    /// Each session is tried in the generation `expected`, the one the
+    /// flusher read from the workspace cell ([`read_cell`]): a gate that has
+    /// left it admits none, and the pass reaps nothing.
+    pub(in crate::path_gate) fn reap_pass_in(&self, expected: u64) {
+        path_gate::entry_now(|| self.reap_detached(expected));
     }
 
-    fn reap_detached(&self) {
+    /// [`Self::reap_pass_in`] in the gate's generation read at the call: the
+    /// reaper as a test runs it.
+    #[cfg(test)]
+    pub fn reap_pass(&self) {
+        self.reap_pass_in(self.gate.test_generation());
+    }
+
+    fn reap_detached(&self, expected: u64) {
         let now = now_unix_millis();
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
             // next pass looks again.
-            let Some(_path) =
-                self.gate
-                    .try_admit(Op::Reap, self.gate.generation_at_call(), &session.path)
-            else {
+            let Some(_path) = self.gate.try_admit(Op::Reap, expected, &session.path) else {
                 continue;
             };
             let (Ok(_io), Ok(slot)) = (session.io_lock.try_lock(), session.record_slot.try_lock())
@@ -16563,7 +16587,14 @@ impl DocRegistry {
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> (ClosedSessions, Vec<String>) {
-        path_gate::entry(self.close_sessions(reason, workspace, self_writes, CloseEnd::Keep)).await
+        path_gate::entry(self.close_sessions(
+            reason,
+            workspace,
+            self_writes,
+            CloseEnd::Keep,
+            self.gate.generation_at_call(),
+        ))
+        .await
     }
 
     /// [`Self::close_all_admitted`], a path not admitted in time named among
@@ -16610,21 +16641,38 @@ impl DocRegistry {
     /// answer names it nowhere, since the close learned nothing of it. Each
     /// of its sockets tells its page, at the end of its shutdown grace, what
     /// the session shows of its text (`DocAttachHandle::unconfirmed_at_shutdown`).
+    /// So is every session where the gate has left the generation `expected`,
+    /// the one its caller read with `workspace`: each admission is made in
+    /// it, and none is had in another.
     ///
     /// [`close_all_admitted`]: Self::close_all_admitted
+    pub(in crate::path_gate) async fn close_all_at_shutdown_in(
+        &self,
+        workspace: Option<&Arc<Workspace>>,
+        self_writes: &SelfWrites,
+        stop: StopKind,
+        expected: u64,
+    ) -> ClosedSessions {
+        let end = match stop {
+            StopKind::Close => CloseEnd::ForGood,
+            StopKind::Exit => CloseEnd::Exit,
+        };
+        path_gate::entry(self.close_sessions("shutdown", workspace, self_writes, end, expected))
+            .await
+            .0
+    }
+
+    /// [`Self::close_all_at_shutdown_in`] in the gate's generation read at
+    /// the call: the shutdown's close as a test runs it.
+    #[cfg(test)]
     pub async fn close_all_at_shutdown(
         &self,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
         stop: StopKind,
     ) -> ClosedSessions {
-        let end = match stop {
-            StopKind::Close => CloseEnd::ForGood,
-            StopKind::Exit => CloseEnd::Exit,
-        };
-        path_gate::entry(self.close_sessions("shutdown", workspace, self_writes, end))
+        self.close_all_at_shutdown_in(workspace, self_writes, stop, self.gate.test_generation())
             .await
-            .0
     }
 
     /// The body of both closes; `end` says whether a session whose text
@@ -16642,6 +16690,7 @@ impl DocRegistry {
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
         end: CloseEnd,
+        expected: u64,
     ) -> (ClosedSessions, Vec<String>) {
         let keep = end == CloseEnd::Keep;
         let _frozen = self.freeze();
@@ -16650,13 +16699,13 @@ impl DocRegistry {
         // before it. A record step not admitted here is the close's to take.
         if keep {
             if let Some(ws) = workspace {
-                self.record_each(&sessions, ws).await;
+                self.record_each(&sessions, ws, expected).await;
             }
         }
         let mut closed = ClosedSessions::default();
         let mut busy = Vec::new();
         for session in sessions {
-            let Some(cover) = self.close_admission(&session.path).await else {
+            let Some(cover) = self.close_admission(&session.path, expected).await else {
                 busy.push(session.path.clone());
                 continue;
             };
@@ -16716,17 +16765,13 @@ impl DocRegistry {
     }
 
     /// `path`'s admission for a session's part in a close of the editors,
-    /// as lifecycle work: None, told in the log, where the path was not
-    /// admitted in time, and the session is left as it is.
-    async fn close_admission(&self, path: &str) -> Option<Lease> {
+    /// as lifecycle work in the generation `expected`: None, told in the
+    /// log, where the path was not admitted in time or the gate has left
+    /// `expected`, and the session is left as it is.
+    async fn close_admission(&self, path: &str, expected: u64) -> Option<Lease> {
         match self
             .gate
-            .admit(
-                Op::Close,
-                self.gate.generation_at_call(),
-                vec![path.to_owned()],
-                None,
-            )
+            .admit(Op::Close, expected, vec![path.to_owned()], None)
             .await
         {
             Ok(lease) => Some(lease),
@@ -16742,17 +16787,18 @@ impl DocRegistry {
     }
 
     /// Write or remove each of `sessions`' records for its state now, each
-    /// under its path's admission as lifecycle work, and answer the paths not
-    /// admitted in time, whose records are as they were. A failure is logged
-    /// and leaves the record pending.
+    /// under its path's admission as lifecycle work in the generation
+    /// `expected`, and answer the paths not admitted, whose records are as
+    /// they were. A failure is logged and leaves the record pending.
     async fn record_each(
         &self,
         sessions: &[Arc<DocSession>],
         workspace: &Arc<Workspace>,
+        expected: u64,
     ) -> Vec<String> {
         let mut busy = Vec::new();
         for session in sessions {
-            let Some(cover) = self.close_admission(&session.path).await else {
+            let Some(cover) = self.close_admission(&session.path, expected).await else {
                 busy.push(session.path.clone());
                 continue;
             };
@@ -16771,22 +16817,42 @@ impl DocRegistry {
     /// taken for documents and drawings both before either kind is flushed,
     /// so a write to the workspace that stalls keeps no session of either
     /// kind from its record. A path not admitted in time keeps its record as
-    /// it was ([`Self::record_all_admitted`]).
-    pub(crate) async fn record_all(&self, workspace: &Arc<Workspace>) {
-        self.record_all_admitted(workspace).await;
+    /// it was ([`Self::record_all_admitted`]), and so does every path where
+    /// the gate has left the generation `expected`, the one its caller read
+    /// with `workspace`.
+    pub(in crate::path_gate) async fn record_all_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        expected: u64,
+    ) {
+        path_gate::entry(self.record_each(&self.sessions_snapshot(), workspace, expected)).await;
     }
 
-    /// [`Self::record_all`], answering the paths whose record step was not
-    /// admitted in time.
+    /// [`Self::record_all_in`] in the gate's generation read at the call: the
+    /// record pass as a test runs it.
+    #[cfg(test)]
+    pub(crate) async fn record_all(&self, workspace: &Arc<Workspace>) {
+        self.record_all_in(workspace, self.gate.test_generation())
+            .await;
+    }
+
+    /// [`Self::record_all_in`] in the gate's generation read at the call,
+    /// answering the paths whose record step was not admitted in time.
     pub(crate) async fn record_all_admitted(&self, workspace: &Arc<Workspace>) -> Vec<String> {
-        path_gate::entry(self.record_each(&self.sessions_snapshot(), workspace)).await
+        path_gate::entry(self.record_each(
+            &self.sessions_snapshot(),
+            workspace,
+            self.gate.generation_at_call(),
+        ))
+        .await
     }
 
     /// Flush every session and write or remove its record for the state the
     /// flush leaves, closing none, and return the paths whose text reached
     /// neither its file nor its record. What a removal or a turn-off asks
-    /// before it closes anything, once [`record_all`](Self::record_all) has
-    /// run for both kinds, with every push and classic write refused and the
+    /// before it closes anything, once
+    /// [`record_all_admitted`](Self::record_all_admitted) has run for both
+    /// kinds, with every push and classic write refused and the
     /// workspace's cell held, so the answer stands until the close: text the
     /// close would let go refuses it while every session is still open. A
     /// session is judged as the close judges it, under its record slot
@@ -16803,7 +16869,10 @@ impl DocRegistry {
         path_gate::entry(async {
             let mut unrecorded = Vec::new();
             for session in self.sessions_snapshot() {
-                let Some(cover) = self.close_admission(&session.path).await else {
+                let Some(cover) = self
+                    .close_admission(&session.path, self.gate.generation_at_call())
+                    .await
+                else {
                     unrecorded.push(session.path.clone());
                     continue;
                 };
@@ -16850,7 +16919,10 @@ impl DocRegistry {
         path_gate::entry(async {
             let (mut unwritten, mut busy) = (Vec::new(), Vec::new());
             for session in self.sessions_snapshot() {
-                let Some(cover) = self.close_admission(&session.path).await else {
+                let Some(cover) = self
+                    .close_admission(&session.path, self.gate.generation_at_call())
+                    .await
+                else {
                     busy.push(session.path.clone());
                     continue;
                 };
@@ -17192,41 +17264,77 @@ impl DocRegistry {
     /// before a session routes into the removed flow. A rename
     /// reconciles both keys: the vacated source stats absent and lands
     /// in removed, the destination merges as a modify.
-    pub async fn reconcile_event(&self, workspace: &Arc<Workspace>, event: WatchEvent) {
-        path_gate::entry(self.reconcile_watched(workspace, event)).await;
+    ///
+    /// Each reconcile is admitted in the generation `expected`, the one the
+    /// reconciler read with `workspace` from the workspace cell
+    /// ([`read_cell`]): a gate that has left it admits none, and each
+    /// session keeps its fold owed (`fold_owed`).
+    pub(in crate::path_gate) async fn reconcile_event_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        event: WatchEvent,
+        expected: u64,
+    ) {
+        path_gate::entry(self.reconcile_watched(workspace, event, expected)).await;
     }
 
-    async fn reconcile_watched(&self, workspace: &Arc<Workspace>, event: WatchEvent) {
+    /// [`Self::reconcile_event_in`] in the gate's generation read at the
+    /// call: the reconcile of an event as a test runs it.
+    #[cfg(test)]
+    pub async fn reconcile_event(&self, workspace: &Arc<Workspace>, event: WatchEvent) {
+        self.reconcile_event_in(workspace, event, self.gate.test_generation())
+            .await;
+    }
+
+    async fn reconcile_watched(
+        &self,
+        workspace: &Arc<Workspace>,
+        event: WatchEvent,
+        expected: u64,
+    ) {
         match event.kind {
             WatchKind::Created | WatchKind::Modified | WatchKind::Removed => {
                 if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
-                    self.reconcile_live(&session, workspace, Wait::Deadline)
+                    self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                         .await;
                 }
             }
             WatchKind::Renamed => {
                 if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
-                    self.reconcile_live(&session, workspace, Wait::Deadline)
+                    self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                         .await;
                 }
                 if let Some(session) = event.to.as_deref().and_then(|p| self.get(p)) {
-                    self.reconcile_live(&session, workspace, Wait::Deadline)
+                    self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                         .await;
                 }
             }
-            WatchKind::ProviderError => self.reconcile_every(workspace).await,
+            WatchKind::ProviderError => self.reconcile_every(workspace, expected).await,
         }
     }
 
     /// Stat-and-reconcile every live session; the answer to a lagged
-    /// or unreliable watch stream.
-    pub async fn reconcile_all(&self, workspace: &Arc<Workspace>) {
-        path_gate::entry(self.reconcile_every(workspace)).await;
+    /// or unreliable watch stream. Each reconcile is admitted in the
+    /// generation `expected`, as [`Self::reconcile_event_in`]'s are.
+    pub(in crate::path_gate) async fn reconcile_all_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        expected: u64,
+    ) {
+        path_gate::entry(self.reconcile_every(workspace, expected)).await;
     }
 
-    async fn reconcile_every(&self, workspace: &Arc<Workspace>) {
+    /// [`Self::reconcile_all_in`] in the gate's generation read at the call:
+    /// the reconcile of every session as a test runs it.
+    #[cfg(test)]
+    pub async fn reconcile_all(&self, workspace: &Arc<Workspace>) {
+        self.reconcile_all_in(workspace, self.gate.test_generation())
+            .await;
+    }
+
+    async fn reconcile_every(&self, workspace: &Arc<Workspace>, expected: u64) {
         for session in self.sessions_snapshot() {
-            self.reconcile_live(&session, workspace, Wait::Deadline)
+            self.reconcile_live(&session, workspace, Wait::Deadline, expected)
                 .await;
         }
     }
@@ -17239,29 +17347,45 @@ impl DocRegistry {
     /// so a stable observation settles within roughly CORROBORATE_AFTER
     /// plus one tick, without the reconciler ever sleeping. Like the tick's
     /// flushes it never waits for a path: a busy one keeps what it owes for
-    /// the next tick.
-    pub async fn reconcile_pending(&self, workspace: &Arc<Workspace>) {
-        path_gate::entry(self.reconcile_owed(workspace)).await;
+    /// the next tick, and so does every one where the gate has left the
+    /// generation `expected`, the one the tick read with `workspace` from
+    /// the workspace cell ([`read_cell`]).
+    pub(in crate::path_gate) async fn reconcile_pending_in(
+        &self,
+        workspace: &Arc<Workspace>,
+        expected: u64,
+    ) {
+        path_gate::entry(self.reconcile_owed(workspace, expected)).await;
     }
 
-    async fn reconcile_owed(&self, workspace: &Arc<Workspace>) {
+    /// [`Self::reconcile_pending_in`] in the gate's generation read at the
+    /// call: the tick's reconcile as a test runs it.
+    #[cfg(test)]
+    pub async fn reconcile_pending(&self, workspace: &Arc<Workspace>) {
+        self.reconcile_pending_in(workspace, self.gate.test_generation())
+            .await;
+    }
+
+    async fn reconcile_owed(&self, workspace: &Arc<Workspace>, expected: u64) {
         for session in self.sessions_snapshot() {
             let pending = {
                 let st = session.lock_state();
                 st.session_state.has_observation() || st.fold_owed
             };
             if pending {
-                self.reconcile_live(&session, workspace, Wait::Never).await;
+                self.reconcile_live(&session, workspace, Wait::Never, expected)
+                    .await;
             }
         }
     }
 
     /// Reconcile `session` with its file under its path's admission for the
-    /// work, made as `wait` says: the watcher's, by the admission's deadline,
-    /// since an event is not urgent but must not be lost, and the tick's,
-    /// without waiting. An admission that ends busy keeps the fold owed
-    /// (`fold_owed`), which the flusher's next tick reconciles again
-    /// ([`Self::reconcile_pending`]).
+    /// work in the generation `expected`, made as `wait` says: the
+    /// watcher's, by the admission's deadline, since an event is not urgent
+    /// but must not be lost, and the tick's, without waiting. An admission
+    /// that ends busy, the gate in another generation included, keeps the
+    /// fold owed (`fold_owed`), which the flusher's next tick reconciles
+    /// again ([`Self::reconcile_pending_in`]).
     ///
     /// A session a move, a folder's delete or a file's on another device
     /// holds ([`MoveState`]) is not reconciled once admitted: its fold stays
@@ -17275,24 +17399,16 @@ impl DocRegistry {
         session: &Arc<DocSession>,
         workspace: &Arc<Workspace>,
         wait: Wait,
+        expected: u64,
     ) {
         if !session.is_removed() {
             let admitted = match wait {
                 Wait::Deadline => self
                     .gate
-                    .admit(
-                        Op::Reconcile,
-                        self.gate.generation_at_call(),
-                        vec![session.path.clone()],
-                        None,
-                    )
+                    .admit(Op::Reconcile, expected, vec![session.path.clone()], None)
                     .await
                     .ok(),
-                Wait::Never => self.gate.try_admit(
-                    Op::Reconcile,
-                    self.gate.generation_at_call(),
-                    &session.path,
-                ),
+                Wait::Never => self.gate.try_admit(Op::Reconcile, expected, &session.path),
             };
             let Some(cover) = admitted else {
                 session.lock_state().fold_owed = true;
@@ -17306,17 +17422,12 @@ impl DocRegistry {
         }
         let admitted = match wait {
             Wait::Deadline => self
-                .admit_pinned(
-                    Op::Reconcile,
-                    self.gate.generation_at_call(),
-                    &session.path,
-                    None,
-                )
+                .admit_pinned(Op::Reconcile, expected, &session.path, None)
                 .await
                 .ok(),
             Wait::Never => self
                 .gate
-                .try_admit(Op::Reconcile, self.gate.generation_at_call(), &session.path)
+                .try_admit(Op::Reconcile, expected, &session.path)
                 .and_then(|lease| Some((lease, self.histories.try_pin(&session.path)?))),
         };
         let Some(guards) = admitted else {
@@ -17559,7 +17670,7 @@ pub(crate) async fn flush_session_under(
 /// written or recorded, no flush error told or kept and no frame fanned: the
 /// session's text, version and file time are as they were. One hold of the
 /// state lock before the answer leaves the flusher's tick its work
-/// ([`DocRegistry::reconcile_pending`]) and changes nothing else: another
+/// ([`DocRegistry::reconcile_pending_in`]) and changes nothing else: another
 /// text is kept as the session's pending observation
 /// ([`DocSession::observe_untaken`]), so the tick reads the file past the
 /// guard that trusts a file time equal to the session's and takes it as a
@@ -20331,25 +20442,36 @@ fn restored_locked(
     st.fan(&frame);
 }
 
-/// What a session task found in the workspace cell without waiting for it.
+/// What a session task found in the workspace cell without waiting for it,
+/// beside the generation of the tenant's gate read under the same hold of
+/// the cell: the one every admission of the pass it runs is made in.
 pub(crate) enum CellRead {
     /// A writer holds the cell or waits for it: a storage reset or a metadata
     /// import swaps the workspace under the write guard, for as long as its
     /// drain, its operation and its reopen take.
     Held,
     /// The cell holds no workspace.
-    Empty,
-    Workspace(Arc<Workspace>),
+    Empty(u64),
+    Workspace(Arc<Workspace>, u64),
 }
 
-/// Look into the workspace cell without waiting for it. The session tasks
-/// run on the async runtime's workers, and a worker that waits for the cell
-/// is lost to every request for as long as a reset or an import holds it.
-pub(crate) fn read_cell(cell: &WorkspaceCellLock) -> CellRead {
+/// Look into the workspace cell without waiting for it, and read `gate`'s
+/// generation while the look holds the cell. The session tasks run on the
+/// async runtime's workers, and a worker that waits for the cell is lost to
+/// every request for as long as a reset or an import holds it.
+///
+/// A root fence begins a generation only under the cell's write guard, so
+/// the workspace and the generation are of one moment: a pass that admits
+/// its paths in that generation is refused once a swap has begun the next,
+/// and never works on a workspace the gate has moved past.
+pub(crate) fn read_cell(cell: &WorkspaceCellLock, gate: &PathGate) -> CellRead {
     match cell.try_read() {
-        Ok(cell) => cell.as_ref().map_or(CellRead::Empty, |cell| {
-            CellRead::Workspace(cell.workspace.clone())
-        }),
+        Ok(cell) => {
+            let generation = gate.generation();
+            cell.as_ref().map_or(CellRead::Empty(generation), |cell| {
+                CellRead::Workspace(cell.workspace.clone(), generation)
+            })
+        }
         Err(_) => CellRead::Held,
     }
 }
@@ -20365,22 +20487,24 @@ pub(crate) const STOP_CELL_WARN_AFTER: Duration = Duration::from_secs(3);
 pub(crate) const STOP_CELL_WARN_AFTER: Duration = Duration::from_secs(1);
 
 /// [`read_cell`] for a flusher told to stop: the workspace of a cell that no
-/// writer holds, or `None` when that cell is empty. While the cell is held
-/// it looks again every [`CELL_RETRY`], for as long as the hold lasts. It
-/// sleeps between looks and never waits on the cell itself, so it keeps no
-/// worker and ends when its task is aborted. `still_held` runs once, at the
-/// first look that finds the cell held `warn_after` into the wait.
+/// writer holds, or `None` when that cell is empty, beside `gate`'s
+/// generation read in the same look. While the cell is held it looks again
+/// every [`CELL_RETRY`], for as long as the hold lasts. It sleeps between
+/// looks and never waits on the cell itself, so it keeps no worker and ends
+/// when its task is aborted. `still_held` runs once, at the first look that
+/// finds the cell held `warn_after` into the wait.
 pub(crate) async fn read_cell_once_let_go(
     cell: &WorkspaceCellLock,
+    gate: &PathGate,
     warn_after: Duration,
     mut still_held: impl FnMut(),
-) -> Option<Arc<Workspace>> {
+) -> (Option<Arc<Workspace>>, u64) {
     let warn_at = tokio::time::Instant::now() + warn_after;
     let mut warned = false;
     loop {
-        match read_cell(cell) {
-            CellRead::Workspace(workspace) => return Some(workspace),
-            CellRead::Empty => return None,
+        match read_cell(cell, gate) {
+            CellRead::Workspace(workspace, generation) => return (Some(workspace), generation),
+            CellRead::Empty(generation) => return (None, generation),
             CellRead::Held => {
                 if !warned && tokio::time::Instant::now() >= warn_at {
                     warned = true;
@@ -20398,14 +20522,17 @@ pub(crate) async fn read_cell_once_let_go(
 /// `path_gate::session::spawn_doc_flusher`, next to the tenant's other
 /// long-lived tasks.
 ///
-/// A tick that finds the workspace cell held does its flushes at a later
-/// tick. Told to stop beside a held cell, it looks again every `CELL_RETRY`
-/// until the cell can be read, then flushes and closes its sessions as it
-/// does beside a free one, and says in the log that it is still looking
-/// once `STOP_CELL_WARN_AFTER` has passed. The reset or the import that
-/// holds the cell flushes and closes the sessions itself only once its
-/// first wait has ended with no other owner of the workspace. One whose
-/// first wait ends busy flushes and closes them too when it reads the stop
+/// Each tick's passes are admitted in the generation its look into the
+/// workspace cell read ([`read_cell`]). A tick that finds the cell held
+/// does its flushes, its reconciles and its reaping at a later tick; one
+/// that finds it empty only reaps. Told to stop beside a held cell, it
+/// looks again every `CELL_RETRY` until the cell can be read, then flushes
+/// and closes its sessions as it does beside a free one, in the generation
+/// that look read, and says in the log that it is still looking once
+/// `STOP_CELL_WARN_AFTER` has passed. The reset or the import that holds
+/// the cell flushes and closes the sessions itself only once its first
+/// wait has ended with no other owner of the workspace. One whose first
+/// wait ends busy flushes and closes them too when it reads the stop
 /// signal as it lets the cell go; when the stop lands after that read, the
 /// cell is let go with every session as it was and the flusher is the only
 /// one left to flush them. Nothing here bounds the looking: the tenant's
@@ -20426,8 +20553,9 @@ pub fn spawn_flusher(
                 _ = tokio::time::sleep(FLUSH_TICK) => {}
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
-                        let ws = read_cell_once_let_go(
+                        let (ws, generation) = read_cell_once_let_go(
                             &workspace_cell,
+                            &registry.gate,
                             STOP_CELL_WARN_AFTER,
                             || {
                                 tracing::warn!(
@@ -20443,14 +20571,15 @@ pub fn spawn_flusher(
                         // The records of both kinds come before either
                         // kind's files; a flusher with no partner records
                         // its own registry's. Each session's part is
-                        // admitted to its path as lifecycle work, and the
-                        // wait for the partner's records holds no lease.
+                        // admitted to its path as lifecycle work, in the
+                        // generation read with the cell, and the wait for
+                        // the partner's records holds no lease.
                         let closed = path_gate::top_level(async {
                             match &records_first {
-                                Some(first) => first.take(ws.as_ref()).await,
+                                Some(first) => first.take(ws.as_ref(), generation).await,
                                 None => {
                                     if let Some(ws) = &ws {
-                                        registry.record_all(ws).await;
+                                        registry.record_all_in(ws, generation).await;
                                     }
                                 }
                             }
@@ -20459,7 +20588,7 @@ pub fn spawn_flusher(
                                 .as_ref()
                                 .map_or(StopKind::Exit, |first| first.stop_kind());
                             registry
-                                .close_all_at_shutdown(ws.as_ref(), &self_writes, stop)
+                                .close_all_at_shutdown_in(ws.as_ref(), &self_writes, stop, generation)
                                 .await
                         })
                         .await;
@@ -20475,11 +20604,17 @@ pub fn spawn_flusher(
                 }
             }
             path_gate::top_level(async {
-                if let CellRead::Workspace(ws) = read_cell(&workspace_cell) {
-                    registry.flush_pass(&ws, &self_writes).await;
-                    registry.reconcile_pending(&ws).await;
+                match read_cell(&workspace_cell, &registry.gate) {
+                    CellRead::Workspace(ws, generation) => {
+                        registry.flush_pass_in(&ws, &self_writes, generation).await;
+                        registry.reconcile_pending_in(&ws, generation).await;
+                        registry.reap_pass_in(generation);
+                    }
+                    CellRead::Empty(generation) => registry.reap_pass_in(generation),
+                    // No generation was read with the cell, so nothing is
+                    // admitted: a held cell reaps nothing either.
+                    CellRead::Held => {}
                 }
-                registry.reap_pass();
             })
             .await;
         }
@@ -20493,7 +20628,8 @@ pub fn spawn_flusher(
 ///
 /// So does an event that met a held workspace cell: the reconciler looks
 /// again every `CELL_RETRY` and reconciles every session once the cell
-/// can be read, so no event's effect is lost to the hold.
+/// can be read, so no event's effect is lost to the hold. Each reconcile is
+/// admitted in the generation its look into the cell read ([`read_cell`]).
 pub fn spawn_reconciler(
     registry: Arc<DocRegistry>,
     workspace_cell: Arc<WorkspaceCellLock>,
@@ -20522,16 +20658,17 @@ pub fn spawn_reconciler(
                 },
                 () = tokio::time::sleep(CELL_RETRY), if owes_all => None,
             };
-            match read_cell(&workspace_cell) {
+            match read_cell(&workspace_cell, &registry.gate) {
                 CellRead::Held => owes_all = true,
                 // The route that left the cell empty closed every session.
-                CellRead::Empty => owes_all = false,
-                CellRead::Workspace(ws) => {
+                CellRead::Empty(_) => owes_all = false,
+                CellRead::Workspace(ws, generation) => {
                     if owes_all {
                         owes_all = false;
-                        path_gate::top_level(registry.reconcile_all(&ws)).await;
+                        path_gate::top_level(registry.reconcile_all_in(&ws, generation)).await;
                     } else if let Some(event) = event {
-                        path_gate::top_level(registry.reconcile_event(&ws, event)).await;
+                        path_gate::top_level(registry.reconcile_event_in(&ws, event, generation))
+                            .await;
                     }
                 }
             }
@@ -25241,6 +25378,81 @@ mod tests {
         );
     }
 
+    /// A tick's sweep tries each session in the generation its look into the
+    /// workspace cell read. Handed one the gate has left, the try answers
+    /// none at once: nothing is written or admitted, and the session keeps
+    /// its text unwritten and the flush its detach asked for. Handed the
+    /// gate's own, the same sweep writes it.
+    #[tokio::test]
+    async fn a_tick_handed_a_generation_the_gate_left_skips_its_write() {
+        let fx = fixture(&[("a.md", "")]);
+        let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "typed"]]))],
+        )
+        .await
+        .unwrap();
+        let session = Arc::clone(ha.session());
+        drop(ha);
+        assert!(
+            session.lock_state().flush_now,
+            "fixture: the last detach asks for a prompt flush"
+        );
+        let gate = &fx.registry.gate;
+        let flushes = || -> Vec<u64> {
+            gate.test_witness()
+                .admissions()
+                .into_iter()
+                .filter(|record| record.op == Op::Flush && record.keys == ["a.md"])
+                .map(|record| record.generation)
+                .collect()
+        };
+        let left = gate.test_generation();
+        gate.test_advance_generation();
+
+        fx.registry
+            .flush_pass_in(&fx.workspace, &fx.self_writes, left)
+            .await;
+        assert_eq!(
+            fx.workspace.read_text("a.md").unwrap(),
+            "",
+            "a tick handed a generation the gate left wrote the session's text"
+        );
+        {
+            let st = session.lock_state();
+            assert!(
+                st.session_state.is_dirty() && st.flush_now,
+                "a tick handed a generation the gate left took what the session owes"
+            );
+        }
+        assert_eq!(
+            flushes(),
+            Vec::<u64>::new(),
+            "a tick handed a generation the gate left was admitted to the path"
+        );
+
+        fx.registry
+            .flush_pass_in(&fx.workspace, &fx.self_writes, left + 1)
+            .await;
+        assert_eq!(
+            fx.workspace.read_text("a.md").unwrap(),
+            "typed",
+            "a tick handed the gate's generation left the session's text unwritten"
+        );
+        assert!(
+            !session.lock_state().session_state.is_dirty(),
+            "a tick handed the gate's generation left the session dirty"
+        );
+        assert_eq!(
+            flushes(),
+            vec![left + 1],
+            "the path's flush admissions are not the one tick's, in the gate's generation"
+        );
+    }
+
     /// The record on disk for `path`: its lifecycle word and its text, or
     /// what the store holds instead.
     fn record_on_disk(fx: &Fixture, path: &str) -> String {
@@ -26334,6 +26546,52 @@ mod tests {
             assert_eq!(frames[0]["type"], "updates");
             assert_eq!(frames[0]["updates"][0]["clientID"], "$disk");
         }
+    }
+
+    /// A watcher's reconcile is admitted in the generation its look into the
+    /// workspace cell read. Handed one the gate has left, its admission is
+    /// refused at once: the session keeps its fold owed for the flusher's
+    /// tick and its text as it was, and its pages hear nothing. Handed the
+    /// gate's own, the same reconcile folds the file's change in.
+    #[tokio::test]
+    async fn a_reconcile_handed_a_generation_the_gate_left_keeps_its_fold_owed() {
+        let fx = fixture(&[("a.md", "hello world")]);
+        let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+        drain(&mut rxa);
+        let gate = &fx.registry.gate;
+        let left = gate.test_generation();
+        gate.test_advance_generation();
+        fx.external_write("a.md", "hello world\nagent line\n");
+
+        fx.registry
+            .reconcile_event_in(&fx.workspace, modified("a.md"), left)
+            .await;
+        assert!(
+            ha.session().lock_state().fold_owed,
+            "a reconcile handed a generation the gate left owes no fold"
+        );
+        assert_eq!(
+            ha.session().authority_view().0,
+            "hello world",
+            "a reconcile handed a generation the gate left took the file's change"
+        );
+        assert!(
+            drain(&mut rxa).is_empty(),
+            "a reconcile handed a generation the gate left told the page something"
+        );
+
+        fx.registry
+            .reconcile_event_in(&fx.workspace, modified("a.md"), left + 1)
+            .await;
+        assert_eq!(
+            ha.session().authority_view().0,
+            "hello world\nagent line\n",
+            "a reconcile handed the gate's generation left the file's change out"
+        );
+        assert!(
+            !ha.session().lock_state().fold_owed,
+            "a reconcile handed the gate's generation left the fold owed"
+        );
     }
 
     #[tokio::test]
@@ -28297,7 +28555,7 @@ mod tests {
             "the document flusher did not end as an aborted task"
         );
         assert!(
-            matches!(read_cell(&cell), CellRead::Held),
+            matches!(read_cell(&cell, &fx.registry.gate), CellRead::Held),
             "the cell was let go before the flusher ended"
         );
         assert!(
@@ -28323,9 +28581,10 @@ mod tests {
             let started = Instant::now();
             let looking = tokio::spawn({
                 let cell = cell.clone();
+                let gate = Arc::clone(&fx.registry.gate);
                 let said = said.clone();
                 async move {
-                    read_cell_once_let_go(&cell, warn_after, || {
+                    read_cell_once_let_go(&cell, &gate, warn_after, || {
                         said.lock().unwrap().push(started.elapsed());
                     })
                     .await
@@ -28340,12 +28599,17 @@ mod tests {
             looking
         });
 
-        let workspace = looking
+        let (workspace, generation) = looking
             .await
             .expect("the look ends once the cell is let go");
         assert!(
             workspace.is_some_and(|workspace| Arc::ptr_eq(&workspace, &fx.workspace)),
             "the look ended without the workspace of the cell that was let go"
+        );
+        assert_eq!(
+            generation,
+            fx.registry.gate.test_generation(),
+            "the look ended without the generation of the gate it read"
         );
         let said = said.lock().unwrap();
         assert_eq!(

@@ -432,16 +432,22 @@ impl RecordsFirst {
     }
 
     /// Take the step for `workspace`, the workspace the caller read from
-    /// the tenant's cell, or wait for the caller that is taking it. A caller
+    /// the tenant's cell, or wait for the caller that is taking it. Each
+    /// record is admitted in the generation `expected`, the one the caller
+    /// read with `workspace`, of the gate both registries share. A caller
     /// dropped inside the step, as a flusher aborted at the end of its
     /// grace, leaves the step to the other.
-    pub(crate) async fn take(&self, workspace: Option<&std::sync::Arc<chan_workspace::Workspace>>) {
+    pub(crate) async fn take(
+        &self,
+        workspace: Option<&std::sync::Arc<chan_workspace::Workspace>>,
+        expected: u64,
+    ) {
         self.taken
             .get_or_init(|| async {
                 let frozen = [self.documents.freeze(), self.drawings.freeze()];
                 if let Some(workspace) = workspace {
-                    self.documents.record_all(workspace).await;
-                    self.drawings.record_all(workspace).await;
+                    self.documents.record_all_in(workspace, expected).await;
+                    self.drawings.record_all_in(workspace, expected).await;
                 }
                 frozen
             })

@@ -1246,15 +1246,17 @@ async fn close_editors_at_shutdown(state: &AppState, workspace: &Arc<Workspace>)
     // Each kind's close is an operation of its own, as each flusher's is: the
     // two run at once, each admitting its sessions' paths one at a time.
     let (documents, drawings) = futures::join!(
-        crate::path_gate::top_level(state.workspace.docs.close_all_at_shutdown(
+        crate::path_gate::top_level(state.workspace.docs.close_all_at_shutdown_in(
             Some(workspace),
             &state.self_writes,
-            kind
+            kind,
+            state.workspace.gate.generation_at_call(),
         )),
-        crate::path_gate::top_level(state.workspace.scenes.close_all_at_shutdown(
+        crate::path_gate::top_level(state.workspace.scenes.close_all_at_shutdown_in(
             Some(workspace),
             &state.self_writes,
-            kind
+            kind,
+            state.workspace.gate.generation_at_call(),
         )),
     );
     let lost: Vec<&String> = documents.lost.iter().chain(&drawings.lost).collect();
