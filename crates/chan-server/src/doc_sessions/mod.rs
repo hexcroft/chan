@@ -16122,20 +16122,32 @@ impl DocRegistry {
     }
 
     /// The load every open makes ([`Self::load_recoveries_with`] and
-    /// [`GoneFiles::Draft`]): a test's stand-in for a workspace's open, a
-    /// top-level operation of the path gate's checks wherever the test runs
-    /// it.
+    /// [`GoneFiles::Draft`]) in the gate's generation read at the call: a
+    /// test's stand-in for a workspace's open, a top-level operation of the
+    /// path gate's checks wherever the test runs it.
     #[cfg(test)]
     pub(crate) async fn load_recoveries(&self, workspace: &Arc<Workspace>) {
-        path_gate::top_level(self.load_recoveries_with(workspace, GoneFiles::Draft)).await;
+        path_gate::top_level(self.load_recoveries_with(
+            workspace,
+            GoneFiles::Draft,
+            self.gate.test_generation(),
+        ))
+        .await;
     }
 
     /// Load every document record a previous process left
-    /// ([`Self::load_records`]), the gate admitting each record as recovery,
-    /// also through a closed gate. Run in the caller's operation, or as one
-    /// of its own from a bare test body.
-    pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
-        path_gate::entry(self.load_records(workspace, gone)).await;
+    /// ([`Self::load_records`]), the gate admitting each record as recovery
+    /// in the generation `expected`, also through a closed gate: the one the
+    /// caller's root fence began, or at the tenant's start the one its gate
+    /// is in before it opens. Run in the caller's operation, or as one of its
+    /// own from a bare test body.
+    pub(crate) async fn load_recoveries_with(
+        &self,
+        workspace: &Arc<Workspace>,
+        gone: GoneFiles,
+        expected: u64,
+    ) {
+        path_gate::entry(self.load_records(workspace, gone, expected)).await;
     }
 
     /// Load every document record a previous process left, before the
@@ -16181,7 +16193,7 @@ impl DocRegistry {
     /// returns, so an open whose task is aborted meanwhile lets no other load
     /// of the path past the key while the job can still write, and leaves no
     /// draft untold. A conflict is told of once its session is in the map.
-    async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+    async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles, expected: u64) {
         let index = self.histories.clone();
         let ws = Arc::clone(workspace);
         match tokio::task::spawn_blocking(move || index.inventory(&ws)).await {
@@ -16210,10 +16222,7 @@ impl DocRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let (held, pin) = match self
-                .admit_pinned(Op::Recover, self.gate.generation_at_call(), &path, None)
-                .await
-            {
+            let (held, pin) = match self.admit_pinned(Op::Recover, expected, &path, None).await {
                 Ok(admitted) => admitted,
                 Err(Busy) => {
                     tracing::warn!(
@@ -16584,7 +16593,8 @@ impl DocRegistry {
     /// keep. The answer names both.
     ///
     /// Each session is closed under its path's admission as lifecycle work,
-    /// through a closed gate, one at a time. A session whose path is not
+    /// through a closed gate, one at a time, in the generation `expected`
+    /// that the caller's root fence began. A session whose path is not
     /// admitted in time is kept open as it is, its text and its record with
     /// it, and its path is answered apart: a reset or an import answers busy
     /// over it.
@@ -16593,20 +16603,22 @@ impl DocRegistry {
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
+        expected: u64,
     ) -> (ClosedSessions, Vec<String>) {
         path_gate::entry(self.close_sessions(
             reason,
             workspace,
             self_writes,
             CloseEnd::Keep,
-            self.gate.generation_at_call(),
+            expected,
         ))
         .await
     }
 
-    /// [`Self::close_all_admitted`], a path not admitted in time named among
-    /// the kept: the close as a test reads it, a top-level operation of the
-    /// path gate's checks wherever the test runs it.
+    /// [`Self::close_all_admitted`] in the gate's generation read at the
+    /// call, a path not admitted in time named among the kept: the close as
+    /// a test reads it, a top-level operation of the path gate's checks
+    /// wherever the test runs it.
     #[cfg(test)]
     pub async fn close_all(
         &self,
@@ -16614,8 +16626,13 @@ impl DocRegistry {
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> ClosedSessions {
-        let (mut closed, busy) =
-            path_gate::top_level(self.close_all_admitted(reason, workspace, self_writes)).await;
+        let (mut closed, busy) = path_gate::top_level(self.close_all_admitted(
+            reason,
+            workspace,
+            self_writes,
+            self.gate.test_generation(),
+        ))
+        .await;
         closed.kept.extend(busy);
         closed.kept.sort();
         closed
@@ -16824,15 +16841,15 @@ impl DocRegistry {
     /// taken for documents and drawings both before either kind is flushed,
     /// so a write to the workspace that stalls keeps no session of either
     /// kind from its record. A path not admitted in time keeps its record as
-    /// it was ([`Self::record_all_admitted`]), and so does every path where
-    /// the gate has left the generation `expected`, the one its caller read
-    /// with `workspace`.
+    /// it was, and so does every path where the gate has left the generation
+    /// `expected`: the one its caller read with `workspace`, or the one its
+    /// caller's root fence began. Answers those paths.
     pub(in crate::path_gate) async fn record_all_in(
         &self,
         workspace: &Arc<Workspace>,
         expected: u64,
-    ) {
-        path_gate::entry(self.record_each(&self.sessions_snapshot(), workspace, expected)).await;
+    ) -> Vec<String> {
+        path_gate::entry(self.record_each(&self.sessions_snapshot(), workspace, expected)).await
     }
 
     /// [`Self::record_all_in`] in the gate's generation read at the call: the
@@ -16843,43 +16860,31 @@ impl DocRegistry {
             .await;
     }
 
-    /// [`Self::record_all_in`] in the gate's generation read at the call,
-    /// answering the paths whose record step was not admitted in time.
-    pub(crate) async fn record_all_admitted(&self, workspace: &Arc<Workspace>) -> Vec<String> {
-        path_gate::entry(self.record_each(
-            &self.sessions_snapshot(),
-            workspace,
-            self.gate.generation_at_call(),
-        ))
-        .await
-    }
-
     /// Flush every session and write or remove its record for the state the
     /// flush leaves, closing none, and return the paths whose text reached
     /// neither its file nor its record. What a removal or a turn-off asks
     /// before it closes anything, once
-    /// [`record_all_admitted`](Self::record_all_admitted) has run for both
+    /// [`record_all_in`](Self::record_all_in) has run for both
     /// kinds, with every push and classic write refused and the
     /// workspace's cell held, so the answer stands until the close: text the
     /// close would let go refuses it while every session is still open. A
     /// session is judged as the close judges it, under its record slot
     /// ([`RecordSlot::unrecorded`]): it holds unwritten text that no pair in
     /// the store is known to replay to. With no workspace, that is what the
-    /// last record step left. A session whose path is not admitted in time
-    /// is neither flushed nor recorded, and is named as the hold cannot say
-    /// its text is kept.
+    /// last record step left. A session whose path is not admitted in time,
+    /// in the generation `expected` the hold read under the cell's write
+    /// guard, is neither flushed nor recorded, and is named as the hold
+    /// cannot say its text is kept.
     pub(crate) async fn flush_and_record_all(
         &self,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
+        expected: u64,
     ) -> Vec<String> {
         path_gate::entry(async {
             let mut unrecorded = Vec::new();
             for session in self.sessions_snapshot() {
-                let Some(cover) = self
-                    .close_admission(&session.path, self.gate.generation_at_call())
-                    .await
-                else {
+                let Some(cover) = self.close_admission(&session.path, expected).await else {
                     unrecorded.push(session.path.clone());
                     continue;
                 };
@@ -16896,17 +16901,22 @@ impl DocRegistry {
         .await
     }
 
-    /// [`Self::flush_all_admitted`], a path not admitted in time named among
-    /// those still not on disk: the flush as a test reads it, a top-level
-    /// operation of the path gate's checks wherever the test runs it.
+    /// [`Self::flush_all_admitted`] in the gate's generation read at the
+    /// call, a path not admitted in time named among those still not on
+    /// disk: the flush as a test reads it, a top-level operation of the path
+    /// gate's checks wherever the test runs it.
     #[cfg(test)]
     pub async fn flush_all(
         &self,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
     ) -> Vec<String> {
-        let (mut unwritten, busy) =
-            path_gate::top_level(self.flush_all_admitted(workspace, self_writes)).await;
+        let (mut unwritten, busy) = path_gate::top_level(self.flush_all_admitted(
+            workspace,
+            self_writes,
+            self.gate.test_generation(),
+        ))
+        .await;
         unwritten.extend(busy);
         unwritten.sort();
         unwritten
@@ -16917,19 +16927,18 @@ impl DocRegistry {
     /// disk (a failed write, or a conflict), which such a reset refuses on,
     /// and apart from them those whose path was not admitted in time, which
     /// the flush left as they were: each session is flushed under its path's
-    /// admission as lifecycle work, one at a time.
+    /// admission as lifecycle work, one at a time, in the generation
+    /// `expected` that the caller's root fence began.
     pub(crate) async fn flush_all_admitted(
         &self,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
+        expected: u64,
     ) -> (Vec<String>, Vec<String>) {
         path_gate::entry(async {
             let (mut unwritten, mut busy) = (Vec::new(), Vec::new());
             for session in self.sessions_snapshot() {
-                let Some(cover) = self
-                    .close_admission(&session.path, self.gate.generation_at_call())
-                    .await
-                else {
+                let Some(cover) = self.close_admission(&session.path, expected).await else {
                     busy.push(session.path.clone());
                     continue;
                 };
@@ -25706,7 +25715,11 @@ mod tests {
         handle.session().test_hold_next_store(gate);
         let caller = tokio::spawn(path_gate::top_level({
             let fx = Arc::clone(&fx);
-            async move { fx.registry.record_all_admitted(&fx.workspace).await }
+            async move {
+                fx.registry
+                    .record_all_in(&fx.workspace, fx.registry.gate.test_generation())
+                    .await
+            }
         }));
         assert!(
             heard_within(entered).await,
@@ -25758,7 +25771,11 @@ mod tests {
             let fx = Arc::clone(&fx);
             async move {
                 fx.registry
-                    .flush_and_record_all(Some(&fx.workspace), &fx.self_writes)
+                    .flush_and_record_all(
+                        Some(&fx.workspace),
+                        &fx.self_writes,
+                        fx.registry.gate.test_generation(),
+                    )
                     .await
             }
         }));
@@ -38092,7 +38109,11 @@ mod tests {
                     closed.kept == vec!["a.md".to_string()]
                 } else {
                     fx.registry
-                        .flush_and_record_all(Some(&fx.workspace), &fx.self_writes)
+                        .flush_and_record_all(
+                            Some(&fx.workspace),
+                            &fx.self_writes,
+                            fx.registry.gate.test_generation(),
+                        )
                         .await
                         == vec!["a.md".to_string()]
                 };
@@ -40294,7 +40315,11 @@ mod tests {
             close_for_good_failing(&fx, Stage::Unlink, RECORD).await;
             let later = Arc::new(DocRegistry::new());
             later
-                .load_recoveries_with(&fx.workspace, GoneFiles::Leave)
+                .load_recoveries_with(
+                    &fx.workspace,
+                    GoneFiles::Leave,
+                    later.gate.test_generation(),
+                )
                 .await;
             let at_reset = (
                 later.get("a.md").is_some(),
@@ -40304,7 +40329,11 @@ mod tests {
                 recovery::unsettled(&fx.workspace, RecoveryKind::Document).paths,
             );
             later
-                .load_recoveries_with(&fx.workspace, GoneFiles::Draft)
+                .load_recoveries_with(
+                    &fx.workspace,
+                    GoneFiles::Draft,
+                    later.gate.test_generation(),
+                )
                 .await;
             let notices = later.recovery_notices();
             assert_eq!(
@@ -41317,10 +41346,11 @@ mod tests {
                     "record all" => bounded(fx.registry.record_all(&fx.workspace)).await,
                     "reconcile" => bounded(reconcile_session(&session, &fx.workspace)).await,
                     _ => {
-                        bounded(
-                            fx.registry
-                                .flush_and_record_all(Some(&fx.workspace), &fx.self_writes),
-                        )
+                        bounded(fx.registry.flush_and_record_all(
+                            Some(&fx.workspace),
+                            &fx.self_writes,
+                            fx.registry.gate.test_generation(),
+                        ))
                         .await;
                     }
                 }
@@ -41490,10 +41520,11 @@ mod tests {
             bounded(reconcile_session(&session, &fx.workspace)).await;
             session.lock_state().recovery_pending = true;
             bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
-            bounded(
-                fx.registry
-                    .flush_and_record_all(Some(&fx.workspace), &fx.self_writes),
-            )
+            bounded(fx.registry.flush_and_record_all(
+                Some(&fx.workspace),
+                &fx.self_writes,
+                fx.registry.gate.test_generation(),
+            ))
             .await;
             let moved = bounded(fx.registry.test_write_for_move(
                 "a.md",
@@ -46231,10 +46262,11 @@ mod tests {
             let intent = put_pending(&fx, name, "hello", "helloX", None, RecoveryState::Dirty);
             std::fs::remove_file(fx.root.path().join(name)).unwrap();
             let pair = std::fs::read(sidecar_record(&fx, name)).unwrap();
-            bounded(
-                fx.registry
-                    .load_recoveries_with(&fx.workspace, GoneFiles::Leave),
-            )
+            bounded(fx.registry.load_recoveries_with(
+                &fx.workspace,
+                GoneFiles::Leave,
+                fx.registry.gate.test_generation(),
+            ))
             .await;
             let left = (
                 fx.registry.get(name).is_some(),
@@ -59550,7 +59582,11 @@ mod tests {
                     } else {
                         let named = fx
                             .registry
-                            .flush_and_record_all(Some(&fx.workspace), &fx.self_writes)
+                            .flush_and_record_all(
+                                Some(&fx.workspace),
+                                &fx.self_writes,
+                                fx.registry.gate.test_generation(),
+                            )
                             .await;
                         named == vec!["a.md".to_string()]
                     };

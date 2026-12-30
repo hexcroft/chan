@@ -133,26 +133,51 @@ pub(in crate::path_gate) fn spawn_scene_reconciler(
 /// It is handed the workspace and reads no cell: at startup the caller
 /// holds the workspace it opened, and at a fill the cell's write guard is
 /// the caller's own.
+///
+/// This is the start's load: it reads the generation of `tenant`'s gate
+/// once, before its first admission, and admits every record in it
+/// ([`load_recoveries_at`]). The gate is closed until the load returns and
+/// the router serves nothing before, so no root fence begins another
+/// generation meanwhile.
 pub(in crate::path_gate) async fn load_recoveries(
     tenant: &TenantWorkspace,
     workspace: &Arc<Workspace>,
 ) {
-    #[cfg(test)]
-    crate::mcp_bridge::readiness::recovery_load(workspace.root()).await;
-    load_recoveries_with(tenant, workspace, GoneFiles::Draft).await;
+    let expected = tenant.gate.generation();
+    load_recoveries_at(tenant, workspace, expected).await;
 }
 
-/// [`load_recoveries`], doing `gone` with a record whose file is gone, in
-/// the operation of its caller: the tenant's start, a reset or an import
-/// that fills the cell, or the tenant's own ask for its workspace.
+/// [`load_recoveries`], each record admitted in the generation `expected`:
+/// at a fill, the one its owner's first root fence began.
+pub(in crate::path_gate) async fn load_recoveries_at(
+    tenant: &TenantWorkspace,
+    workspace: &Arc<Workspace>,
+    expected: u64,
+) {
+    #[cfg(test)]
+    crate::mcp_bridge::readiness::recovery_load(workspace.root()).await;
+    load_recoveries_with(tenant, workspace, GoneFiles::Draft, expected).await;
+}
+
+/// [`load_recoveries`], doing `gone` with a record whose file is gone, each
+/// record admitted in the generation `expected`, in the operation of its
+/// caller: the tenant's start, a reset or an import that fills the cell, or
+/// the tenant's own ask for its workspace.
 pub(in crate::path_gate) async fn load_recoveries_with(
     tenant: &TenantWorkspace,
     workspace: &Arc<Workspace>,
     gone: GoneFiles,
+    expected: u64,
 ) {
     crate::path_gate::entry(async {
-        tenant.docs.load_recoveries_with(workspace, gone).await;
-        tenant.scenes.load_recoveries_with(workspace, gone).await;
+        tenant
+            .docs
+            .load_recoveries_with(workspace, gone, expected)
+            .await;
+        tenant
+            .scenes
+            .load_recoveries_with(workspace, gone, expected)
+            .await;
     })
     .await;
 }

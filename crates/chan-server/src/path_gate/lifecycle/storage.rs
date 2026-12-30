@@ -99,8 +99,10 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<StorageReset>,
     ) -> Response {
-        let body = match admit.verify(self) {
-            Ok(Admitted { input, .. }) => input,
+        let (body, expected) = match admit.verify(self) {
+            Ok(Admitted {
+                input, expected, ..
+            }) => (input, expected),
             Err(refused) => return refused.into_response(),
         };
         // The swap below outlives this call's borrow of the state.
@@ -117,8 +119,9 @@ impl TenantWorkspace {
         // takes no thread of the pool. It runs as a task of its own, so a request
         // dropped while the workspace is out of its cell leaves the swap to put
         // one back.
-        let swap =
-            crate::routes::run_to_end("reset", async move { perform_reset(&state, mode).await });
+        let swap = crate::routes::run_to_end("reset", async move {
+            perform_reset(&state, mode, expected).await
+        });
         match swap.await {
             Ok(Ok(report)) => Json(ResetResponse {
                 removed_entries: report.removed_entries,
@@ -244,11 +247,19 @@ fn err_from_reset(e: &ResetError) -> Response {
 /// reopen that succeeds fills the cell: the refusal is answered over the
 /// workspace reopened once the other process has let go, and a reset that
 /// was done before that process took the lock answers success over it.
+///
+/// The request was minted in the generation `expected`. The swap's first
+/// root fence compares it with the gate's: a reset that waited for the
+/// cell's write guard while another swap ran finds the gate past it and
+/// answers busy with nothing changed, never taking the cell that swap
+/// filled. The swap's own work is admitted in the generation its first
+/// fence begins.
 async fn perform_reset(
     state: &Arc<AppState>,
     mode: ResetMode,
+    expected: u64,
 ) -> Result<chan_workspace::ResetReport, ResetError> {
-    perform_reset_with(state, mode, Arc::new(LiveResetWorkspaceOps)).await
+    perform_reset_with(state, mode, Arc::new(LiveResetWorkspaceOps), expected).await
 }
 
 /// The two calls a reset makes to chan-workspace once it has let its
@@ -284,7 +295,10 @@ async fn perform_reset_with(
     state: &Arc<AppState>,
     mode: ResetMode,
     ops: Arc<impl ResetWorkspaceOps>,
+    expected: u64,
 ) -> Result<ResetReport, ResetError> {
+    #[cfg(test)]
+    super::metadata::test_swap_hold(state).await;
     // Snapshot configuration before entering the destructive window. A
     // poisoned config lock is a server fault, but it must not also remove the
     // workspace cell.
@@ -293,15 +307,19 @@ async fn perform_reset_with(
     // The first root fence: with the tree exclusive, no admission of this
     // generation holds anything, and the workspace leaves the cell as the
     // gate closes to ordinary work and begins a new generation. The tree is
-    // let go before any wait below. A fence not had in time answers busy
-    // before anything changed.
-    let Ok(fence) = crate::path_gate::entry(state.workspace.gate.fence(None, None)).await else {
+    // let go before any wait below. A fence not had in time, or one that
+    // finds the gate past the request's generation, answers busy before
+    // anything changed.
+    let Ok(fence) = crate::path_gate::entry(state.workspace.gate.fence(Some(expected), None)).await
+    else {
         return Err(ResetError::Busy);
     };
     let Some(cell) = cell_guard.take() else {
         return Err(ResetError::Busy);
     };
-    fence.close();
+    // The swap's own work, its closes, its records, its restores and its
+    // fill, is admitted in the generation this fence begins.
+    let owner = fence.close();
     drop(fence);
     // Stop the watcher and the indexer first so neither keeps a Workspace
     // ref alive past our drop. The kept strong Arc is what the drain counts
@@ -322,7 +340,14 @@ async fn perform_reset_with(
         // caller retries the reset. Reusing `workspace_strong` instead
         // of reopening sidesteps chan-workspace's per-workspace flock (which
         // a lingering Arc still holds).
-        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        install_workspace_cell(
+            state,
+            &mut cell_guard,
+            workspace_strong,
+            search_aggression,
+            owner,
+        )
+        .await;
         return Err(ResetError::Busy);
     }
     // From here to the end no push changes a document or a drawing: what the
@@ -347,13 +372,28 @@ async fn perform_reset_with(
     // A session whose path was not admitted in time is not closed: it
     // keeps its text and its record, the cell is restored and the gate
     // opened again, and the reset answers busy.
-    let Ok(unwritten) = close_workspace_sessions(state, &workspace_strong, "reset", keep).await
+    let Ok(unwritten) =
+        close_workspace_sessions(state, &workspace_strong, "reset", keep, owner).await
     else {
-        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        install_workspace_cell(
+            state,
+            &mut cell_guard,
+            workspace_strong,
+            search_aggression,
+            owner,
+        )
+        .await;
         return Err(ResetError::Busy);
     };
     if wipes_records && !unwritten.is_empty() {
-        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        install_workspace_cell(
+            state,
+            &mut cell_guard,
+            workspace_strong,
+            search_aggression,
+            owner,
+        )
+        .await;
         // The reopen kept the text of a refused path whose file is gone as a
         // draft: the refusal says where it is now.
         let drafts = kept_drafts(state, cell_guard.as_ref(), &unwritten.paths).await;
@@ -367,7 +407,8 @@ async fn perform_reset_with(
     let_go_of(workspace_strong).await;
     let releasing = match held_past_release(&released, &lock_dir, RESET_DRAIN_DEADLINE).await {
         Release::Held(workspace) => {
-            install_workspace_cell(state, &mut cell_guard, workspace, search_aggression).await;
+            install_workspace_cell(state, &mut cell_guard, workspace, search_aggression, owner)
+                .await;
             return Err(ResetError::Busy);
         }
         Release::LetGo => false,
@@ -418,6 +459,7 @@ async fn perform_reset_with(
         &mut cell_guard,
         reopened.workspace,
         search_aggression,
+        owner,
     )
     .await;
 
@@ -1243,7 +1285,7 @@ mod tests {
             (
                 status,
                 named_busy,
-                import || retry_after.as_deref() == Some("1"),
+                retry_after.as_deref() == if import { None } else { Some("1") },
                 same_workspace,
                 state.gate.test_open(),
                 state.gate.test_generation() == generation,
@@ -1263,9 +1305,9 @@ mod tests {
                 true,
                 false
             ),
-            "import {import}: (the status, busy named, a reset's Retry-After, the same workspace \
-             in the cell, the gate open, the same generation, the session open, a session \
-             closed)"
+            "import {import}: (the status, busy named, Retry-After for a reset and none for an \
+             import, the same workspace in the cell, the gate open, the same generation, the \
+             session open, a session closed)"
         );
 
         state.gate.fences().lower(&fence);
@@ -1513,9 +1555,13 @@ mod tests {
             .take()
             .expect("workspace cell");
 
-        let error = perform_reset(&test.state, ResetMode::State)
-            .await
-            .expect_err("reset must be busy");
+        let error = perform_reset(
+            &test.state,
+            ResetMode::State,
+            test.state.gate.test_generation(),
+        )
+        .await
+        .expect_err("reset must be busy");
 
         assert!(matches!(error, ResetError::Busy));
         let response = err_from_reset(&error);
@@ -1535,7 +1581,7 @@ mod tests {
         })
         .join();
 
-        let result = perform_reset(&state, ResetMode::State).await;
+        let result = perform_reset(&state, ResetMode::State, state.gate.test_generation()).await;
 
         assert!(matches!(
             result,
@@ -1557,7 +1603,7 @@ mod tests {
         })
         .join();
 
-        let result = perform_reset(&state, ResetMode::State).await;
+        let result = perform_reset(&state, ResetMode::State, state.gate.test_generation()).await;
 
         assert!(matches!(
             result,
@@ -1575,6 +1621,7 @@ mod tests {
             &test.state,
             ResetMode::State,
             FaultingResetWorkspaceOps::failing_reset(),
+            test.state.gate.test_generation(),
         )
         .await;
 
@@ -1593,7 +1640,13 @@ mod tests {
         let test = reset_test_state();
         let ops = FaultingResetWorkspaceOps::failing_open_once();
 
-        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        let result = perform_reset_with(
+            &test.state,
+            ResetMode::State,
+            Arc::clone(&ops),
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         assert!(matches!(
             result,
@@ -1617,7 +1670,13 @@ mod tests {
         let test = reset_test_state();
         let ops = FaultingResetWorkspaceOps::failing_open(3);
 
-        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        let result = perform_reset_with(
+            &test.state,
+            ResetMode::State,
+            Arc::clone(&ops),
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         assert!(
             matches!(
@@ -1661,7 +1720,13 @@ mod tests {
         let test = reset_test_state();
         let ops = FaultingResetWorkspaceOps::unregistered();
 
-        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        let result = perform_reset_with(
+            &test.state,
+            ResetMode::State,
+            Arc::clone(&ops),
+            test.state.gate.test_generation(),
+        )
+        .await;
         // Past several of a retry's waits.
         tokio::time::sleep(Duration::from_secs(2)).await;
 
@@ -1785,7 +1850,12 @@ mod tests {
         let test = reset_test_state();
         inject_test_watch_registration_failure(&test.state.workspace_root);
 
-        let result = perform_reset(&test.state, ResetMode::State).await;
+        let result = perform_reset(
+            &test.state,
+            ResetMode::State,
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         assert!(result.is_ok());
         test.state
@@ -1812,7 +1882,12 @@ mod tests {
             .expect("external workspace holder");
         inject_test_watch_registration_failure(&test.state.workspace_root);
 
-        let result = perform_reset(&test.state, ResetMode::State).await;
+        let result = perform_reset(
+            &test.state,
+            ResetMode::State,
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         assert!(matches!(result, Err(ResetError::Busy)));
         let restored = test
@@ -2480,7 +2555,13 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_reset(LetsGo::AtOpen(1));
 
-        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        let result = perform_reset_with(
+            &test.state,
+            ResetMode::State,
+            Arc::clone(&ops),
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         assert!(
             matches!(
@@ -2501,7 +2582,13 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_reset(LetsGo::AtOpen(3));
 
-        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        let result = perform_reset_with(
+            &test.state,
+            ResetMode::State,
+            Arc::clone(&ops),
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         assert!(
             matches!(
@@ -2524,7 +2611,13 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_locks_once_the_reset_is_done(LetsGo::AtOpen(2));
 
-        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        let result = perform_reset_with(
+            &test.state,
+            ResetMode::State,
+            Arc::clone(&ops),
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         assert!(
             result.is_ok(),
@@ -2542,7 +2635,13 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_locks_once_the_reset_is_done(LetsGo::AtOpen(3));
 
-        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        let result = perform_reset_with(
+            &test.state,
+            ResetMode::State,
+            Arc::clone(&ops),
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         assert!(
             result.is_ok(),
@@ -2561,7 +2660,13 @@ mod tests {
         let test = reset_test_state();
         let ops = BesideAnotherProcess::that_refuses_the_reset(LetsGo::PastTheBound);
 
-        let result = perform_reset_with(&test.state, ResetMode::State, Arc::clone(&ops)).await;
+        let result = perform_reset_with(
+            &test.state,
+            ResetMode::State,
+            Arc::clone(&ops),
+            test.state.gate.test_generation(),
+        )
+        .await;
 
         // Timed from the end of the reset, which the route's reopen follows:
         // the reopen starts its bound after that end, and before its first
@@ -3194,6 +3299,7 @@ mod tests {
             state,
             ResetMode::Everything,
             Arc::new(BesideLateFiles(files)),
+            state.gate.test_generation(),
         )
         .await;
         let error = refused.expect_err("the guard at the wipe refuses over the late files");
@@ -4643,7 +4749,9 @@ mod tests {
                         let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
                         let workspace = cell.take().expect("a filled cell").workspace;
                         let aggression = workspace_search_aggression(&state).unwrap();
-                        install_workspace_cell(&state, &mut cell, workspace, aggression).await;
+                        let owner = state.gate.test_generation();
+                        install_workspace_cell(&state, &mut cell, workspace, aggression, owner)
+                            .await;
                     }))
                 },
             )
@@ -4800,7 +4908,8 @@ mod tests {
                 let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
                 let workspace = cell.take().expect("a filled cell").workspace;
                 let aggression = workspace_search_aggression(&state).unwrap();
-                install_workspace_cell(&state, &mut cell, workspace, aggression).await;
+                let owner = state.gate.test_generation();
+                install_workspace_cell(&state, &mut cell, workspace, aggression, owner).await;
             }
         }));
         // The fence's first try, then past its first deadline.
@@ -4914,6 +5023,293 @@ mod tests {
                 generation + 1,
                 "import {import}: in the new generation"
             );
+        }
+    }
+
+    /// How long a test below waits for a step it expects to come. A green
+    /// run reaches each long before this.
+    const STEP_GUARD: Duration = Duration::from_secs(30);
+
+    /// The tenant's admission log.
+    fn admissions(state: &AppState) -> Vec<crate::path_gate::witness::AdmissionRecord> {
+        state.gate.test_witness().admissions()
+    }
+
+    /// A workspace-mode reset of `state`, or with `archive` an import of it,
+    /// on an admit the row's own mint made in the generation the gate is in
+    /// now: the answer its operation gives.
+    async fn swap_on_its_own_admit(state: &Arc<AppState>, archive: Option<&[u8]>) -> Response {
+        use crate::path_gate::endpoint::{PostMetadataImport, PostStorageReset};
+        use crate::path_gate::http::test_support::minted_admit;
+        match archive {
+            Some(archive) => {
+                let input =
+                    super::super::metadata::ImportArchive::new(archive.to_vec(), false, false)
+                        .expect("an exported archive holds bytes");
+                let admit =
+                    minted_admit::<PostMetadataImport>(state, "/api/metadata/import", input).await;
+                crate::path_gate::top_level(state.workspace.op_metadata_import(state, admit)).await
+            }
+            None => {
+                let input = ResetBody {
+                    mode: ResetModeView::Workspace,
+                };
+                let admit =
+                    minted_admit::<PostStorageReset>(state, "/api/storage/reset", input).await;
+                crate::path_gate::top_level(state.workspace.op_storage_reset(state, admit)).await
+            }
+        }
+    }
+
+    /// An archive of `state`'s own metadata, as an import's body carries it.
+    fn own_metadata_archive(state: &AppState) -> Vec<u8> {
+        let exported = tempfile::tempdir().unwrap();
+        let path = exported.path().join("metadata.tar.zst");
+        state
+            .library
+            .export_metadata_archive(
+                &state.workspace_root,
+                &path,
+                chan_workspace::MetadataExportOptions {
+                    chan_version: "test".into(),
+                },
+            )
+            .unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    /// A reset minted in the generation the gate is in, which passed its
+    /// cell check and then waited while another reset ran its whole swap,
+    /// finds the gate one generation on at its first root fence: it answers
+    /// busy with `Retry-After` and changes nothing, and the cell holds the
+    /// workspace the other reset put there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_that_waited_behind_another_swap_is_refused_at_its_first_fence() {
+        check_a_swap_that_waited_behind_another(false).await;
+    }
+
+    /// An import that waited behind another swap is refused at its first
+    /// root fence as a reset is, with the import's busy words and, for this
+    /// refusal alone, `Retry-After`; nothing is imported.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_that_waited_behind_another_swap_answers_409_with_retry_after() {
+        check_a_swap_that_waited_behind_another(true).await;
+    }
+
+    /// The waiting swap, a reset or an import, is minted in generation G and
+    /// held past its request's checks, before it waits for the cell. Another
+    /// reset, minted in G too, runs through its first root fence, which
+    /// begins G+1, and is held at its close; once it has ended, the cell is
+    /// read and the waiting swap let go. Its first root fence then judges
+    /// G+1 against its own G.
+    #[cfg(unix)]
+    async fn check_a_swap_that_waited_behind_another(import: bool) {
+        use super::super::metadata::test_hold_next_swap;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let generation = state.gate.test_generation();
+        let started_with =
+            Arc::downgrade(&state.try_workspace().expect("the cell holds a workspace"));
+        let archive = import.then(|| own_metadata_archive(&state));
+
+        let (held, let_it_go) = test_hold_next_swap(&state.workspace_root);
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move { swap_on_its_own_admit(&state, archive.as_deref()).await }
+        });
+        tokio::time::timeout(STEP_GUARD, held)
+            .await
+            .expect("the waiting swap reaches its hold")
+            .expect("the hold's signal");
+
+        let (entered, at_close) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        install_test_session_close_gate(&state.workspace_root, entered, released);
+        let other = tokio::spawn({
+            let state = state.clone();
+            async move { swap_on_its_own_admit(&state, None).await }
+        });
+        tokio::time::timeout(STEP_GUARD, at_close)
+            .await
+            .expect("the other reset reaches its close")
+            .expect("the close gate's signal");
+        assert_eq!(
+            (state.gate.test_generation(), state.gate.test_open()),
+            (generation + 1, false),
+            "fixture: (the generation, the gate open) once the other reset's first fence closed"
+        );
+        release
+            .send(())
+            .expect("the other reset waits at its close");
+        let other = tokio::time::timeout(STEP_GUARD, other)
+            .await
+            .expect("the other reset ends")
+            .expect("the other reset's task");
+        assert_eq!(other.status(), StatusCode::OK, "the other reset");
+        // Read once the other reset has let the cell go, while the waiting
+        // swap is still held: no reference is kept, which a swap's drain
+        // would wait for.
+        let put_there = Arc::downgrade(
+            &state
+                .try_workspace()
+                .expect("the other reset filled the cell"),
+        );
+
+        let_it_go
+            .send(())
+            .expect("the waiting swap waits at its hold");
+        let waiting = tokio::time::timeout(STEP_GUARD, waiting)
+            .await
+            .expect("the waiting swap ends")
+            .expect("the waiting swap's task");
+        let status = waiting.status();
+        let retry_after = waiting
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = axum::body::to_bytes(waiting.into_body(), usize::MAX)
+            .await
+            .expect("the answer's body");
+        let error = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|body| body.get("error")?.as_str().map(str::to_owned));
+        let busy_words = if import {
+            "workspace busy: in-flight requests still hold the writer lock; retry in a moment"
+        } else {
+            "workspace busy: in-flight requests still hold the workspace; retry in a moment"
+        };
+        let current = state.try_workspace().expect("the cell holds a workspace");
+        assert_eq!(
+            (
+                status,
+                retry_after.as_deref(),
+                error.as_deref(),
+                std::sync::Weak::ptr_eq(&put_there, &Arc::downgrade(&current)),
+                std::sync::Weak::ptr_eq(&started_with, &Arc::downgrade(&current)),
+                state.gate.test_generation(),
+                state.gate.test_open(),
+            ),
+            (
+                StatusCode::CONFLICT,
+                Some("1"),
+                Some(busy_words),
+                true,
+                false,
+                generation + 1,
+                true,
+            ),
+            "import {import}: (the waiting swap's status, its Retry-After, its words, the cell \
+             holding the other reset's workspace, the cell holding the one the test began with, \
+             the generation, the gate open)"
+        );
+    }
+
+    /// The owner's generation: a reset or an import admits every pass of its
+    /// own in the generation its first root fence began, never in its
+    /// request's. A run whose drain a kept reference holds past its bound
+    /// restores the cell, and its fill admits the recovery of a record no
+    /// session holds in the generation its fence began, then opens the gate
+    /// in it. With the reference let go, the next run's closes and its fill's
+    /// recoveries are admitted in the generation its own fence began.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_restore_and_a_swap_admit_their_passes_in_the_generation_their_first_fence_began(
+    ) {
+        use crate::path_gate::Op;
+        for import in [false, true] {
+            let test = reset_test_state();
+            let state = test.state.clone();
+            let generation = state.gate.test_generation();
+            let kept = state.try_workspace().expect("the cell holds a workspace");
+            kept.write_text("live.md", "live").unwrap();
+            kept.write_text("recorded.md", "base").unwrap();
+            // Taken before the record is left, so the import puts none back.
+            let archive = import.then(|| own_metadata_archive(&state));
+            // A record of a path no session holds, which the next fill loads.
+            crate::path_gate::doc_sessions::leave_dirty_record_in(
+                &kept,
+                "recorded.md",
+                serde_json::json!([4, [0, " recovered"]]),
+            )
+            .await;
+            let mut live = state
+                .doc_sessions
+                .attach(&kept, "live.md", "window", None)
+                .await
+                .unwrap();
+            let _frames = live.take_frames();
+            // What a run admitted, by operation: the generation of each of
+            // its records of `op`.
+            let admitted_by = |from: usize, op: Op| -> Vec<u64> {
+                admissions(&state)[from..]
+                    .iter()
+                    .filter(|record| record.op == op)
+                    .map(|record| record.generation)
+                    .collect()
+            };
+
+            let from = admissions(&state).len();
+            let busy = tokio::time::timeout(
+                STEP_GUARD,
+                swap_on_its_own_admit(&state, archive.as_deref()),
+            )
+            .await
+            .expect("the busy run ends");
+            let recovered = admitted_by(from, Op::Recover);
+            assert_eq!(
+                (
+                    busy.status(),
+                    recovered,
+                    state.gate.test_generation(),
+                    state.gate.test_open()
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    vec![generation + 1],
+                    generation + 1,
+                    true
+                ),
+                "import {import}: (the busy run's status, the generations of its recoveries, \
+                 the gate's generation, the gate open)"
+            );
+
+            drop(kept);
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let begun = state.gate.test_generation() + 1;
+                let from = admissions(&state).len();
+                let response = swap_on_its_own_admit(&state, archive.as_deref()).await;
+                let (closes, recoveries) =
+                    (admitted_by(from, Op::Close), admitted_by(from, Op::Recover));
+                assert!(
+                    closes
+                        .iter()
+                        .chain(&recoveries)
+                        .all(|admitted| *admitted == begun),
+                    "import {import}: a run whose first fence began {begun} admitted its closes \
+                     in {closes:?} and its recoveries in {recoveries:?}"
+                );
+                if response.status() == StatusCode::OK {
+                    assert!(
+                        !closes.is_empty(),
+                        "import {import}: the run that swapped the cell closed no session"
+                    );
+                    assert_eq!(
+                        (state.gate.test_generation(), state.gate.test_open()),
+                        (begun, true),
+                        "import {import}: (the generation, the gate open) after the swap"
+                    );
+                    break;
+                }
+                // The busy restore's indexer can hold the workspace past one
+                // drain: that run is busy, restores the cell and is retried.
+                assert_eq!(response.status(), StatusCode::CONFLICT, "import {import}");
+                assert!(tries < 10, "import {import}: no run swapped the cell");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 
