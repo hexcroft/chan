@@ -30,15 +30,14 @@ use tower_http::trace::TraceLayer;
 
 pub(crate) use self::mcp::McpServerFactory;
 pub use self::tenant::serve;
+pub(crate) use self::tenant::AppArtifacts;
+use self::tenant::TenantKind;
 #[cfg(test)]
 pub(crate) use self::tenant::{
-    build_app, build_tenant_app, into_tenant_artifacts, standalone_files_supported, TenantBuild,
+    build_app, build_terminal_app, test_into_tenant_artifacts, test_standalone_files_supported,
 };
-pub(crate) use self::tenant::{AppArtifacts, TenantKind};
-use super::control::ControlAdapter;
 pub use super::doc_sessions::recovery::settle_recovery_records;
 use super::http::Assembly;
-use super::TenantWorkspace;
 use crate::auth::auth_middleware;
 use crate::extensions;
 use crate::route_authority::TenantTable;
@@ -73,16 +72,9 @@ use crate::state::AppState;
 use crate::static_assets::serve_static;
 use crate::{redacted_request_span, tunnel_guard, DOC_SYNC_BODY_LIMIT, FS_CREATE_BODY_LIMIT};
 
-/// The control adapter of `tenant`, for the control socket the tenant's
-/// builder starts: the socket's context holds the tenant through it and
-/// through nothing else.
-pub(crate) fn control_adapter(tenant: &TenantWorkspace) -> ControlAdapter {
-    ControlAdapter::new(tenant.clone())
-}
-
 /// The router of the tenant `state` belongs to, of the kind `kind` names:
 /// the one constructor of a tenant's routes.
-pub(crate) fn tenant_router(state: &Arc<AppState>, kind: &TenantKind) -> Router {
+fn tenant_router(state: &Arc<AppState>, kind: &TenantKind) -> Router {
     match kind {
         TenantKind::Workspace {
             extension_catalog, ..

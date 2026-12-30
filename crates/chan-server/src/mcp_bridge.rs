@@ -896,7 +896,7 @@ mod tests {
             assert_eq!(value["content"], "flushed content", "the read bypassed the flush window: {reply}");
             assert_eq!(weak.strong_count(), 0);
             drop(bridge);
-            if let Some(cell) = artifacts.workspace_cell.write().await.take() {
+            if let Some(cell) = artifacts.state.workspace_cell.write().await.take() {
                 cell.indexer.cancel();
                 cell.workspace.stop_open_recovery();
             };

@@ -5448,22 +5448,20 @@ mod tests {
                     drafts_store_root,
                     token_file,
                 } = options;
-                let artifacts = crate::build_tenant_app(
-                    crate::TenantBuild {
-                        client_sessions: chan_library::client_sessions::ClientSessions::new(),
-                        library,
-                        tenant: crate::TenantKind::Terminal {
-                            session_dir,
-                            drafts_store_root,
-                            cwd,
-                            token_file,
-                        },
-                        desktop,
-                        unserve,
-                        control_identity,
-                        bulk_transfer: self.bulk_transfer.clone(),
+                let artifacts = crate::build_terminal_app(
+                    library,
+                    chan_library::TerminalTenantOptions {
+                        program: None,
+                        session_dir,
+                        drafts_store_root,
+                        cwd,
+                        token_file,
                     },
                     config,
+                    desktop,
+                    unserve,
+                    control_identity,
+                    self.bulk_transfer.clone(),
                 )
                 .await?;
                 artifacts.terminal_sessions.set_default_program(program);

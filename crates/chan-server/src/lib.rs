@@ -163,8 +163,8 @@ use crate::terminal_sessions::ControlSocketEnv;
 use path_gate::host::AppArtifacts;
 #[cfg(test)]
 pub(crate) use path_gate::host::{
-    build_app, build_tenant_app, into_tenant_artifacts, standalone_files_supported, TenantBuild,
-    TenantKind,
+    build_app, build_terminal_app, test_into_tenant_artifacts as into_tenant_artifacts,
+    test_standalone_files_supported as standalone_files_supported,
 };
 use signal::{graceful_serve, spawn_idle_watcher};
 #[cfg(test)]
@@ -915,10 +915,9 @@ async fn serve_tenant(
 
     // The stop's side task. Its handle is dropped: the task ends at its
     // first read of the cell, or with the runtime.
-    path_gate::session::cancel_reindex_at_shutdown(
-        &artifacts.state.workspace,
-        signal_tx.subscribe(),
-    );
+    artifacts
+        .shutdown
+        .cancel_reindex_at_shutdown(signal_tx.subscribe());
 
     #[cfg(all(test, unix))]
     host_release_test_support::ready(&artifacts, addr);
@@ -1150,22 +1149,20 @@ mod tenant_builder_tests {
             settings_disabled: false,
             verbose: false,
         };
-        let mut artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: Some(home.path().to_path_buf()),
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Host(Arc::downgrade(&host)),
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut artifacts = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: Some(home.path().to_path_buf()),
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Host(Arc::downgrade(&host)),
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .expect("build terminal app");
@@ -1254,44 +1251,40 @@ mod tenant_builder_tests {
         )
         .await
         .unwrap();
-        let mut terminal_app = build_tenant_app(
-            TenantBuild {
-                library: library.clone(),
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: None,
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Standalone,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut terminal_app = build_terminal_app(
+            library.clone(),
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: None,
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Standalone,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .unwrap();
         // The durable terminal: the one kind that carries a session store and
         // the Files surface.
         let session_dir = tempfile::tempdir().unwrap();
-        let mut files_app = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: Some(session_dir.path().to_path_buf()),
-                    drafts_store_root: None,
-                    cwd: None,
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Standalone,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut files_app = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: Some(session_dir.path().to_path_buf()),
+                drafts_store_root: None,
+                cwd: None,
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Standalone,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .unwrap();
@@ -1658,22 +1651,20 @@ mod terminal_router_tests {
             settings_disabled: false,
             verbose: false,
         };
-        let artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: Some(cwd.path().to_path_buf()),
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Unsupported,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let artifacts = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: Some(cwd.path().to_path_buf()),
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Unsupported,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .expect("build terminal app");
@@ -1707,22 +1698,20 @@ mod terminal_router_tests {
         let build = |token_file: Option<PathBuf>, no_token: bool| {
             let library = library.clone();
             async move {
-                let mut artifacts = build_tenant_app(
-                    TenantBuild {
-                        library,
-                        tenant: TenantKind::Terminal {
-                            session_dir: None,
-                            drafts_store_root: None,
-                            cwd: None,
-                            token_file,
-                        },
-                        desktop: DesktopBridge::default(),
-                        unserve: chan_library::UnserveMode::Unsupported,
-                        control_identity: None,
-                        bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                        client_sessions: chan_library::client_sessions::ClientSessions::new(),
+                let mut artifacts = build_terminal_app(
+                    library,
+                    chan_library::TerminalTenantOptions {
+                        program: None,
+                        session_dir: None,
+                        drafts_store_root: None,
+                        cwd: None,
+                        token_file,
                     },
                     &config(no_token),
+                    DesktopBridge::default(),
+                    chan_library::UnserveMode::Unsupported,
+                    None,
+                    crate::bulk_transfer::BulkTransferLane::new(),
                 )
                 .await
                 .expect("build terminal app");
@@ -1813,22 +1802,20 @@ mod terminal_router_tests {
             settings_disabled: false,
             verbose: false,
         };
-        let mut artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: Some(home.path().to_path_buf()),
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Unsupported,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut artifacts = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: Some(home.path().to_path_buf()),
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Unsupported,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .expect("build terminal app");
@@ -1893,22 +1880,20 @@ mod terminal_router_tests {
             settings_disabled: false,
             verbose: false,
         };
-        let mut artifacts = build_tenant_app(
-            TenantBuild {
-                library,
-                tenant: TenantKind::Terminal {
-                    session_dir: None,
-                    drafts_store_root: None,
-                    cwd: None,
-                    token_file: None,
-                },
-                desktop: DesktopBridge::default(),
-                unserve: chan_library::UnserveMode::Unsupported,
-                control_identity: None,
-                bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
-                client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        let mut artifacts = build_terminal_app(
+            library,
+            chan_library::TerminalTenantOptions {
+                program: None,
+                session_dir: None,
+                drafts_store_root: None,
+                cwd: None,
+                token_file: None,
             },
             &config,
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Unsupported,
+            None,
+            crate::bulk_transfer::BulkTransferLane::new(),
         )
         .await
         .expect("build terminal app");

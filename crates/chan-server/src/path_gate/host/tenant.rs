@@ -13,6 +13,7 @@ use axum::Router;
 use chan_workspace::{Library, ProgressCallback, WatchEvent, Workspace};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
 
 use super::cell::CellHandle;
 use super::settle_recovery_records;
@@ -22,6 +23,8 @@ use crate::config::ServerConfig;
 #[cfg(feature = "embed-model")]
 use crate::embed_seed;
 use crate::extensions::{self, ExtensionRuntime};
+use crate::path_gate::control::ControlAdapter;
+use crate::path_gate::TenantWorkspace;
 use crate::routes::spawn_roster_broadcaster;
 use crate::self_writes::SelfWrites;
 use crate::signal::now_unix_secs;
@@ -46,10 +49,10 @@ pub(crate) struct AppArtifacts {
     pub(crate) app: Router,
     pub(crate) token: Option<String>,
     pub(crate) last_activity: Arc<AtomicU64>,
-    /// Live workspace cell so the serve loop can cancel the current
-    /// indexer on shutdown without keeping stale indexer handles
-    /// alive across storage reset or metadata import swaps.
-    pub(crate) workspace_cell: Arc<crate::state::WorkspaceCellLock>,
+    /// The tenant, for the serve loop's reindex cancel at the shutdown,
+    /// which reads the live cell then: no stale indexer handle is kept
+    /// alive across a storage reset's or a metadata import's swap.
+    pub(crate) shutdown: TenantShutdown,
     /// Bounded owner for the terminal/session/document/scene background
     /// tasks. Hosted and standalone teardown both await it before the
     /// workspace cell and route state can drop.
@@ -88,8 +91,25 @@ pub(crate) struct AppArtifacts {
     pub(crate) shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
+/// The standalone serve's handle on its tenant for the shutdown: the one
+/// thing it can do is start the reindex cancel
+/// ([`Self::cancel_reindex_at_shutdown`]).
+pub(crate) struct TenantShutdown(TenantWorkspace);
+
+impl TenantShutdown {
+    /// Spawn the side task that cancels the reindex of the indexer the
+    /// tenant's cell holds once `shutdown` fires
+    /// ([`path_gate::session::cancel_reindex_at_shutdown`]).
+    pub(crate) fn cancel_reindex_at_shutdown(
+        &self,
+        shutdown: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        path_gate::session::cancel_reindex_at_shutdown(&self.0, shutdown)
+    }
+}
+
 /// Tenant-specific capabilities and their backing stores.
-pub(crate) enum TenantKind {
+pub(super) enum TenantKind {
     Workspace {
         workspace: Arc<Workspace>,
         extension_catalog: Arc<extensions::ExtensionCatalog>,
@@ -124,17 +144,17 @@ pub(crate) enum TenantKind {
 
 /// Inputs shared by workspace and terminal tenant construction. Named fields
 /// distinguish the host handles and optional control identity at call sites.
-pub(crate) struct TenantBuild {
-    pub(crate) client_sessions: Arc<chan_library::client_sessions::ClientSessions>,
-    pub(crate) library: Library,
-    pub(crate) tenant: TenantKind,
-    pub(crate) desktop: crate::desktop_window_ops::DesktopBridge,
-    pub(crate) unserve: chan_library::UnserveMode,
-    pub(crate) control_identity: Option<String>,
+struct TenantBuild {
+    client_sessions: Arc<chan_library::client_sessions::ClientSessions>,
+    library: Library,
+    tenant: TenantKind,
+    desktop: crate::desktop_window_ops::DesktopBridge,
+    unserve: chan_library::UnserveMode,
+    control_identity: Option<String>,
     /// The process lane this tenant admits bulk transfers against. Passed in
     /// rather than created here so every tenant in a hosted process shares one
     /// allocation and one bound.
-    pub(crate) bulk_transfer: Arc<crate::bulk_transfer::BulkTransferLane>,
+    bulk_transfer: Arc<crate::bulk_transfer::BulkTransferLane>,
 }
 
 #[cfg(test)]
@@ -164,16 +184,66 @@ pub(crate) async fn build_app(
     .await
 }
 
+/// A terminal tenant as the route layer builds one, for a test that takes
+/// the tenant's artifacts as they come: the tenant gets client sessions of
+/// its own, and `options.program` is the caller's to apply.
+#[cfg(test)]
+pub(crate) async fn build_terminal_app(
+    library: Library,
+    options: chan_library::TerminalTenantOptions,
+    config: &ServeConfig,
+    desktop: DesktopBridge,
+    unserve: chan_library::UnserveMode,
+    control_identity: Option<String>,
+    bulk_transfer: Arc<crate::bulk_transfer::BulkTransferLane>,
+) -> Result<AppArtifacts, Error> {
+    let chan_library::TerminalTenantOptions {
+        program: _,
+        cwd,
+        session_dir,
+        drafts_store_root,
+        token_file,
+    } = options;
+    build_tenant_app(
+        TenantBuild {
+            library,
+            tenant: TenantKind::Terminal {
+                session_dir,
+                drafts_store_root,
+                cwd,
+                token_file,
+            },
+            desktop,
+            unserve,
+            control_identity,
+            bulk_transfer,
+            client_sessions: chan_library::client_sessions::ClientSessions::new(),
+        },
+        config,
+    )
+    .await
+}
+
+/// [`into_tenant_artifacts`], for a test that mounts a tenant it built.
+#[cfg(test)]
+pub(crate) fn test_into_tenant_artifacts(a: AppArtifacts) -> chan_library::TenantArtifacts {
+    into_tenant_artifacts(a)
+}
+
+/// [`standalone_files_supported`], for a test that holds a built terminal
+/// to the platform gate.
+#[cfg(test)]
+pub(crate) fn test_standalone_files_supported() -> bool {
+    standalone_files_supported()
+}
+
 /// Build the tenant's state, owned tasks, local sockets and prefixed router.
 /// Workspace tenants own indexing and editor authorities; terminal tenants
 /// serve the standalone terminal and optional Files surface. Shared by
 /// `serve()` and the `RouteLayer` tenant builder, through which the devserver
 /// and chan-desktop mount their tenants, so every path serves byte-identical
 /// request handling.
-pub(crate) async fn build_tenant_app(
-    build: TenantBuild,
-    config: &ServeConfig,
-) -> Result<AppArtifacts, Error> {
+async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<AppArtifacts, Error> {
     let TenantBuild {
         client_sessions,
         library,
@@ -575,7 +645,7 @@ pub(crate) async fn build_tenant_app(
                 TenantKind::Workspace { .. } => control_socket::ControlTenant::Workspace,
                 TenantKind::Terminal { .. } => control_socket::ControlTenant::TerminalOnly,
             },
-            adapter: path_gate::host::control_adapter(&tenant_workspace),
+            adapter: ControlAdapter::new(tenant_workspace.clone()),
             standalone_files: standalone_files.clone(),
             tunnel_max_live: server_config.tunnel.max_live(),
         },
@@ -664,7 +734,9 @@ pub(crate) async fn build_tenant_app(
         library,
         #[cfg(test)]
         workspace_root,
+        #[cfg(test)]
         unserve: unserve_scope,
+        #[cfg(test)]
         workspace_cell: workspace_cell.clone(),
         token: token.clone(),
         prefix: prefix.clone(),
@@ -687,6 +759,7 @@ pub(crate) async fn build_tenant_app(
         scene_sessions,
         #[cfg(test)]
         provisional_folders,
+        #[cfg(test)]
         gate,
         shutdown_rx,
         scope_registry,
@@ -733,7 +806,7 @@ pub(crate) async fn build_tenant_app(
     }
     // Ordinary admissions wait for the records above: the gate opens before
     // the flushers and reconcilers start and before the first request.
-    state.gate.enable();
+    state.workspace.gate.enable();
     // A standalone serve's close holds this tenant's editors through the
     // cell, as a host's close holds them through the tenant's artifacts.
     // The handle goes in once the records above are loaded and the gate is
@@ -741,9 +814,9 @@ pub(crate) async fn build_tenant_app(
     // A close before then holds nothing and stops the process: no request
     // or tool was served yet, so a session holds only its record's text,
     // which the shutdown's close keeps.
-    if let chan_library::UnserveScope::Standalone { editors, .. } = &state.unserve {
+    if let chan_library::UnserveScope::Standalone { editors, .. } = &state.workspace.scope {
         editors.install(Arc::new(CellHandle {
-            cell: state.workspace_cell.clone(),
+            cell: state.workspace.cell.clone(),
             state: Arc::downgrade(&state),
         }));
     }
@@ -809,7 +882,7 @@ pub(crate) async fn build_tenant_app(
         app,
         token,
         last_activity,
-        workspace_cell,
+        shutdown: TenantShutdown(tenant_workspace),
         tasks,
         bulk_transfer,
         prefix,
@@ -826,7 +899,7 @@ pub(crate) async fn build_tenant_app(
 /// gate: `construct_standalone_files` calls this and can still fail after it,
 /// and every mint path reads the constructed state, so a `true` here is not a
 /// promise.
-pub(crate) fn standalone_files_supported() -> bool {
+fn standalone_files_supported() -> bool {
     #[cfg(not(unix))]
     {
         false
@@ -1034,12 +1107,12 @@ impl chan_library::TenantBuilder for RouteLayer {
 /// rest (MCP bridge, control socket, and the AppState the router owns) in the
 /// opaque keepalive. The task owner remains explicit so the host can join it
 /// before clearing the workspace cell.
-pub(crate) fn into_tenant_artifacts(a: AppArtifacts) -> chan_library::TenantArtifacts {
+fn into_tenant_artifacts(a: AppArtifacts) -> chan_library::TenantArtifacts {
     let AppArtifacts {
         app,
         token,
         last_activity,
-        workspace_cell,
+        shutdown: _,
         tasks,
         bulk_transfer,
         prefix,
@@ -1060,7 +1133,7 @@ pub(crate) fn into_tenant_artifacts(a: AppArtifacts) -> chan_library::TenantArti
     // targeted window_command teardown frame to a window's socket.
     let events_tx = state.events_tx.clone();
     let cell: Arc<dyn chan_library::WorkspaceCellHandle> = Arc::new(CellHandle {
-        cell: workspace_cell,
+        cell: state.workspace.cell.clone(),
         state: Arc::downgrade(&state),
     });
     chan_library::TenantArtifacts {

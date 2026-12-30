@@ -39,7 +39,7 @@ impl McpServerFactory {
     /// keeps no workspace; its adapter ([`HostedAdapter`]) holds the state
     /// weakly and answers closed once it is gone. Neither the factory nor a
     /// server built from it keeps the tenant's state alive.
-    pub(crate) fn for_tenant(state: &Arc<AppState>) -> Self {
+    pub(super) fn for_tenant(state: &Arc<AppState>) -> Self {
         let cell = Arc::clone(&state.workspace.cell);
         Self::over(
             // A tool waits for a cell a reset or an import holds, in async

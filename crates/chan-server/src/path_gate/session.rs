@@ -38,7 +38,7 @@ pub(crate) struct FlusherStop(Arc<RecordsFirst>);
 /// The stop `tenant`'s two flushers share, over its document and drawing
 /// registries. `stop` is the tenant's stop, whose kind decides how the
 /// flushers' closes end their sessions.
-pub(crate) fn flusher_stop(
+pub(in crate::path_gate) fn flusher_stop(
     tenant: &TenantWorkspace,
     stop: Arc<chan_library::TenantStop>,
 ) -> FlusherStop {
@@ -54,7 +54,7 @@ pub(crate) fn flusher_stop(
 /// registry and its cell: debounced writes of dirty sessions, the
 /// detach-grace reaper, and at `shutdown` the close of every session, after
 /// the step `stop` shares with the drawing flusher.
-pub(crate) fn spawn_doc_flusher(
+pub(in crate::path_gate) fn spawn_doc_flusher(
     tenant: &TenantWorkspace,
     self_writes: Arc<SelfWrites>,
     shutdown: watch::Receiver<bool>,
@@ -73,7 +73,7 @@ pub(crate) fn spawn_doc_flusher(
 /// ([`spawn_reconciler`](doc_sessions::spawn_reconciler)) over its document
 /// registry and its cell: each of `events`, the raw watcher feed, folded
 /// into the live sessions until `shutdown`.
-pub(crate) fn spawn_doc_reconciler(
+pub(in crate::path_gate) fn spawn_doc_reconciler(
     tenant: &TenantWorkspace,
     events: broadcast::Receiver<WatchEvent>,
     shutdown: watch::Receiver<bool>,
@@ -89,7 +89,7 @@ pub(crate) fn spawn_doc_reconciler(
 /// Spawn `tenant`'s drawing flusher
 /// ([`spawn_flusher`](scene_sessions::spawn_flusher)) over its drawing
 /// registry and its cell, as [`spawn_doc_flusher`] does for the documents.
-pub(crate) fn spawn_scene_flusher(
+pub(in crate::path_gate) fn spawn_scene_flusher(
     tenant: &TenantWorkspace,
     self_writes: Arc<SelfWrites>,
     shutdown: watch::Receiver<bool>,
@@ -108,7 +108,7 @@ pub(crate) fn spawn_scene_flusher(
 /// ([`spawn_reconciler`](scene_sessions::spawn_reconciler)) over its drawing
 /// registry and its cell, as [`spawn_doc_reconciler`] does for the
 /// documents.
-pub(crate) fn spawn_scene_reconciler(
+pub(in crate::path_gate) fn spawn_scene_reconciler(
     tenant: &TenantWorkspace,
     events: broadcast::Receiver<WatchEvent>,
     shutdown: watch::Receiver<bool>,
@@ -133,7 +133,10 @@ pub(crate) fn spawn_scene_reconciler(
 /// It is handed the workspace and reads no cell: at startup the caller
 /// holds the workspace it opened, and at a fill the cell's write guard is
 /// the caller's own.
-pub(crate) async fn load_recoveries(tenant: &TenantWorkspace, workspace: &Arc<Workspace>) {
+pub(in crate::path_gate) async fn load_recoveries(
+    tenant: &TenantWorkspace,
+    workspace: &Arc<Workspace>,
+) {
     #[cfg(test)]
     crate::mcp_bridge::readiness::recovery_load(workspace.root()).await;
     load_recoveries_with(tenant, workspace, GoneFiles::Draft).await;
@@ -173,7 +176,7 @@ pub(in crate::path_gate) async fn load_recoveries_with(
 /// `IMPORT_DRAIN_DEADLINE` (`lifecycle::storage`, `lifecycle::metadata`). A
 /// listener's graceful drain has a `SHUTDOWN_GRACE` deadline after the
 /// signal (`signal`).
-pub(crate) fn cancel_reindex_at_shutdown(
+pub(in crate::path_gate) fn cancel_reindex_at_shutdown(
     tenant: &TenantWorkspace,
     shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {

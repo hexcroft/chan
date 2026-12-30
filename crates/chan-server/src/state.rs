@@ -32,6 +32,7 @@ pub struct AppState {
     #[cfg(test)]
     pub library: Library,
     /// Tenant lifecycle scope, including the weak host used to route outside opens.
+    #[cfg(test)]
     pub unserve: chan_library::UnserveScope,
     /// Workspace root resolved at boot. Stays stable for the server's
     /// lifetime even when `workspace_cell` is swapped during a reset
@@ -43,6 +44,7 @@ pub struct AppState {
     /// process. Always `Some` outside the brief swap window inside reset
     /// itself; handlers take a fallible nonblocking snapshot so reset
     /// contention never parks an async worker ([`WorkspaceCellLock`]).
+    #[cfg(test)]
     pub workspace_cell: Arc<WorkspaceCellLock>,
     pub token: Option<String>,
     /// Canonical URL prefix the SPA prepends to fetch and WebSocket
@@ -100,6 +102,7 @@ pub struct AppState {
     /// The tenant's path gate, shared with both editor registries: every
     /// registered path operation is admitted through it
     /// ([`crate::path_gate`]).
+    #[cfg(test)]
     pub gate: Arc<crate::path_gate::PathGate>,
     /// Live co-editing document sessions. The doc WebSocket route
     /// attaches editors here; the flusher and reconciler tasks keep

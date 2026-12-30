@@ -265,20 +265,14 @@ impl tracing::Subscriber for Capture {
 }
 
 async fn tenant(library: Library, identity: Option<String>) -> AppArtifacts {
-    build_tenant_app(
-        TenantBuild {
-            client_sessions: chan_library::client_sessions::ClientSessions::new(),
-            library,
-            tenant: TenantKind::Terminal {
-                session_dir: None,
-                drafts_store_root: None,
-                cwd: None,
-                token_file: None,
-            },
-            desktop: DesktopBridge::default(),
-            unserve: chan_library::UnserveMode::Unsupported,
-            control_identity: identity,
-            bulk_transfer: crate::bulk_transfer::BulkTransferLane::new(),
+    build_terminal_app(
+        library,
+        chan_library::TerminalTenantOptions {
+            program: None,
+            session_dir: None,
+            drafts_store_root: None,
+            cwd: None,
+            token_file: None,
         },
         &ServeConfig {
             addr: "127.0.0.1:0".parse().unwrap(),
@@ -290,6 +284,10 @@ async fn tenant(library: Library, identity: Option<String>) -> AppArtifacts {
             settings_disabled: false,
             verbose: false,
         },
+        DesktopBridge::default(),
+        chan_library::UnserveMode::Unsupported,
+        identity,
+        crate::bulk_transfer::BulkTransferLane::new(),
     )
     .await
     .expect("the tenant still starts")

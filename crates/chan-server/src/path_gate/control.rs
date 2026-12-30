@@ -1155,7 +1155,7 @@ mod tests {
     /// makes of the state's own tenant.
     fn context(state: &Arc<AppState>) -> ControlSocketCtx {
         let mut ctx = ready_open_context(state);
-        ctx.adapter = crate::path_gate::host::control_adapter(&state.workspace);
+        ctx.adapter = ControlAdapter::new(state.workspace.clone());
         ctx
     }
 

@@ -280,7 +280,7 @@ impl Tenant {
             self.artifacts.tasks.shutdown().await;
         }
         drop(self.artifacts.mcp_bridge.take());
-        if let Some(cell) = self.artifacts.workspace_cell.write().await.take() {
+        if let Some(cell) = self.artifacts.state.workspace_cell.write().await.take() {
             cell.indexer.cancel();
             cell.workspace.stop_open_recovery();
         }
