@@ -137,17 +137,17 @@ impl DraftGateState {
 /// Keeps both the draft lifetime and its owning Workspace live through an
 /// HTTP request, a WebSocket push or a background writer.
 pub struct DraftPin {
-    workspace: Arc<Workspace>,
+    /// Held, never read. A storage reset, a metadata import or a close
+    /// waits for the Workspace's last strong reference to drop, so while
+    /// the pin lives the Workspace, and the writer lock it owns, are not
+    /// let go under the read or write the pin guards.
+    _workspace: Arc<Workspace>,
     gate: Arc<DraftGate>,
     name: String,
     id: String,
 }
 
 impl DraftPin {
-    pub fn workspace(&self) -> &Arc<Workspace> {
-        &self.workspace
-    }
-
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -180,7 +180,7 @@ pub struct DraftLifecycle {
 }
 
 impl DraftLifecycle {
-    pub fn workspace(&self) -> &Arc<Workspace> {
+    pub(crate) fn workspace(&self) -> &Arc<Workspace> {
         &self.workspace
     }
 
@@ -250,7 +250,7 @@ impl DraftOperations {
         }
         drop(table);
         Ok(DraftPin {
-            workspace,
+            _workspace: workspace,
             gate,
             name: name.to_string(),
             id: id.to_string(),
