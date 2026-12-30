@@ -105,6 +105,44 @@ pub(crate) fn claim_hidden(parent: &Dir) -> io::Result<String> {
     Ok(name)
 }
 
+/// A fresh name of the reserved namespace that `taken` does not hold, with
+/// nothing made under it: the names are drawn from the counter every
+/// temporary of this process is named from, in the spelling of a create, so
+/// no temporary of this process is ever given one, and each is asked of
+/// `taken` until one is free. The name is the caller's to make an entry
+/// under later, in a folder of its choosing, by a call that takes it only
+/// while nothing has it.
+pub(crate) fn reserve_name(taken: &dyn Fn(&str) -> bool) -> String {
+    let draw = || {
+        temp_name(
+            AtomicWriteDestination::Create,
+            NEXT_NAME.fetch_add(1, Ordering::Relaxed),
+        )
+    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let mut name = crate::move_hooks::fed_name().unwrap_or_else(draw);
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let mut name = draw();
+    while taken(&name) {
+        name = draw();
+    }
+    name
+}
+
+/// Claim the name `leaf` in `parent` with an empty file made by an exclusive
+/// create, and answer the handle that made it: the proof, for as long as it
+/// is open, of which file the caller made. The file has no permission bits,
+/// so no program can open it by name. A name that holds any entry is
+/// refused with `ErrorKind::AlreadyExists`, and nothing is made.
+#[cfg(unix)]
+pub(crate) fn claim_named(parent: &Dir, leaf: &str) -> io::Result<File> {
+    use cap_std::fs::OpenOptionsExt as _;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0);
+    parent.open_with(leaf, &options)
+}
+
 /// `P` is how the temporary holds its parent: borrowed for a write that
 /// publishes before its caller returns, or owned (a boxed `Dir`) for a
 /// staged one that is published later, on another thread.
@@ -170,6 +208,29 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
     /// The directory the temporary was made in, which publication renames it in.
     pub(super) fn parent(&self) -> &Dir {
         &self.parent
+    }
+
+    /// Pin the file this temporary made, for a caller that must tell after
+    /// the publication whether a name holds it: the file's whole number is
+    /// read from the writable handle, and the temporary's own name is pinned
+    /// against that number ([`file_identity::pin_at`]). The pin is a second
+    /// handle of the file, so it outlives the writable one, which a
+    /// publication closes before its rename. An error pins nothing and
+    /// changes nothing of the temporary; a temporary whose handle is closed
+    /// or whose name a publication took has nothing to pin, which is an
+    /// error like any other.
+    pub(crate) fn pin(&self) -> io::Result<file_identity::FilePin> {
+        let file = self.file.as_ref().ok_or_else(|| {
+            io::Error::other("atomic write temporary's handle was already closed")
+        })?;
+        let name = self.name.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "atomic write temporary was already published",
+            )
+        })?;
+        let number = file_identity::FileNumber::of_handle(file)?;
+        file_identity::pin_at(&self.parent, OsStr::new(name), number)
     }
 
     pub(super) fn replace(mut self, leaf: &OsStr) -> io::Result<()> {

@@ -61,6 +61,16 @@ pub use removal::{
     RemovalMode, RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, StagedRemoval,
 };
 
+#[path = "workspace_move.rs"]
+mod moving;
+pub(crate) use moving::reverse_store;
+pub use moving::{
+    ComposedPlan, MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveReplay, MoveSource,
+    MovedLineage, MovedPart, Observed, PartKind, PendingCause, PendingMove, Proof, PublishedFile,
+    PublishedMove, Relation, RestoredMove, RetainedLinks, SealedMove, SourceEvidence, SourceKind,
+    SourceState, VerifiedPart, VerifiedParts,
+};
+
 /// Canonical editable-content threshold. It caps new `write_text` content,
 /// buffered editor opens, and incremental indexing; the server reports this
 /// same value as `max_editable_bytes` so those paths cannot disagree.
@@ -457,6 +467,11 @@ struct RenameTree {
 /// The link rewrite of renames [`Workspace::record_renames`] recorded: the
 /// rename log as it stood once they were recorded, and the files they moved.
 /// [`rewrite`](Self::rewrite) is its pure function. It holds no handle.
+///
+/// A move that issues its items one at a time does not rewrite from the
+/// plan a record answered, which is the log as it stood then:
+/// [`compose`](Self::compose) makes the plan of its retained items from the
+/// log as it stands when their notes are visited.
 #[derive(Clone, Debug)]
 pub struct RewritePlan {
     /// Each old path the log holds, mapped to the path it has now.
@@ -466,6 +481,11 @@ pub struct RewritePlan {
     /// Each file the recorded renames moved, by its new path, mapped to its
     /// old path.
     moved: HashMap<String, String>,
+    /// The count of the rename log's changes as it stood, under the log's
+    /// mutex, when the record that answered this plan had recorded: that
+    /// record's own count where it recorded a pair. Zero for a plan no
+    /// record answered.
+    recorded_at: u64,
 }
 
 impl RewritePlan {
@@ -501,6 +521,7 @@ impl RewritePlan {
             effective,
             augmented,
             moved,
+            recorded_at: 0,
         }
     }
 
@@ -589,18 +610,40 @@ const REWRITE_KEYS_PER_QUERY: usize = 500;
 const REDIRECT_PAIRS_PER_POLL: usize = 1024;
 
 /// The link rewrite of a move, planned before any of its renames
-/// ([`Workspace::preview_rewrite`]): the rename log's revision as planning
-/// read it with the log, each planned item, and the notes to visit, each
-/// with its path at planning, how planning reached it, whether the caller's
-/// live check took it and its identity. [`stands`](Self::stands) reserves
-/// the publication of the move's record where nothing changed the log since
-/// planning read it, and [`project`](Self::project) answers the notes to
-/// visit once the renames that answered true are recorded, each with its
-/// identity; on the Windows folder path
-/// [`reopen_after_record`](Self::reopen_after_record) runs once the renames
-/// are recorded, before the projection. It takes no lock. It holds the open handles of its identity pins until
-/// it is dropped, or projected, which hands each kept note's pin to its
-/// target and lets the others go.
+/// ([`Workspace::preview_rewrite`]): the revision of the rename log the move
+/// expects, the allowance of identity pins planning read, each planned item,
+/// and the notes to visit, each with its path at planning, how planning
+/// reached it, whether the caller's live check took it and its identity.
+/// [`stands`](Self::stands) reserves the publication of the move's record
+/// where the log's revision is the one expected, and
+/// [`project`](Self::project) answers the notes to visit once the renames
+/// that answered true are recorded, each with its identity; on the Windows
+/// folder path [`reopen_after_record`](Self::reopen_after_record) runs once
+/// the renames are recorded, before the projection. It takes no lock. It
+/// holds the open handles of its identity pins until it is dropped, planned
+/// again, which lets them all go, or projected, which hands each kept note's
+/// pin to its target and lets the others go.
+///
+/// The revision expected is the one planning read with the log, until a
+/// reservation this preview answered is finished by
+/// [`RenameReservation::finish`] and its swap is made: from then on it is
+/// the revision that swap left, so the preview stands again for the move's
+/// next item with no planning in between. A reservation dropped unfinished
+/// and a `finish` whose swap fails leave it as it was, and the preview then
+/// stands no more until [`replan_suffix`](Self::replan_suffix) plans the
+/// items not yet renamed again, within the allowance this preview read.
+///
+/// A move that issues its items one at a time takes the notes of each item
+/// that renamed out of the preview once the item is recorded
+/// ([`retain`](Self::retain)), into a [`RetainedLinks`] that keeps their
+/// pins until the move's link rewrite visits them. The preview then holds
+/// only the moved files of the items not yet retained; it counts the pins
+/// that left against its allowance and lists none of the retained paths
+/// again. Such a move never calls
+/// [`reopen_after_record`](Self::reopen_after_record), which would reopen
+/// the records of the items it has not renamed yet: the records that left
+/// with its items are reopened once, after its last item
+/// ([`RetainedLinks::reopen_records`]).
 ///
 /// A candidate keeps its path at planning, `now`: a backlink's source taken
 /// through the log as planning read it, a moved file's old path, or a
@@ -636,25 +679,44 @@ const REDIRECT_PAIRS_PER_POLL: usize = 1024;
 /// file recorded, holding the bytes recorded.
 #[derive(Debug)]
 pub struct RewritePreview {
-    /// The rename log's revision, read with the log under its mutex.
-    revision: u64,
+    /// The revision of the rename log the move expects: the one planning
+    /// read with the log under its mutex, then the one each reservation of
+    /// this planning left where its `finish` made its swap. Each planning
+    /// makes its own cell, so a reservation of an earlier planning advances
+    /// nothing this preview reads.
+    expected: Arc<std::sync::atomic::AtomicU64>,
     /// The rename log's revision itself, shared with its workspace.
     log_revision: Arc<std::sync::atomic::AtomicU64>,
     /// Each planned item, in the order the plans were given.
     items: Vec<PlannedItem>,
     /// The candidates, by planned path, ties by path at planning.
     candidates: Vec<PlannedCandidate>,
+    /// The allowance of identity pins [`Workspace::preview_rewrite`] read,
+    /// which every later planning of this preview stays within.
+    allowance: usize,
+    /// How many pins and records [`retain`](Self::retain) moved out of this
+    /// preview: what a later planning of it takes off the allowance.
+    retained_pins: usize,
+    /// `None` until `retain` takes an item out of this preview. From then
+    /// on, the paths whose capture `retain` moved out, each note's path at
+    /// planning and each retained moved file's new path, which a later
+    /// planning of this preview lists no candidate at. An item can be
+    /// retained and leave no path: the set is then empty, and an item is
+    /// retained all the same.
+    retained_paths: Option<HashSet<String>>,
 }
 
 /// A planned item of a [`RewritePreview`]: its plan's source and
-/// destination, which match it to a recorded plan, the plan's pairs, and
-/// whether its source is a folder.
+/// destination, which match it to a recorded plan, the plan's pairs,
+/// whether its source is a folder, and whether
+/// [`RewritePreview::retain`] took it.
 #[derive(Debug)]
 struct PlannedItem {
     from: String,
     to: String,
     pairs: Vec<(String, String)>,
     folder: bool,
+    retained: bool,
 }
 
 /// A candidate of a [`RewritePreview`]: its path at planning, how planning
@@ -678,6 +740,17 @@ struct PlannedCandidate {
     had_live: bool,
     /// What planning holds of it to compare at its visit.
     identity: Identity,
+    /// The old paths of the planned pairs its links reach, directly or
+    /// through the rename log, a stem counted as its `.md` path.
+    links_to: std::collections::BTreeSet<String>,
+    /// `links_to` names every planned pair the graph knows it to link to,
+    /// for every pair of the move: the planning that listed it was made
+    /// before any item of the move was retained, so its plans were all of
+    /// them, and every edge found could be attributed to a pair.
+    /// The graph answers nothing for a destination no edge
+    /// leads from, and a planning made once an item is retained asks about
+    /// the plans left alone.
+    vouched: bool,
 }
 
 impl PlannedCandidate {
@@ -697,9 +770,10 @@ enum Identity {
     /// The regular file planning judged at its path, held open.
     Pinned(IdentityPin),
     /// On the Windows folder path, what planning read of the file at its
-    /// path through a handle it dropped, until
-    /// [`RewritePreview::reopen_after_record`] reopens it as a pin or leaves
-    /// it unpinned.
+    /// path through a handle it dropped, until a reopen makes it a pin or
+    /// leaves it unpinned ([`reopen_record`]):
+    /// [`RewritePreview::reopen_after_record`], or
+    /// [`RetainedLinks::reopen_records`] once the note is retained.
     Recorded(crate::file_identity::ContentRecord),
     /// Nothing to compare with: planning found no regular file at its path
     /// (no entry, a folder or a special file), the allowance had run out,
@@ -783,29 +857,32 @@ fn renamed_moves<'a>(
 
 impl RewritePreview {
     /// Reserve the publication of the move's record where nothing changed
-    /// the rename log since planning read it: one compare-and-swap of the
-    /// log's revision from the even revision planning read to the next, odd
-    /// one, answering the reservation that finishes it
-    /// ([`RenameReservation`]). It answers `None` at once where the revision
-    /// read is odd (a publication was reserved when planning read it), and
-    /// `None` where the revision is no longer the one read: a reservation
-    /// held now or finished since, a change of the log, or a rebuild's
-    /// clear. It takes no lock and never waits, so it never waits behind a
-    /// record's persistence or a clear made under the log's mutex.
+    /// the rename log since the revision this preview expects: one
+    /// compare-and-swap of the log's revision from that even revision to the
+    /// next, odd one, answering the reservation that finishes it
+    /// ([`RenameReservation`]). The revision expected is the one planning
+    /// read, or the one the last reservation of this preview left where its
+    /// [`finish`](RenameReservation::finish) made its swap. It answers
+    /// `None` at once where the revision expected is odd (a publication was
+    /// reserved when planning read it, or a replan failed), and `None` where
+    /// the log's revision is no longer the one expected: a reservation held
+    /// now, one dropped or finished since that this preview's expectation
+    /// did not follow, a change of the log, or a rebuild's clear. It takes
+    /// no lock and never waits, so it never waits behind a record's
+    /// persistence or a clear made under the log's mutex.
     pub fn stands(&self) -> Option<RenameReservation> {
-        if !self.revision.is_multiple_of(2) {
+        let expected = self.expected.load(Ordering::Acquire);
+        if !expected.is_multiple_of(2) {
             return None;
         }
         self.log_revision
-            .compare_exchange(
-                self.revision,
-                self.revision + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(expected, expected + 1, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
         Some(RenameReservation {
             log_revision: Arc::clone(&self.log_revision),
+            reserved: expected + 1,
+            expected: Arc::clone(&self.expected),
+            finished: false,
         })
     }
 
@@ -922,22 +999,39 @@ impl RewritePreview {
             let Identity::Recorded(record) = candidate.identity else {
                 continue;
             };
-            candidate.identity = Identity::Unpinned;
-            if stop() {
-                continue;
-            }
             let name = moved_path(&moves, &candidate.now);
-            let pin = workspace
-                .open_folder_of(name)
-                .and_then(|(folder, leaf)| {
-                    crate::file_identity::reopen(&folder, &leaf, &record, &stop)
-                })
-                .and_then(|judgment| IdentityPin::hold(workspace, judgment));
-            if let Some(pin) = pin {
-                candidate.identity = Identity::Pinned(pin);
-            }
+            candidate.identity = reopen_record(workspace, name, &record, &stop);
         }
     }
+}
+
+/// What becomes of `record`, a file planning recorded on the Windows folder
+/// path in place of pinning it, once it is opened again at `name`, the path
+/// the file has by then: its pin, the reopened handle, only where the file
+/// at `name` is still the one recorded, holding the bytes recorded
+/// (`file_identity::reopen`: the identity read from the handle equal to the
+/// record's in all four fields, and at most the record's length + 1 bytes
+/// read through it being exactly that length with that SHA-256). Anything
+/// else is unpinned: `stop` answers yes before the open, so nothing is
+/// opened; the folder of `name` cannot be opened; another file is at the
+/// name, or other bytes; `stop` answers yes before a chunk; an open, a look
+/// or a read fails; or, under test hooks, the reopened handle's node cannot
+/// be read. `stop` is asked once before the open and before each chunk
+/// read. It is the one acceptance rule of every reopen.
+fn reopen_record(
+    workspace: &Workspace,
+    name: &str,
+    record: &crate::file_identity::ContentRecord,
+    stop: &dyn Fn() -> bool,
+) -> Identity {
+    if stop() {
+        return Identity::Unpinned;
+    }
+    workspace
+        .open_folder_of(name)
+        .and_then(|(folder, leaf)| crate::file_identity::reopen(&folder, &leaf, record, stop))
+        .and_then(|judgment| IdentityPin::hold(workspace, judgment))
+        .map_or(Identity::Unpinned, Identity::Pinned)
 }
 
 #[cfg(test)]
@@ -962,16 +1056,68 @@ impl RewritePreview {
 /// finishes the reservation, moving the revision to the next even one. The
 /// caller drops it once [`Workspace::record_renames`] has returned for the
 /// move, or once the move has renamed nothing; a refusal, a rollback or a
-/// panic that drops it finishes it as well, so none leaves it held. It
-/// takes no lock.
+/// panic that drops it finishes it as well, so none leaves it held. A drop
+/// tells the preview that answered it nothing, so that preview stands no
+/// more: a move that goes on to another item on the same preview ends the
+/// reservation with [`finish`](Self::finish) instead. It takes no lock.
 #[derive(Debug)]
 #[must_use]
 pub struct RenameReservation {
     log_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// The odd revision [`RewritePreview::stands`] swapped in.
+    reserved: u64,
+    /// The revision the preview that answered this reservation expects.
+    expected: Arc<std::sync::atomic::AtomicU64>,
+    /// [`finish`](Self::finish) ended the reservation: the drop moves
+    /// nothing.
+    finished: bool,
+}
+
+impl RenameReservation {
+    /// Finish the reservation, and answer the revision it left where that is
+    /// the one its own swap made: one compare-and-swap of the log's revision
+    /// from the odd one [`RewritePreview::stands`] reserved to the next, even
+    /// one. Where the swap is made, the preview that answered this
+    /// reservation expects that even revision from then on, so its next
+    /// `stands` succeeds with no planning in between while nothing else
+    /// moves the revision, and the answer is that revision. Where it is not
+    /// (a one-call rename changed the log while the reservation was held,
+    /// each one moving the revision by two), the revision is moved by one as
+    /// a drop moves it, which leaves it even, the preview's expectation
+    /// stays a revision the log has passed, so that preview stands no more,
+    /// and the answer is `None`: the rest of the move is planned again
+    /// ([`RewritePreview::replan_suffix`]). The swap is its only read of the
+    /// revision. It takes no lock and touches no file.
+    pub fn finish(mut self) -> Option<u64> {
+        self.finished = true;
+        let reserved = self.reserved;
+        match self.log_revision.compare_exchange(
+            reserved,
+            reserved + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                self.expected.store(reserved + 1, Ordering::Release);
+                Some(reserved + 1)
+            }
+            Err(found) => {
+                debug_assert!(
+                    !found.is_multiple_of(2),
+                    "a rename reservation was finished at the even revision {found}"
+                );
+                self.log_revision.fetch_add(1, Ordering::AcqRel);
+                None
+            }
+        }
+    }
 }
 
 impl Drop for RenameReservation {
     fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
         let found = self.log_revision.fetch_add(1, Ordering::AcqRel);
         debug_assert!(
             !found.is_multiple_of(2),
@@ -993,6 +1139,11 @@ impl Drop for RenameReservation {
 /// one whose items did not rename is live where the caller's live check
 /// took it, since its session stayed at its path. The pin's handle stays
 /// open until [`let_go_pin`](Self::let_go_pin) or the target's drop.
+///
+/// [`ComposedPlan::targets`] answers targets too, for the notes a move
+/// retained item by item: the same three identities, a file a retained item
+/// moved never live, and on the Windows folder path a pin being the handle
+/// [`RetainedLinks::reopen_records`] opened.
 #[derive(Debug)]
 pub struct RewriteTarget {
     path: String,
@@ -1003,7 +1154,11 @@ pub struct RewriteTarget {
 
 impl RewriteTarget {
     /// Its path once the move's recorded renames have renamed, spelled as
-    /// the rename log spells paths.
+    /// the rename log spells paths. For a target of
+    /// [`ComposedPlan::targets`] it is the note's last known path at that
+    /// hand-out, by which the caller names it; the path to visit it at,
+    /// which follows later changes of the rename log, is
+    /// [`ComposedPlan::path_of`]'s answer.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -2201,7 +2356,9 @@ pub mod rewrite_pin_hooks {
     /// Make every planning of `workspace` that runs while the guard lives
     /// take the Windows folder path, whatever the platform: a file a folder
     /// item of the move holds is recorded in place of pinned, for
-    /// [`RewritePreview::reopen_after_record`](super::RewritePreview::reopen_after_record).
+    /// [`RewritePreview::reopen_after_record`](super::RewritePreview::reopen_after_record)
+    /// or, once retained,
+    /// [`RetainedLinks::reopen_records`](super::RetainedLinks::reopen_records).
     pub fn windows_folder_path(workspace: &Workspace) -> SelectorGuard {
         let key = workspace.paths.graph_dir.clone();
         SELECTED
@@ -2546,8 +2703,12 @@ pub struct Workspace {
     index_options: crate::index::IndexOpenOptions,
     graph: std::sync::OnceLock<GraphView>,
     /// The store of the editor's recovery records in the sidecar directory,
-    /// opened on first use.
-    editor_sessions: std::sync::OnceLock<crate::SidecarStore>,
+    /// opened on first use. Shared with the move store, which keeps its
+    /// records in it.
+    editor_sessions: std::sync::OnceLock<Arc<crate::SidecarStore>>,
+    /// The records of this workspace's moves, in the editor store, wrapped
+    /// on first use.
+    move_store: std::sync::OnceLock<crate::move_intent::MoveStore>,
     /// Cumulative rename log accumulated since the last `reindex`.
     /// Maps any path the workspace has ever known a file by to its
     /// current on-disk location, transitively closed: after `a -> b`
@@ -2569,6 +2730,18 @@ pub struct Workspace {
     /// with the map under the log's mutex, where every change of the map
     /// is made. A reopened workspace starts it at 0 whatever log it loads.
     rename_log_revision: Arc<std::sync::atomic::AtomicU64>,
+    /// How many times the rename log took a mapping since the workspace
+    /// was opened: one for each record that recorded a pair
+    /// (`record_renames`, however many pairs) and one for each one-call
+    /// rename that changed the log. A clear, a reservation and a record
+    /// with no pair leave it as it is. It is written and read only under
+    /// the log's mutex, which orders every access.
+    rename_log_changes: std::sync::atomic::AtomicU64,
+    /// `rename_log_changes` as it stood when a rebuild last cleared the
+    /// log, zero where none has: a record whose count is above it is still
+    /// in the log. A rebuild that keeps the log leaves it as it is. It is
+    /// written and read only under the log's mutex.
+    rename_log_cleared_at: std::sync::atomic::AtomicU64,
     /// Pending per-file write journal. See `PENDING_WRITES_FILE`.
     /// Mutated under `write_serial` so the on-disk JSON always
     /// agrees with the in-memory map: every add-or-remove + persist
@@ -2929,8 +3102,11 @@ impl Workspace {
             index_options,
             graph: graph_cell,
             editor_sessions: std::sync::OnceLock::new(),
+            move_store: std::sync::OnceLock::new(),
             rename_log: std::sync::Mutex::new(rename_log),
             rename_log_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            rename_log_changes: std::sync::atomic::AtomicU64::new(0),
+            rename_log_cleared_at: std::sync::atomic::AtomicU64::new(0),
             pending_writes: std::sync::Mutex::new(pending_writes),
             write_serial: Arc::new(std::sync::Mutex::new(())),
             dashboard_serial: std::sync::Mutex::new(()),
@@ -3414,6 +3590,13 @@ impl Workspace {
     /// whole is bounded by [`RECOVERY_RECORD_LIMIT`], never by the transfer
     /// ceiling; each writer bounds its own record within that.
     pub fn editor_sessions(&self) -> Result<&crate::SidecarStore> {
+        self.editor_store().map(|store| &**store)
+    }
+
+    /// The editor store as its cell holds it, opened on first use as
+    /// [`editor_sessions`](Self::editor_sessions) says. Two first callers
+    /// may each open a store; one is kept.
+    fn editor_store(&self) -> Result<&Arc<crate::SidecarStore>> {
         if let Some(store) = self.editor_sessions.get() {
             return Ok(store);
         }
@@ -3426,11 +3609,11 @@ impl Workspace {
             .and_then(Path::parent)
             .filter(|home| !home.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let store = crate::SidecarStore::open(
+        let store = Arc::new(crate::SidecarStore::open(
             self.paths.editor_sessions.clone(),
             home,
             RECOVERY_RECORD_LIMIT,
-        )?;
+        )?);
         Ok(self.editor_sessions.get_or_init(|| store))
     }
 
@@ -5596,10 +5779,19 @@ impl Workspace {
                 );
             }
         }
-        RewritePlan::new(
+        // The count of the log's changes, read under the mutex that orders
+        // it: this record's own where it recorded a pair.
+        let recorded_at = if recorded {
+            self.rename_log_changes.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.rename_log_changes.load(Ordering::Relaxed)
+        };
+        let mut plan = RewritePlan::new(
             log.clone(),
             renamed.iter().flat_map(|plan| plan.moved_files()),
-        )
+        );
+        plan.recorded_at = recorded_at;
+        plan
     }
 
     /// Plan the link rewrite of a move before any of its renames, and answer
@@ -5666,7 +5858,8 @@ impl Workspace {
     ///   the length read and the hash are the record, which uses one of the
     ///   allowance. A refusal (no regular file, a file over the limit, an open
     ///   or a read that fails) leaves it unpinned, using none. A record is no
-    ///   pin until [`RewritePreview::reopen_after_record`] reopens it;
+    ///   pin until [`RewritePreview::reopen_after_record`] reopens it, or
+    ///   [`RetainedLinks::reopen_records`] once it is retained;
     /// - a destination that is nothing else and not live is left out where
     ///   no regular file is at its path, and kept otherwise, a look that
     ///   fails included, for its visit to refuse.
@@ -5706,6 +5899,36 @@ impl Workspace {
             .unwrap_or_else(crate::fd_budget::rewrite_pin_allowance);
         #[cfg(not(any(test, feature = "test-hooks")))]
         let allowance = crate::fd_budget::rewrite_pin_allowance();
+        self.plan_rewrite(plans, allowance, None, live, cancelled)
+    }
+
+    /// The planning of [`preview_rewrite`](Self::preview_rewrite) from its
+    /// read of the rename log on, for `plans`, within `allowance` identity
+    /// pins and records: every step of that list after the allowance's, in
+    /// its order. It asks `cancelled` only once it has read the log (its
+    /// first statement takes the log's mutex), and never where there is no
+    /// pair and no log entry, so a caller that must not wait past its cutoff
+    /// asks first. The preview it answers expects the revision read, in a
+    /// cell of its own, keeps `allowance`, and has retained nothing.
+    ///
+    /// `held` is `None` while no item of the move is retained, and from
+    /// then on the paths whose capture the move keeps outside the preview
+    /// ([`RewritePreview::retain`]), which can be none: no candidate is
+    /// listed at one of them, before `live` is asked of it and before any
+    /// look, so such a path takes no identity and nothing of `allowance`.
+    /// Each candidate keeps the old paths of `plans`' pairs the graph's
+    /// link edges lead to from it, and whether that list can be relied on
+    /// to name every pair of the move it links to: only where no item is
+    /// retained, whatever paths are held, and the candidate was reached
+    /// through a link edge or not as a destination.
+    fn plan_rewrite(
+        &self,
+        plans: &[RenamePlan],
+        allowance: usize,
+        held: Option<&HashSet<String>>,
+        live: &dyn Fn(&str) -> bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RewritePreview> {
         let (log, revision) = {
             let log = self
                 .rename_log
@@ -5723,6 +5946,7 @@ impl Workspace {
                 to: plan.to.clone(),
                 pairs: plan.renamed.clone(),
                 folder: plan.is_folder(),
+                retained: false,
             })
             .collect();
 
@@ -5758,9 +5982,32 @@ impl Workspace {
                 rewrite_preview_hooks::run(self, snapshot);
                 Ok(edges)
             })?;
+            let olds: HashSet<&str> = items
+                .iter()
+                .flat_map(|item| &item.pairs)
+                .map(|(old, _)| old.as_str())
+                .collect();
             for edge in edges {
                 let now = log.get(&edge.src).cloned().unwrap_or(edge.src);
-                reached.entry(now).or_default().backlink = true;
+                let candidate = reached.entry(now).or_insert_with(|| PlannedCandidate {
+                    backlink: true,
+                    vouched: true,
+                    ..PlannedCandidate::default()
+                });
+                // Until reindex, a rewritten note can still point to the
+                // previous name in the graph. Check both spellings of a
+                // wiki target, including their redirects.
+                let with_md = format!("{}.md", edge.dst);
+                let mut matched = false;
+                for name in [&edge.dst, &with_md] {
+                    for old in std::iter::once(name).chain(log.get(name)) {
+                        if olds.contains(old.as_str()) {
+                            candidate.links_to.insert(old.clone());
+                            matched = true;
+                        }
+                    }
+                }
+                candidate.vouched &= matched;
             }
         }
         for (index, plan) in plans.iter().enumerate() {
@@ -5775,6 +6022,15 @@ impl Workspace {
         let planned = pair_moves(&items);
         let mut ordered: Vec<(String, PlannedCandidate)> = Vec::new();
         for (now, mut candidate) in reached {
+            // The move keeps this path's capture already: it is not listed
+            // again, asked of `live` or looked at.
+            if held.is_some_and(|held| held.contains(&now)) {
+                continue;
+            }
+            if !candidate.backlink {
+                candidate.vouched = !candidate.destination;
+            }
+            candidate.vouched &= held.is_none();
             let planned_path = moved_path(&planned, &now).to_owned();
             if !fs_ops::is_indexable_text(&now) && !fs_ops::is_indexable_text(&planned_path) {
                 continue;
@@ -5842,10 +6098,13 @@ impl Workspace {
             candidates.push(candidate);
         }
         Ok(RewritePreview {
-            revision,
+            expected: Arc::new(std::sync::atomic::AtomicU64::new(revision)),
             log_revision: Arc::clone(&self.rename_log_revision),
             items,
             candidates,
+            allowance,
+            retained_pins: 0,
+            retained_paths: None,
         })
     }
 
@@ -6441,6 +6700,7 @@ impl Workspace {
             // A change of the log outside a record moves its revision by
             // two, under the mutex that holds the map.
             self.rename_log_revision.fetch_add(2, Ordering::AcqRel);
+            self.rename_log_changes.fetch_add(1, Ordering::Relaxed);
         }
 
         let mut renamed: Vec<(String, String)> = mapping.into_iter().collect();
@@ -6475,6 +6735,7 @@ impl Workspace {
             );
         }
         self.rename_log_revision.fetch_add(2, Ordering::AcqRel);
+        self.rename_log_changes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Pre-rename snapshot of every concrete file under `from`, paired
@@ -6737,6 +6998,11 @@ impl Workspace {
             match moved {
                 Ok(_) => {
                     log.clear();
+                    // Every record counted so far is out of the log.
+                    self.rename_log_cleared_at.store(
+                        self.rename_log_changes.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
                     let path = self.paths.graph_dir.join(RENAME_LOG_FILE);
                     if let Err(e) = std::fs::remove_file(&path) {
                         if e.kind() != std::io::ErrorKind::NotFound {

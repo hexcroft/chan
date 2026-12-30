@@ -24,6 +24,34 @@
 //!   - LLM/agent code, API key storage. App-level concern.
 //!   - Editor preferences (fonts, theme). App-level concern.
 
+// Name a point of a move to the test observers (`move_hooks`), whose error
+// is the failure of the step the point stands before. The rooted form names
+// the root the point is under and the root-relative path it is about, both
+// of which the caller already holds; the other form, for code that holds
+// neither, names the point alone. A build without test hooks names the
+// point to nobody, expands neither the point nor its argument, and answers
+// success.
+#[cfg(any(test, feature = "test-hooks"))]
+macro_rules! move_point {
+    ($point:ident $(($arg:expr))?) => {
+        $crate::move_hooks::reach($crate::move_hooks::Point::$point $(($arg))?)
+    };
+    ($root:expr, $item:expr, $point:ident $(($arg:expr))?) => {
+        $crate::move_hooks::reach_at($root, $item, $crate::move_hooks::Point::$point $(($arg))?)
+    };
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+macro_rules! move_point {
+    ($point:ident $(($arg:expr))?) => {
+        ::std::io::Result::<()>::Ok(())
+    };
+    ($root:expr, $item:expr, $point:ident $(($arg:expr))?) => {{
+        let _ = (&$root, &$item);
+        ::std::io::Result::<()>::Ok(())
+    }};
+}
+
 mod blob;
 pub mod bootstrap;
 pub mod contacts;
@@ -48,6 +76,15 @@ pub mod lock;
 pub mod markdown;
 pub mod metadata_archive;
 pub mod mini_workspace;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod move_hooks;
+mod move_intent;
+#[cfg(test)]
+mod move_kill_tests;
+mod move_private;
+mod move_replay;
+mod move_volume;
 mod no_replace;
 mod paced_lock;
 pub mod paths;
@@ -89,7 +126,7 @@ pub use draft_store::recovered_original_hooks;
 pub use draft_store::{DraftStore, RecoveredDraft, RecoveredPayload, StagedOriginal};
 pub use drafts::{DraftInspection, DraftPromoteMode, DraftPromoteReport, DraftRef};
 pub use error::{ChanError, Result};
-pub use file_identity::{FileJudgment, FileNode, WrittenFile};
+pub use file_identity::{FileJudgment, FileNode, FileNumber, WrittenFile};
 pub use fs_ops::{
     classify, classify_path, FileClass, IndexScopeDecision, IndexScopeExclusion, IndexScopePolicy,
     PathClass, PathKind, PathPermission, WalkFilter,
@@ -115,6 +152,14 @@ pub use metadata_archive::{
     MetadataSchema, ScmIdentity,
 };
 pub use mini_workspace::MiniWorkspace;
+pub use move_intent::{
+    DoneMapping, HeldDraft, HeldMove, HeldPath, HeldPhase, Landed, MoveIntent, MoveStore,
+    OpenIntents, PrivateDebt, PrivateRole,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use move_volume::RawDomain;
+pub use move_volume::{MoveArm, MoveClass, MoveWitness};
 #[cfg(all(unix, any(test, feature = "test-hooks")))]
 #[doc(hidden)]
 pub use no_replace::copy_arm_faults;
@@ -150,6 +195,7 @@ pub use rooted_fs::{CopyFolder, CopySource, StagedCopy};
 pub use rooted_fs::{
     FolderKept, FolderRemoval, MadeFolder, MissingFolders, OpenStage, OwnedFolder,
 };
+pub use rooted_fs::{Unobserved, Unproved};
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
 pub use trash::{TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
@@ -174,6 +220,13 @@ pub use workspace::{
     TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath, WorkspaceReadiness, WritableFile,
     WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
+pub use workspace::{ComposedPlan, RetainedLinks};
+pub use workspace::{
+    MoveAlias, MoveFault, MoveLeg, MoveManifest, MovePlan, MoveReplay, MoveSource, MovedLineage,
+    MovedPart, PartKind, PendingCause, PendingMove, PublishedMove, Relation, RestoredMove,
+    SealedMove, SourceEvidence, SourceKind, SourceState, VerifiedPart, VerifiedParts,
+};
+pub use workspace::{Observed, Proof, PublishedFile};
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,
     WorkspaceEntityMatchClass, WorkspaceGraphFileClass, WorkspaceGraphNode, WorkspaceRelationship,

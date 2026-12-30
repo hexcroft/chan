@@ -20,6 +20,7 @@
 // `LockFileEx` holder makes the lock file's own body unreadable to everyone
 // else. See [`RECORD_FILE`]. The lock body keeps a copy for older readers.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -29,6 +30,11 @@ use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ChanError, Result};
+
+/// The name, inside a workspace's metadata key, of the directory that holds
+/// its writer lock: [`WorkspacePaths::lock`](crate::paths::WorkspacePaths::lock)
+/// is the key's directory joined with it.
+pub(crate) const LOCK_DIR: &str = "locks";
 
 /// The advisory lock itself. Its body still carries a copy of the record, so
 /// a chan built before [`RECORD_FILE`] existed can still read one we write.
@@ -139,7 +145,19 @@ pub struct WorkspaceLock {
     /// sidecar cannot outlive the tenancy that wrote it and shadow a later
     /// holder's identity (a build that predates the sidecar rewrites only
     /// the lock body, so it would never displace a leftover one).
-    record_path: std::path::PathBuf,
+    record: RecordAt,
+}
+
+/// Where the [`RECORD_FILE`] a holder published is, as its release reaches
+/// it: the way the lock was acquired.
+enum RecordAt {
+    /// At this path, for a lock acquired by the path of its lock directory.
+    Path(std::path::PathBuf),
+    /// In this lock directory, for a lock acquired through a handle of its
+    /// key ([`WorkspaceLock::acquire_in`]). The release removes the record
+    /// through the handle, so it removes nothing from whatever the
+    /// directory's path leads to by then.
+    In(cap_std::fs::Dir),
 }
 
 /// Where a [`LockRecord`] was read from.
@@ -294,7 +312,7 @@ impl WorkspaceLock {
                     write_record(file.file(), lock_dir, workspace_root)?;
                     return Ok(Self {
                         file,
-                        record_path: lock_dir.join(RECORD_FILE),
+                        record: RecordAt::Path(lock_dir.join(RECORD_FILE)),
                     });
                 }
                 Err(e) if is_contended(&e) => {
@@ -389,7 +407,7 @@ impl WorkspaceLock {
                 write_record(file.file(), lock_dir, workspace_root)?;
                 Ok(Self {
                     file,
-                    record_path: lock_dir.join(RECORD_FILE),
+                    record: RecordAt::Path(lock_dir.join(RECORD_FILE)),
                 })
             }
             // Lost a race to break the stale lock; treat as locked.
@@ -397,6 +415,351 @@ impl WorkspaceLock {
             Err(e) => Err(ChanError::from(e)),
         }
     }
+
+    /// Acquire the writer lock of the metadata key whose directory `key` is
+    /// a handle of, with `holder` recorded as [`acquire`](Self::acquire)
+    /// records its workspace root, reaching the lock directory and its
+    /// files from that handle and not by the key's path. For a caller that
+    /// holds the key's directory open and has no registry row to vouch for
+    /// what the key's path leads to.
+    ///
+    /// It is the lock an `acquire` by the path of the key's [`LOCK_DIR`]
+    /// takes: the same three files, each made where it is missing with the
+    /// permission bits `acquire` gives it, and the same record in the
+    /// lock's body and in [`RECORD_FILE`]. Each of the two acquires
+    /// excludes the other, and a contender by path reads this holder's
+    /// record.
+    ///
+    /// Nothing outside the key's directory is created, written or
+    /// truncated. [`LOCK_DIR`] is made in `key` where the name holds
+    /// nothing, opened from `key` without following a link, and must be a
+    /// real directory. [`ADMISSION_FILE`] and [`LOCK_FILE`] are opened from
+    /// that directory without following a link, made where missing, and
+    /// each must be the directory's own before it is locked and before a
+    /// byte of the record is written: a regular file with no second name,
+    /// since a write to a file that has a name elsewhere changes it under
+    /// that name too. On Unix a name that holds anything else is not
+    /// opened at all. The record's own file is written beside its name in
+    /// that directory and renamed over whatever that name holds. The
+    /// release removes it, and empties the lock's body, through the same
+    /// handles.
+    ///
+    /// A lock that is held is answered at once with
+    /// [`ChanError::WorkspaceLocked`], and so is an admission lock that is
+    /// held: nothing is waited for and nothing is stolen. The caller
+    /// leaves a key whose lock is held, for however short a moment, to its
+    /// holder, and a steal replaces the lock file by its path. Any other
+    /// failure is the error of the call that failed, and leaves the lock
+    /// untaken. Once the lock is taken, [`held_in`](Self::held_in) answers
+    /// whether it is still the key's.
+    ///
+    /// The record's file and then the lock directory are synced, as
+    /// `acquire` syncs them. On Windows no open is relative to a handle:
+    /// the files are opened by the lock directory's path as its handle
+    /// reports it, each as the entry at the name and never a link's
+    /// target, and must be the file that name holds in the directory. The
+    /// held handle refuses the directory's rename and removal, which keeps
+    /// that path naming it. On a platform with no open that refuses a link
+    /// the acquire fails, so the orphan sweep, which takes its locks this
+    /// way, reclaims nothing there.
+    pub(crate) fn acquire_in(key: &cap_std::fs::Dir, holder: &Path) -> Result<Self> {
+        let locks = lock_dir_in(key)?;
+        let _admission = lock_file_in(&locks, ADMISSION_FILE)?;
+        let file = lock_file_in(&locks, LOCK_FILE)?;
+        let record = LockRecord {
+            pid: std::process::id(),
+            path: canonical_string(holder),
+            started_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let json = serde_json::to_vec(&record).map_err(|e| ChanError::Io(e.to_string()))?;
+        write_record_body(file.file(), &json)?;
+        publish_record_in(&locks, &json)?;
+        #[cfg(all(test, unix))]
+        acquire_moment(AcquireMoment::Acquired);
+        Ok(Self {
+            file,
+            record: RecordAt::In(locks),
+        })
+    }
+
+    /// Whether this lock, acquired through a handle of its key
+    /// ([`acquire_in`](Self::acquire_in)), is still the writer lock of the
+    /// metadata key whose directory `key` is a handle of: whether that
+    /// key's [`LOCK_DIR`] still holds the directory the lock was taken in,
+    /// and [`LOCK_FILE`] in that directory still the file this value holds
+    /// locked. Each name is looked at with no link followed, the directory
+    /// from `key` and the file from the lock's own handle of the directory.
+    ///
+    /// Once the lock is taken another program can still move the lock
+    /// directory aside or remove the lock file, and an acquire by path
+    /// then takes a lock this one does not exclude. A caller about to
+    /// change what is under `key` asks this first, with the lock held.
+    /// `false` covers every doubt: a lock acquired by path, a lock
+    /// directory or a lock file that is missing, another one or of
+    /// another kind, and a look that fails.
+    pub(crate) fn held_in(&self, key: &cap_std::fs::Dir) -> bool {
+        use crate::file_identity::{dir_at, dir_node, file_at, file_of_handle};
+        let RecordAt::In(locks) = &self.record else {
+            return false;
+        };
+        let held = || -> std::io::Result<bool> {
+            if dir_at(key, OsStr::new(LOCK_DIR))? != Some(dir_node(locks)?) {
+                return Ok(false);
+            }
+            let named = file_at(locks, OsStr::new(LOCK_FILE))?;
+            let own = file_of_handle(self.file.file())?;
+            Ok(matches!((named, own), (Some(named), Some(own)) if named.node() == own.node()))
+        };
+        // A missing name is an error of the look, like any other.
+        held().unwrap_or(false)
+    }
+}
+
+/// A moment of an acquire through a key's handle
+/// ([`WorkspaceLock::acquire_in`]) at which a test can change what the
+/// acquire goes on to meet ([`with_acquire_moments`]).
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcquireMoment<'a> {
+    /// The lock file of this name is about to be opened.
+    BeforeOpen(&'a str),
+    /// The lock is taken and its record published; the acquire answers it
+    /// next.
+    Acquired,
+}
+
+#[cfg(all(test, unix))]
+type AcquireMomentHook = Box<dyn FnMut(AcquireMoment<'_>)>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static ACQUIRE_MOMENT_HOOK: std::cell::RefCell<Option<AcquireMomentHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: run `operation` with `hook` called on this thread at each
+/// [`AcquireMoment`] of every acquire through a key's handle it makes.
+#[cfg(all(test, unix))]
+pub(crate) fn with_acquire_moments<T>(
+    hook: impl FnMut(AcquireMoment<'_>) + 'static,
+    operation: impl FnOnce() -> T,
+) -> T {
+    ACQUIRE_MOMENT_HOOK.with(|installed| *installed.borrow_mut() = Some(Box::new(hook)));
+    let result = operation();
+    ACQUIRE_MOMENT_HOOK.with(|installed| *installed.borrow_mut() = None);
+    result
+}
+
+#[cfg(all(test, unix))]
+fn acquire_moment(moment: AcquireMoment<'_>) {
+    ACQUIRE_MOMENT_HOOK.with(|installed| {
+        if let Some(hook) = installed.borrow_mut().as_mut() {
+            hook(moment);
+        }
+    });
+}
+
+/// Open the lock directory of the metadata key `key` is a handle of, making
+/// it where the key holds nothing at [`LOCK_DIR`]. The name is looked at and
+/// opened from `key` without following a link: anything there but a real
+/// directory, a link to one included, is an error, and nothing is made
+/// behind it.
+fn lock_dir_in(key: &cap_std::fs::Dir) -> Result<cap_std::fs::Dir> {
+    use crate::file_identity::{dir_at, open_dir_at};
+    let name = OsStr::new(LOCK_DIR);
+    match key.create_dir(LOCK_DIR) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(ChanError::io_with_context(
+                e,
+                format!("make the lock directory `{LOCK_DIR}` of a metadata key"),
+            ))
+        }
+    }
+    let opened = match dir_at(key, name)? {
+        Some(node) => open_dir_at(key, name, node)?,
+        None => None,
+    };
+    opened.ok_or_else(|| {
+        ChanError::Io(format!(
+            "`{LOCK_DIR}` in a metadata key is not a directory of that key"
+        ))
+    })
+}
+
+/// Open the file `name` of the lock directory `locks`, making it where the
+/// name holds nothing, and take its advisory lock without waiting:
+/// [`ChanError::WorkspaceLocked`] where another open file holds it. On Unix
+/// the name is looked at first, and what could not be the directory's own
+/// file is not opened ([`may_open_in`]). What the open found is then judged
+/// from its handle ([`open_in`]): a file that is not the directory's own is
+/// an error, and is neither locked nor written.
+fn lock_file_in(locks: &cap_std::fs::Dir, name: &str) -> Result<FileLock> {
+    let not_own = || {
+        ChanError::Io(format!(
+            "the lock file `{name}` is not its lock directory's own regular file"
+        ))
+    };
+    #[cfg(unix)]
+    {
+        let may_open = may_open_in(locks, name).map_err(|e| {
+            ChanError::io_with_context(e, format!("look at the lock file `{name}`"))
+        })?;
+        if !may_open {
+            return Err(not_own());
+        }
+    }
+    #[cfg(all(test, unix))]
+    acquire_moment(AcquireMoment::BeforeOpen(name));
+    let (file, own) = open_in(locks, name)
+        .map_err(|e| ChanError::io_with_context(e, format!("open the lock file `{name}`")))?;
+    if !own {
+        return Err(not_own());
+    }
+    match FileLock::try_exclusive(file) {
+        Ok(lock) => Ok(lock),
+        Err(e) if is_contended(&e) => Err(ChanError::WorkspaceLocked),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether an acquire may open `name` in the lock directory `locks`:
+/// whether the name, looked at through the directory's handle with no link
+/// followed, holds nothing or a regular file with one name. Anything else
+/// is left unopened, since the open of a FIFO, of a device or of a file
+/// that has a name elsewhere has effects of its own. The answer is of the
+/// moment of the look, and the name can change before the open: what the
+/// open finds is judged again from its handle ([`open_in`]).
+#[cfg(unix)]
+fn may_open_in(locks: &cap_std::fs::Dir, name: &str) -> std::io::Result<bool> {
+    use cap_std::fs::MetadataExt as _;
+    match locks.symlink_metadata(name) {
+        Ok(seen) => Ok(seen.is_file() && seen.nlink() == 1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Open `name` in the lock directory `locks` to read and write, making the
+/// file where the name holds nothing, and say whether what was opened is
+/// that directory's own file. `false` is a handle nothing may be written
+/// through.
+///
+/// The open is relative to the directory's handle and follows no link at
+/// the name (`O_NOFOLLOW`), so it makes nothing and opens nothing outside
+/// the directory. `O_NONBLOCK`, which changes nothing for a regular file,
+/// keeps a special file put at the name since the look from holding the
+/// open, and `O_NOCTTY` keeps a terminal put there from becoming this
+/// process's own. The file is the directory's own where it is a regular
+/// file with one name: a file with a second name is another directory's
+/// too, and a write would change it there.
+#[cfg(unix)]
+fn open_in(locks: &cap_std::fs::Dir, name: &str) -> std::io::Result<(File, bool)> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+    let flags = OFlags::RDWR
+        | OFlags::CREATE
+        | OFlags::NOFOLLOW
+        | OFlags::NONBLOCK
+        | OFlags::NOCTTY
+        | OFlags::CLOEXEC;
+    let file = File::from(openat(locks, name, flags, Mode::from_raw_mode(0o666))?);
+    let meta = file.metadata()?;
+    let own = meta.file_type().is_file() && meta.nlink() == 1;
+    Ok((file, own))
+}
+
+/// Open `name` in the lock directory `locks` to read and write, making the
+/// file where the name holds nothing, and say whether what was opened is
+/// that directory's own file. `false` is a handle nothing may be written
+/// through.
+///
+/// No open is relative to a handle here. The file is opened by the lock
+/// directory's path as its handle reports it, with the sharing every opener
+/// of a lock file grants, and as the entry at the name
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`): a link there is opened itself, never
+/// its target, and nothing is made behind it. The file is the directory's
+/// own where it is a regular file with one name and the one that name holds
+/// in the directory, looked at through the directory's handle. Both reach
+/// the name by the directory's path; the held handle refuses the
+/// directory's rename and removal, which keeps that path naming it.
+#[cfg(windows)]
+fn open_in(locks: &cap_std::fs::Dir, name: &str) -> std::io::Result<(File, bool)> {
+    use crate::file_identity::{file_at, file_of_handle};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut path = crate::no_replace::handle_path(locks)?;
+    path.push(name);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let own = link_count(&file)? == 1
+        && matches!(
+            (file_of_handle(&file)?, file_at(locks, OsStr::new(name))?),
+            (Some(opened), Some(named)) if opened.node() == named.node()
+        );
+    Ok((file, own))
+}
+
+/// How many names the file the handle `file` is open on has.
+#[cfg(windows)]
+fn link_count(file: &File) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // SAFETY: an all-zero `BY_HANDLE_FILE_INFORMATION` is a valid value of
+    // the plain-data struct the call fills.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the borrow of `file`, and `info` is
+    // writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks)
+}
+
+/// Nothing is opened where no open refuses a link at the name.
+#[cfg(not(any(unix, windows)))]
+fn open_in(_locks: &cap_std::fs::Dir, _name: &str) -> std::io::Result<(File, bool)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "this platform has no open that follows no link",
+    ))
+}
+
+/// Publish the holder record `json` as [`RECORD_FILE`] in the lock directory
+/// `locks`, through its handle: written to a new file beside the name,
+/// synced, renamed over the name, and the directory synced. A reader sees
+/// the previous record or this one, and a link at the name is replaced,
+/// never followed. The file gets the permission bits
+/// [`crate::fs_ops::atomic_write`] gives the record of a lock acquired by
+/// path: those of the regular file it replaces, or the owner's read and
+/// write alone.
+fn publish_record_in(locks: &cap_std::fs::Dir, json: &[u8]) -> Result<()> {
+    use crate::fs_ops::{AtomicWriteDestination, AtomicWriteTemp};
+    let mut tmp = AtomicWriteTemp::new(locks, AtomicWriteDestination::Replace)?;
+    #[cfg(unix)]
+    {
+        use cap_std::fs::PermissionsExt as _;
+        let mode = match locks.symlink_metadata(RECORD_FILE) {
+            Ok(replaced) if replaced.is_file() => replaced.permissions().mode(),
+            _ => 0o600,
+        };
+        tmp.as_file()
+            .set_permissions(cap_std::fs::Permissions::from_mode(mode))?;
+    }
+    tmp.as_file_mut().write_all(json)?;
+    crate::fs_ops::sync_temp(tmp.as_file())?;
+    crate::fs_ops::publish_cache(tmp, OsStr::new(RECORD_FILE))?;
+    crate::fs_ops::sync_dir_handle(locks)
 }
 
 impl Drop for WorkspaceLock {
@@ -407,7 +770,10 @@ impl Drop for WorkspaceLock {
         // the next sidecar-aware acquire; until then the body-first read
         // order keeps the leftover from shadowing anyone wherever the body
         // is readable.
-        let _ = fs::remove_file(&self.record_path);
+        let _ = match &self.record {
+            RecordAt::Path(path) => fs::remove_file(path),
+            RecordAt::In(locks) => locks.remove_file(RECORD_FILE),
+        };
         // A clean release must not leave an identity that later readers can
         // mistake for a crashed holder before the next record is published.
         if let Err(error) = self.file.file().set_len(0) {

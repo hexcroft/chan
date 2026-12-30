@@ -39,7 +39,7 @@ use walkdir::{DirEntry, WalkDir};
 pub use chan_report::rel_path_text;
 
 use crate::error::{ChanError, Result};
-use crate::file_identity::{FileId, FileJudgment, WrittenFile};
+use crate::file_identity::{FileId, FileJudgment, FileNumber, FilePin, WrittenFile};
 use crate::vcs::is_vcs_control_path;
 use crate::workspace::{FileStat, WorkspaceGeneration};
 
@@ -47,7 +47,10 @@ use crate::workspace::{FileStat, WorkspaceGeneration};
 mod atomic_write_temp;
 #[cfg(unix)]
 pub(crate) use atomic_write_temp::claim_hidden;
+#[cfg(unix)]
+pub(crate) use atomic_write_temp::claim_named;
 pub(crate) use atomic_write_temp::is_made_temp_name;
+pub(crate) use atomic_write_temp::reserve_name;
 pub(crate) use atomic_write_temp::AtomicWriteStage;
 pub(crate) use atomic_write_temp::{with_fresh_name, AtomicWriteDestination, AtomicWriteTemp};
 
@@ -1848,6 +1851,15 @@ fn current_file_mtime_ns(dir: &cap_std::fs::Dir, name: &Path) -> Option<i64> {
 /// at the name, if one is; the temporary is removed. Those refusals publish
 /// nothing ([`Published::No`]); a failed rename may have
 /// ([`Published::Unknown`]).
+///
+/// A judgment of an observed read ([`FileJudgment::of_read`]) makes that
+/// last look through one handle of the name ([`held_file_at`]): the handle
+/// must answer the whole file number the judgment's own handle answers,
+/// and the length and times the judgment is compared with are read from
+/// that same handle after it. A name that is not shown to hold the judged
+/// file (nothing there, no regular file, another entry or a link by the
+/// time it is opened, an entry that refuses the open, a number that
+/// differs or cannot be read) is the same conflict, and publishes nothing.
 fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     judgment: FileJudgment,
@@ -1855,7 +1867,13 @@ fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     leaf: &std::ffi::OsStr,
     rel: &Path,
 ) -> std::result::Result<(), WriteFailure> {
-    let current = match crate::file_identity::file_at(parent, leaf) {
+    // The judgment's own handle is still open, so its number is no other
+    // file's: a handle of the name that answers it holds the judged file.
+    let current = match judgment.held_number() {
+        Some(held) => held_file_at(parent, leaf, held),
+        None => crate::file_identity::file_at(parent, leaf),
+    };
+    let current = match current {
         Ok(current) => current,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(WriteFailure::none(map_cap_err(error, rel))),
@@ -1871,6 +1889,49 @@ fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     judged_rename_window::open();
     tmp.replace(leaf)
         .map_err(|error| WriteFailure::unknown(map_cap_err(error, rel)))
+}
+
+/// The regular file `leaf` names in `parent`, with its marks, as the last
+/// look of a judgment that compares whole numbers reads it
+/// ([`FileJudgment::held_number`]): through one handle. The name is opened
+/// once, for its metadata alone and with no link followed
+/// ([`crate::file_identity::open_entry_at`]); that handle must answer
+/// `held`, the whole number the judgment's own handle answers; and the
+/// file's length and times are read from that handle after it, last. So the
+/// file whose marks are answered is the file whose number was compared,
+/// and a write in place made between the two reads is in the marks.
+/// `Ok(None)` is a name that is not shown to hold the judged file: nothing
+/// there, an entry that is not a regular file, an entry that became
+/// another or a link between the look and the open
+/// ([`crate::file_identity::changed_at_open`]), an entry that refuses to be
+/// opened, another number, and a number that cannot be read on either
+/// side. A look at the name that fails, and marks that cannot be read, say
+/// nothing of what the name holds and are the error.
+fn held_file_at(
+    parent: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+    held: std::io::Result<FileNumber>,
+) -> std::io::Result<Option<FileId>> {
+    use crate::file_identity::{changed_at_open, file_at, file_of_handle, open_entry_at, EntryAt};
+    let opened = match open_entry_at(parent, leaf) {
+        Ok(EntryAt::File(opened)) => opened,
+        Ok(_) => return Ok(None),
+        Err(error) if changed_at_open(&error) => return Ok(None),
+        // An entry that refuses to be opened is not shown to be the judged
+        // file, which was read. The refusal may also be of the look
+        // itself, where the folder cannot be searched: a look at the name
+        // alone tells the two apart, and its own failure is the error.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return file_at(parent, leaf).map(|_| None);
+        }
+        Err(error) => return Err(error),
+    };
+    let named = FileNumber::of_handle(&opened);
+    if !matches!((held, named), (Ok(held), Ok(named)) if held == named) {
+        return Ok(None);
+    }
+    move_point!(JudgedStamp)?;
+    file_of_handle(&opened)
 }
 
 /// Test-only step in a judged publication just before its rename, so a test
@@ -2670,7 +2731,7 @@ where
 }
 
 /// Sync a write's temporary, meeting the durability seam first.
-fn sync_temp(file: &cap_std::fs::File) -> Result<()> {
+pub(crate) fn sync_temp(file: &cap_std::fs::File) -> Result<()> {
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
     durability_hooks::sync_file(file).map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
     file.sync_all()
@@ -2686,6 +2747,26 @@ pub(crate) fn publish_cache(
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
     durability_hooks::publish(tmp.parent(), leaf)?;
     tmp.replace(leaf)
+}
+
+/// Give a new record its name `leaf`, in the directory `tmp` was made in,
+/// only where nothing has that name, by a call that shows the whole file at
+/// once or nothing: the temporary's handle is closed, and then the
+/// no-replace rename, or a hard link and an unlink of the temporary's name,
+/// never a copy into place ([`crate::no_replace::publish_whole`]). A name
+/// that is taken refuses with `ErrorKind::AlreadyExists`, and a filesystem
+/// with neither call with [`crate::no_replace::has_no_whole_arm`]; either
+/// makes nothing at `leaf`, and the temporary is removed. Where the name is
+/// given by a hard link, the temporary's name is unlinked afterwards, while
+/// it still holds the temporary; an unlink that fails is logged and changes
+/// nothing else: the record is published, the answer is success, and the
+/// temporary is left as a second name of the record. Nothing is synced
+/// here: the caller syncs the temporary before and the directory after.
+pub(crate) fn publish_whole_new(
+    tmp: AtomicWriteTemp<&cap_std::fs::Dir>,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    tmp.publish_new_whole(leaf)
 }
 
 /// A streamed write held in its temporary beside its target, not yet
@@ -2885,9 +2966,43 @@ impl StagedStream {
         durability: Durability,
         point: &PublishPoint<'_>,
     ) -> std::result::Result<bool, WriteFailure> {
-        self.commit_reported(dir, Ending::Judged(judgment), Some(text), durability, point)
-            .map(|committed| committed.published())
-            .map_err(WriteFailure::from)
+        self.commit_reported(
+            dir,
+            Ending::Judged(judgment),
+            Some(text),
+            durability,
+            point,
+            false,
+        )
+        .map(|committed| committed.published())
+        .map_err(WriteFailure::from)
+    }
+
+    /// [`commit_text_judged_in`](Self::commit_text_judged_in), answering
+    /// what it published ([`StagedCommit`]) with a pin of the published
+    /// file, for a caller that then proves which file its path names. The
+    /// temporary is pinned after its last sync, by a second handle that
+    /// reads and writes nothing, and the pin is held through the rename
+    /// and every sync after it and answered with the publication
+    /// ([`commit_reported`](Self::commit_reported)). The publication itself
+    /// is the same in every step, failure and sync.
+    pub(crate) fn commit_text_judged_numbered_in(
+        self,
+        dir: &cap_std::fs::Dir,
+        judgment: FileJudgment,
+        text: &[u8],
+        durability: Durability,
+        point: &PublishPoint<'_>,
+    ) -> std::result::Result<StagedCommit, WriteFailure> {
+        self.commit_reported(
+            dir,
+            Ending::Judged(judgment),
+            Some(text),
+            durability,
+            point,
+            true,
+        )
+        .map_err(WriteFailure::from)
     }
 
     /// [`commit_in`](Self::commit_in), answering what it published and,
@@ -2907,6 +3022,7 @@ impl StagedStream {
             None,
             Durability::Folder,
             point,
+            false,
         )
     }
 
@@ -2954,7 +3070,7 @@ impl StagedStream {
         ending: Ending,
         point: &PublishPoint<'_>,
     ) -> Result<bool> {
-        self.commit_reported(dir, ending, None, Durability::Folder, point)
+        self.commit_reported(dir, ending, None, Durability::Folder, point, false)
             .map(|committed| committed.published())
             .map_err(|failure| WriteFailure::from(failure).error)
     }
@@ -2994,6 +3110,15 @@ impl StagedStream {
     /// named. A stage a sync of whose temporary failed is spent: its commit,
     /// with a body or not, syncs nothing, meets no publish point, removes
     /// the temporary and answers [`spent_stage`], [`Published::No`].
+    ///
+    /// With `pinned`, the temporary is pinned once it is synced for the
+    /// last time ([`AtomicWriteTemp::pin`]), before the publication closes
+    /// its writable handle, and the pin is held through the publication
+    /// and its syncs and answered with a publication that took the name
+    /// ([`StagedCommit::Published`]): while the caller holds it, the
+    /// published file's whole number is no other file's. A pin that cannot
+    /// be taken fails nothing: the commit publishes as it does without one
+    /// and answers no pin. Without `pinned` nothing is pinned.
     fn commit_reported(
         self,
         dir: &cap_std::fs::Dir,
@@ -3001,6 +3126,7 @@ impl StagedStream {
         body: Option<&[u8]>,
         durability: Durability,
         point: &PublishPoint<'_>,
+        pinned: bool,
     ) -> std::result::Result<StagedCommit, PublishFailure> {
         if self.spent {
             return Err(WriteFailure::none(spent_stage()).into());
@@ -3051,10 +3177,11 @@ impl StagedStream {
             .parent()
             .try_clone()
             .map_err(|e| WriteFailure::none(map_cap_err(e, &rel)))?;
+        let pin = if pinned { tmp.pin().ok() } else { None };
         let published =
             publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, durability, point)?;
         Ok(if published {
-            StagedCommit::Published { written }
+            StagedCommit::Published { written, pin }
         } else {
             StagedCommit::Unnamed
         })
@@ -3072,8 +3199,16 @@ pub(crate) enum StagedCommit {
     /// publication call passed. `written` is the identity the temporary's
     /// own handle read after its last sync, before the handle closed for the
     /// publication: what the name holds while nothing else took it. `None`
-    /// where that read failed.
-    Published { written: Option<FileId> },
+    /// where that read failed. `pin` holds the published file open, by the
+    /// handle that pinned the temporary since before the publication closed
+    /// its writable handle: while it lives the file's whole number is no
+    /// other file's, so a name that answers that number holds the file this
+    /// commit published. `None` for a commit that pins nothing and for a pin
+    /// that could not be taken.
+    Published {
+        written: Option<FileId>,
+        pin: Option<FilePin>,
+    },
 }
 
 impl StagedCommit {

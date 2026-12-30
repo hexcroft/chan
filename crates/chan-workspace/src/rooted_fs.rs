@@ -5,8 +5,9 @@
 use std::sync::{Arc, RwLock};
 
 use crate::error::{ChanError, Result};
-use crate::file_identity::{FileJudgment, WrittenFile};
+use crate::file_identity::{EntryKind3, FileJudgment, FileNumber, WrittenFile};
 use crate::fs_ops::{self, map_cap_err, AtomicWriteKind, AtomicWriteSink};
+use crate::move_volume::{same_domain, RawDomain};
 use crate::workspace::{
     semantic_write_budget, BoundedFileReader, CopyOutcome, DirEntry, FileStat, TextReadEvent,
     WorkspacePath, WritableFile,
@@ -80,6 +81,9 @@ struct RootHandle {
     canon: std::path::PathBuf,
     #[cfg(unix)]
     identity: (u64, u64),
+    /// The root directory's whole number, read from `dir` when it was
+    /// opened; `None` where that read failed. It moves with the handle.
+    number: Option<FileNumber>,
     dir: Arc<cap_std::fs::Dir>,
 }
 
@@ -98,6 +102,48 @@ pub(crate) struct ListPolicy {
 pub(crate) struct Listed {
     pub(crate) entries: Vec<DirEntry>,
     pub(crate) unread: usize,
+}
+
+/// How far a path of directories was walked from a root with no link
+/// followed ([`RootedFs::pass_way`]): the directories passed, nearest the
+/// root first, and why the walk ended. Each handle is held while the value
+/// lives.
+pub(crate) struct Way {
+    pub(crate) passed: Vec<Passed>,
+    pub(crate) end: WayEnd,
+}
+
+impl Way {
+    /// The handle of the last directory the walk passed, or a clone of
+    /// `root`, the handle the walk started from, where it passed none.
+    /// Every other handle of the walk is dropped.
+    pub(crate) fn into_last(self, root: &cap_std::fs::Dir) -> std::io::Result<cap_std::fs::Dir> {
+        match self.passed.into_iter().next_back() {
+            Some(last) => Ok(last.dir),
+            None => root.try_clone(),
+        }
+    }
+}
+
+/// One directory a walk passed: the handle it was passed through, good for
+/// names inside it and for its own metadata, and where its component ends
+/// in the walked path, so that `&dirs[..upto]` is its root-relative path.
+pub(crate) struct Passed {
+    pub(crate) dir: cap_std::fs::Dir,
+    pub(crate) upto: usize,
+}
+
+/// Why a walk of directories ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WayEnd {
+    /// Every component is a directory and was passed.
+    Whole,
+    /// A component's name holds nothing; the ones before it were passed.
+    Short,
+    /// A component's name holds something that is not a directory, a link
+    /// included, or no longer held the directory seen there when it was
+    /// passed; the ones before it were passed.
+    Blocked,
 }
 
 /// Crate-private capability-rooted filesystem core shared by `Workspace`
@@ -181,10 +227,18 @@ impl RootedFs {
             }
             identity
         };
+        // A read that fails leaves no number, and every proof that needs
+        // the root's then fails.
+        let number = {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let _scope = crate::move_hooks::scoped(root_path, "");
+            FileNumber::of_handle(&dir).ok()
+        };
         Ok(RootHandle {
             canon,
             #[cfg(unix)]
             identity,
+            number,
             dir: Arc::new(dir),
         })
     }
@@ -401,6 +455,278 @@ impl RootedFs {
     /// behind a slow read.
     pub(crate) fn dir(&self) -> Arc<cap_std::fs::Dir> {
         Arc::clone(&self.root.read().unwrap_or_else(|e| e.into_inner()).dir)
+    }
+
+    /// Walk from `root` through each directory of `dirs`, by its exact
+    /// spelling and with no link followed, and answer how far the path
+    /// exists ([`Way`]). `dirs` is a root-relative path of directories as
+    /// [`fs_ops::rel_path_text`] spells a validated path: components joined
+    /// by one `/`, the empty string for the root itself, which passes
+    /// nothing. Each component is looked at by its name
+    /// ([`crate::file_identity::dir_at`]) and then passed through as the
+    /// directory that look saw ([`crate::file_identity::pass_dir_at`]), so
+    /// no handle is of another directory than the one its name held. An
+    /// error other than a missing name is the walk's own, and names the
+    /// step and the root-relative path of the component it failed at.
+    /// Nothing is listed, synced or changed.
+    pub(crate) fn pass_way(&self, root: &cap_std::fs::Dir, dirs: &str) -> std::io::Result<Way> {
+        use crate::file_identity::{dir_at, pass_dir_at};
+        let mut passed: Vec<Passed> = Vec::new();
+        let mut start = 0;
+        while start < dirs.len() {
+            let upto = dirs[start..]
+                .find('/')
+                .map_or(dirs.len(), |slash| start + slash);
+            let name = std::ffi::OsStr::new(&dirs[start..upto]);
+            let at = passed.last().map_or(root, |last| &last.dir);
+            let failed = |doing: &str, error: std::io::Error| {
+                let at = &dirs[..upto];
+                std::io::Error::new(error.kind(), format!("{doing} the folder {at}: {error}"))
+            };
+            let end = match dir_at(at, name) {
+                Ok(Some(node)) => {
+                    let opened = pass_dir_at(at, name, node);
+                    match opened.map_err(|error| failed("passing through", error))? {
+                        Some(dir) => {
+                            passed.push(Passed { dir, upto });
+                            start = upto + 1;
+                            continue;
+                        }
+                        None => WayEnd::Blocked,
+                    }
+                }
+                Ok(None) => WayEnd::Blocked,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => WayEnd::Short,
+                Err(error) => return Err(failed("looking at", error)),
+            };
+            return Ok(Way { passed, end });
+        }
+        Ok(Way {
+            passed,
+            end: WayEnd::Whole,
+        })
+    }
+
+    /// Read where the entry at `rel` lives ([`RawDomain`]) from `handle`, a
+    /// handle open on that entry: a directory's traversal handle, or one a
+    /// file or a directory was opened with for its metadata or its bytes.
+    /// `rel` is the entry's root-relative path, the empty string for the
+    /// root. Every read of a domain under this root is made here, so a test
+    /// build has one place to fail the read, replace it, or relabel it
+    /// (`move_hooks`). The read itself is
+    /// [`crate::move_volume::read_domain`]'s: it asks the system about the
+    /// handle and looks at no name under this root.
+    pub(crate) fn domain_at(
+        &self,
+        rel: &str,
+        handle: &impl crate::file_identity::Opened,
+    ) -> std::io::Result<RawDomain> {
+        move_point!(self.root(), rel, DomainRead)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(fed) = crate::move_hooks::fed_domain(self.root(), rel) {
+            return Ok(fed);
+        }
+        let read = crate::move_volume::read_domain(handle)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let read = crate::move_hooks::relabelled(self.root(), read);
+        Ok(read)
+    }
+
+    /// Make one read of the file number of the entry at `rel`, the
+    /// root-relative path of what `read` reads and the empty string for the
+    /// root: `read` holds the reader's call. Every read of a number under
+    /// this root is made here, so a test build has one place to fail the
+    /// read and one key, this root and `rel`, to replace what it answers
+    /// by (`move_hooks`). Two readers called in one `read` answer for the
+    /// one entry.
+    pub(crate) fn number_at<T>(
+        &self,
+        rel: &str,
+        read: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let _scope = crate::move_hooks::scoped(self.root(), rel);
+        move_point!(self.root(), rel, NumberRead)?;
+        read()
+    }
+
+    /// The root directory's whole number as it was read from the root
+    /// handle when that was opened, at this value's open or at the last
+    /// remount [`revalidate`](Self::revalidate) adopted; `None` where the
+    /// read failed.
+    pub(crate) fn root_number(&self) -> Option<FileNumber> {
+        self.root.read().unwrap_or_else(|e| e.into_inner()).number
+    }
+
+    /// The root handle with the number kept from its own open
+    /// ([`dir`](Self::dir), [`root_number`](Self::root_number)), taken
+    /// together, so that the number is that handle's whatever remount is
+    /// adopted meanwhile.
+    pub(crate) fn root_held(&self) -> (Arc<cap_std::fs::Dir>, Option<FileNumber>) {
+        let root = self.root.read().unwrap_or_else(|e| e.into_inner());
+        (Arc::clone(&root.dir), root.number)
+    }
+
+    /// Check that the path this root is registered at still holds the
+    /// directory that was opened, for a caller about to rely on what it
+    /// finds under the root handle.
+    /// [`ensure_root_available`](Self::ensure_root_available) comes first,
+    /// its errors answered as they are. Then the path's whole number, read
+    /// now with no link followed at its last component, must be the one
+    /// read from the root handle at its open
+    /// ([`root_number`](Self::root_number)): another number, anything there
+    /// that is not a directory, and nothing there are
+    /// [`ChanError::WorkspaceRootMissing`]. A read that fails, and a root
+    /// that kept no number, are errors as well, never `Ok`.
+    pub(crate) fn root_stands(&self) -> Result<()> {
+        self.ensure_root_available()?;
+        // Classified as every root error is, and named for this check.
+        let failed = |error: std::io::Error| match root_error(&self.root_path, &error) {
+            ChanError::Io(said) => ChanError::Io(format!(
+                "checking that {} is still the workspace root: {said}",
+                self.root_path.display()
+            )),
+            classified => classified,
+        };
+        move_point!(self.root(), "", ObserveRootCheck).map_err(failed)?;
+        let Some(kept) = self.root_number() else {
+            return Err(failed(std::io::Error::other(
+                "it answered no file number when it was opened",
+            )));
+        };
+        let named = match self.number_at("", || FileNumber::at_path(self.root())) {
+            Ok(named) => named,
+            Err(error) => return Err(failed(error)),
+        };
+        match named {
+            Some((named, EntryKind3::Directory)) if named == kept => Ok(()),
+            _ => Err(ChanError::WorkspaceRootMissing(self.root_path.clone())),
+        }
+    }
+
+    /// The whole number of one directory a walk passed, proved twice over:
+    /// `name` in `at`, looked at with no link followed, must hold a
+    /// directory, and `passed`, the handle the walk passed it through, must
+    /// answer the same number. `rel` is the directory's root-relative path.
+    /// `Ok(None)` is a name that holds no directory any more; a name and a
+    /// handle that answer two numbers are an error. Both reads are one
+    /// [`number_at`](Self::number_at) call, so they answer for the one
+    /// entry.
+    fn passed_number(
+        &self,
+        rel: &str,
+        at: &cap_std::fs::Dir,
+        name: &std::ffi::OsStr,
+        passed: &cap_std::fs::Dir,
+    ) -> std::io::Result<Option<FileNumber>> {
+        self.number_at(rel, || {
+            let Some((named, EntryKind3::Directory)) = FileNumber::at(at, name)? else {
+                return Ok(None);
+            };
+            if FileNumber::of_handle(passed)? != named {
+                return Err(std::io::Error::other(format!(
+                    "the folder {rel} was replaced while it was passed through"
+                )));
+            }
+            Ok(Some(named))
+        })
+    }
+
+    /// The whole number of the directory the open handle `dir` holds, read
+    /// from the handle itself. `rel` is the directory's root-relative path,
+    /// the empty string for the root: the read is one
+    /// [`number_at`](Self::number_at) call for it.
+    pub(crate) fn dir_number(
+        &self,
+        rel: &str,
+        dir: &cap_std::fs::Dir,
+    ) -> std::io::Result<FileNumber> {
+        self.number_at(rel, || FileNumber::of_handle(dir))
+    }
+
+    /// Open the folder at `rel`, a root-relative path of directories as
+    /// [`pass_way`](Self::pass_way) takes one, the empty string for the
+    /// root: walked from the root handle by each name's exact spelling with
+    /// no link followed, and answered as a handle that can be listed and
+    /// synced, with the folder's whole number read from that handle
+    /// ([`dir_number`](Self::dir_number)). The handle is of the very
+    /// directory the walk passed through: where the walk's own handle can
+    /// only be searched, the folder is opened again by its name and kept
+    /// only as that directory ([`crate::file_identity::open_dir_at`]).
+    /// `Ok(None)` is a path that does not lead to a folder so: a name on
+    /// the way that holds nothing, a link or anything but a directory, and
+    /// a folder replaced while it was walked. Every other handle of the
+    /// walk is dropped. Nothing is listed, synced or changed.
+    pub(crate) fn open_folder_exact(
+        &self,
+        rel: &str,
+    ) -> std::io::Result<Option<(cap_std::fs::Dir, FileNumber)>> {
+        let root = self.dir();
+        let way = self.pass_way(&root, rel)?;
+        if way.end != WayEnd::Whole {
+            return Ok(None);
+        }
+        let mut passed = way.passed;
+        let folder = match passed.pop() {
+            None => root.try_clone()?,
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+            Some(last) => {
+                let at = passed.last().map_or(&*root, |above| &above.dir);
+                let name = rel.rsplit('/').next().unwrap_or(rel);
+                let node = crate::file_identity::dir_node(&last.dir)?;
+                let opened =
+                    crate::file_identity::open_dir_at(at, std::ffi::OsStr::new(name), node)?;
+                match opened {
+                    Some(folder) => folder,
+                    None => return Ok(None),
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+            Some(last) => last.dir,
+        };
+        let number = self.dir_number(rel, &folder)?;
+        Ok(Some((folder, number)))
+    }
+
+    /// Look at the private name of a move at `rel`, its root-relative path
+    /// as the move's record names it: the folder that holds it is walked to
+    /// from the root by each name's exact spelling with no link followed
+    /// ([`open_folder_exact`](Self::open_folder_exact)), and the name is
+    /// looked up in that folder with no link followed, as the volume
+    /// matches names ([`crate::move_private::look_named`]): on a volume
+    /// that folds case, an entry under another spelling of the name answers
+    /// for it. The folder's number is answered with what the name holds,
+    /// the entry's number and kind where it holds one, and nothing is
+    /// judged of either: no folder is taken for the one a record seals here,
+    /// and no entry for the one a record moves or witnesses. Nothing is
+    /// changed, synced or kept open.
+    pub(crate) fn look_private(&self, rel: &str) -> PrivateLook {
+        let failed = |error: std::io::Error| {
+            let context = format!("looking at the private name {rel}");
+            PrivateLook::Unobserved(ChanError::io_with_context(error, context))
+        };
+        if let Err(error) = move_point!(self.root(), rel, PrivateLook) {
+            return failed(error);
+        }
+        let (parent, number) = match self.open_folder_exact(crate::move_private::folder_of(rel)) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return PrivateLook::NoParent,
+            Err(error) => return failed(error),
+        };
+        let at = crate::move_private::NameAt {
+            fs: self,
+            parent: &parent,
+            rel,
+        };
+        match crate::move_private::look_named(&at) {
+            Ok(None) => PrivateLook::Absent { parent: number },
+            Ok(Some((entry, kind))) => PrivateLook::Occupied {
+                parent: number,
+                number: entry,
+                kind,
+            },
+            Err(error) => failed(error),
+        }
     }
 
     /// Classify a path through the sandbox; a missing leaf is a value.
@@ -871,6 +1197,26 @@ impl RootedFs {
         self.publish_text_judged(staged, judgment, text, durability)
     }
 
+    /// [`publish_staged_text_judged`](Self::publish_staged_text_judged),
+    /// answering beside the file's stat the whole number of the file the
+    /// name holds once the publication and its syncs are done, where that
+    /// file is proved to be the one this call published
+    /// ([`publish_text_judged_numbered`](Self::publish_text_judged_numbered)).
+    pub(crate) fn publish_staged_text_judged_numbered(
+        &self,
+        staged: StagedWrite,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<(FileStat, Option<FileNumber>), fs_ops::WriteFailure> {
+        self.judged_text_gates(&staged.rel, &judgment, text)?;
+        self.publish_text_judged_numbered(
+            staged,
+            judgment,
+            text,
+            fs_ops::Durability::ToTop(self.climb_top()),
+        )
+    }
+
     /// The answer of a staged write's commit, `committed` being whether its
     /// root and folder were still named and it published: a commit that
     /// published nothing answers the root's loss first, where the root is
@@ -935,7 +1281,7 @@ impl RootedFs {
     ) -> std::result::Result<fs_ops::Committed, fs_ops::WriteFailure> {
         use fs_ops::{Committed, PublishFailure, StagedCommit};
         let written = match committed {
-            Ok(StagedCommit::Published { written }) => written,
+            Ok(StagedCommit::Published { written, .. }) => written,
             Ok(StagedCommit::Unnamed) => return Err(self.unpublished(rel)),
             Err(PublishFailure::Call(failure)) => return Err(self.root_loss_first(failure)),
             Err(PublishFailure::AfterCall(error)) => {
@@ -1078,6 +1424,107 @@ impl RootedFs {
             &self.publish_point(&rel),
         );
         self.settle_reported(&rel, published)
+    }
+
+    /// [`publish_text_judged`](Self::publish_text_judged), answering beside
+    /// the stat the whole number of the file the path names after the
+    /// publication, where that file is proved to be the one this call
+    /// published. The temporary is pinned before its writable handle closes
+    /// ([`fs_ops::StagedStream::commit_text_judged_numbered_in`]), and the
+    /// pin is held through the rename, the folder's sync and the syncs
+    /// above it, and until the path has been looked at once more from the
+    /// root ([`pinned_at`](Self::pinned_at)). Where that look finds the
+    /// pinned file at the path, the number and the stat answered are both
+    /// read from the one handle the look opened, so a file's stat is never
+    /// answered beside another file's number. `None` is a pin that could
+    /// not be taken, and a path that by that look does not lead to the
+    /// pinned file; the stat is then the one
+    /// [`publish_text_judged`](Self::publish_text_judged) answers, of
+    /// whatever the path holds. Neither fails the write, which publishes,
+    /// syncs and settles exactly as that publication does. Its root check
+    /// comes after the look: a root replaced meanwhile is the write's
+    /// failure, with no number.
+    ///
+    /// Every number read of the write (the pin's, the last look's, and the
+    /// two of a judged read's last comparison) is made under one key, this
+    /// root and the file's path as a validated path is spelled, which is
+    /// the key an observation of the file reads by: a test build answers
+    /// all of them alike (`move_hooks`).
+    fn publish_text_judged_numbered(
+        &self,
+        staged: StagedWrite,
+        judgment: FileJudgment,
+        text: &str,
+        durability: fs_ops::Durability,
+    ) -> std::result::Result<(FileStat, Option<FileNumber>), fs_ops::WriteFailure> {
+        use fs_ops::StagedCommit;
+        let StagedWrite { rel, stream } = staged;
+        let (dir, rel_path) = self.resolve_io(&rel).map_err(fs_ops::WriteFailure::none)?;
+        let rel = fs_ops::rel_path_text(&rel_path);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let _scope = crate::move_hooks::scoped(self.root(), &rel);
+        let committed = stream.commit_text_judged_numbered_in(
+            &dir,
+            judgment,
+            text.as_bytes(),
+            durability,
+            &self.publish_point(&rel),
+        );
+        let (published, pin) = match committed {
+            Ok(StagedCommit::Published { pin, .. }) => (Ok(true), pin),
+            Ok(StagedCommit::Unnamed) => (Ok(false), None),
+            Err(failure) => (Err(failure), None),
+        };
+        // The pin is dropped only once the path has been looked at: until
+        // then no other file can answer the published file's number.
+        let proved = pin.and_then(|pin| self.pinned_at(&dir, &rel, &pin));
+        let stat = self.settle_reported(&rel, published)?;
+        Ok(match proved {
+            Some((stat, number)) => (stat, Some(number)),
+            None => (stat, None),
+        })
+    }
+
+    /// The last look of a numbered publication at the file it published:
+    /// whether `rel`, a root-relative path as [`fs_ops::rel_path_text`]
+    /// spells a validated one, leads from `root`, the root handle the write
+    /// went through, to the file `pin` holds, and that file's stat and whole
+    /// number where it does. The folders of `rel` are walked by their exact
+    /// spelling with no link followed ([`pass_way`](Self::pass_way)), and
+    /// the name is opened once, for its metadata alone
+    /// ([`crate::file_identity::open_entry_at`]). The pin keeps its file's
+    /// number from being given to another file, so a handle that answers
+    /// the pin's number is of the published file itself, and the stat
+    /// answered is read from that same handle. `None` is every other end: a
+    /// folder on the way that is gone, or is a link or anything but a
+    /// folder by now; a name that holds nothing, another kind of entry or
+    /// another file, as where the file's folder was renamed aside inside
+    /// the root and another put at its path; and a step that fails. Nothing
+    /// is written or synced, and every handle the look opened is dropped
+    /// before it answers.
+    fn pinned_at(
+        &self,
+        root: &cap_std::fs::Dir,
+        rel: &str,
+        pin: &crate::file_identity::FilePin,
+    ) -> Option<(FileStat, FileNumber)> {
+        use crate::file_identity::{open_entry_at, EntryAt};
+        move_point!(self.root(), rel, NumberedCompare).ok()?;
+        let (dirs, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let way = self.pass_way(root, dirs).ok()?;
+        if way.end != WayEnd::Whole {
+            return None;
+        }
+        let folder = way.into_last(root).ok()?;
+        let EntryAt::File(named) = open_entry_at(&folder, std::ffi::OsStr::new(leaf)).ok()? else {
+            return None;
+        };
+        let number = self.number_at(rel, || FileNumber::of_handle(&named)).ok()?;
+        if number != pin.number() {
+            return None;
+        }
+        let meta = cap_std::fs::File::from_std(named).metadata().ok()?;
+        Some((file_stat_from_cap(&meta), number))
     }
 
     /// Judge the regular file at `rel` for a replace that publishes later
@@ -2147,8 +2594,6 @@ impl RootedFs {
     /// following a link and without blocking. The root is checked first, so
     /// a lost root is never read as an absent file.
     pub(crate) fn look(&self, rel: &str) -> Look {
-        use std::io::Read;
-
         // The root's check comes first: a remount it adopts replaces the
         // handle the look then reads through.
         if let Err(error) = self.ensure_root_available() {
@@ -2158,12 +2603,12 @@ impl RootedFs {
             Ok(resolved) => resolved,
             Err(error) => return Look::CannotBeRead { error, stat: None },
         };
-        let Some(leaf) = rel_path.file_name() else {
+        if rel_path.file_name().is_none() {
             return Look::CannotBeRead {
                 error: ChanError::PathEmpty,
                 stat: None,
             };
-        };
+        }
         let folder = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => dir.open_dir(parent),
             None => dir.try_clone(),
@@ -2182,34 +2627,69 @@ impl RootedFs {
         };
         #[cfg(unix)]
         let way = way_to(&dir, &rel_path, &folder);
+        let at = LookAt {
+            #[cfg(unix)]
+            root: dir,
+            #[cfg(unix)]
+            way,
+        };
+        self.look_in(rel, &rel_path, folder, at)
+    }
+
+    /// The look at the file `rel_path` names, from its opened folder on:
+    /// `folder` is the directory the file's name is looked at in, however
+    /// the caller reached it, and `at` what the caller found on the way
+    /// there. The name is looked at with no link followed, opened without
+    /// following a link and without blocking, and read whole through that
+    /// one handle between two stats that agree, within the look's bound
+    /// and through its text gate, with every answer of [`look`](Self::look).
+    fn look_in(
+        &self,
+        rel: &str,
+        rel_path: &std::path::Path,
+        folder: cap_std::fs::Dir,
+        at: LookAt,
+    ) -> Look {
+        use std::io::Read;
+
+        #[cfg(not(unix))]
+        let LookAt {} = at;
+        let Some(leaf) = rel_path.file_name() else {
+            return Look::CannotBeRead {
+                error: ChanError::PathEmpty,
+                stat: None,
+            };
+        };
         let named = match folder.symlink_metadata(leaf) {
             Ok(named) => named,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.absent(map_cap_err(error, &rel_path));
+                return self.absent(map_cap_err(error, rel_path));
             }
-            Err(error) => return stat_failed(error, &rel_path, None),
+            Err(error) => return stat_failed(error, rel_path, None),
         };
-        if let Err(error) = look_regular_file(&named, rel, &rel_path) {
+        if let Err(error) = look_regular_file(&named, rel, rel_path) {
             return Look::CannotBeRead {
                 error,
                 stat: Some(file_stat_from_cap(&named)),
             };
         }
-        let mut file = match open_to_look(&folder, leaf) {
+        let opened =
+            move_point!(self.root(), rel, ObserveOpen).and_then(|()| open_to_look(&folder, leaf));
+        let mut file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.absent(map_cap_err(error, &rel_path));
+                return self.absent(map_cap_err(error, rel_path));
             }
             Err(error) => {
                 return Look::CannotBeRead {
-                    error: map_cap_err(error, &rel_path),
+                    error: map_cap_err(error, rel_path),
                     stat: Some(file_stat_from_cap(&named)),
                 }
             }
         };
         let first = match self.look_stat(&file, rel, LookStat::First) {
             Ok(first) => first,
-            Err(error) => return stat_failed(error, &rel_path, Some(file_stat_from_cap(&named))),
+            Err(error) => return stat_failed(error, rel_path, Some(file_stat_from_cap(&named))),
         };
         // Taken now, before the first byte is read, as the chunked read takes
         // it: on Windows the change time is the live handle's, not the
@@ -2217,10 +2697,10 @@ impl RootedFs {
         // made during the read.
         let changed = match self.look_change_time(&file, &first, rel, LookStat::First) {
             Ok(changed) => changed,
-            Err(error) => return stat_failed(error, &rel_path, Some(file_stat_from_cap(&first))),
+            Err(error) => return stat_failed(error, rel_path, Some(file_stat_from_cap(&first))),
         };
         let stat = file_stat_from_cap(&first);
-        if let Err(error) = look_regular_file(&first, rel, &rel_path) {
+        if let Err(error) = look_regular_file(&first, rel, rel_path) {
             return Look::CannotBeRead {
                 error,
                 stat: Some(stat),
@@ -2238,7 +2718,7 @@ impl RootedFs {
             }
             Err(error) => {
                 return Look::CannotBeRead {
-                    error: map_cap_err(error, &rel_path),
+                    error: map_cap_err(error, rel_path),
                     stat: Some(stat),
                 }
             }
@@ -2248,27 +2728,26 @@ impl RootedFs {
         let bound = crate::workspace::RECOVERY_RECORD_LIMIT;
         if stat.size > bound {
             return Look::CannotBeRead {
-                error: ChanError::Io(format!(
-                    "{rel} holds {} bytes, over the {bound} a look reads",
-                    stat.size
-                )),
+                error: ChanError::Io(past_the_look_bound(rel, stat.size)),
                 stat: Some(stat),
             };
         }
         let mut bytes = Vec::with_capacity(usize::try_from(stat.size).unwrap_or(0));
-        if let Err(error) = file.by_ref().take(bound + 1).read_to_end(&mut bytes) {
+        let read = move_point!(self.root(), rel, ObserveRead)
+            .and_then(|()| file.by_ref().take(bound + 1).read_to_end(&mut bytes));
+        if let Err(error) = read {
             return Look::CannotBeRead {
-                error: map_cap_err(error, &rel_path),
+                error: map_cap_err(error, rel_path),
                 stat: Some(stat),
             };
         }
         let second = match self.look_stat(&file, rel, LookStat::Second) {
             Ok(second) => second,
-            Err(error) => return stat_failed(error, &rel_path, Some(stat)),
+            Err(error) => return stat_failed(error, rel_path, Some(stat)),
         };
         let changed_since = match self.look_change_time(&file, &second, rel, LookStat::Second) {
             Ok(now) => now != changed,
-            Err(error) => return stat_failed(error, &rel_path, Some(stat)),
+            Err(error) => return stat_failed(error, rel_path, Some(stat)),
         };
         if second.len() != first.len()
             || mtime_ns_cap(&second) != mtime_ns_cap(&first)
@@ -2312,11 +2791,11 @@ impl RootedFs {
             leaf: leaf.to_os_string(),
             id,
             #[cfg(unix)]
-            root: dir,
+            root: at.root,
             #[cfg(unix)]
             root_path: self.root_path.clone(),
             #[cfg(unix)]
-            way,
+            way: at.way,
             top: self.climb_top(),
         })
     }
@@ -2327,6 +2806,641 @@ impl RootedFs {
         match self.ensure_root_available() {
             Ok(()) => Look::Absent(error),
             Err(lost) => root_unanswered(lost),
+        }
+    }
+
+    /// Observe the regular file `rel` names ([`Observation`]): read it
+    /// whole, and prove that `rel`, by its exact spelling and with no link
+    /// followed, named that one file in this root's own volume from before
+    /// the read until after it. `rel` is a root-relative path as
+    /// [`fs_ops::rel_path_text`] spells a validated one. In this sequence:
+    ///
+    /// 1. The root's check ([`root_stands`](Self::root_stands)).
+    /// 2. The root handle is taken, and its volume read.
+    /// 3. A walk from that handle through each folder of `rel`
+    ///    ([`pass_way`](Self::pass_way)). Each folder passed is proved
+    ///    three ways: its folder lists its name byte for byte; its name and
+    ///    the handle it was passed through answer one whole number
+    ///    ([`passed_number`](Self::passed_number)), which is kept; and it
+    ///    lies in the root's volume ([`same_domain`]).
+    /// 4. The file: its folder lists its name byte for byte; its name,
+    ///    looked at with no link followed, holds a regular file; it is read
+    ///    as [`look`](Self::look) reads a file, from that folder's handle;
+    ///    the handle it was read through answers the number its name
+    ///    answered; and it lies in the root's volume itself, since a file
+    ///    can be a mount point of its own.
+    /// 5. A second walk from the same root handle: every folder listed,
+    ///    numbered and placed in the root's volume again, each number the
+    ///    one kept; the file's name listed again, then opened once with no
+    ///    link followed, that one handle answering the number kept and
+    ///    lying in the root's volume; and the root handle's volume read
+    ///    again, the one step 2 read.
+    /// 6. The root's check again, and the root handle still the one taken.
+    ///
+    /// The second walk reads each volume from a handle it opened itself,
+    /// through the name as it stands by then. A mount put over a folder or
+    /// over the file since the first walk leaves the entry its number and
+    /// changes the mount its name leads through, and only such a handle
+    /// shows that. The root is another matter: both walks start at the
+    /// root handle, and a walk that starts at a handle never crosses a
+    /// mount put over that handle's own path, so no folder and no file is
+    /// reached through a mount put over the root's own path. What the
+    /// second read of the root handle's volume can find is that volume
+    /// answering differently, or not at all. Whether the root's path still
+    /// holds the directory the handle is, by its number, is the last
+    /// check's rule ([`root_moved`](Self::root_moved)).
+    ///
+    /// A name listed only in another spelling, a name that holds the wrong
+    /// kind of entry, a folder or the file outside the root's volume, and a
+    /// file a look cannot read as text are answered as soon as they are
+    /// found. A name is not there only where its folder does not list it
+    /// and a look at it, made after that listing, finds nothing; that is
+    /// answered only after the root's check passed again. Anything that
+    /// fails, and two looks at one name that disagree before the file is
+    /// read, are a fault; a difference the second walk or the last check
+    /// finds is a change. No error is ever answered as absence, and none as
+    /// a file.
+    ///
+    /// Every directory handle the walks opened is dropped before the answer:
+    /// a file read keeps the one handle it was read through.
+    pub(crate) fn observe_named(&self, rel: &str) -> Observation {
+        let failed = |cause: Unobserved, doing: &str, error: std::io::Error| {
+            let context = format!("observing {rel}: {doing}");
+            Observation::Unobserved(cause, ChanError::io_with_context(error, context))
+        };
+        let differs = |cause: Unobserved, how: &str| {
+            Observation::Unobserved(cause, ChanError::Io(format!("observing {rel}: {how}")))
+        };
+
+        if let Err(error) = self.root_stands() {
+            return Observation::Unobserved(Unobserved::Fault, error);
+        }
+        let (root, root_number) = self.root_held();
+        let Some(root_number) = root_number else {
+            let how = "the workspace root answered no file number when it was opened";
+            return differs(Unobserved::Fault, how);
+        };
+        let root_domain = match self.domain_at("", &*root) {
+            Ok(domain) => domain,
+            Err(error) => {
+                let doing = "reading the volume that holds the workspace root";
+                return failed(Unobserved::Fault, doing, error);
+            }
+        };
+        let (dirs, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let leaf_name = std::ffi::OsStr::new(leaf);
+
+        let walked = self.walk_proved(&root, dirs, leaf, rel, &root_domain);
+        let (way, numbers) = match walked {
+            Ok(walked) => walked,
+            Err(WalkEnd::Unproved(Unproved::Absent)) => {
+                return self
+                    .root_moved(rel, &root)
+                    .unwrap_or(Observation::Unproved(Unproved::Absent));
+            }
+            Err(WalkEnd::Unproved(why)) => return Observation::Unproved(why),
+            Err(WalkEnd::Differs(how)) => return differs(Unobserved::Fault, how),
+            Err(WalkEnd::Failed(doing, error)) => return failed(Unobserved::Fault, doing, error),
+        };
+        let folder = match way.into_last(&root) {
+            Ok(folder) => folder,
+            Err(error) => return failed(Unobserved::Fault, "keeping its folder's handle", error),
+        };
+
+        let named = match self.number_at(rel, || FileNumber::at(&folder, leaf_name)) {
+            Ok(Some((named, EntryKind3::File))) => named,
+            Ok(Some(_)) => return Observation::Unproved(Unproved::Kind),
+            Ok(None) => {
+                let how = "its name was listed and then held nothing";
+                return differs(Unobserved::Fault, how);
+            }
+            Err(error) => return failed(Unobserved::Fault, "looking at its name", error),
+        };
+        let at = LookAt {
+            #[cfg(unix)]
+            root: Arc::clone(&root),
+            #[cfg(unix)]
+            way: None,
+        };
+        let looked = match self.look_in(rel, std::path::Path::new(rel), folder, at) {
+            Look::Present(looked) => looked,
+            Look::CannotBeRead { error, stat } => {
+                // The look's bound and its text gate say what the file is;
+                // every other refusal is a step that failed.
+                let gated = match (&error, &stat) {
+                    (ChanError::NotEditableText(_), _) => true,
+                    (ChanError::Io(said), Some(stat)) => {
+                        *said == past_the_look_bound(rel, stat.size)
+                    }
+                    _ => false,
+                };
+                if gated {
+                    return Observation::Unproved(Unproved::CannotBeRead);
+                }
+                return Observation::Unobserved(Unobserved::Fault, error);
+            }
+            Look::Absent(error) | Look::NoLook(error) => {
+                return Observation::Unobserved(Unobserved::Fault, error);
+            }
+        };
+        match self.number_at(rel, || looked.file_number()) {
+            Ok(held) if held == named => {}
+            Ok(_) => {
+                let how = "its name and the handle it was read through are two files";
+                return differs(Unobserved::Fault, how);
+            }
+            Err(error) => {
+                let doing = "reading the number of the handle it was read through";
+                return failed(Unobserved::Fault, doing, error);
+            }
+        }
+        match self.domain_at(rel, &looked.file) {
+            Ok(domain) if same_domain(&root_domain, &domain) => {}
+            Ok(_) => return Observation::Unproved(Unproved::Domain),
+            Err(error) => {
+                return failed(Unobserved::Fault, "reading the volume that holds it", error);
+            }
+        }
+        let read = looked.into_read(
+            named,
+            ObservedRoot {
+                number: root_number,
+                domain: root_domain,
+            },
+        );
+
+        if let Err(error) = move_point!(self.root(), rel, ObserveRewalk) {
+            return failed(Unobserved::Fault, "walking to it again", error);
+        }
+        match self.walk_proved(&root, dirs, leaf, rel, &read.root.domain) {
+            Ok((way, again)) => {
+                if again != numbers {
+                    let how = "a folder on the way to it is another directory";
+                    return differs(Unobserved::Changed, how);
+                }
+                let folder = match way.into_last(&root) {
+                    Ok(folder) => folder,
+                    Err(error) => {
+                        let doing = "keeping its folder's handle again";
+                        return failed(Unobserved::Fault, doing, error);
+                    }
+                };
+                // The name is opened, not only looked at: a mount put over
+                // the file since it was read leaves the name its number,
+                // and only a handle opened through the name tells where the
+                // name leads by now.
+                let closing = self.number_at(rel, || {
+                    use crate::file_identity::{open_entry_at, EntryAt};
+                    Ok(match open_entry_at(&folder, leaf_name)? {
+                        EntryAt::File(opened) => Some((FileNumber::of_handle(&opened)?, opened)),
+                        _ => None,
+                    })
+                });
+                let opened = match closing {
+                    Ok(Some((again, opened))) if again == read.number => opened,
+                    Ok(_) => return differs(Unobserved::Changed, "its name holds another entry"),
+                    Err(error) => {
+                        return failed(Unobserved::Fault, "looking at its name again", error);
+                    }
+                };
+                match self.domain_at(rel, &opened) {
+                    Ok(domain) if same_domain(&read.root.domain, &domain) => {}
+                    Ok(_) => {
+                        let how = "its name leads to another volume than it was read in";
+                        return differs(Unobserved::Changed, how);
+                    }
+                    Err(error) => {
+                        let doing = "reading the volume its name leads to";
+                        return failed(Unobserved::Fault, doing, error);
+                    }
+                }
+            }
+            Err(WalkEnd::Failed(doing, error)) => return failed(Unobserved::Fault, doing, error),
+            Err(WalkEnd::Unproved(_) | WalkEnd::Differs(_)) => {
+                let how = "the way to it is not what it was when it was read";
+                return differs(Unobserved::Changed, how);
+            }
+        }
+        match self.domain_at("", &*root) {
+            Ok(domain) if same_domain(&read.root.domain, &domain) => {}
+            Ok(_) => {
+                let how = "the workspace root answers another volume than it did before the read";
+                return differs(Unobserved::Changed, how);
+            }
+            Err(error) => {
+                let doing = "reading the volume that holds the workspace root again";
+                return failed(Unobserved::Fault, doing, error);
+            }
+        }
+
+        if let Some(moved) = self.root_moved(rel, &root) {
+            return moved;
+        }
+        Observation::Read(Box::new(read))
+    }
+
+    /// The check that closes an observation of `rel` made through the root
+    /// handle `root`: the root's check ([`root_stands`](Self::root_stands)),
+    /// and this value's root handle still that same one. `None` where both
+    /// hold; otherwise what the observation answers in place of what it
+    /// found: a change where another directory, or nothing, is at the
+    /// root's path or the root was opened again, and a fault where the check
+    /// itself failed.
+    fn root_moved(&self, rel: &str, root: &Arc<cap_std::fs::Dir>) -> Option<Observation> {
+        self.root_changed(rel, root)
+            .map(|(cause, error)| Observation::Unobserved(cause, error))
+    }
+
+    /// What [`root_moved`](Self::root_moved) found, as the cause and the
+    /// error an observation of either kind answers it with.
+    fn root_changed(
+        &self,
+        rel: &str,
+        root: &Arc<cap_std::fs::Dir>,
+    ) -> Option<(Unobserved, ChanError)> {
+        if let Err(error) = self.root_stands() {
+            let cause = match error {
+                ChanError::RootUnavailable { .. } | ChanError::Io(_) => Unobserved::Fault,
+                _ => Unobserved::Changed,
+            };
+            return Some((cause, error));
+        }
+        if !Arc::ptr_eq(root, &self.dir()) {
+            return Some((
+                Unobserved::Changed,
+                ChanError::Io(format!(
+                    "observing {rel}: the workspace root was opened again meanwhile"
+                )),
+            ));
+        }
+        None
+    }
+
+    /// Observe the entry at `rel`, a root-relative path as
+    /// [`fs_ops::rel_path_text`] spells a validated one, without reading
+    /// it: [`observe_named`](Self::observe_named) for a name whose bytes
+    /// are not the question, a regular file's or, with `folder`, a
+    /// folder's. It changes nothing and syncs nothing, and makes that
+    /// observation's steps in their sequence with the read left out:
+    ///
+    /// 1. The root's check ([`root_stands`](Self::root_stands)).
+    /// 2. The root handle, and the read of its volume.
+    /// 3. A first walk from that handle that follows no link, every folder
+    ///    on the way listed by its exact spelling, numbered and placed in
+    ///    the root's volume, and then the name listed by its exact
+    ///    spelling ([`walk_proved`](Self::walk_proved)).
+    /// 4. The name, looked at with no link followed, holds an entry of the
+    ///    kind asked; it is opened once for its metadata alone, and that
+    ///    one handle answers the number the look answered and lies in the
+    ///    root's volume, since an entry can be a mount point of its own.
+    /// 5. A second walk from the same root handle, each folder's number
+    ///    the one kept; the name opened once more, that one handle
+    ///    answering the number kept and lying in the root's volume; and the
+    ///    root handle's volume read again.
+    /// 6. The root's check again, and the root handle still the one taken.
+    ///
+    /// A name listed only in another spelling, a name that holds an entry
+    /// of another kind, and a folder or the entry outside the root's
+    /// volume are answered as soon as they are found. A name is not there
+    /// only where its folder does not list it and a look made after that
+    /// listing finds nothing, which is answered once the root's check
+    /// passed again. Anything that fails, two looks at one name that
+    /// disagree, and a difference the second walk or the last check
+    /// finds, are no observation. No error is ever answered as absence,
+    /// and none as an entry. No handle is kept.
+    pub(crate) fn observe_entry(&self, rel: &str, folder: bool) -> EntryObservation {
+        let failed = |doing: &str, error: std::io::Error| {
+            let context = format!("observing {rel}: {doing}");
+            EntryObservation::Unobserved(ChanError::io_with_context(error, context))
+        };
+        let differs = |how: &str| {
+            EntryObservation::Unobserved(ChanError::Io(format!("observing {rel}: {how}")))
+        };
+        let moved = |root: &Arc<cap_std::fs::Dir>| {
+            self.root_changed(rel, root)
+                .map(|(_, error)| EntryObservation::Unobserved(error))
+        };
+
+        if let Err(error) = self.root_stands() {
+            return EntryObservation::Unobserved(error);
+        }
+        let root = self.dir();
+        let root_domain = match self.domain_at("", &*root) {
+            Ok(domain) => domain,
+            Err(error) => {
+                let doing = "reading the volume that holds the workspace root";
+                return failed(doing, error);
+            }
+        };
+        let (dirs, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let leaf_name = std::ffi::OsStr::new(leaf);
+        let wanted = if folder {
+            EntryKind3::Directory
+        } else {
+            EntryKind3::File
+        };
+
+        let (way, numbers) = match self.walk_proved(&root, dirs, leaf, rel, &root_domain) {
+            Ok(walked) => walked,
+            Err(WalkEnd::Unproved(Unproved::Absent)) => {
+                return moved(&root).unwrap_or(EntryObservation::Unproved(Unproved::Absent));
+            }
+            Err(WalkEnd::Unproved(why)) => return EntryObservation::Unproved(why),
+            Err(WalkEnd::Differs(how)) => return differs(how),
+            Err(WalkEnd::Failed(doing, error)) => return failed(doing, error),
+        };
+        let at = match way.into_last(&root) {
+            Ok(at) => at,
+            Err(error) => return failed("keeping its folder's handle", error),
+        };
+        let named = match self.number_at(rel, || FileNumber::at(&at, leaf_name)) {
+            Ok(Some((named, kind))) if kind == wanted => named,
+            Ok(Some(_)) => return EntryObservation::Unproved(Unproved::Kind),
+            Ok(None) => {
+                let how = "its name was listed and then held nothing";
+                return differs(how);
+            }
+            Err(error) => return failed("looking at its name", error),
+        };
+        let opened = match self.entry_opened(rel, &at, leaf_name, folder) {
+            Ok(Some((held, opened))) if held == named => opened,
+            Ok(_) => {
+                let how = "its name and the handle it was opened through are two entries";
+                return differs(how);
+            }
+            Err(error) => return failed("opening its name", error),
+        };
+        match self.domain_at(rel, &opened) {
+            Ok(domain) if same_domain(&root_domain, &domain) => {}
+            Ok(_) => return EntryObservation::Unproved(Unproved::Domain),
+            Err(error) => {
+                return failed("reading the volume that holds it", error);
+            }
+        }
+        drop((opened, at));
+
+        if let Err(error) = move_point!(self.root(), rel, ObserveRewalk) {
+            return failed("walking to it again", error);
+        }
+        match self.walk_proved(&root, dirs, leaf, rel, &root_domain) {
+            Ok((way, again)) => {
+                if again != numbers {
+                    let how = "a folder on the way to it is another directory";
+                    return differs(how);
+                }
+                let at = match way.into_last(&root) {
+                    Ok(at) => at,
+                    Err(error) => {
+                        let doing = "keeping its folder's handle again";
+                        return failed(doing, error);
+                    }
+                };
+                // The name is opened, not only looked at: a mount put over
+                // the entry since the first walk leaves the name its
+                // number, and only a handle opened through the name tells
+                // where the name leads by now.
+                let opened = match self.entry_opened(rel, &at, leaf_name, folder) {
+                    Ok(Some((again, opened))) if again == named => opened,
+                    Ok(_) => return differs("its name holds another entry"),
+                    Err(error) => {
+                        return failed("looking at its name again", error);
+                    }
+                };
+                match self.domain_at(rel, &opened) {
+                    Ok(domain) if same_domain(&root_domain, &domain) => {}
+                    Ok(_) => {
+                        let how = "its name leads to another volume than it was found in";
+                        return differs(how);
+                    }
+                    Err(error) => {
+                        let doing = "reading the volume its name leads to";
+                        return failed(doing, error);
+                    }
+                }
+            }
+            Err(WalkEnd::Failed(doing, error)) => return failed(doing, error),
+            Err(WalkEnd::Unproved(_) | WalkEnd::Differs(_)) => {
+                let how = "the way to it is not what it was when it was found";
+                return differs(how);
+            }
+        }
+        match self.domain_at("", &*root) {
+            Ok(domain) if same_domain(&root_domain, &domain) => {}
+            Ok(_) => {
+                let how = "the workspace root answers another volume than it did before the look";
+                return differs(how);
+            }
+            Err(error) => {
+                let doing = "reading the volume that holds the workspace root again";
+                return failed(doing, error);
+            }
+        }
+
+        if let Some(moved) = moved(&root) {
+            return moved;
+        }
+        EntryObservation::Found(named)
+    }
+
+    /// Open the entry `leaf` names in `at` once, with no link followed and
+    /// for its metadata alone ([`crate::file_identity::open_entry_at`]),
+    /// and answer the handle with the whole number read from it, in one
+    /// [`number_at`](Self::number_at) call for `rel`, the entry's
+    /// root-relative path. `Ok(None)` is a name that holds nothing, or
+    /// anything but a regular file, or with `folder` anything but a
+    /// directory.
+    fn entry_opened(
+        &self,
+        rel: &str,
+        at: &cap_std::fs::Dir,
+        leaf: &std::ffi::OsStr,
+        folder: bool,
+    ) -> std::io::Result<Option<(FileNumber, std::fs::File)>> {
+        use crate::file_identity::{open_entry_at, EntryAt};
+        self.number_at(rel, || {
+            let opened = match open_entry_at(at, leaf)? {
+                EntryAt::File(opened) if !folder => opened,
+                EntryAt::Directory(opened) if folder => opened,
+                _ => return Ok(None),
+            };
+            Ok(Some((FileNumber::of_handle(&opened)?, opened)))
+        })
+    }
+
+    /// One walk of an observation: from `root` through each folder of
+    /// `dirs` to the name `leaf`, whose root-relative path is `rel`. Each
+    /// folder passed has its name listed by exact spelling in its own
+    /// folder ([`listed`](Self::listed)), its whole number proved
+    /// ([`passed_number`](Self::passed_number)) and its volume, read from
+    /// the handle this walk passed it through, held to `domain`, the root's
+    /// ([`same_domain`]); then the name the walk ended at, the leaf or a
+    /// folder that is not there, is listed the same way, and a name its
+    /// folder does not list is looked at once more before it is answered
+    /// absent. `Ok` is every folder passed and proved and the leaf listed
+    /// exactly: the way, and each folder's number, nearest the root first.
+    fn walk_proved(
+        &self,
+        root: &cap_std::fs::Dir,
+        dirs: &str,
+        leaf: &str,
+        rel: &str,
+        domain: &RawDomain,
+    ) -> std::result::Result<(Way, Vec<FileNumber>), WalkEnd> {
+        let way = self
+            .pass_way(root, dirs)
+            .map_err(|error| WalkEnd::Failed("walking the folders on the way", error))?;
+        let mut numbers = Vec::with_capacity(way.passed.len());
+        // The folder the next name is in, and how that folder is itself
+        // named where it is not the root: its own folder's handle and its
+        // root-relative path.
+        let mut at = root;
+        let mut named = None;
+        let mut start = 0;
+        for passed in &way.passed {
+            let prefix = &dirs[..passed.upto];
+            let name = &dirs[start..passed.upto];
+            match self.listed(at, named, prefix, name)? {
+                Listing::Exact => {}
+                Listing::Respelled => return Err(WalkEnd::Unproved(Unproved::Spelling)),
+                // The walk found the folder by this name: a listing that
+                // holds it in no spelling is a second look that disagrees.
+                Listing::Missing => {
+                    let how = "a folder on the way was passed through and is not listed";
+                    return Err(WalkEnd::Differs(how));
+                }
+            }
+            match self.passed_number(prefix, at, std::ffi::OsStr::new(name), &passed.dir) {
+                Ok(Some(number)) => numbers.push(number),
+                Ok(None) => {
+                    let how = "a folder on the way was passed through and then was none";
+                    return Err(WalkEnd::Differs(how));
+                }
+                Err(error) => {
+                    let doing = "reading the number of a folder on the way";
+                    return Err(WalkEnd::Failed(doing, error));
+                }
+            }
+            let read = self.domain_at(prefix, &passed.dir).map_err(|error| {
+                WalkEnd::Failed("reading the volume that holds a folder on the way", error)
+            })?;
+            if !same_domain(domain, &read) {
+                return Err(WalkEnd::Unproved(Unproved::Domain));
+            }
+            named = Some((at, prefix));
+            at = &passed.dir;
+            start = passed.upto + 1;
+        }
+        let (next_rel, next) = match way.end {
+            WayEnd::Whole => (rel, leaf),
+            WayEnd::Short => {
+                let upto = dirs[start..]
+                    .find('/')
+                    .map_or(dirs.len(), |slash| start + slash);
+                (&dirs[..upto], &dirs[start..upto])
+            }
+            WayEnd::Blocked => return Err(WalkEnd::Unproved(Unproved::Kind)),
+        };
+        match (way.end, self.listed(at, named, next_rel, next)?) {
+            (WayEnd::Whole, Listing::Exact) => Ok((way, numbers)),
+            // A sibling in another case may be a distinct name. Only a
+            // lookup tells whether the requested spelling resolves.
+            (_, listing @ (Listing::Missing | Listing::Respelled)) => {
+                let name = std::ffi::OsStr::new(next);
+                match self.number_at(next_rel, || FileNumber::at(at, name)) {
+                    Ok(None) => Err(WalkEnd::Unproved(Unproved::Absent)),
+                    Ok(Some(_)) if matches!(listing, Listing::Respelled) => {
+                        Err(WalkEnd::Unproved(Unproved::Spelling))
+                    }
+                    Ok(Some(_)) => Err(WalkEnd::Differs(
+                        "a name its folder does not list holds an entry",
+                    )),
+                    Err(error) => {
+                        let doing = "looking at a name its folder does not list";
+                        Err(WalkEnd::Failed(doing, error))
+                    }
+                }
+            }
+            (_, Listing::Exact) => Err(WalkEnd::Differs(
+                "a folder on the way held nothing and then was listed",
+            )),
+        }
+    }
+
+    /// The listing proof of one name: how the folder `at` lists `name`,
+    /// whose root-relative path is `rel`. The folder is listed entry by
+    /// entry, nothing kept, until an entry is `name` byte for byte. `named`
+    /// says how `at` is itself named where it is not the root: the handle
+    /// of its own folder and its root-relative path, by which a handle that
+    /// can list it is opened where `at` cannot
+    /// ([`readable`](Self::readable)).
+    fn listed(
+        &self,
+        at: &cap_std::fs::Dir,
+        named: Option<(&cap_std::fs::Dir, &str)>,
+        rel: &str,
+        name: &str,
+    ) -> std::result::Result<Listing, WalkEnd> {
+        let failed = |error| WalkEnd::Failed("listing a folder on the way", error);
+        let readable = self.readable(at, named)?;
+        let at = readable.as_ref().unwrap_or(at);
+        let entries = move_point!(self.root(), rel, ObserveList).and_then(|()| at.entries());
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => return Err(failed(error)),
+        };
+        let folded = name.to_lowercase();
+        let mut respelled = false;
+        for entry in entries {
+            let listed = entry.map_err(failed)?.file_name();
+            if listed.as_os_str() == std::ffi::OsStr::new(name) {
+                return Ok(Listing::Exact);
+            }
+            respelled |= listed
+                .to_str()
+                .is_some_and(|listed| listed.to_lowercase() == folded);
+        }
+        Ok(if respelled {
+            Listing::Respelled
+        } else {
+            Listing::Missing
+        })
+    }
+
+    /// A handle that can list the folder `at`, where `at` itself cannot:
+    /// on Linux, Android and FreeBSD a walk passes a folder through a handle
+    /// that searches it and cannot list it, so the folder is opened again
+    /// to be read, by its name in its own folder (`named`: that folder's
+    /// handle and the root-relative path of `at`), and only as the
+    /// directory `at` holds ([`crate::file_identity::open_dir_at`]). `None`
+    /// where `at` lists itself: the root, and every folder on the other
+    /// platforms, whose walk passes each folder through a handle that reads
+    /// it.
+    fn readable(
+        &self,
+        at: &cap_std::fs::Dir,
+        named: Option<(&cap_std::fs::Dir, &str)>,
+    ) -> std::result::Result<Option<cap_std::fs::Dir>, WalkEnd> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+        {
+            let Some((folder, prefix)) = named else {
+                return Ok(None);
+            };
+            let failed = |error| WalkEnd::Failed("opening a folder on the way to list it", error);
+            move_point!(self.root(), prefix, ObserveOpenDir).map_err(failed)?;
+            let node = crate::file_identity::dir_node(at).map_err(failed)?;
+            let own = prefix.rsplit('/').next().unwrap_or(prefix);
+            let opened = crate::file_identity::open_dir_at(folder, std::ffi::OsStr::new(own), node);
+            match opened.map_err(failed)? {
+                Some(dir) => Ok(Some(dir)),
+                None => Err(WalkEnd::Differs(
+                    "a folder on the way was replaced while it was walked",
+                )),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+        {
+            let _ = (at, named);
+            Ok(None)
         }
     }
 
@@ -2679,6 +3793,29 @@ impl RootedFs {
             .stage_atomic_stream(rel, AtomicWriteKind::Text, |_| Ok(()))
             .map_err(fs_ops::WriteFailure::none)?;
         self.publish_text_judged(
+            staged,
+            judgment,
+            text,
+            fs_ops::Durability::ToTop(self.climb_top()),
+        )
+    }
+
+    /// [`write_text_judged_reported`](Self::write_text_judged_reported),
+    /// answering beside the file's stat the whole number of the file the
+    /// name holds once the publication and its syncs are done, where that
+    /// file is proved to be the one this call published
+    /// ([`publish_text_judged_numbered`](Self::publish_text_judged_numbered)).
+    pub(crate) fn write_text_judged_numbered(
+        &self,
+        rel: &str,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<(FileStat, Option<FileNumber>), fs_ops::WriteFailure> {
+        self.judged_text_gates(rel, &judgment, text)?;
+        let staged = self
+            .stage_atomic_stream(rel, AtomicWriteKind::Text, |_| Ok(()))
+            .map_err(fs_ops::WriteFailure::none)?;
+        self.publish_text_judged_numbered(
             staged,
             judgment,
             text,
@@ -3904,6 +5041,43 @@ impl RootedFs {
             }
         }
         Ok(true)
+    }
+
+    /// Whether the rename `look` planned changes only how its entry's name
+    /// is stored: the rule the commit of a rename applies to a destination
+    /// that is the source itself ([`commit_rename`](Self::commit_rename)).
+    /// A destination that names nothing, and the same path, are no such
+    /// change. On Unix it is one where the two leaves differ, the two paths
+    /// are equal without case, and the source is a directory, a file with
+    /// one name, or a file whose new spelling has no entry of its own
+    /// ([`changes_stored_case`](Self::changes_stored_case)): a hard link to
+    /// the source, and a parent spelled in another case with the leaf
+    /// unchanged, are not. Off Unix it is one where the two leaves differ.
+    /// The Unix rule looks at the source and lists the destination's
+    /// folder; nothing is changed.
+    pub(crate) fn is_case_change(&self, look: &RenameLook) -> Result<bool> {
+        if look.same_path {
+            return Ok(false);
+        }
+        let from = self.rel(&look.from)?;
+        let to = self.rel(&look.to)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if from.parent() == to.parent()
+            && crate::move_hooks::fed_case_only(self.root(), &fs_ops::rel_path_text(&from))
+        {
+            return Ok(true);
+        }
+        if !matches!(look.destination, RenameDestination::Source { .. }) {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            self.changes_stored_case(&from, &to)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(from.file_name() != to.file_name())
+        }
     }
 
     /// Duplicate a regular file or subtree; the destination must not exist.
@@ -5154,7 +6328,7 @@ pub(crate) mod name_limits {
 /// refusal: what Linux, the BSDs and macOS take for one name, and no more
 /// UTF-16 units than Windows takes, since a character never needs more
 /// UTF-16 units than UTF-8 bytes.
-const NAME_MAX_BYTES: usize = 255;
+pub(crate) const NAME_MAX_BYTES: usize = 255;
 
 /// How many bytes shorter each try after a name refused as too long is.
 const SHORTEN_STEP: usize = 16;
@@ -5165,7 +6339,11 @@ const SHORTEN_STEP: usize = 16;
 /// a stem of `limit` bytes or more at the start of `leaf` names it still. A
 /// name that is not UTF-8 is read lossily first, which only a name shorter
 /// than `limit` can avoid.
-fn beside_leaf_within(leaf: &std::ffi::OsStr, n: u32, limit: usize) -> std::ffi::OsString {
+pub(crate) fn beside_leaf_within(
+    leaf: &std::ffi::OsStr,
+    n: u32,
+    limit: usize,
+) -> std::ffi::OsString {
     let whole = beside_leaf(leaf, n);
     if whole.len() <= limit {
         return whole;
@@ -5267,6 +6445,12 @@ impl RenameLook {
     /// Whether the two paths are the same path, which no rename moves.
     pub(crate) fn is_noop(&self) -> bool {
         self.same_path
+    }
+
+    /// The folder that holds the destination's name, by its identity as
+    /// the plan read it from the handle it opened that folder with.
+    pub(crate) fn folder(&self) -> crate::file_identity::NodeId {
+        self.folder
     }
 }
 
@@ -6465,6 +7649,202 @@ impl LookedFile {
         }
         Ok(())
     }
+}
+
+impl LookedFile {
+    /// The whole number of the file read, from the handle it was read
+    /// through. It is called inside a [`RootedFs::number_at`] scope of the
+    /// file's path, as every read of a number under a root is.
+    pub(crate) fn file_number(&self) -> std::io::Result<FileNumber> {
+        FileNumber::of_handle(&self.file)
+    }
+
+    /// The read alone, with `number`, the file's whole number, and `root`,
+    /// the root it was read under, for an observation to answer: the bytes,
+    /// their digest, the stat, the identity and the handle they were read
+    /// through. The handle of the file's folder is dropped here, and so is
+    /// all the look kept of the way to it.
+    pub(crate) fn into_read(self, number: FileNumber, root: ObservedRoot) -> ObservedRead {
+        let LookedFile {
+            bytes,
+            sha256,
+            stat,
+            file,
+            id,
+            ..
+        } = self;
+        ObservedRead {
+            number,
+            bytes,
+            sha256,
+            stat,
+            id,
+            file,
+            root,
+        }
+    }
+}
+
+/// What a look's caller found before the file's folder was opened, which the
+/// look keeps with the file: on Unix the root handle the folder was reached
+/// from, and the directories a walk that follows no link met on the way
+/// there, or `None` where no such walk was made or it did not end at that
+/// folder. Off Unix a look keeps neither.
+struct LookAt {
+    #[cfg(unix)]
+    root: Arc<cap_std::fs::Dir>,
+    #[cfg(unix)]
+    way: Option<Vec<crate::file_identity::NodeId>>,
+}
+
+/// A regular file an observation read ([`Observation::Read`]): the file's
+/// whole number, its bytes with their SHA-256, the stat and the identity
+/// the read took from its handle before the first byte, that handle, and
+/// the root the file was read under. It holds no directory handle.
+pub(crate) struct ObservedRead {
+    pub(crate) number: FileNumber,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) sha256: [u8; 32],
+    pub(crate) stat: FileStat,
+    pub(crate) id: crate::file_identity::FileId,
+    pub(crate) file: cap_std::fs::File,
+    pub(crate) root: ObservedRoot,
+}
+
+/// The root an observation walked from, as it took it before its first
+/// walk: the root directory's whole number, kept from the open of the very
+/// handle the observation walked from, and the read of that handle's
+/// volume.
+pub(crate) struct ObservedRoot {
+    pub(crate) number: FileNumber,
+    pub(crate) domain: RawDomain,
+}
+
+/// What an observation of one file's path found
+/// ([`RootedFs::observe_named`]).
+pub(crate) enum Observation {
+    /// The path named one regular file in the root's volume, by its exact
+    /// spelling and through no link, from before it was read until after.
+    Read(Box<ObservedRead>),
+    /// The observation was made, and the path names no such file.
+    Unproved(Unproved),
+    /// No observation was made, with the error that says why.
+    Unobserved(Unobserved, ChanError),
+}
+
+/// What an observation of one entry's path found, the entry not read
+/// ([`RootedFs::observe_entry`]).
+pub(crate) enum EntryObservation {
+    /// The path named one entry of the kind asked, in the root's volume, by
+    /// its exact spelling and through no link, from the first look until
+    /// after the last: the entry's whole number.
+    Found(FileNumber),
+    /// The observation was made, and the path names no such entry.
+    Unproved(Unproved),
+    /// No observation was made, with the error that says why: a step
+    /// failed, two looks at one name disagreed, or the tree changed while
+    /// it was observed.
+    Unobserved(ChanError),
+}
+
+/// What a look at one private name of a move found
+/// ([`RootedFs::look_private`]).
+#[derive(Debug)]
+pub(crate) enum PrivateLook {
+    /// The name holds nothing in the folder at its path, whose whole
+    /// number is `parent`.
+    Absent { parent: FileNumber },
+    /// The name holds an entry, whatever it is, in the folder at its path,
+    /// whose whole number is `parent`: `number` is the entry's whole
+    /// number, read as every number under the root is
+    /// ([`RootedFs::number_at`]), and `kind` its kind.
+    Occupied {
+        parent: FileNumber,
+        number: FileNumber,
+        kind: EntryKind3,
+    },
+    /// The walk to the folder at the name's path found none
+    /// ([`RootedFs::open_folder_exact`] answered `None`): a name on the way
+    /// holds nothing, a link or anything but a directory, or a folder on
+    /// the way was replaced while it was walked. The walk answers these
+    /// three alike. The name itself was not looked at, so this is no
+    /// absence of it.
+    NoParent,
+    /// No look was made, with the error that says why.
+    Unobserved(ChanError),
+}
+
+/// Why an observation that was made vouches for no file at its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unproved {
+    /// A folder on the way, or the file's own name, resolves but is
+    /// listed by its folder only in another case.
+    Spelling,
+    /// A name on the way holds something that is not a folder, or the last
+    /// name something that is not a regular file: a link, a special file,
+    /// a folder.
+    Kind,
+    /// A folder on the way, or the file itself, lies outside the volume of
+    /// the workspace root: behind another mount, or in another subvolume.
+    Domain,
+    /// The file read is not the one a vouched image is of: another entry
+    /// has the name, or the image was recorded under another root.
+    Identity,
+    /// The file read is the one a vouched image is of, and holds another
+    /// length or other bytes.
+    Bytes,
+    /// A folder on the way, or the file's name, is not there.
+    Absent,
+    /// A regular file is there that a look does not read: it is longer
+    /// than a look's bound, or it is not text.
+    CannotBeRead,
+}
+
+/// Why no observation was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unobserved {
+    /// A step failed, or two looks at one name disagreed before the file
+    /// was read: the root did not answer its check, a folder could not be
+    /// opened or listed, a volume or a number could not be read, the file
+    /// could not be opened or read. Nothing is known of the path.
+    Fault,
+    /// The tree changed while it was observed: after the file was read, a
+    /// folder on the way or the file's name held another entry, another
+    /// spelling or nothing, or led through a mount outside the root's
+    /// volume, or the root's volume answered differently, or the workspace
+    /// root's path held another directory. For a first proof this is no
+    /// observation; for a last look at a file already proved it is a
+    /// difference.
+    Changed,
+}
+
+/// What a look says of a file that holds `size` bytes, more than its bound:
+/// the words of that refusal, by which an observation tells it from a step
+/// that failed.
+fn past_the_look_bound(rel: &str, size: u64) -> String {
+    let bound = crate::workspace::RECOVERY_RECORD_LIMIT;
+    format!("{rel} holds {size} bytes, over the {bound} a look reads")
+}
+
+/// How a folder lists one name ([`RootedFs::listed`]).
+enum Listing {
+    /// An entry is the name byte for byte.
+    Exact,
+    /// No entry is the name, and one is the name in another case.
+    Respelled,
+    /// No entry is the name in any case.
+    Missing,
+}
+
+/// Why one walk of an observation did not prove the way to its file
+/// ([`RootedFs::walk_proved`]).
+enum WalkEnd {
+    /// What the walk found, as an observation answers it.
+    Unproved(Unproved),
+    /// Two looks at one name disagreed, and how.
+    Differs(&'static str),
+    /// A step failed, with what it was doing.
+    Failed(&'static str, std::io::Error),
 }
 
 /// The directories from `root` to the folder `rel_path` names, as
