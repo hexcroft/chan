@@ -11,7 +11,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import AppStatusBar from "./AppStatusBar.svelte";
 import FileInfoBody from "./FileInfoBody.svelte";
-import { dismissStatus, setTransientStatus, tree, ui, workspace } from "../state/store.svelte";
+import { dismissStatus, setTransientStatus, tree, ui, workspace, workspaceWarningLabel } from "../state/store.svelte";
 import { pendingTimers } from "../__tests__/fakeTimers";
 
 const mounted: Array<Record<string, unknown>> = [];
@@ -59,6 +59,32 @@ test("a failed copy of a path can be dismissed", async () => {
   dismiss!.click();
   flushSync();
   expect(ui.status).toBeNull();
+});
+
+test("a recovered draft keeps the full warning in the action and its tooltip", () => {
+  const path = "reports/quarterly-accounts-reconciliation.md";
+  const label = workspaceWarningLabel({
+    kind: "recovered_draft",
+    path: "recovered-quarterly-accounts-reconciliation.md",
+    message: `the text of ${path} that resolving its conflict replaced was kept as this draft`,
+  });
+  ui.status = label;
+  ui.statusAction = { kind: "workspace-warnings", label };
+  const bar = statusBar();
+  const text = bar.querySelector('button.status-action[aria-label="Show workspace warnings"] > .status-text');
+  expect(text?.textContent).toBe(label);
+  expect(text?.getAttribute("title")).toBe(label);
+  expect(bar.querySelector('[aria-label="hide workspace warnings"]')).not.toBeNull();
+});
+
+test("a long passive status keeps its full text and tooltip separate from Dismiss", () => {
+  const message = `Could not copy ${"quarterly-accounts/".repeat(8)}report.md`;
+  ui.status = message;
+  const bar = statusBar();
+  const text = bar.querySelector('.status-msg[aria-label="status message"] > .status-text');
+  expect(text?.textContent).toBe(message);
+  expect(text?.getAttribute("title")).toBe(message);
+  expect(bar.querySelector('[aria-label="dismiss status"]')).not.toBeNull();
 });
 
 test("a transient status offers no Dismiss", () => {

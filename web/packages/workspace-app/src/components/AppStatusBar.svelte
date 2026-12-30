@@ -230,7 +230,7 @@
     {title}
     onclick={onclose}
     onmousedown={(e) => e.preventDefault()}
-  >×</button>
+  >&times;</button>
 {/snippet}
 
 {#snippet closeButton(section: Closable, label: string, title: string)}
@@ -311,7 +311,7 @@
               onclick={toggleTransfers}
             >
               {#if activeXfers > 0}<span class="dot working"></span>{/if}
-              ⇅ Transfers ({transferEntries})
+              &#x21c5; Transfers ({transferEntries})
             </button>
             {@render closeButton("transfers", "hide file transfers", "Hide until a new transfer")}
           </span>
@@ -327,12 +327,14 @@
                 class="section status-msg status-action"
                 aria-label={commandTitle("app.workspace.showWarnings")}
                 onclick={activateStatus}
-              >{shownStatus}</button>
+              >
+                <span class="status-text" title={shownStatus}>{shownStatus}</span>
+              </button>
               {@render closeButton("warnings", "hide workspace warnings", "Hide until the warnings change")}
             </span>
           {:else}
             <span class="section status-msg" aria-label="status message">
-              {shownStatus}
+              <span class="status-text" title={shownStatus}>{shownStatus}</span>
               {#if statusDismissable}
                 <button
                   type="button"
@@ -341,7 +343,7 @@
                   title="Dismiss"
                   onclick={dismissStatus}
                   onmousedown={(e) => e.preventDefault()}
-                >×</button>
+                >&times;</button>
               {/if}
             </span>
           {/if}
@@ -354,9 +356,9 @@
                chip reflects any staged tab spawn before commit. -->
           <span class="section pane-mode-pill" aria-label="Hybrid Nav active">
             <span class="dot working"></span>
-            Hybrid ☯ Enter commit, Esc discard, H help
+            Hybrid &#x262f; Enter commit, Esc discard, H help
             {#if paneMode.spawnIntent}
-              <span class="muted">→ stage {paneMode.spawnIntent.kind}</span>
+              <span class="muted">&rarr; stage {paneMode.spawnIntent.kind}</span>
             {/if}
           </span>
         {/if}
@@ -379,7 +381,7 @@
       title={collapsed ? "show status" : "hide status"}
       onclick={toggleCollapse}
       onmousedown={(e) => e.preventDefault()}
-    >{collapsed ? "‹" : "›"}</button>
+    >{collapsed ? "\u2039" : "\u203a"}</button>
     {#if collapsed && chipClosable}
       {@render closeButtonFor("close all status", "Close all until something changes", closeAll)}
     {/if}
@@ -471,6 +473,13 @@
   }
   .status-msg {
     color: var(--warn-text);
+  }
+  .status-text {
+    display: block;
+    max-width: min(44ch, 45vw);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   /* Small close affordance for a persistent error pill with no typed
      action. Matches the collapse button's quiet styling. */
