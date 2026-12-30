@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { filePath, filesReady, openFile, openFileTab, rowWentAway } from "./files.mjs";
+import { clearStatusBarCover, filePath, filesReady, navigateFiles, openFile, openFileTab, rowWentAway } from "./files.mjs";
 
 test("workspace paths retain literal names and normalize directory separators", () => {
   assert.equal(filePath(""), "");
@@ -91,6 +91,112 @@ function filesPage(outcomes) {
     },
   });
 }
+
+const PATH_BUTTON = `${SCOPE} button[aria-label="Enter directory path"]`;
+const CLEAR_FILTER = `${SCOPE} button[aria-label="Clear filter"]`;
+const CLOSE_STATUS = ".app-statusbar button.section-close, .app-statusbar button.status-dismiss";
+
+// Run the hit test against a toolbar button. A close takes effect one
+// reading late so a second click without waiting would hit the same button.
+function toolbarPage({ filter = "", sections = [], hit = () => sections.length ? ".app-statusbar" : null } = {}) {
+  const page = filesPage([]);
+  const steps = [];
+  let directory = "";
+  let pending = false;
+  const pill = { textContent: "  Workspace warning  " };
+  const document = {
+    querySelector(selector) {
+      assert.equal(selector, filter ? CLEAR_FILTER : PATH_BUTTON);
+      return { getBoundingClientRect: () => ({ left: 20, top: 30, width: 30, height: 20 }) };
+    },
+    elementFromPoint(x, y) {
+      assert.deepEqual([x, y], [35, 40]);
+      const overlay = hit();
+      return { closest: (selector) => selector === overlay ? pill : null };
+    },
+    querySelectorAll(selector) {
+      assert.equal(selector, CLOSE_STATUS);
+      return sections.map(() => ({ checkVisibility: () => true }));
+    },
+  };
+  return Object.assign(page, {
+    steps,
+    evaluate: async (fn, arg) => {
+      if (arg.listSelector) return { visible: true, directory, filter, retry: false, status: [] };
+      const result = new Function("document", `return (${fn});`)(document)(arg);
+      if (pending) {
+        pending = false;
+        sections.shift();
+      }
+      return result;
+    },
+    $: async (selector) => {
+      if (selector === CLEAR_FILTER) return filter ? {
+        click: async () => { steps.push("clear"); filter = ""; },
+        dispose: async () => {},
+      } : null;
+      assert.equal(selector, CLOSE_STATUS);
+      return sections.length ? {
+        click: async () => { steps.push(sections[0]); pending = true; },
+        dispose: async () => { steps.push("dispose"); },
+      } : null;
+    },
+    click: async (selector) => { assert.equal(selector, PATH_BUTTON); steps.push("path"); },
+    keyboard: { press: async (key) => assert.equal(key, "Backspace") },
+    waitForSelector: async () => ({
+      click: async () => {},
+      type: async (text) => { directory = text; },
+      press: async (key) => assert.equal(key, "Enter"),
+    }),
+  });
+}
+
+test("navigation leaves a status beside the path button alone", async () => {
+  const page = toolbarPage({ sections: ["hide workspace warnings"], hit: () => null });
+  assert.equal((await navigateFiles(page, "notes", SCOPE)).directory, "notes");
+  assert.deepEqual(page.steps, ["path"]);
+});
+
+test("navigation closes covering sections before the path click without collapsing status", async () => {
+  const page = toolbarPage({ sections: ["hide workspace warnings", "dismiss status"] });
+  assert.equal((await navigateFiles(page, "notes", SCOPE)).directory, "notes");
+  assert.deepEqual(page.steps, ["hide workspace warnings", "dispose", "dismiss status", "dispose", "path"]);
+});
+
+test("navigation clears a covering warning before the filter click even at the root", async () => {
+  const page = toolbarPage({ filter: "abc", sections: ["hide workspace warnings"] });
+  await navigateFiles(page, "", SCOPE);
+  assert.deepEqual(page.steps, ["hide workspace warnings", "dispose", "clear"]);
+});
+
+test("a modal covering the path button leaves the status controls alone", async () => {
+  const page = toolbarPage({ sections: ["dismiss status"], hit: () => ".modal" });
+  await clearStatusBarCover(page, PATH_BUTTON);
+  assert.deepEqual(page.steps, []);
+});
+
+test("a transient status clears without a click", async () => {
+  let hits = 0;
+  const page = toolbarPage({ hit: () => ++hits <= 2 ? ".app-statusbar" : null });
+  await clearStatusBarCover(page, PATH_BUTTON, { interval: 1 });
+  assert.equal(hits, 3);
+  assert.deepEqual(page.steps, []);
+});
+
+test("a lasting cover with no close names the button and status instead of clicking", async () => {
+  const page = toolbarPage({ hit: () => ".app-statusbar" });
+  await assert.rejects(clearStatusBarCover(page, PATH_BUTTON, { timeout: 5, interval: 1 }), {
+    message: `status bar "Workspace warning" still covers ${PATH_BUTTON}`,
+  });
+  assert.deepEqual(page.steps, []);
+});
+
+test("closing stops as soon as the pointer clears the pill", async () => {
+  const sections = ["hide workspace warnings", "dismiss status"];
+  const page = toolbarPage({ sections, hit: () => sections.length > 1 ? ".app-statusbar" : null });
+  await clearStatusBarCover(page, PATH_BUTTON, { interval: 1 });
+  assert.deepEqual(page.steps, ["hide workspace warnings", "dispose"]);
+});
 
 test("a try whose row the listing left with no box is retried, and the open answers the try that opened", async () => {
   const page = filesPage([new Error(NO_BOX), null]);
