@@ -1528,16 +1528,24 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_transfer(None)
+    }
+
+    fn fixture_with_transfer(tenant: Option<crate::bulk_transfer::BulkTransferTenant>) -> Fixture {
         let cfg = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         library.register_workspace(root.path()).unwrap();
         let workspace = library.open_workspace(root.path()).unwrap();
-        let state = Arc::new(crate::state::test_support::workspace_app_state(
+        let mut state = crate::state::test_support::workspace_app_state(
             library,
             root.path().to_path_buf(),
             Arc::clone(&workspace),
-        ));
+        );
+        if let Some(tenant) = tenant {
+            state.bulk_transfer = tenant;
+        }
+        let state = Arc::new(state);
         let adapter = HostedAdapter::test_new(Arc::downgrade(&state));
         Fixture {
             _cfg: cfg,
@@ -5722,7 +5730,10 @@ mod tests {
     /// call's flag and deadline until the deadline has passed, as a job the
     /// pool starts late: busy, nothing written and no write temporary left.
     async fn a_commit_job_past_the_deadline() -> Arm {
-        let fx = Arc::new(fixture());
+        // Other tests can occupy both transfer workers past this call's
+        // deadline. Here the commit job itself must reach the hold.
+        let (_lane, tenant) = crate::bulk_transfer::test_support::isolated_tenant();
+        let fx = Arc::new(fixture_with_transfer(Some(tenant)));
         fx.put("j.md", "cold\n");
         let (step, reached, release) = held_step();
         crate::path_gate::http::files::issue_point_hold::set_before(
