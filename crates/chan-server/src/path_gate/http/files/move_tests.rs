@@ -1053,3 +1053,46 @@ mod restart {
         }
     }
 }
+
+async fn delayed_record(disk: &str, expected: &str) {
+    use crate::path_gate::{session, top_level};
+    use crate::state::test_support::workspace_app_state;
+    use chan_workspace::sidecar_store::stages::Stage;
+
+    let (cfg, root, state) = divert_app();
+    let ws = state.workspace.test_workspace().unwrap();
+    let _volume = move_hooks::volume(ws.root());
+    ws.write_text("a/old.md", "old").unwrap();
+    let (status, reply) = http(&state, "POST", "/api/move", r#"{"from":"a","to":"b"}"#).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let path = "a/new.md";
+    let (_page, _frames) = confirmed_unwritten_edit(&state, path).await;
+    ws.write_text(path, disk).unwrap();
+    let fresh = workspace_app_state(
+        chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap(),
+        root.path().to_owned(),
+        ws.clone(),
+    );
+    let tenant = &fresh.workspace;
+    {
+        let store = ws.editor_sessions().unwrap().root();
+        let _missed = move_hooks::fail_at(store, "moves", Point::Store(Stage::ProveDirSync), 1);
+        top_level(session::load_recoveries(tenant, &ws)).await;
+    }
+    tenant.recovery.open(tenant);
+    assert!(tenant.gate.fences().covers(path));
+    top_level(tenant.recovery.tick(tenant)).await;
+    assert!(tenant.gate.fences().is_empty());
+    let page = tenant.docs.attach(&ws, path, "new", None).await.unwrap();
+    assert_eq!(page.session().http_read_view().content, expected);
+}
+
+#[tokio::test]
+async fn a_delayed_record_can_merge_into_its_claimed_history() {
+    delayed_record("Xhello", "XhelloY").await;
+}
+
+#[tokio::test]
+async fn a_delayed_record_can_settle_its_claimed_history_clean() {
+    delayed_record("helloY", "helloY").await;
+}

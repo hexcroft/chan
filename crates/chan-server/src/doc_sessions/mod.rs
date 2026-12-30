@@ -10259,6 +10259,15 @@ impl DocSession {
                 .await;
             return;
         }
+        self.remove_clean_held(workspace, held, superseding).await;
+    }
+
+    async fn remove_clean_held(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        held: SlotHeld,
+        superseding: Option<&journal::Intent>,
+    ) {
         let (mut held, end) = self.invalidate_held(held, workspace, None).await;
         match &end {
             StepEnd::NotDone(error) => {
@@ -18536,8 +18545,12 @@ async fn flush_with_held(
         self_writes.cancel(self_write);
         return Some((false, None, io));
     };
-    let continuity::WriterCheck::Ready(ready) = session.check_writer(workspace, job).await else {
+    let check = session.check_writer(workspace, job).await;
+    let continuity::WriterCheck::Ready(ready) = check else {
         self_writes.cancel(self_write);
+        if matches!(check, continuity::WriterCheck::Unproved) {
+            session.note_flush_failure(CONFLICT_FLUSH_ERROR.to_string());
+        }
         return None;
     };
     let (job, carried) = *ready;
@@ -18675,7 +18688,9 @@ async fn flush_task(
             let io = continuity::reconcile_observed(&session, &workspace, file, None, io).await;
             return (FlushEnd::Reconciled, io);
         }
-        continuity::WriterCheck::Conflict(_) | continuity::WriterCheck::Refused => {
+        continuity::WriterCheck::Conflict(_)
+        | continuity::WriterCheck::Refused
+        | continuity::WriterCheck::Unproved => {
             session.note_flush_failure(CONFLICT_FLUSH_ERROR.to_string());
             return (FlushEnd::Write(FlushWrite::Failed { committed: false }), io);
         }
@@ -49077,6 +49092,10 @@ mod tests {
                     assert_eq!(overwrite(&session, &fx).await, Ok(Resolution::Stale));
                     assert_eq!(fx.workspace.read_text(name).unwrap(), "drift");
                     assert_eq!(on_record(&fx, name), before);
+                    assert_eq!(
+                        session.lock_state().last_flush_error.as_deref(),
+                        Some(CONFLICT_FLUSH_ERROR)
+                    );
                     assert!(session.lock_state().image.renewal.is_none());
                     continue;
                 }
@@ -53445,6 +53464,29 @@ mod tests {
                 release: released,
             });
             (at_hold, release)
+        }
+
+        #[tokio::test]
+        async fn a_carried_overwrite_keeps_the_vouched_non_text_file_whole() {
+            let name = "b.md";
+            let fx = fixture(&[(name, BASE)]);
+            let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+            let (_handle, _frames, session) = unreadable(&fx, name).await;
+            let carried = continuity::tests::carry(&fx, name, session.epoch());
+            assert_eq!(
+                session
+                    .overwrite_conflict(
+                        &fx.workspace,
+                        &fx.self_writes,
+                        fx.registry.freezes(),
+                        &ChosenOver::UNNAMED,
+                    )
+                    .await,
+                Ok(Resolution::Resolved)
+            );
+            assert_eq!(original_of(&fx, name), Some(NOT_TEXT.to_vec()));
+            assert_eq!(fx.workspace.read_text(name).unwrap(), MINE);
+            continuity::tests::assert_renewed(&fx, name, &carried);
         }
 
         /// An overwrite over a side its look cannot read as text keeps that

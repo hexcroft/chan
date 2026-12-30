@@ -128,7 +128,7 @@ impl DocRegistry {
             return Ok(None);
         }
         let pin = claim
-            .owner_pin(path)
+            .pin_for_refresh(path)
             .ok_or_else(|| refused(path, "history pin unavailable"))?;
         self.stage_record(ws, path, &self.gate.moves, pin)
     }

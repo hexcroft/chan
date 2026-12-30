@@ -36,7 +36,7 @@ struct Tenant {
     server: JoinHandle<()>,
     address: std::net::SocketAddr,
     root: TempDir,
-    cfg: TempDir,
+    _cfg: TempDir,
 }
 
 impl Drop for Tenant {
@@ -56,7 +56,7 @@ impl Tenant {
             server,
             address,
             root,
-            cfg,
+            _cfg: cfg,
         }
     }
 
@@ -327,14 +327,18 @@ async fn a_removed_document_distinguishes_an_unavailable_root_from_a_nonregular_
             );
         }
     }
-    let parked = t.cfg.path().join("parked");
-    fs::rename(t.root.path(), &parked).unwrap();
-    for wire in BOTH {
-        t.expect(wire, first(), "path-busy").await;
-    }
-    fs::create_dir(t.root.path()).unwrap();
-    for wire in BOTH {
-        t.expect(wire, first(), "path-busy").await;
+    // Windows keeps the open workspace directory from being renamed.
+    #[cfg(not(windows))]
+    {
+        let parked = t._cfg.path().join("parked");
+        fs::rename(t.root.path(), &parked).unwrap();
+        for wire in BOTH {
+            t.expect(wire, first(), "path-busy").await;
+        }
+        fs::create_dir(t.root.path()).unwrap();
+        for wire in BOTH {
+            t.expect(wire, first(), "path-busy").await;
+        }
     }
     assert!(t.note().is_removed());
     assert_eq!(t.note().attach_count(), 1);
@@ -791,4 +795,20 @@ async fn an_unreadable_move_store_stays_busy_until_a_complete_repair() {
     assert!(t.docs().get("a.md").is_none());
     let _peer = t.peer().await;
     assert_eq!(t.note().attach_count(), 1);
+}
+
+#[tokio::test]
+async fn an_incomplete_inventory_does_not_block_a_cold_attach_without_a_departure() {
+    for wire in BOTH {
+        let t = Tenant::serve_note().await;
+        let lineage = t
+            .workspace
+            .editor_sessions()
+            .unwrap()
+            .root()
+            .join("lineage");
+        fs::create_dir_all(&lineage).unwrap();
+        fs::write(lineage.join("stray"), "unlisted").unwrap();
+        t.expect(wire, at(ID, 0, NOTE), "snapshot").await;
+    }
 }

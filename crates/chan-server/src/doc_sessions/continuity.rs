@@ -284,14 +284,26 @@ impl DocSession {
                 Ok(Some(vouched))
             }
             Proof::Unobserved(_) => Err(AttachError::Busy),
-            Proof::Unproved(Unproved::Absent) if names_history => {
+            Proof::Unproved(Unproved::Absent)
+                if names_history && clean(&self.lock_state().session_state) =>
+            {
                 if absence_held(&mut self.lock_state()) {
-                    self.mark_removed(workspace, None).await;
+                    // A push can commit while we wait. A resume cannot
+                    // turn that edit into a conflict over the missing file.
+                    let held = self.hold_slot().await;
+                    if !self.closed.load(Ordering::SeqCst)
+                        && clean(&self.lock_state().session_state)
+                    {
+                        self.remove_clean_held(workspace, held, None).await;
+                    }
                 }
                 if self.is_removed() {
                     Ok(None)
-                } else {
+                } else if clean(&self.lock_state().session_state) {
                     Err(AttachError::Busy)
+                } else {
+                    self.hold_continuity();
+                    Err(AttachError::MoveUnverified)
                 }
             }
             _ if names_history
@@ -352,7 +364,8 @@ impl DocSession {
         match result {
             Proof::Proved => Ok(true),
             Proof::Unobserved(Unobserved::Fault) => Err(AttachError::Busy),
-            _ => {
+            Proof::Unobserved(Unobserved::Changed) => Ok(false),
+            Proof::Unproved(_) => {
                 self.hold_continuity();
                 Ok(false)
             }
@@ -473,7 +486,15 @@ impl DocSession {
             };
         }
         let Some(bytes) = observed.bytes() else {
-            return GuardedLook::NoLook;
+            let reason = match proof {
+                Proof::Unproved(Unproved::CannotBeRead) => "file outside the text read limit",
+                Proof::Unproved(Unproved::Kind) => "not a regular file",
+                _ => return GuardedLook::NoLook,
+            };
+            return GuardedLook::Side {
+                hash: unreadable_hash_without_stat(&reason),
+                mtime_ns: None,
+            };
         };
         if bytes.len() as u64 == intent.len && journal::sha256_hex(bytes) == intent.sha256 {
             if proof != Proof::Proved {
@@ -484,12 +505,14 @@ impl DocSession {
                 Err(_) => GuardedLook::NoLook,
             };
         }
-        match std::str::from_utf8(bytes) {
-            Ok(text) => GuardedLook::Side {
-                hash: document_disk_hash(text),
-                mtime_ns: observed.stat().and_then(|stat| stat.mtime_ns),
-            },
-            Err(_) => GuardedLook::NoLook,
+        let stat = observed.stat().expect("observed bytes have a stat");
+        let hash = match std::str::from_utf8(bytes) {
+            Ok(text) => document_disk_hash(text),
+            Err(_) => unreadable_disk_hash(stat, &observed.text_error().expect("non-text bytes")),
+        };
+        GuardedLook::Side {
+            hash,
+            mtime_ns: stat.mtime_ns,
         }
     }
 
@@ -526,6 +549,7 @@ impl DocSession {
 pub(super) enum WriterCheck {
     Ready(Box<(FlushJob, Option<Carried>)>),
     Conflict(Box<LookedFile>),
+    Unproved,
     Refused,
 }
 
@@ -554,18 +578,26 @@ impl DocSession {
         let ws = Arc::clone(workspace);
         tokio::task::spawn_blocking(move || {
             let observed = Landed::observe(&ws, &session.path);
-            if observed.against(&vouched) != Proof::Proved {
-                session.hold_continuity();
-                return WriterCheck::Refused;
+            match observed.against(&vouched) {
+                Proof::Proved => session.lock_state().continuity_held = false,
+                Proof::Unobserved(_) => return WriterCheck::Refused,
+                Proof::Unproved(_) => {
+                    session.hold_continuity();
+                    return WriterCheck::Unproved;
+                }
             }
-            session.lock_state().continuity_held = false;
             let (Some(bytes), Some(stat)) = (observed.bytes(), observed.stat()) else {
                 return WriterCheck::Refused;
             };
             let matches = if job.overwrite {
                 matches!(&job.judged, Some(JudgedSide::File(previous)) if observed.matches_judgment(previous))
-                    && matches!(job.over, Over::Kept { len, sha256 }
-                        if len == stat.size && observed.evidence().is_some_and(|image| image.sha256() == sha256))
+                    && match job.over {
+                        Over::Kept { len, sha256 } =>
+                            len == stat.size && observed.evidence().is_some_and(|image| image.sha256() == sha256),
+                        // A side saved whole has only its strict judgment.
+                        Over::Nothing => true,
+                        Over::Absent | Over::Baseline(_) => false,
+                    }
             } else {
                 job.expected_mtime_ns.is_some()
                     && job.expected_mtime_ns == stat.mtime_ns
@@ -610,11 +642,15 @@ impl DocSession {
             return Ok(None);
         }
         let observed = Landed::observe(workspace, &self.path);
-        if observed.against(&self.lock_state().image.vouched(carried)) != Proof::Proved {
-            self.hold_continuity();
-            return Ok(None);
+        let proof = observed.against(&self.lock_state().image.vouched(carried));
+        match proof {
+            Proof::Proved => self.lock_state().continuity_held = false,
+            Proof::Unobserved(_) => return Ok(None),
+            Proof::Unproved(_) => {
+                self.hold_continuity();
+                return Ok(None);
+            }
         }
-        self.lock_state().continuity_held = false;
         if !observed.matches_judgment(&body.judgment) {
             return Ok(None);
         }
@@ -819,6 +855,103 @@ pub(super) mod tests {
         assert_eq!(page.session.epoch(), carried.epoch);
         assert_eq!(page.session.attach_count(), 1);
         assert_eq!(saved(&fx), before);
+    }
+
+    #[tokio::test]
+    async fn a_missing_carried_target_keeps_unwritten_text_and_refuses_the_resume() {
+        for conflicted in [false, true] {
+            let (fx, _volume, carried) = cold("base");
+            let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+            edit(&fx, &page, "ours").await;
+            if conflicted {
+                page.session
+                    .test_force_conflict("theirs".into(), &fx.workspace.stat(PATH).unwrap());
+            }
+            let before = saved(&fx);
+            fs::remove_file(fx.root.path().join(PATH)).unwrap();
+            for _ in 0..2 {
+                assert!(matches!(
+                    probe(&fx, PATH, &carried, 1, "ours").await,
+                    Err(AttachError::MoveUnverified)
+                ));
+            }
+            let st = page.session.lock_state();
+            assert!(st.continuity_held);
+            assert_eq!(st.text, "ours");
+            assert_eq!(
+                matches!(st.session_state, SessionState::Conflicted(_)),
+                conflicted
+            );
+            assert!(st.session_state.is_dirty());
+            assert_eq!(saved(&fx), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_carried_target_does_not_conflict_a_push_committed_before_removal() {
+        let (fx, _volume, carried) = cold("base");
+        let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+        fs::remove_file(fx.root.path().join(PATH)).unwrap();
+        assert!(matches!(
+            probe(&fx, PATH, &carried, 0, "base").await,
+            Err(AttachError::Busy)
+        ));
+        page.session.test_backdate_pending_removal();
+        let (entered, at_commit) = tokio::sync::oneshot::channel();
+        let (allow, release) = tokio::sync::oneshot::channel();
+        page.session
+            .test_hold_next_push_commit(RecordGate { entered, release });
+        let retry = async {
+            at_commit.await.unwrap();
+            let waiting = page.session.test_on_next_slot_wait();
+            let (result, ()) = tokio::join!(probe(&fx, PATH, &carried, 0, "base"), async {
+                tokio::time::timeout(Duration::from_secs(10), waiting)
+                    .await
+                    .expect("the removal waits for the push")
+                    .unwrap();
+                allow.send(()).unwrap();
+            });
+            result
+        };
+        let ((), result) = tokio::join!(edit(&fx, &page, "ours"), retry);
+        assert!(matches!(result, Err(AttachError::MoveUnverified)));
+        let st = page.session.lock_state();
+        assert!(st.continuity_held);
+        assert!(st.session_state.dirty_since().is_some());
+        assert_eq!(st.text, "ours");
+    }
+
+    #[tokio::test]
+    async fn a_carried_guard_recognizes_a_non_text_side_without_adopting_an_unproved_target() {
+        let (fx, _volume, carried) = cold("base");
+        let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+        let intent = journal::Intent::pending(1, "ours");
+        let look = || {
+            page.session
+                .carried_guarded_look(&fx.workspace, &carried, &intent)
+        };
+        let file = fx.root.path().join(PATH);
+        fs::write(&file, b"ours").unwrap();
+        assert!(matches!(look(), GuardedLook::NoLook));
+        fs::write(&file, b"\xffabc").unwrap();
+        let GuardedLook::Side { hash, mtime_ns } = look() else {
+            panic!("non-UTF-8 bytes differ from the guarded target");
+        };
+        let side = fx.workspace.classify_side(PATH);
+        let stat = side.stat().unwrap();
+        assert_eq!(hash, unreadable_disk_hash(stat, side.words().unwrap()));
+        assert_eq!(mtime_ns, stat.mtime_ns);
+        drop(side);
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(51 * 1024 * 1024)
+            .unwrap();
+        assert!(matches!(look(), GuardedLook::Side { .. }));
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(matches!(look(), GuardedLook::Side { .. }));
+        assert!(page.session.lock_state().continuity_held);
+        assert!(page.session.lock_state().image.renewal.is_none());
     }
 
     #[tokio::test]
@@ -1074,6 +1207,21 @@ pub(super) mod tests {
                 Err(AttachError::MoveUnverified)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_transient_read_failure_does_not_hold_a_carried_writer() {
+        let (fx, _volume, carried) = cold("base");
+        let page = probe(&fx, PATH, &carried, 0, "base").await.unwrap();
+        edit(&fx, &page, "ours").await;
+        let fault = move_hooks::fail_at(fx.workspace.root(), PATH, Point::ObserveOpen, 1);
+        pass(&fx, &page).await;
+        drop(fault);
+        assert_eq!(fx.workspace.read_text(PATH).unwrap(), "base");
+        assert!(!page.session.lock_state().continuity_held);
+        pass(&fx, &page).await;
+        assert_eq!(fx.workspace.read_text(PATH).unwrap(), "ours");
+        assert_renewed(&fx, PATH, &carried);
     }
 
     #[tokio::test]

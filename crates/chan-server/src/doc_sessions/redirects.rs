@@ -49,18 +49,6 @@ impl DocRegistry {
     }
 
     fn lookup(&self, path: &str, epoch: &str) -> Result<(), AttachError> {
-        let index = |path: &str| {
-            self.histories
-                .selected_epoch(path)
-                .map_err(|_| AttachError::Busy)
-        };
-        if self
-            .get(path)
-            .is_some_and(|session| session.lock_state().image.id == epoch)
-            || index(path)?.as_deref() == Some(epoch)
-        {
-            return Ok(());
-        }
         let Some((to, intent_id)) = self
             .gate
             .moves
@@ -69,6 +57,19 @@ impl DocRegistry {
         else {
             return Ok(());
         };
+        // A live session owns its epoch even while the selector on disk
+        // still names a previous occupant of the same path.
+        let selected = |path: &str| match self.get(path) {
+            Some(session) => Ok(session.lock_state().image.id == epoch),
+            None => self
+                .histories
+                .selected_epoch(path)
+                .map(|id| id.as_deref() == Some(epoch))
+                .map_err(|_| AttachError::Busy),
+        };
+        if selected(path)? {
+            return Ok(());
+        }
         #[cfg(test)]
         if let Some(after_hop) = self.attach_probe.after_hop.lock().unwrap().as_mut() {
             after_hop();
@@ -81,12 +82,7 @@ impl DocRegistry {
         if self.gate.fences().covers(&to) {
             return Err(AttachError::Busy);
         }
-        let selected = index(&to)?;
-        let matches = match self.get(&to) {
-            Some(session) => session.lock_state().image.id == epoch,
-            None => selected.as_deref() == Some(epoch),
-        };
-        if !matches || path == to {
+        if !selected(&to)? || path == to {
             return Err(AttachError::MoveUnverified);
         }
         Err(AttachError::Moved {
@@ -173,5 +169,40 @@ pub(in crate::path_gate) mod probes {
                 let _ = gate.release.await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::path_gate::doc_sessions::{continuity::tests::carry, tests::fixture};
+
+    #[tokio::test]
+    async fn a_live_epoch_overrides_a_stale_departure_row() {
+        let fx = fixture(&[("a.md", "new"), ("b.md", "moved")]);
+        let _volume = chan_workspace::move_hooks::volume(fx.workspace.root());
+        let _page = fx
+            .registry
+            .attach(&fx.workspace, "a.md", "page", None)
+            .await
+            .unwrap();
+        let epoch = "f".repeat(32);
+        carry(&fx, "b.md", epoch.clone());
+        // An empty, unpinned row disappears on the next index edit.
+        let _target = fx.registry.histories.try_pin("b.md").unwrap();
+        for path in ["a.md", "b.md"] {
+            fx.registry.histories.select_epoch(path, Some(&epoch));
+            assert_eq!(
+                fx.registry
+                    .histories
+                    .selected_epoch(path)
+                    .unwrap()
+                    .as_deref(),
+                Some(epoch.as_str())
+            );
+        }
+        assert!(
+            matches!(fx.registry.redirect("a.md", &epoch), Err(AttachError::Moved {to, ..}) if to == "b.md")
+        );
     }
 }

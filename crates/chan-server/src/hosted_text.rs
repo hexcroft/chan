@@ -875,7 +875,8 @@ impl Call {
             Ok(DiskWrite::Unconfirmed(_)) => HostedTextError::Unflushed { applied_base: None },
             Ok(DiskWrite::Frozen | DiskWrite::Busy | DiskWrite::LaneEnded) => HostedTextError::Busy,
             Ok(DiskWrite::Abandoned) => HostedTextError::Cancelled,
-            Err(DiskWriteError::Lane(_) | DiskWriteError::Held(_)) => HostedTextError::Busy,
+            Err(DiskWriteError::Lane(_)) => HostedTextError::Busy,
+            Err(DiskWriteError::Held(intent)) => held_or_busy(path_gate::Refused::Held(intent)),
             Err(
                 DiskWriteError::Look(FolderLookFailed::Look(error)) | DiskWriteError::Stage(error),
             ) => other(error),

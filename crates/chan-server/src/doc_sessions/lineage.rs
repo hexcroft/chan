@@ -1621,6 +1621,22 @@ pub(super) mod index {
             })
         }
 
+        /// Only the last recovery member covering this path refreshes it.
+        /// Exchange the inventory claim for a pin so the loader can store
+        /// or retire the selected history. The fence still excludes every
+        /// ordinary pin, even if the loader fails and has to retry.
+        pub(in crate::path_gate::doc_sessions) fn pin_for_refresh(
+            &self,
+            path: &str,
+        ) -> Option<Pin> {
+            if !self.recovery {
+                return None;
+            }
+            let pin = self.owner_pin(path)?;
+            self.index.lock().edit(path, |row| row.claimed = false);
+            Some(pin)
+        }
+
         /// The pair and selector have landed. A replay may have inventoried
         /// the destination already, or a pair in both places. Charge once.
         pub(in crate::path_gate) fn transfer_history(
