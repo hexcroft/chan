@@ -674,3 +674,168 @@ async fn an_aborted_folder_restores_every_drawing_in_one_map_change() {
     assert!(dial(&fx, A, "one").await.is_ok());
     assert!(dial(&fx, B, "two").await.is_ok());
 }
+
+async fn held_board_move(delayed: bool) {
+    use crate::state::test_support::workspace_app_state;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut fx = fixture(&[(A, &body(json!([])))]);
+    let _volume = move_hooks::volume(fx.workspace.root());
+    let state = Arc::new(workspace_app_state(
+        chan_workspace::Library::open_at(fx._cfg.path().join("config.toml")).unwrap(),
+        fx.root.path().to_owned(),
+        fx.workspace.clone(),
+    ));
+    let tenant = &state.workspace;
+    fx.registry = tenant.scenes.clone();
+    let first = dial(&fx, A, "board").await.unwrap();
+    draw(&first);
+    rename(&fx, A, B).await;
+    redirects(&fx, A, B, "board").await;
+    let (legacy, mut frames) = attach(&fx, B, "legacy").await;
+    drain(&mut frames);
+
+    // Lose the publication answer and its destination. A failed first
+    // inspection leaves the same decision to the recovery owner.
+    let root = fx.workspace.root().to_owned();
+    let fault = move_hooks::observe(move |at| {
+        if at.scope == root && at.item == B {
+            match at.point {
+                Point::Published => {
+                    std::fs::rename(root.join(C), root.join("away.excalidraw"))?;
+                    return Err(std::io::Error::other("lost publication"));
+                }
+                Point::ReplaySourceLook if delayed => return Err(std::io::Error::other("busy")),
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    let response = crate::router(state.clone())
+        .oneshot(
+            Request::post("/api/move")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"from":B, "to":C}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(fault);
+    assert_eq!(response.status(), 500);
+    if delayed {
+        assert!(matches!(
+            legacy.push(vec![], None, None),
+            Err(PushError::Moving)
+        ));
+        path_gate::top_level(tenant.recovery.tick(tenant)).await;
+    }
+    assert!(matches!(
+        tenant.gate.filter.coverage(B),
+        Some(Coverage::Held(_))
+    ));
+    let stopped = matches!(
+        legacy.push(vec![elem("lost", 1, 11, "a2")], None, None),
+        Err(PushError::Closed)
+    );
+    let refused = matches!(
+        dial(&fx, A, "board").await,
+        Err(AttachError::MoveUnverified)
+    );
+    assert!(
+        stopped && refused,
+        "closed: {stopped}, unverified: {refused}"
+    );
+    assert!(frames.is_closed());
+    assert!(drain(&mut frames).is_empty());
+    assert!(legacy.session().is_removed());
+
+    path_gate::top_level(tenant.recovery.tick(tenant)).await;
+    assert!(tenant.gate.filter.coverage(B).is_none());
+    fx.workspace.write_text(A, &body(json!([]))).unwrap();
+    fx.registry
+        .attach_in(
+            &fx.workspace,
+            A,
+            "fresh",
+            tenant.gate.test_generation(),
+            Some(Board {
+                client: "board",
+                resume: false,
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_held_board_move_closes_legacy_and_stops_an_earlier_resume() {
+    held_board_move(false).await;
+}
+
+#[tokio::test]
+async fn a_held_board_move_in_recovery_also_closes_both_boards() {
+    held_board_move(true).await;
+}
+
+#[tokio::test]
+async fn a_board_resume_retries_an_unavailable_observation() {
+    let fx = fixture(&[(A, &body(json!([])))]);
+    let _volume = move_hooks::volume(fx.workspace.root());
+    let _first = dial(&fx, A, "board").await.unwrap();
+    let session = rename(&fx, A, B).await;
+    for (path, nth) in [(A, 1), (B, 1), (B, 2)] {
+        let _fault = move_hooks::fail_at(fx.workspace.root(), B, Point::ObserveRewalk, nth);
+        assert!(matches!(
+            dial(&fx, path, "board").await,
+            Err(AttachError::Busy)
+        ));
+        assert_eq!(session.attach_count(), 0);
+    }
+    redirects(&fx, A, B, "board").await;
+    assert!(dial(&fx, B, "board").await.is_ok());
+}
+
+#[tokio::test]
+async fn a_cold_board_replaces_only_a_removed_session_and_forgets_its_binding() {
+    let fx = fixture(&[(A, &body(json!([])))]);
+    let old = dial(&fx, A, "board").await.unwrap();
+    let fresh = Arc::new(SceneRegistry::new());
+    let next = fresh.attach(&fx.workspace, A, "other").await.unwrap();
+    let staged = std::slice::from_ref(next.session());
+    assert!(fx.registry.register_staged(staged).is_err());
+    assert!(fx.registry.lock_sessions().boards.pins(old.session()));
+    old.session().mark_removed();
+    fx.registry.register_staged(staged).unwrap();
+    assert!(Arc::ptr_eq(&fx.registry.get(A).unwrap(), next.session()));
+    assert!(!fx.registry.lock_sessions().boards.pins(old.session()));
+}
+
+#[tokio::test]
+async fn a_board_resume_retries_a_change_inside_the_final_observation_once() {
+    use std::sync::atomic::AtomicUsize;
+    let content = body(json!([]));
+    let fx = fixture(&[(A, &content), (C, &content)]);
+    let _volume = move_hooks::volume(fx.workspace.root());
+    let _first = dial(&fx, A, "board").await.unwrap();
+    let session = rename(&fx, A, B).await;
+    let root = fx.workspace.root().to_owned();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let _swapped = move_hooks::observe(move |at| {
+        if at.scope == root
+            && at.item == B
+            && at.point == Point::ObserveRewalk
+            && seen.fetch_add(1, Ordering::SeqCst) == 1
+        {
+            std::fs::rename(root.join(C), root.join(B))?;
+        }
+        Ok(())
+    });
+    assert!(matches!(
+        dial(&fx, B, "board").await,
+        Err(AttachError::MoveUnverified)
+    ));
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(session.attach_count(), 0);
+}

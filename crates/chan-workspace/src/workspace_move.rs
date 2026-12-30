@@ -122,11 +122,11 @@ impl Workspace {
             )));
         }
         if class.arm == MoveArm::Fallback || look.is_noop() {
-            return Ok(MovePlan::unrecorded(from, to));
+            return Ok(MovePlan::unrecorded(from, to, look.is_noop()));
         }
         let case_only = fs.is_case_change(look)?;
         if !case_only && look.destination() != RenameDestination::Absent {
-            return Ok(MovePlan::unrecorded(from, to));
+            return Ok(MovePlan::unrecorded(from, to, true));
         }
         let folder = look.is_folder();
         let changed = || ChanError::WriteConflict {
@@ -162,7 +162,7 @@ impl Workspace {
             match fs.observe_entry(to_dirs, true) {
                 EntryObservation::Found(_) => {}
                 EntryObservation::Unproved(Unproved::Spelling) => {
-                    return Ok(MovePlan::unrecorded(from, to));
+                    return Ok(MovePlan::unrecorded(from, to, false));
                 }
                 EntryObservation::Unproved(_) => return Err(changed()),
                 EntryObservation::Unobserved(error) => return Err(error),
@@ -212,7 +212,7 @@ impl Workspace {
             // The rename every entry gets moves an entry given in another
             // spelling than the stored one; a record would refuse it.
             EntryObservation::Unproved(Unproved::Spelling) => {
-                return Ok(MovePlan::unrecorded(from, to));
+                return Ok(MovePlan::unrecorded(from, to, false));
             }
             EntryObservation::Unproved(_) => return Err(changed()),
             EntryObservation::Unobserved(error) => return Err(error),
@@ -272,6 +272,7 @@ impl Workspace {
         Ok(MovePlan {
             from,
             to,
+            noop: false,
             sealing: Some(Sealing {
                 folder,
                 case_only,
@@ -981,6 +982,7 @@ pub struct MovePlan {
     /// The source and the destination, root-relative as they are stored.
     from: String,
     to: String,
+    noop: bool,
     /// What a recorded move seals; `None` for a move that takes no record.
     sealing: Option<Sealing>,
 }
@@ -1122,12 +1124,20 @@ pub struct SourceEvidence {
 
 impl MovePlan {
     /// The plan of a move that takes no record.
-    fn unrecorded(from: String, to: String) -> Self {
+    fn unrecorded(from: String, to: String, noop: bool) -> Self {
         Self {
             from,
             to,
+            noop,
             sealing: None,
         }
+    }
+
+    /// Whether planning proved the rename unnecessary. A second name
+    /// for the source can be a hard link or a change of stored case.
+    /// Only the former can skip both the flush and the rename.
+    pub fn is_noop(&self) -> bool {
+        self.noop
     }
 
     /// The refusal of a plan that takes no record to be read for or
@@ -4201,10 +4211,16 @@ fn composed(
         }
         view.retain(|(old, _)| !uncertain.contains(old));
     }
-    let plan = super::RewritePlan::new(
+    let mut plan = super::RewritePlan::new(
         effective,
         view.iter().map(|(old, projected)| (old, projected)),
     );
+    for old in &uncertain {
+        plan.uncertain_links.insert(old.clone());
+        if let Some(stem) = old.strip_suffix(".md") {
+            plan.uncertain_links.insert(stem.to_owned());
+        }
+    }
     Composition { plan, uncertain }
 }
 

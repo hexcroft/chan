@@ -4852,12 +4852,22 @@ impl RootedFs {
     /// leaves the system's answer to the rename to stand. Neither look's
     /// handle is held across the commit.
     pub(crate) fn rename_planned(&self, look: &RenameLook) -> Result<bool> {
+        let Some((from, to)) = self.recheck_rename(look)? else {
+            return Ok(false);
+        };
+        self.commit_rename(&look.from, &look.to, &from, &to, look.destination)
+    }
+
+    pub(crate) fn recheck_rename(
+        &self,
+        look: &RenameLook,
+    ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
         let destination =
             self.preflight_rename_checked(&look.from, &look.to, Some(look.destination))?;
         let from_rel = self.rel(&look.from)?;
         let to_rel = self.rel(&look.to)?;
         if from_rel == to_rel && matches!(destination, RenameDestination::Source { .. }) {
-            return Ok(false);
+            return Ok(None);
         }
         if !self.source_is(&from_rel, look.source)? {
             return Err(copy_changed());
@@ -4869,7 +4879,7 @@ impl RootedFs {
         if folder != look.folder {
             return Err(copy_changed());
         }
-        self.commit_rename(&look.from, &look.to, &from_rel, &to_rel, destination)
+        Ok(Some((from_rel, to_rel)))
     }
 
     /// Whether the name `from_rel` holds the entry `recorded`, by one look

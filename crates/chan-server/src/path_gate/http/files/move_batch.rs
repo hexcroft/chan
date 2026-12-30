@@ -151,6 +151,18 @@ fn refused(plan: &RenamePlan, error: ChanError, nothing: bool) -> Response {
     }
 }
 
+// A name becoming an alias (or ceasing to be one) changes whether
+// publication may issue at all. Refuse it before touching a private name
+// and check again under exclusive admission just before the rename.
+fn check_destination(ws: &Workspace, plan: &RenamePlan) -> Result<(), ChanError> {
+    if ws.preflight_rename(plan.from_path(), plan.to_path())? != plan.destination_class() {
+        return Err(ChanError::WriteConflict {
+            current_mtime_ns: None,
+        });
+    }
+    Ok(())
+}
+
 fn partial(from: &str) -> Response {
     err_code(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -248,7 +260,7 @@ impl<'a> MoveBatch<'a> {
                     let moved = ws.plan_move(class, plan).map_err(|error| (index, error))?;
                     if class.arm() == MoveArm::Stable
                         && moved.arm() == MoveArm::Fallback
-                        && plan.destination_class() == RenameDestination::Absent
+                        && !moved.is_noop()
                     {
                         return Err((
                             index,
@@ -551,8 +563,10 @@ impl<'a> MoveBatch<'a> {
         .map_err(|error| refused(plan, error, nothing))?;
         let lease = item.transition().await.map_err(busy)?;
         let ws = self.ws.clone();
+        let rename = plan.clone();
         let sealed = run_blocking("seal move sources", move || {
             let _lease = lease;
+            check_destination(&ws, &rename).map_err(MoveFault::Unsealed)?;
             movement.seal(&ws, evidence)
         })
         .await
@@ -784,6 +798,7 @@ impl<'a> MoveBatch<'a> {
         if !flags.stands() {
             return Err(changed(plan, nothing));
         }
+        let noop = movement.is_noop();
         let mut sealed = if movement.arm() == MoveArm::Stable {
             Some(
                 self.seal(
@@ -825,11 +840,21 @@ impl<'a> MoveBatch<'a> {
             let rename = plan.clone();
             let result = run_blocking("publish move", move || {
                 let published = match sealed {
-                    Some(sealed) => ws.publish_move(sealed).map(|mut cursor| {
-                        let root_pending = cursor.intent().declares_history()
-                            && cursor.install_root(&ws).into_result().is_err();
-                        (true, Some((cursor, root_pending)))
-                    }),
+                    Some(sealed) => match check_destination(&ws, &rename) {
+                        Err(error) => Err(MoveFault::Unpublished {
+                            error,
+                            sealed: Box::new(sealed),
+                        }),
+                        Ok(()) => ws.publish_move(sealed).map(|mut cursor| {
+                            let root_pending = cursor.intent().declares_history()
+                                && cursor.install_root(&ws).into_result().is_err();
+                            (true, Some((cursor, root_pending)))
+                        }),
+                    },
+                    None if noop => rename
+                        .confirm_noop(&ws)
+                        .map(|()| (false, None))
+                        .map_err(MoveFault::Unsealed),
                     None => ws
                         .rename_planned(&rename)
                         .map(|moved| (moved, None))
@@ -961,7 +986,10 @@ impl<'a> MoveBatch<'a> {
                                 return Err(refused(plan, error, nothing));
                             }
                             Some(Inspection::Held) => {
-                                return Err(crate::error::move_unverified(&id))
+                                for carry in carries.drawings {
+                                    carry.close_held();
+                                }
+                                return Err(crate::error::move_unverified(&id));
                             }
                         }
                     }

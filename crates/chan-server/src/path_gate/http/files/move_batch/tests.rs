@@ -378,3 +378,120 @@ async fn case_folding_aliases_resolve_before_the_gate_and_preserve_the_requested
     assert_eq!(body["items"][0]["from"]["path"], "Notes/Draft.md");
     assert_eq!(body["items"][0]["to"]["path"], "Notes/DRAFT.md");
 }
+
+#[tokio::test]
+async fn a_live_link_to_an_uncertain_name_is_charged_without_a_graph_edge() {
+    use super::super::text_safety_tests::{confirmed_unwritten_edit, push_at_end};
+    let (_cfg, _root, state) = divert_app();
+    let ws = state.workspace.test_workspace().unwrap();
+    let _volume = move_hooks::volume(ws.root());
+    plant(&ws);
+    let (page, _frames) = confirmed_unwritten_edit(&state, "live.md").await;
+    let (other, _frames) = confirmed_unwritten_edit(&state, "other.md").await;
+    let (wiki, _frames) = confirmed_unwritten_edit(&state, "nested/wiki.md").await;
+    assert_eq!(push_at_end(&page, &ws, " [x](x.md#top)").await, "Ok(())");
+    assert_eq!(push_at_end(&wiki, &ws, " [[x]]").await, "Ok(())");
+    assert_eq!(push_at_end(&other, &ws, " `[x](x.md)`").await, "Ok(())");
+    let (at, release) = move_settle_hold::hold(ws.root(), "");
+    let transfer =
+        tokio::spawn(async move { http(&state, "POST", "/api/fs/transfer", TRANSFER).await });
+    tokio::time::timeout(Duration::from_secs(5), at)
+        .await
+        .unwrap()
+        .unwrap();
+    rename(&ws, "shelf/x.md", "elsewhere.md");
+    ws.reindex(None).unwrap();
+    release.send(()).unwrap();
+    let (status, body) = transfer.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    check(&ws, BOTH);
+    let conflicts = body["conflicts"].as_array().unwrap();
+    assert!(conflicts.iter().any(|name| name == "live.md"), "{body}");
+    assert!(
+        conflicts.iter().any(|name| name == "nested/wiki.md"),
+        "{body}"
+    );
+    assert!(!conflicts.iter().any(|name| name == "other.md"), "{body}");
+    assert_eq!(
+        page.session().http_read_view().content,
+        "helloY [x](x.md#top)"
+    );
+}
+
+#[tokio::test]
+async fn a_record_outstanding_at_the_note_visit_blocks_the_rewrite() {
+    let (_cfg, _root, state) = divert_app();
+    let ws = state.workspace.test_workspace().unwrap();
+    let _volume = move_hooks::volume(ws.root());
+    plant(&ws);
+    ws.write_text("other.md", "other\n").unwrap();
+    let (at, release) = move_rewrite_hold::hold(ws.root(), "index.md");
+    let transfer =
+        tokio::spawn(async move { http(&state, "POST", "/api/fs/transfer", TRANSFER).await });
+    tokio::time::timeout(Duration::from_secs(5), at)
+        .await
+        .unwrap()
+        .unwrap();
+    let plan = ws
+        .plan_rename("other.md", "new.md", None, &|| false)
+        .unwrap();
+    let preview = ws.preview_rewrite(&[plan], &|_| false, &|| false).unwrap();
+    let held = preview.stands().unwrap();
+    release.send(()).unwrap();
+    let (status, body) = transfer.await.unwrap();
+    assert!(held.finish().is_some());
+    drop(preview);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    check(&ws, BOTH);
+    assert_eq!(ws.read_text("index.md").unwrap(), ORIGINAL);
+    assert!(
+        body["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "index.md"),
+        "{body}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_case_move_cannot_downgrade_after_the_flush_decision() {
+    use super::super::text_safety_tests::confirmed_unwritten_edit;
+    use move_hooks::Point;
+    let (_cfg, root, state) = divert_app();
+    let ws = state.workspace.test_workspace().unwrap();
+    let _volume = move_hooks::volume(ws.root());
+    let from = "outer/sub/note.md";
+    let to = "outer/sub/NOTE.md";
+    let (page, _frames) = confirmed_unwritten_edit(&state, from).await;
+    if !ws.try_exists(to).unwrap() {
+        std::fs::hard_link(root.path().join(from), root.path().join(to)).unwrap();
+    }
+    let _case = move_hooks::feed_case_only(ws.root(), from);
+    let dir = ws.root().to_owned();
+    let _change = move_hooks::observe(move |event| {
+        if event.scope == dir && event.point == Point::ObserveList && event.item == "outer" {
+            std::fs::rename(dir.join("outer"), dir.join("Outer"))?;
+        }
+        Ok(())
+    });
+    // A downgrade would reach the publication gap with unflushed text.
+    let (mut gap, _release) = move_gap_hold::hold(ws.root(), from);
+    let mut moving = tokio::spawn(async move {
+        http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"outer/sub/note.md","to":"outer/sub/NOTE.md"}"#,
+        )
+        .await
+    });
+    let (status, body) = tokio::select! {
+        answer = &mut moving => answer.unwrap(),
+        Ok(()) = &mut gap => panic!("unflushed case change reached publication"),
+    };
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "path_changed", "{body}");
+    assert_eq!(page.session().http_read_view().content, "helloY");
+}

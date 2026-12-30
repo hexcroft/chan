@@ -158,7 +158,12 @@ impl Pending {
                         .map_err(|_| Debt::Install(landing))
                 }
                 Some(Inspection::Restored) => Debt::Restore(carries).abort_pass(&item).await,
-                Some(Inspection::Held) => Ok(()),
+                Some(Inspection::Held) => {
+                    for carry in carries.drawings {
+                        carry.close_held();
+                    }
+                    Ok(())
+                }
                 None => Err(Debt::Inspect(carries)),
             },
             other => other.abort_pass(&item).await,
@@ -193,14 +198,15 @@ pub(in crate::path_gate) async fn run(
     tenant: TenantWorkspace,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    // The opening replay is the first pass. Give ordinary work a full
-    // interval before retrying a fault or pruning expired redirects.
+    // Empty stores need no extra admission at startup. Open and refill
+    // signal a first pass only when replay left work behind.
     let period = std::time::Duration::from_secs(30);
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => return,
+            _ = tenant.recovery.opened.notified() => {}
             _ = timer.tick() => {}
         }
         crate::path_gate::top_level(tenant.recovery.tick(&tenant)).await;
@@ -231,6 +237,18 @@ async fn retry(ws: &Arc<Workspace>, id: &str, lease: &Lease) -> Option<MoveRepla
     .then_some(replay)
 }
 
+fn hold(item: &Item<'_>, generation: u64, held: HeldMove, lost: bool) -> Result<(), Busy> {
+    item.fenced.claim().hold(generation, &held_keys(&held))?;
+    let id = held.intent_id();
+    // Publish the board stop before the owner can retire it. A
+    // restored source can owe private names without losing its board.
+    if lost {
+        item.tenant.scenes.hold_boards(id);
+    }
+    item.tenant.recovery.lock().held.insert(id.to_owned(), held);
+    Ok(())
+}
+
 pub(in crate::path_gate) async fn inspect_publication(
     item: &Item<'_>,
     id: &str,
@@ -241,10 +259,7 @@ pub(in crate::path_gate) async fn inspect_publication(
         return Some(Inspection::Landed(Box::new(cursor), lease));
     }
     if let Some(held) = replay.held.pop() {
-        item.tenant
-            .recovery
-            .hold(item.fenced, lease.generation(), held)
-            .ok()?;
+        hold(item, lease.generation(), held, replay.restored.is_empty()).ok()?;
         if replay.restored.is_empty() {
             return Some(Inspection::Held);
         }
@@ -268,6 +283,7 @@ struct State {
 pub(in crate::path_gate) struct Owner {
     state: Mutex<State>,
     running: tokio::sync::Mutex<usize>,
+    opened: tokio::sync::Notify,
 }
 
 impl Owner {
@@ -277,12 +293,6 @@ impl Owner {
 
     pub(in crate::path_gate) fn take(&self, pending: Pending) {
         self.lock().live.push(pending);
-    }
-
-    fn hold(&self, fenced: &FencedPaths, generation: u64, held: HeldMove) -> Result<(), Busy> {
-        fenced.claim().hold(generation, &held_keys(&held))?;
-        self.lock().held.insert(held.intent_id().to_owned(), held);
-        Ok(())
     }
 
     pub(in crate::path_gate) fn notices(&self) -> Vec<RecoveryNotice> {
@@ -317,6 +327,9 @@ impl Owner {
             if group.claim(tenant, generation, false).is_err() {
                 tracing::warn!("cannot acquire a pending move group");
             }
+        }
+        if !state.groups.is_empty() || !state.live.is_empty() || !state.held.is_empty() {
+            self.opened.notify_one();
         }
     }
 
@@ -483,6 +496,11 @@ async fn retire(
             .docs
             .histories
             .release_held(generation, id, &released)?;
+    }
+    if !released.is_empty() || next.is_none() {
+        tenant
+            .scenes
+            .release_held_boards(id, &released, next.is_none());
     }
     Ok(next)
 }

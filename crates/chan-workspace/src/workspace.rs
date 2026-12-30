@@ -404,6 +404,20 @@ impl RenamePlan {
         self.look.is_noop()
     }
 
+    /// Recheck a planned no-op without issuing a rename. A second name
+    /// for the source must still be an alias of the original entry and
+    /// must require no change of stored case.
+    pub fn confirm_noop(&self, workspace: &Workspace) -> Result<()> {
+        let fs = &workspace.fs;
+        fs.recheck_rename(&self.look)?;
+        if self.destination_class() == RenameDestination::Absent || fs.is_case_change(&self.look)? {
+            return Err(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            });
+        }
+        Ok(())
+    }
+
     /// Every `(old_path, new_path)` pair a rename of this plan moves when
     /// it answers true, as [`RenameOutcome::renamed`] answers them for the
     /// same tree: a file's one pair; one pair per regular file under a
@@ -478,6 +492,9 @@ pub struct RewritePlan {
     effective: HashMap<String, String>,
     /// `effective` with the stems of its `.md` pairs added.
     augmented: HashMap<String, String>,
+    /// Unresolved old paths and their wiki stems. The graph cannot
+    /// tell which of these a live, unsaved revision now mentions.
+    uncertain_links: HashSet<String>,
     /// Each file the recorded renames moved, by its new path, mapped to its
     /// old path.
     moved: HashMap<String, String>,
@@ -520,6 +537,7 @@ impl RewritePlan {
         Self {
             effective,
             augmented,
+            uncertain_links: HashSet::new(),
             moved,
             recorded_at: 0,
         }
@@ -550,11 +568,36 @@ impl RewritePlan {
     /// reindex, which clears the log, ends it. So every file, moved or not,
     /// is given to `rewrite` once per recorded plan.
     pub fn rewrite(&self, path: &str, text: &str) -> Option<String> {
+        self.rewrite_checking(path, text, |_| {})
+    }
+
+    /// Rewrite the current text of a live note. A link to a path whose
+    /// translation is uncertain refuses the whole note, including any
+    /// other links that could be rewritten.
+    pub fn rewrite_live(&self, path: &str, text: &str) -> Result<Option<String>> {
+        let mut uncertain = false;
+        let rewritten = self.rewrite_checking(path, text, |target| {
+            uncertain |= self.uncertain_links.contains(target);
+        });
+        if uncertain {
+            return Err(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            });
+        }
+        Ok(rewritten)
+    }
+
+    fn rewrite_checking(
+        &self,
+        path: &str,
+        text: &str,
+        mut check: impl FnMut(&str),
+    ) -> Option<String> {
         let old = self.moved.get(path).map_or(path, String::as_str);
         let old_dir = parent_dir(old);
         let new_dir = parent_dir(path);
         markdown::links::rewrite_link_targets(text, |link| {
-            rewrite_href_for_move(link, &old_dir, &new_dir, &self.augmented)
+            rewrite_href_for_move(link, &old_dir, &new_dir, &self.augmented, &mut check)
         })
     }
 }
@@ -9315,6 +9358,7 @@ fn rewrite_href_for_move(
     src_old_dir: &str,
     src_new_dir: &str,
     mapping: &HashMap<String, String>,
+    check: &mut impl FnMut(&str),
 ) -> Option<String> {
     let href = link.href;
     // Split path vs ?query / #anchor.
@@ -9335,6 +9379,7 @@ fn rewrite_href_for_move(
         path_part.to_string()
     };
     let resolved_old = markdown::links::normalize_href(&normalized_target, src_old_dir)?;
+    check(&resolved_old);
     let resolved_new = mapping
         .get(&resolved_old)
         .cloned()

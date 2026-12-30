@@ -78,6 +78,9 @@ pub(in crate::path_gate) struct Handoff(Vec<(Key, Option<Carried>)>);
 #[derive(Default)]
 pub(in crate::path_gate) struct Bindings {
     entries: HashMap<Key, Binding>,
+    // A held move can still be probed through an earlier name. Keep the
+    // intent and source until retirement, without pinning the dead session.
+    held: HashMap<Key, (String, String)>,
 }
 
 impl Bindings {
@@ -104,7 +107,15 @@ impl Bindings {
         board: Board<'_>,
     ) -> Result<Option<Binding>, AttachError> {
         self.expire();
-        let Some(binding) = self.entries.get(&(generation, board.client.to_owned())) else {
+        let key = (generation, board.client.to_owned());
+        if self.held.contains_key(&key) {
+            return Err(if board.resume {
+                AttachError::MoveUnverified
+            } else {
+                AttachError::ClientInUse
+            });
+        }
+        let Some(binding) = self.entries.get(&key) else {
             return Ok(None);
         };
         if !board.resume {
@@ -234,6 +245,29 @@ impl Bindings {
                 }
             }
         }
+    }
+
+    pub(in crate::path_gate) fn hold(&mut self, intent: &str) {
+        self.entries.retain(|key, binding| {
+            if matches!(&binding.state, State::Handoff(id) if id == intent) {
+                self.held.insert(
+                    key.clone(),
+                    (intent.to_owned(), binding.session.path.clone()),
+                );
+                return false;
+            }
+            true
+        });
+    }
+
+    pub(in crate::path_gate) fn release_held(
+        &mut self,
+        intent: &str,
+        paths: &[String],
+        done: bool,
+    ) {
+        self.held
+            .retain(|_, (id, path)| id != intent || (!done && !paths.contains(path)));
     }
 
     pub(in crate::path_gate) fn release(&mut self, intent: &str) {

@@ -18219,8 +18219,10 @@ async fn rewrite_through_session(
         let Some(epoch) = view.epoch else {
             return NoteRewrite::Unmatched;
         };
-        let Some(text) = rewrite.rewrite(path, &view.content) else {
-            return NoteRewrite::Visited(chan_workspace::RewriteStep::Unchanged);
+        let text = match rewrite.rewrite_live(path, &view.content) {
+            Ok(Some(text)) => text,
+            Ok(None) => return NoteRewrite::Visited(chan_workspace::RewriteStep::Unchanged),
+            Err(_) => return NoteRewrite::Unmatched,
         };
         let version = view.authority_version;
         let written = replace_held_at(
@@ -18403,6 +18405,7 @@ impl TenantWorkspace {
         let cutoff =
             move_cutoff_length::get(workspace.root()).map_or(cutoff, |length| received + length);
         crate::routes::run_to_end("move", async move {
+            let requested = (from.clone(), to.clone());
             let (from, to) = match move_batch::spellings(&workspace, from, to).await {
                 Ok(names) => names,
                 Err(failed) => return failed.into_response(),
@@ -18412,6 +18415,13 @@ impl TenantWorkspace {
                 Ok(admitted) => admitted,
                 Err(refusal) => return refusal,
             };
+            // The admission covers the names resolved before it waited.
+            // A respelling in that window needs a new admission.
+            match move_batch::spellings(&workspace, requested.0, requested.1).await {
+                Ok((source, dest)) if source == from && dest == to => {}
+                Ok(_) => return crate::error::path_changed_response(&from, &to, true),
+                Err(failed) => return failed.into_response(),
+            }
             let destination = match run_blocking("plan move", {
                 let (workspace, cover) = (Arc::clone(&workspace), paths.lease.share());
                 let (from, to) = (from.clone(), to.clone());
@@ -34617,6 +34627,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn a_refused_move_preserves_the_removed_destination_handle() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("to.md", "old").unwrap();
         let (old, _, _) = attach_page(&state, "to.md", "old").await;
@@ -35247,6 +35258,7 @@ mod text_safety_tests {
     #[tokio::test]
     async fn an_unloaded_recovery_pair_blocks_source_removal_before_publication() {
         let (_cfg, _root, state) = divert_app();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         let path = "notes/sub/a.md";
         workspace.write_text(path, "base").unwrap();
@@ -35508,6 +35520,32 @@ mod text_safety_tests {
             assert_eq!(workspace.read_text(to).unwrap(), "same");
             assert_eq!(page.session().is_removed(), !alias);
             assert_eq!(history(), if alias { before } else { None });
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_onto_a_hard_link_still_checks_the_planned_source() {
+        for changed in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.workspace.test_workspace().unwrap();
+            workspace.write_text("source.md", "same").unwrap();
+            let src = root.path().join("source.md");
+            let dst = root.path().join("alias.md");
+            std::fs::hard_link(&src, &dst).unwrap();
+            let (moving, held) = held_move(&state, "source.md", "alias.md").await;
+            if changed {
+                std::fs::write(&src, "changed").unwrap();
+            }
+            let (status, answer) = release_move(moving, held).await;
+            if changed {
+                assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+                assert_eq!(answer["code"], "path_changed", "{answer}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(answer["items"], json!([]));
+            }
+            assert_eq!(std::fs::read(src).unwrap(), std::fs::read(dst).unwrap());
         }
     }
 
@@ -55665,6 +55703,7 @@ mod text_safety_tests {
         }
 
         let (_cfg, root, state) = noting_app_with_wide_index_channel();
+        let _fallback = super::fallback_moves(&state);
         let workspace = state.workspace.test_workspace().unwrap();
         workspace.write_text("t.md", "t\n").unwrap();
         workspace.write_text("b.md", "see [t](t.md)\n").unwrap();

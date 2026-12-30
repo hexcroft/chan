@@ -7,7 +7,8 @@ use super::*;
 use crate::path_gate::moves::boards::Handoff;
 use crate::path_gate::moves::filter::{Coverage, RepairPass};
 use chan_workspace::{
-    Landed, MoveSource, Observed, Proof, Published, Relation, SourceKind, SourceState, WriteFailure,
+    Landed, MoveSource, Observed, Proof, Published, Relation, SourceKind, SourceState, Unobserved,
+    WriteFailure,
 };
 use sha2::{Digest, Sha256};
 use std::sync::{PoisonError, Weak};
@@ -128,6 +129,13 @@ impl SceneCarry {
         }
         st.attaches.clear();
         st.cursors.clear();
+    }
+
+    pub(in crate::path_gate) fn close_held(self) {
+        self.close_legacy(false);
+        // No successor owns this session. Dropping the mark must not
+        // restore the pre-move state on an unregistered drawing.
+        self.leaving.session.lock_state().move_state = None;
     }
 }
 
@@ -390,6 +398,21 @@ impl SceneRegistry {
         self.lock_sessions().boards.release(intent);
     }
 
+    pub(in crate::path_gate) fn hold_boards(&self, intent: &str) {
+        self.lock_sessions().boards.hold(intent);
+    }
+
+    pub(in crate::path_gate) fn release_held_boards(
+        &self,
+        intent: &str,
+        paths: &[String],
+        done: bool,
+    ) {
+        self.lock_sessions()
+            .boards
+            .release_held(intent, paths, done);
+    }
+
     pub(in crate::path_gate) fn wake_scenes(&self) {
         self.flush_wake.notify_one();
     }
@@ -555,20 +578,25 @@ impl SceneRegistry {
         admission: Option<Lease>,
     ) -> Result<Option<SceneAttachHandle>, AttachError> {
         let target = &binding.session.path;
-        let target_proof = binding.target(path);
         let versions = || (self.gate.filter.version(), self.gate.fences().version());
         let before = versions();
-        let proved = if let Ok((_, image)) = &target_proof {
-            let (ws, at, image) = (Arc::clone(workspace), target.clone(), (*image).clone());
-            let cover = admission.as_ref().map(Lease::share);
-            tokio::task::spawn_blocking(move || {
-                let _cover = cover;
-                Landed::observe(&ws, &at).against(&image) == Proof::Proved
-            })
-            .await
-            .map_err(|_| AttachError::Busy)?
-        } else {
-            false
+        let target_proof = match binding.target(path) {
+            Ok((intent, witness)) => {
+                let (ws, at, image) = (Arc::clone(workspace), target.clone(), witness.clone());
+                let cover = admission.as_ref().map(Lease::share);
+                let proof = tokio::task::spawn_blocking(move || {
+                    let _cover = cover;
+                    Landed::observe(&ws, &at).against(&image)
+                })
+                .await
+                .map_err(|_| AttachError::Busy)?;
+                match proof {
+                    Proof::Proved => Ok((intent, witness)),
+                    Proof::Unobserved(_) => Err(AttachError::Busy),
+                    Proof::Unproved(_) => Err(AttachError::MoveUnverified),
+                }
+            }
+            Err(error) => Err(error),
         };
         let coverage = self
             .gate
@@ -583,19 +611,19 @@ impl SceneRegistry {
         if !self.gate.open_in(expected) || self.freezes.held() {
             return Err(AttachError::Busy);
         }
-        if !same || versions() != before {
+        if versions() != before {
             return Ok(None);
         }
         if matches!(coverage, Some(Coverage::Held(_))) {
             return Err(AttachError::MoveUnverified);
         }
+        if !same {
+            return Ok(None);
+        }
         if fenced || coverage.is_some() {
             return Err(AttachError::Busy);
         }
         let (intent, witness) = target_proof?;
-        if !proved {
-            return Err(AttachError::MoveUnverified);
-        }
         let Some(lease) = admission else {
             return Err(AttachError::Moved(moved(
                 path,
@@ -611,15 +639,18 @@ impl SceneRegistry {
         let (ws, at, image) = (Arc::clone(workspace), target.clone(), witness.clone());
         let final_proof = tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            Landed::observe(&ws, &at).against(&image) == Proof::Proved
+            Landed::observe(&ws, &at).against(&image)
         })
         .await
         .map_err(|_| AttachError::Busy)?;
         if before != versions() {
             return Ok(None);
         }
-        if !final_proof {
-            return Err(AttachError::MoveUnverified);
+        match final_proof {
+            Proof::Proved => {}
+            Proof::Unobserved(Unobserved::Changed) => return Ok(None),
+            Proof::Unobserved(_) => return Err(AttachError::Busy),
+            Proof::Unproved(_) => return Err(AttachError::MoveUnverified),
         }
         let mut map = self.lock_sessions();
         if !map.contains(&binding.session)
@@ -755,12 +786,20 @@ impl SceneRegistry {
     ) -> Result<(), ChanError> {
         {
             let mut map = self.lock_sessions();
-            if staged.iter().any(|s| map.sessions.contains_key(&s.path)) {
+            if staged.iter().any(|s| {
+                map.sessions
+                    .get(&s.path)
+                    .is_some_and(|old| !old.is_removed())
+            }) {
                 return Err(failed("a drawing was registered during repair"));
             }
             for session in staged {
-                map.sessions
-                    .insert(session.path.clone(), Arc::clone(session));
+                if let Some(old) = map
+                    .sessions
+                    .insert(session.path.clone(), Arc::clone(session))
+                {
+                    map.boards.forget(&old);
+                }
             }
         }
         self.keep_notices(

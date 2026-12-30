@@ -294,7 +294,7 @@ impl Member {
                     Action::Install(Box::new(Landing::new(cursor, Carries::default(), root)));
             } else {
                 if let Some(held) = replay.held.pop() {
-                    tenant.recovery.hold(fenced, generation, held)?;
+                    super::hold(&item, generation, held, replay.restored.is_empty())?;
                     if replay.restored.is_empty() {
                         return Ok(());
                     }
