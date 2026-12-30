@@ -332,6 +332,11 @@ pub struct SceneAttachHandle {
     attach_id: u64,
     replace_retry: bool,
     frames: Option<mpsc::UnboundedReceiver<String>>,
+    /// The generation the attach was admitted in. A push takes no admission,
+    /// so its acceptance checks that the gate is open in this one: a reset or
+    /// an import that began another since leaves the attachment taking no
+    /// edit.
+    generation: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -470,7 +475,9 @@ pub enum PushError {
     Closed,
     #[error("the drawing was replaced; reconnect to send edits")]
     Replaced,
-    /// A storage reset is under way (see the document registry's).
+    /// A storage reset is under way, or a reset or an import began a
+    /// generation after the attach was admitted (see the document
+    /// registry's).
     #[error("the workspace is being reset; the edit was not applied and is sent again later")]
     Resetting,
     /// The session is in the removed state: it takes no edit until a file is
@@ -2371,8 +2378,11 @@ impl SceneAttachHandle {
     /// lost the merge everywhere, nothing to fan), and the ack says
     /// that the push changed nothing. An Err means the
     /// route should answer an `error` frame and drop this attachment;
-    /// the authority scene is untouched (the push is all-or-nothing). A
-    /// session in the removed state takes none ([`PushError::Removed`]), nor
+    /// the authority scene is untouched (the push is all-or-nothing). An
+    /// attachment whose generation the gate has left, by a reset or an
+    /// import that began another since its attach, takes none, as a frozen
+    /// registry takes none ([`PushError::Resetting`]). A session in the
+    /// removed state takes none ([`PushError::Removed`]), nor
     /// does one a move or a delete holds, from its flag on
     /// ([`PushError::Moving`]): either sets its flag under the state lock this
     /// push holds to its end, so a push that took the lock first is in the
@@ -2389,6 +2399,14 @@ impl SceneAttachHandle {
             return Err(PushError::Closed);
         }
         if self.registry.freezes.held() {
+            return Err(PushError::Resetting);
+        }
+        // A push takes no admission, so it is accepted only while the gate
+        // is open in the generation its attach was admitted in: once a reset
+        // or an import began another, a busy restore of the same workspace
+        // included, the attachment takes no edit and its canvas attaches
+        // again. Checked under the state lock, before anything changes.
+        if !self.registry.gate.open_in(self.generation) {
             return Err(PushError::Resetting);
         }
         // A move or a delete holds the session: the canvas dials again, as a
@@ -2610,20 +2628,39 @@ impl SceneRegistry {
         self.lock_sessions().values().cloned().collect()
     }
 
-    /// Attach to the session for `path`, creating it from disk on the
-    /// first attachment. The returned handle's frame stream already
-    /// carries the full snapshot, enqueued under the same lock that
-    /// registers the attachment, so no update can slip in between.
-    ///
-    /// Run in the caller's operation, or as one of its own from a bare test
-    /// body.
+    /// [`Self::attach_in`] in the gate's generation read at the call: a
+    /// test's stand-in for a canvas's dial.
+    #[cfg(test)]
     pub async fn attach(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
         window_id: &str,
     ) -> Result<SceneAttachHandle, AttachError> {
-        path_gate::entry(self.attach_admitted(workspace, path, window_id)).await
+        self.attach_in(workspace, path, window_id, self.gate.test_generation())
+            .await
+    }
+
+    /// Attach to the session for `path`, creating it from disk on the
+    /// first attachment. The returned handle's frame stream already
+    /// carries the full snapshot, enqueued under the same lock that
+    /// registers the attachment, so no update can slip in between.
+    ///
+    /// The attach is admitted in the generation `expected` its dial was
+    /// minted in, so a dial minted before a reset or an import began another
+    /// is busy and registers nothing; the handle keeps `expected` for its
+    /// pushes.
+    ///
+    /// Run in the caller's operation, or as one of its own from a bare test
+    /// body.
+    pub(in crate::path_gate) async fn attach_in(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        window_id: &str,
+        expected: u64,
+    ) -> Result<SceneAttachHandle, AttachError> {
+        path_gate::entry(self.attach_admitted(workspace, path, window_id, expected)).await
     }
 
     async fn attach_admitted(
@@ -2631,6 +2668,7 @@ impl SceneRegistry {
         workspace: &Arc<Workspace>,
         path: &str,
         window_id: &str,
+        expected: u64,
     ) -> Result<SceneAttachHandle, AttachError> {
         // One spelling of a path, as the document registry keys on.
         let path =
@@ -2648,12 +2686,7 @@ impl SceneRegistry {
             // could not represent).
             let lease = self
                 .gate
-                .admit(
-                    Op::Attach,
-                    self.gate.generation_at_call(),
-                    vec![path.to_owned()],
-                    None,
-                )
+                .admit(Op::Attach, expected, vec![path.to_owned()], None)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
             // A move or a delete holds the session: the canvas dials again and
@@ -2686,7 +2719,8 @@ impl SceneRegistry {
             {
                 let sessions = self.lock_sessions();
                 if let Some(session) = sessions.get(path) {
-                    if let Some(handle) = self.register_attach(session.clone(), window_id) {
+                    if let Some(handle) = self.register_attach(session.clone(), window_id, expected)
+                    {
                         return Ok(handle);
                     }
                 }
@@ -2743,7 +2777,7 @@ impl SceneRegistry {
             match sessions.get(path) {
                 Some(existing) if !existing.closed.load(Ordering::Relaxed) => {
                     let session = existing.clone();
-                    if let Some(handle) = self.register_attach(session, window_id) {
+                    if let Some(handle) = self.register_attach(session, window_id, expected) {
                         return Ok(handle);
                     }
                     // Raced a close between the lookups; start over.
@@ -2752,7 +2786,7 @@ impl SceneRegistry {
                     let session = Arc::new(session);
                     sessions.insert(path.to_string(), session.clone());
                     let handle = self
-                        .register_attach(session, window_id)
+                        .register_attach(session, window_id, expected)
                         .expect("fresh session cannot be closed under the map lock");
                     return Ok(handle);
                 }
@@ -2872,10 +2906,14 @@ impl SceneRegistry {
     /// None when the session is closed (caller retries against the
     /// map). Callers hold the registry map lock, which is what makes
     /// the closed check race-free against the reaper and `close_all`.
+    ///
+    /// The handle keeps `expected`, the generation the attach was admitted
+    /// in, which every push of the attachment is accepted in.
     fn register_attach(
         self: &Arc<Self>,
         session: Arc<SceneSession>,
         window_id: &str,
+        expected: u64,
     ) -> Option<SceneAttachHandle> {
         let attach_id = self.next_attach_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -2909,6 +2947,7 @@ impl SceneRegistry {
             attach_id,
             replace_retry: false,
             frames: Some(rx),
+            generation: expected,
         })
     }
 
@@ -8745,7 +8784,11 @@ mod tests {
         ));
         let mut handle = fx
             .registry
-            .register_attach(Arc::clone(&session), "w1")
+            .register_attach(
+                Arc::clone(&session),
+                "w1",
+                fx.registry.gate.test_generation(),
+            )
             .expect("a fresh session accepts an attachment");
         let mut rx = handle.take_frames();
         drain(&mut rx);

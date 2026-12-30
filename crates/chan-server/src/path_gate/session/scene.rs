@@ -284,6 +284,12 @@ impl TenantWorkspace {
     /// workspace held, missing or being reopened still upgrades, and hears
     /// its `hello` and then the error frame that says so.
     ///
+    /// The socket's attach is admitted in the generation the admit was minted
+    /// in, and its pushes are accepted only while the gate is open in it: a
+    /// dial minted before a reset or an import began another hears
+    /// `path-busy` at its attach, and a socket attached before one hears
+    /// `resetting` at its next push.
+    ///
     /// An admit that is not this tenant's own for this operation is refused
     /// before the upgrade, with no socket opened.
     pub(crate) fn op_scene_socket(
@@ -291,8 +297,10 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<SceneSocket>,
     ) -> Response {
-        let (query, ws) = match admit.verify(self) {
-            Ok(Admitted { input, .. }) => input,
+        let ((query, ws), expected) = match admit.verify(self) {
+            Ok(Admitted {
+                input, expected, ..
+            }) => (input, expected),
             Err(refused) => return refused.into_response(),
         };
         // The socket's task outlives this call's borrow of the state.
@@ -335,7 +343,7 @@ impl TenantWorkspace {
                             // gate's checks.
                             Ok(workspace) => {
                                 crate::path_gate::top_level(scene_ws(
-                                    socket, state, workspace, query,
+                                    socket, state, workspace, query, expected,
                                 ))
                                 .await
                             }
@@ -361,11 +369,14 @@ pub(crate) async fn api_scene_ws(
     crate::routes::api_scene_ws(Row::test_minted(&state), State(state), query, ws).await
 }
 
+/// The socket of one drawing attachment, whose attach is admitted in the
+/// generation `expected`, which the attachment keeps for its pushes.
 async fn scene_ws(
     mut socket: WebSocket,
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     query: SceneQuery,
+    expected: u64,
 ) {
     state
         .last_activity
@@ -373,7 +384,7 @@ async fn scene_ws(
     let mut handle = match state
         .workspace
         .scenes
-        .attach(&workspace, &query.path, &query.w)
+        .attach_in(&workspace, &query.path, &query.w, expected)
         .await
     {
         Ok(handle) => handle,
@@ -2960,6 +2971,70 @@ mod tests {
                 [admission(Op::Attach, BOARD, generation)]
             );
             assert_eq!(admissions(&theirs), []);
+            server.abort();
+        }
+
+        /// A dial whose row was minted in one generation and whose operation
+        /// runs once the gate began the next, here begun by a handler of the
+        /// test's own at the socket's row between the row's mint and the
+        /// operation: the socket upgrades and hears its hello, then a
+        /// `path-busy` error and a 1008 close naming it, since its attach is
+        /// admitted in the generation its admit was minted in, which the gate
+        /// has left. No session is loaded and nothing is admitted.
+        #[tokio::test]
+        async fn a_dial_minted_before_a_new_generation_hears_path_busy() {
+            use futures::StreamExt;
+            let (_cfg, _root, state) = board_state();
+            let generation = state.gate.test_generation();
+            let running = Arc::clone(&state);
+            let advanced = move |row: Row<GetSceneWs>,
+                                 Query(query): Query<SceneQuery>,
+                                 ws: WebSocketUpgrade| {
+                let running = Arc::clone(&running);
+                async move {
+                    running.gate.test_advance_generation();
+                    running
+                        .workspace
+                        .op_scene_socket(&running, row.admit((query, ws)))
+                }
+            };
+            let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+            let app = assembly
+                .get("/api/scene/ws", advanced)
+                .with_state(Arc::clone(&state));
+            let (address, server) = serve_app(app).await;
+            let mut client = dial(address, BOARD).await;
+            let hello = next_frame(&mut client).await;
+            let error = next_frame(&mut client).await;
+            assert_eq!(
+                (hello, error),
+                (
+                    json!({"type": "hello"}),
+                    json!({"type": "error", "reason": "path-busy", "message": "path busy"})
+                ),
+                "(the hello, the frame after it)"
+            );
+            let close = tokio::time::timeout(std::time::Duration::from_secs(30), client.next())
+                .await
+                .expect("a close within the deadline");
+            let Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) = close
+            else {
+                panic!("expected a policy close, got {close:?}");
+            };
+            assert_eq!(
+                (u16::from(frame.code), frame.reason.as_str()),
+                (1008, "path-busy")
+            );
+            assert_eq!(
+                state.gate.test_generation(),
+                generation + 1,
+                "the handler began one generation"
+            );
+            assert!(
+                state.scene_sessions.get(BOARD).is_none(),
+                "nothing attached"
+            );
+            assert_eq!(admissions(&state), [], "the attach was not admitted");
             server.abort();
         }
     }

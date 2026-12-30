@@ -24326,7 +24326,13 @@ mod doc_divert_tests {
                             tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                         state
                             .doc_sessions
-                            .forced_flush(&session, &workspace, &state.self_writes, cutoff)
+                            .forced_flush(
+                                &session,
+                                &workspace,
+                                &state.self_writes,
+                                cutoff,
+                                state.gate.test_generation(),
+                            )
                             .await
                     }
                 }));

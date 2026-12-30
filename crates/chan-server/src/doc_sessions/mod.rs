@@ -3948,6 +3948,11 @@ pub struct DocAttachHandle {
     /// Whether the attach was answered incrementally, a resume, rather than
     /// with a snapshot, a reset.
     resumed: bool,
+    /// The generation the attach was admitted in. A push takes no admission,
+    /// so its acceptance checks that the gate is open in this one: a reset or
+    /// an import that began another since leaves the attachment taking no
+    /// edit.
+    generation: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -4021,8 +4026,11 @@ pub enum PushError {
     #[error("the push names another session object")]
     WrongEpoch,
     /// A storage reset is under way: the registry takes no edit until it
-    /// ends, so nothing enters between its flush check and its close. The
-    /// page keeps the edit and sends it again once it can attach.
+    /// ends, so nothing enters between its flush check and its close. Or a
+    /// reset or an import began a generation after the attach was admitted,
+    /// even one that put the same workspace back: the attachment takes no
+    /// edit in it. The page keeps the edit and sends it again once it can
+    /// attach.
     #[error("the workspace is being reset; the edit was not applied and is sent again later")]
     Resetting,
     /// The session is in the removed state: its file is gone, and it takes no
@@ -12751,9 +12759,11 @@ impl DocAttachHandle {
     ///    folder's delete or of a file's on another device and the removed
     ///    state, each refused by its own reason before any wait.
     /// 2. The record slot, awaited until the deadline; then the checks of 1
-    ///    again under the slot, and the deadline: one that has passed refuses
-    ///    the push [`PushError::NotRecorded`] before any I/O, the repair's
-    ///    included.
+    ///    again under the slot, then the gate: one no longer open in the
+    ///    generation the attach was admitted in refuses the push
+    ///    [`PushError::Resetting`]; then the deadline: one that has passed
+    ///    refuses the push [`PushError::NotRecorded`] before any I/O, the
+    ///    repair's included.
     /// 3. An unsettled slot is repaired first ([`DocSession::step_held`]),
     ///    within the deadline; the push's own step starts only once that is
     ///    `Done`.
@@ -12906,6 +12916,17 @@ impl DocAttachHandle {
         let (first_seq, sighting) = {
             let st = self.session.lock_state();
             let first = self.validate_batch(&st, epoch, &updates)?;
+            // A push takes no admission, so it is accepted only while the
+            // gate is open in the generation its attach was admitted in: once
+            // a reset or an import began another, a busy restore of the same
+            // workspace included, the attachment takes no edit and its page
+            // attaches again. Checked once, here: after the checks above, so a
+            // superseded, closed or frozen attachment hears its own refusal,
+            // and before the receipt's admission. Issued work is not judged
+            // again.
+            if !self.registry.gate.open_in(self.generation) {
+                return Err(PushError::Resetting.into());
+            }
             let mut sighting = journal::Sighting::default();
             if let (Some(client), Some(seq)) = (&self.client, first) {
                 if st.image.version == base_version {
@@ -15337,8 +15358,9 @@ impl DocRegistry {
     /// `resume`, the incremental `updates` plus current
     /// cursors and flush state. Enqueued under the same lock that
     /// registers the attachment, so no update can slip in between. A test's
-    /// stand-in for a page's dial: a top-level operation of the path gate's
-    /// checks, wherever the test runs it.
+    /// stand-in for a page's dial, in the gate's generation read at the
+    /// call: a top-level operation of the path gate's checks, wherever the
+    /// test runs it.
     #[cfg(test)]
     pub async fn attach(
         self: &Arc<Self>,
@@ -15361,6 +15383,7 @@ impl DocRegistry {
             window_id,
             request,
             &SelfWrites::new(),
+            self.gate.test_generation(),
         ))
         .await
     }
@@ -15384,6 +15407,7 @@ impl DocRegistry {
             window_id,
             request,
             &SelfWrites::new(),
+            self.gate.test_generation(),
         ))
         .await
     }
@@ -16001,6 +16025,12 @@ impl DocRegistry {
         Ok((guard, session))
     }
 
+    /// Attach to `path`'s session as `request` asks, loading the session
+    /// where none is live. Every admission the attach makes, on each turn of
+    /// its loop, is in the generation `expected` its dial or exchange was
+    /// minted in, so an attach minted before a reset or an import began
+    /// another is busy and registers nothing. The handle keeps `expected` for
+    /// its pushes.
     pub(crate) async fn attach_request(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -16008,18 +16038,14 @@ impl DocRegistry {
         window_id: &str,
         request: AttachRequest<'_>,
         self_writes: &SelfWrites,
+        expected: u64,
     ) -> Result<DocAttachHandle, AttachError> {
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         self.ensure_inventory(workspace).await;
         loop {
             let mut guards = self
-                .admit_pinned(
-                    Op::Attach,
-                    self.gate.generation_at_call(),
-                    path,
-                    request.admit_by,
-                )
+                .admit_pinned(Op::Attach, expected, path, request.admit_by)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
             // A move, a folder's delete or a file's on another device holds
@@ -16108,7 +16134,9 @@ impl DocRegistry {
                 sessions
                     .get(path)
                     .filter(|s| Arc::ptr_eq(s, &session))
-                    .and_then(|s| self.register_attach(Arc::clone(s), window_id, request, lost))
+                    .and_then(|s| {
+                        self.register_attach(Arc::clone(s), window_id, request, lost, expected)
+                    })
             };
             drop(held);
             drop(io);
@@ -16292,12 +16320,16 @@ impl DocRegistry {
     /// incremental answer opens with an `updates` frame even when it has
     /// nothing to catch up on, so the client reads the object's id before
     /// it sends anything.
+    ///
+    /// The handle keeps `expected`, the generation the attach was admitted
+    /// in, which every push of the attachment is accepted in.
     fn register_attach(
         self: &Arc<Self>,
         session: Arc<DocSession>,
         window_id: &str,
         request: AttachRequest<'_>,
         lost: bool,
+        expected: u64,
     ) -> Option<DocAttachHandle> {
         let attach_id = self.next_attach_id.fetch_add(1, Ordering::Relaxed);
         let (outbox, rx) = Outbox::new(request.wire);
@@ -16391,6 +16423,7 @@ impl DocRegistry {
             terminal,
             queued,
             resumed: incremental.is_some(),
+            generation: expected,
         })
     }
 
@@ -16941,22 +16974,25 @@ impl DocRegistry {
 
     /// A sync exchange's forced flush of `session` ([`forced_flush_frame`]),
     /// admitted to the session's path for the work by `cutoff`, the
-    /// exchange's answer deadline: the attach that found the session let its
-    /// own admission go with its answer. A flush not admitted in time writes
-    /// nothing, and its asker alone hears the failure form with the gate's
-    /// words; nothing is fanned or counted.
+    /// exchange's answer deadline, in the generation `expected` the exchange
+    /// was minted and attached in: the attach that found the session let its
+    /// own admission go with its answer. A flush not admitted in time, or
+    /// whose generation the gate has left, writes nothing, and its asker
+    /// alone hears the failure form with the gate's words; nothing is fanned
+    /// or counted.
     pub(crate) async fn forced_flush(
         &self,
         session: &Arc<DocSession>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
         cutoff: tokio::time::Instant,
+        expected: u64,
     ) -> String {
         let admitted = self
             .gate
             .admit(
                 Op::Flush,
-                self.gate.generation_at_call(),
+                expected,
                 vec![session.path.clone()],
                 Some(cutoff),
             )
@@ -22822,6 +22858,7 @@ mod tests {
                     admit_by: None,
                 },
                 &fx.self_writes,
+                fx.registry.gate().test_generation(),
             ))
             .await
             .unwrap();
@@ -27411,6 +27448,7 @@ mod tests {
                 &fx.workspace,
                 &fx.self_writes,
                 tokio::time::Instant::now() + Duration::from_secs(30),
+                fx.registry.gate().test_generation(),
             ))
             .await;
 
@@ -52988,6 +53026,7 @@ mod tests {
                     admit_by: None,
                 },
                 &fx.self_writes,
+                fx.registry.gate().test_generation(),
             )))
             .await
             .expect("fixture: the named page's attach");

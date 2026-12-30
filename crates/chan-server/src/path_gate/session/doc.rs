@@ -339,11 +339,19 @@ impl TenantWorkspace {
     /// workspace held, missing or being reopened still upgrades, and hears
     /// its `hello` and then the error frame that says so.
     ///
+    /// The socket's attach is admitted in the generation the admit was minted
+    /// in, and its pushes are accepted only while the gate is open in it: a
+    /// dial minted before a reset or an import began another hears
+    /// `path-busy` at its attach, and a socket attached before one hears
+    /// `resetting` at its next push.
+    ///
     /// An admit that is not this tenant's own for this operation is refused
     /// before the upgrade, with no socket opened.
     pub(crate) fn op_doc_socket(&self, state: &Arc<AppState>, admit: Admit<DocSocket>) -> Response {
-        let (query, ws) = match admit.verify(self) {
-            Ok(Admitted { input, .. }) => input,
+        let ((query, ws), expected) = match admit.verify(self) {
+            Ok(Admitted {
+                input, expected, ..
+            }) => (input, expected),
             Err(refused) => return refused.into_response(),
         };
         // The socket's task outlives this call's borrow of the state.
@@ -365,7 +373,7 @@ impl TenantWorkspace {
                 "document",
                 move |socket, client| async move {
                     let _client = client;
-                    upgraded_ws(socket, state, workspace, query).await;
+                    upgraded_ws(socket, state, workspace, query, expected).await;
                 },
             )
         })
@@ -389,6 +397,7 @@ async fn upgraded_ws<S>(
     state: Arc<AppState>,
     workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
     query: DocQuery,
+    expected: u64,
 ) where
     S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
@@ -405,17 +414,19 @@ async fn upgraded_ws<S>(
         error_close(&mut socket, "snapshot must be 1", "attach-failed").await;
         return;
     }
-    doc_ws(socket, state, workspace, query, PUSH_ANSWER_LIMIT).await;
+    doc_ws(socket, state, workspace, query, PUSH_ANSWER_LIMIT, expected).await;
 }
 
-/// Drive the same upgrade and socket pump over a schedule's transport.
+/// Drive the same upgrade and socket pump over a schedule's transport, in
+/// the gate's generation read at the call.
 #[cfg(test)]
 pub(crate) async fn schedule_ws<S>(socket: S, state: Arc<AppState>, query: DocQuery)
 where
     S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
     let workspace = state.try_workspace();
-    upgraded_ws(socket, state, workspace, query).await;
+    let expected = state.gate.test_generation();
+    upgraded_ws(socket, state, workspace, query, expected).await;
 }
 
 /// How long a document socket has, from the instant it read a push frame,
@@ -588,9 +599,10 @@ fn test_wait_before_next_forced_flush(
 }
 
 /// Signal the next sync exchange on this tenant whose attach succeeds, then
-/// hold it there, attached, until released.
+/// hold it there, attached, until released. A reset's tests hold an exchange
+/// here too, across a swap of the workspace.
 #[cfg(test)]
-fn test_wait_after_next_sync_attach(
+pub(in crate::path_gate) fn test_wait_after_next_sync_attach(
     root: &std::path::Path,
 ) -> (
     tokio::sync::oneshot::Receiver<()>,
@@ -722,18 +734,29 @@ where
 
 /// The socket of one document attachment, generic over its transport so a
 /// test can drive it. Within `answer_limit` of reading a push frame it
-/// hands that push's answer to the transport, or ends the connection. The
-/// socket is a top-level operation of the path gate's checks.
+/// hands that push's answer to the transport, or ends the connection. Its
+/// attach is admitted in the generation `expected`, which the attachment
+/// keeps for its pushes. The socket is a top-level operation of the path
+/// gate's checks.
 async fn doc_ws<S>(
     socket: S,
     state: Arc<AppState>,
     workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
     query: DocQuery,
     answer_limit: Duration,
+    expected: u64,
 ) where
     S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
-    crate::path_gate::top_level(doc_socket(socket, state, workspace, query, answer_limit)).await;
+    crate::path_gate::top_level(doc_socket(
+        socket,
+        state,
+        workspace,
+        query,
+        answer_limit,
+        expected,
+    ))
+    .await;
 }
 
 async fn doc_socket<S>(
@@ -742,6 +765,7 @@ async fn doc_socket<S>(
     workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
     query: DocQuery,
     answer_limit: Duration,
+    expected: u64,
 ) where
     S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
@@ -782,6 +806,7 @@ async fn doc_socket<S>(
             &query.w,
             request,
             &state.self_writes,
+            expected,
         )
         .await
     {
@@ -1142,6 +1167,12 @@ impl TenantWorkspace {
     /// read by then, as a socket owes a push's from the read of its frame;
     /// past it, and for a task that did not return, the route answers 503.
     ///
+    /// The exchange's attach, its push's acceptance and its forced flush are
+    /// each judged in the generation the admit was minted in: an exchange
+    /// minted before a reset or an import began another is 503 `path_busy`
+    /// at its attach, and one attached before it ends with the `resetting`
+    /// error frame at its push or the flush error frame at its flush.
+    ///
     /// An admit that is not this tenant's own for this operation is refused
     /// before the body is looked at, with no exchange begun.
     pub(crate) async fn op_doc_sync(
@@ -1149,18 +1180,25 @@ impl TenantWorkspace {
         state: &Arc<AppState>,
         admit: Admit<DocSync>,
     ) -> Response {
-        let body = match admit.verify(self) {
-            Ok(Admitted { input, .. }) => input,
+        let (body, expected) = match admit.verify(self) {
+            Ok(Admitted {
+                input, expected, ..
+            }) => (input, expected),
             Err(refused) => return refused.into_response(),
         };
-        doc_sync(Arc::clone(state), body, PUSH_ANSWER_LIMIT).await
+        doc_sync(Arc::clone(state), body, PUSH_ANSWER_LIMIT, expected).await
     }
 }
 
-/// The sync of [`TenantWorkspace::op_doc_sync`], which owes its answer within
-/// `answer_limit` of the instant it is called, the body read by then, so a
-/// test can choose a bound.
-async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) -> Response {
+/// The sync of [`TenantWorkspace::op_doc_sync`] in the generation `expected`,
+/// which owes its answer within `answer_limit` of the instant it is called,
+/// the body read by then, so a test can choose a bound.
+async fn doc_sync(
+    state: Arc<AppState>,
+    body: SyncBody,
+    answer_limit: Duration,
+    expected: u64,
+) -> Response {
     let read = Instant::now();
     if let Some(refusal) = body.refusal() {
         return err(StatusCode::BAD_REQUEST, refusal.to_string());
@@ -1170,6 +1208,7 @@ async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) 
         body,
         read,
         read + answer_limit,
+        expected,
     )));
     match tokio::time::timeout_at(read + answer_limit, exchange).await {
         Ok(Ok(answer)) => answer,
@@ -1190,12 +1229,14 @@ async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) 
 /// 503, and so is a session that a close at the process's exit took before
 /// the attachment ended, which tells the attachment nothing, neither `closed`
 /// nor an `error` ([`SYNC_CLOSED_AT_EXIT`]): the frames would stop short
-/// with nothing saying why.
+/// with nothing saying why. The attach and the forced flush are admitted in
+/// the generation `expected`, which the attachment keeps for its push.
 async fn sync_exchange(
     state: Arc<AppState>,
     mut body: SyncBody,
     read: Instant,
     answer_by: Instant,
+    expected: u64,
 ) -> Response {
     state
         .last_activity
@@ -1228,7 +1269,14 @@ async fn sync_exchange(
     let handle = match state
         .workspace
         .docs
-        .attach_request(&workspace, &body.path, &body.w, request, &state.self_writes)
+        .attach_request(
+            &workspace,
+            &body.path,
+            &body.w,
+            request,
+            &state.self_writes,
+            expected,
+        )
         .await
     {
         Ok(handle) => handle,
@@ -1350,7 +1398,13 @@ async fn sync_exchange(
             state
                 .workspace
                 .docs
-                .forced_flush(&session, &workspace, &state.self_writes, answer_by)
+                .forced_flush(
+                    &session,
+                    &workspace,
+                    &state.self_writes,
+                    answer_by,
+                    expected,
+                )
                 .await,
         );
     }
@@ -1629,7 +1683,13 @@ pub(crate) mod tests {
                     draft_id: None,
                 };
                 let workspace = state.try_workspace();
-                let ended = tokio::spawn(upgraded_ws(pipe, Arc::clone(state), workspace, query));
+                let ended = tokio::spawn(upgraded_ws(
+                    pipe,
+                    Arc::clone(state),
+                    workspace,
+                    query,
+                    state.gate.test_generation(),
+                ));
                 Self { page, seen, ended }
             }
 
@@ -1805,8 +1865,14 @@ pub(crate) mod tests {
                 let (told, seen) = mpsc::unbounded_channel();
                 let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(credit)));
                 let workspace = state.try_workspace().expect("the state's workspace");
-                let ended =
-                    tokio::spawn(doc_ws(pipe, Arc::clone(state), Ok(workspace), query, limit));
+                let ended = tokio::spawn(doc_ws(
+                    pipe,
+                    Arc::clone(state),
+                    Ok(workspace),
+                    query,
+                    limit,
+                    state.gate.test_generation(),
+                ));
                 Self { page, seen, ended }
             }
 
@@ -2437,6 +2503,7 @@ pub(crate) mod tests {
                 Ok(workspace),
                 query,
                 SHORT,
+                state.gate.test_generation(),
             ));
             let mut route = Route { page, seen, ended };
             let opened = route.next().await;
@@ -5503,16 +5570,22 @@ pub(crate) mod tests {
         /// lets go late.
         const HELD: Duration = Duration::from_secs(600);
 
-        /// The route's exchange of `body`, past the extractor, owing its
-        /// answer within `answer_limit`: the status and the answer's body.
+        /// The route's exchange of `body`, past the extractor, in the gate's
+        /// generation read at the call, owing its answer within
+        /// `answer_limit`: the status and the answer's body.
         async fn sync_within(
             state: &Arc<AppState>,
             body: Value,
             answer_limit: Duration,
         ) -> (StatusCode, Value) {
             let body: SyncBody = serde_json::from_value(body).expect("fixture: a sync body");
-            let response =
-                crate::path_gate::top_level(doc_sync(Arc::clone(state), body, answer_limit)).await;
+            let response = crate::path_gate::top_level(doc_sync(
+                Arc::clone(state),
+                body,
+                answer_limit,
+                state.gate.test_generation(),
+            ))
+            .await;
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
@@ -6800,6 +6873,68 @@ pub(crate) mod tests {
             );
         }
 
+        /// An exchange held between the end of its attachment and its forced
+        /// flush while the gate begins a new generation: the flush is admitted
+        /// in the generation the exchange was minted and attached in, which
+        /// the gate has left, so it is refused at once and writes nothing. The
+        /// push, accepted before, is in the session; the answer is 200 and
+        /// ends with the flush error frame in the gate's words, the file is as
+        /// it was, and the session holds text its file lacks.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_forced_flush_for_a_generation_the_gate_left_answers_a_flush_error_and_writes_nothing(
+        ) {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            state.doc_sessions.test_set_push_deadline(HELD);
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let file = root.path().join("a.md");
+            let before = std::fs::read(&file).unwrap();
+            let (reached, release) = test_wait_before_next_forced_flush(root.path());
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { sync_within(&state, body, HELD).await }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, reached)
+                .await
+                .expect("the exchange reaches its forced flush within the window")
+                .expect("the hold says so");
+            state.gate.test_advance_generation();
+            let _ = release.send(());
+            let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                ["hello", "updates", "conflict", "flush", "updates", "push-ok", "flush"],
+                "{answer}"
+            );
+            assert_eq!(
+                (
+                    &heard[6],
+                    session.http_read_view().content,
+                    std::fs::read(&file).unwrap() == before
+                ),
+                (
+                    &json!({"type": "flush", "dirty": true, "error": "path busy"}),
+                    "one note\nx".to_string(),
+                    true
+                ),
+                "(the answer's last frame, the session's text, the file as it was)"
+            );
+        }
+
         /// A request dropped while its push is held cancels nothing: once let
         /// go, the push lands, the attachment ends, and a named attach of the
         /// same client at the base before the push hears its own numbered
@@ -7569,6 +7704,83 @@ pub(crate) mod tests {
             );
             assert_eq!(admissions(&theirs), []);
             server.abort();
+        }
+
+        /// A dial whose row was minted in one generation and whose operation
+        /// runs once the gate began the next, here begun by a handler of the
+        /// test's own at the socket's row between the row's mint and the
+        /// operation: the socket upgrades and hears its hello, then a
+        /// `path-busy` error and a 1008 close naming it, since its attach is
+        /// admitted in the generation its admit was minted in, which the gate
+        /// has left. No session is loaded and nothing is admitted.
+        #[tokio::test]
+        async fn a_dial_minted_before_a_new_generation_hears_path_busy() {
+            let (_cfg, _root, state) = note_state();
+            let generation = state.gate.test_generation();
+            let running = Arc::clone(&state);
+            let advanced =
+                move |row: Row<GetDocWs>, Query(query): Query<DocQuery>, ws: WebSocketUpgrade| {
+                    let running = Arc::clone(&running);
+                    async move {
+                        running.gate.test_advance_generation();
+                        running
+                            .workspace
+                            .op_doc_socket(&running, row.admit((query, ws)))
+                    }
+                };
+            let mut assembly = Assembly::new(&state.workspace, TenantTable::Workspace);
+            let app = assembly
+                .get("/api/doc/ws", advanced)
+                .with_state(Arc::clone(&state));
+            let (address, server) = serve_app(app).await;
+            let mut client = dial_query(address, "path=a.md&w=win-1").await;
+            assert_eq!(next_texts(&mut client, 1).await, [HELLO]);
+            let error = next_frame(&mut client).await;
+            assert_eq!(
+                error,
+                json!({"type": "error", "reason": "path-busy", "message": "path busy"})
+            );
+            assert_policy_close(&mut client, "path-busy").await;
+            assert_eq!(
+                state.gate.test_generation(),
+                generation + 1,
+                "the handler began one generation"
+            );
+            assert!(state.doc_sessions.get("a.md").is_none(), "nothing attached");
+            assert_eq!(admissions(&state), [], "the attach was not admitted");
+            server.abort();
+        }
+
+        /// A sync's admit minted in one generation and run once the gate
+        /// began the next is refused at its attach: the attach is admitted in
+        /// the admit's generation, which the gate has left, so it is busy at
+        /// once and the exchange answers 503 `path_busy` with
+        /// `Retry-After: 1`, nothing attached, pushed or flushed. No session
+        /// is loaded and nothing is admitted.
+        #[tokio::test]
+        async fn a_sync_minted_before_a_new_generation_answers_503_path_busy() {
+            let (_cfg, _root, state) = note_state();
+            let admit = minted_admit::<PostDocSync>(&state, "/api/doc/sync", sync_input()).await;
+            state.gate.test_advance_generation();
+            let response = top_level(state.workspace.op_doc_sync(&state, admit)).await;
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let answer = body_json(response).await;
+            assert_eq!(
+                (status, retry_after.as_deref(), &answer["code"]),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1"),
+                    &json!("path_busy")
+                ),
+                "{answer}"
+            );
+            assert!(state.doc_sessions.get("a.md").is_none(), "nothing attached");
+            assert_eq!(admissions(&state), [], "the attach was not admitted");
         }
     }
 }

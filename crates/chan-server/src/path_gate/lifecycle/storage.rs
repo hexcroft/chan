@@ -2976,8 +2976,9 @@ mod tests {
     /// A workspace-mode reset closes every session, and keeps open one whose
     /// text reached neither its file nor its record (a read-only folder and a
     /// read-only record directory): that session stays in its registry with
-    /// its text, hears no `closed`, and stays open to the next edit, which
-    /// the read-only record directory refuses as not recorded.
+    /// its text and hears no `closed`. Its attachment is of the generation
+    /// the reset's first root fence left, so the next edit is refused as
+    /// resetting, before the read-only record directory is tried.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_workspace_reset_keeps_a_session_whose_text_reached_neither_its_file_nor_its_record()
@@ -3040,12 +3041,87 @@ mod tests {
                 closed,
                 matches!(
                     pushed,
-                    Err(crate::path_gate::doc_sessions::PushError::NotRecorded)
+                    Err(crate::path_gate::doc_sessions::PushError::Resetting)
                 )
             ),
             (Some("oneY"), false, true),
-            "(the kept text, closed, the next edit refused not-recorded by the read-only \
-             store) after {status}: {body}"
+            "(the kept text, closed, the next edit refused resetting) after {status}: {body}; \
+             the push answered {pushed:?}"
+        );
+    }
+
+    /// A session a workspace-mode reset kept open, its text having reached
+    /// neither its file nor its record, refuses its next edit once the
+    /// folder and the record directory are writable again: its attachment
+    /// is of the generation the reset's first root fence left, so the edit
+    /// takes nothing into the reopened workspace's store. The session keeps
+    /// its text, and the store holds no record and no journal of the path.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_a_workspace_reset_kept_refuses_its_next_push() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let _frames = doc.take_frames();
+        doc.session().apply_replace("c1", "oneY").unwrap();
+        let records = workspace.paths().editor_sessions.join("v1/documents");
+        std::fs::create_dir_all(&records).unwrap();
+        drop(workspace);
+        let root = state.workspace_root.clone();
+        let mode = |dir: &std::path::Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&root, 0o555);
+        mode(&records, 0o555);
+        let privileged = std::fs::write(root.join("probe"), b"").is_ok()
+            || std::fs::write(records.join("probe"), b"").is_ok();
+        let (status, body) = reset(&state, ResetModeView::Workspace).await;
+        mode(&root, 0o755);
+        mode(&records, 0o755);
+        if privileged {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                1,
+                None,
+                vec![crate::path_gate::doc_sessions::changes::UpdateJson {
+                    client_id: "c1".into(),
+                    changes: serde_json::from_value(serde_json::json!([4, [0, "Z"]])).unwrap(),
+                }],
+            )
+            .await;
+        let kept = state
+            .doc_sessions
+            .get("live.md")
+            .map(|session| session.http_read_view().content);
+        let stored = ["live.md.json", "live.md.journal"]
+            .iter()
+            .any(|name| records.join(name).exists());
+        assert_eq!(
+            (
+                matches!(
+                    pushed,
+                    Err(crate::path_gate::doc_sessions::PushError::Resetting)
+                ),
+                kept.as_deref(),
+                stored
+            ),
+            (true, Some("oneY"), false),
+            "(the next edit refused resetting, the kept text, a record or a journal of the \
+             path) after {status}: {body}; the push answered {pushed:?}"
         );
     }
 
@@ -3941,6 +4017,361 @@ mod tests {
         let (status, body) = reset(&state, ResetModeView::Workspace).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         server.abort();
+    }
+
+    /// A page's socket, as a test dials it.
+    type Socket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Serve `app` on a loopback port and dial `target` there: the socket
+    /// past its `hello`, the frame after it, which answers the attach, and
+    /// the server.
+    async fn dial_served(
+        app: axum::Router,
+        target: &str,
+    ) -> (Socket, serde_json::Value, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}{target}"))
+            .await
+            .unwrap();
+        let (texts, close) = heard_until(&mut client, 2, Duration::from_secs(10)).await;
+        assert_eq!(
+            (texts.len(), close, &texts[0]["type"]),
+            (2, None, &serde_json::json!("hello")),
+            "the hello and the attach's answer: {texts:?}"
+        );
+        (client, texts[1].clone(), server)
+    }
+
+    /// The text frames `client` hears until it has heard `count` of them,
+    /// its close comes, its transport ends or nothing comes for `quiet`,
+    /// whichever is first, and the close's code and reason where one came.
+    async fn heard_until(
+        client: &mut Socket,
+        count: usize,
+        quiet: Duration,
+    ) -> (Vec<serde_json::Value>, Option<(u16, String)>) {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Sent;
+        let mut texts = Vec::new();
+        while texts.len() < count {
+            let Ok(message) = tokio::time::timeout(quiet, client.next()).await else {
+                break;
+            };
+            match message {
+                Some(Ok(Sent::Text(text))) => texts.push(serde_json::from_str(&text).unwrap()),
+                Some(Ok(Sent::Close(frame))) => {
+                    let close = frame.map(|f| (u16::from(f.code), f.reason.to_string()));
+                    return (texts, close);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            }
+        }
+        (texts, None)
+    }
+
+    /// The bytes of the files the editor-session store holds for the
+    /// document or drawing `name` under `dir` (`documents` or `scenes`): its
+    /// record and a document's journal, each as it is, or none.
+    fn stored_for(state: &AppState, dir: &str, name: &str) -> Vec<Option<Vec<u8>>> {
+        let store = state
+            .try_workspace()
+            .unwrap()
+            .paths()
+            .editor_sessions
+            .join("v1")
+            .join(dir);
+        [format!("{name}.json"), format!("{name}.journal")]
+            .iter()
+            .map(|file| std::fs::read(store.join(file)).ok())
+            .collect()
+    }
+
+    /// The answer of a reset whose drain runs out its bound beside the
+    /// reference the test keeps, and whether it put the same workspace back
+    /// with the gate open in the generation after `generation`.
+    async fn busy_restore(
+        state: &Arc<AppState>,
+        kept: &Arc<Workspace>,
+        generation: u64,
+    ) -> (StatusCode, serde_json::Value, bool) {
+        let (status, body) = reset(state, ResetModeView::Workspace).await;
+        let restored = state
+            .try_workspace()
+            .is_ok_and(|current| Arc::ptr_eq(&current, kept))
+            && state.gate.test_open()
+            && state.gate.test_generation() == generation + 1;
+        (status, body, restored)
+    }
+
+    /// A document socket attached in one generation, whose workspace a reset
+    /// then cannot drain (the test keeps a reference to it) and puts back in
+    /// the next, refuses its next push: the reset answers 409 with the
+    /// workspace it began with in the cell and the gate open in the next
+    /// generation, and the push hears the `resetting` error frame and a 1008
+    /// close naming it, with no `push-ok`. The push is refused at its
+    /// acceptance, before its receipt or its record step, since its
+    /// attachment is of the generation the reset left: the session's text,
+    /// its record and journal, and the file are as they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_document_socket_attached_before_a_busy_restore_refuses_its_next_push() {
+        use futures::SinkExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let generation = state.gate.test_generation();
+        let app = axum::Router::new()
+            .route(
+                "/api/doc/ws",
+                axum::routing::get(crate::path_gate::session::doc::api_doc_ws),
+            )
+            .with_state(state.clone());
+        let (mut client, snapshot, server) =
+            dial_served(app, "/api/doc/ws?path=live.md&w=win-1").await;
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+
+        let (status, body, restored) = busy_restore(&state, &workspace, generation).await;
+        assert_eq!(
+            (status, restored),
+            (StatusCode::CONFLICT, true),
+            "(the reset's answer, the same workspace back in the next generation): {body}"
+        );
+        let stored = stored_for(&state, "documents", "live.md");
+        let push = serde_json::json!({
+            "type": "push", "version": snapshot["version"], "epoch": snapshot["epoch"],
+            "updates": [{"clientID": "c1", "changes": [3, [0, "Y"]]}],
+        });
+        client
+            .send(tokio_tungstenite::tungstenite::Message::text(
+                push.to_string(),
+            ))
+            .await
+            .unwrap();
+        let (heard, close) = heard_until(&mut client, usize::MAX, Duration::from_secs(5)).await;
+        let refused = heard
+            .last()
+            .is_some_and(|frame| frame["type"] == "error" && frame["reason"] == "resetting");
+        let accepted = heard.iter().any(|frame| frame["type"] == "push-ok");
+        let text = state
+            .doc_sessions
+            .get("live.md")
+            .map(|session| session.http_read_view().content);
+        assert_eq!(
+            (
+                refused,
+                accepted,
+                close,
+                text.as_deref(),
+                stored_for(&state, "documents", "live.md") == stored,
+                std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap()
+            ),
+            (
+                true,
+                false,
+                Some((1008, "resetting".to_string())),
+                Some("one"),
+                true,
+                "one".to_string()
+            ),
+            "(the push heard resetting last, a push-ok, the close, the session's text, the \
+             store as it was, the file) after {heard:?}"
+        );
+        drop(workspace);
+        server.abort();
+    }
+
+    /// A drawing socket attached in one generation refuses its next push
+    /// once a reset that cannot drain its workspace puts it back in the
+    /// next, as a document socket does: the `resetting` error frame and a
+    /// 1008 close naming it, with no `push-ok`. The push is refused under
+    /// the session's state lock before it changes anything: the scene, its
+    /// version, the store and the file are as they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawing_socket_attached_before_a_busy_restore_refuses_its_next_push() {
+        use futures::SinkExt;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        let board = r#"{"type":"excalidraw","version":2,"source":"t","elements":[],"appState":{},"files":{}}"#;
+        workspace.write_text("live.excalidraw", board).unwrap();
+        let generation = state.gate.test_generation();
+        let app = axum::Router::new()
+            .route(
+                "/api/scene/ws",
+                axum::routing::get(crate::path_gate::session::scene::api_scene_ws),
+            )
+            .with_state(state.clone());
+        let (mut client, snapshot, server) =
+            dial_served(app, "/api/scene/ws?path=live.excalidraw&w=win-1").await;
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+        let view = |state: &Arc<AppState>| {
+            state.scene_sessions.get("live.excalidraw").map(|session| {
+                let view = session.http_read_view();
+                (view.content, view.authority_version)
+            })
+        };
+
+        let (status, body, restored) = busy_restore(&state, &workspace, generation).await;
+        assert_eq!(
+            (status, restored),
+            (StatusCode::CONFLICT, true),
+            "(the reset's answer, the same workspace back in the next generation): {body}"
+        );
+        let (held, stored) = (
+            view(&state),
+            stored_for(&state, "scenes", "live.excalidraw"),
+        );
+        let push = serde_json::json!({
+            "type": "push",
+            "elements": [{
+                "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
+                "index": "a1", "isDeleted": false,
+            }],
+        });
+        client
+            .send(tokio_tungstenite::tungstenite::Message::text(
+                push.to_string(),
+            ))
+            .await
+            .unwrap();
+        let (heard, close) = heard_until(&mut client, usize::MAX, Duration::from_secs(5)).await;
+        let refused = heard
+            .last()
+            .is_some_and(|frame| frame["type"] == "error" && frame["reason"] == "resetting");
+        let accepted = heard.iter().any(|frame| frame["type"] == "push-ok");
+        assert_eq!(
+            (
+                refused,
+                accepted,
+                close,
+                view(&state) == held && held.is_some(),
+                stored_for(&state, "scenes", "live.excalidraw") == stored,
+                std::fs::read_to_string(state.workspace_root.join("live.excalidraw")).unwrap()
+            ),
+            (
+                true,
+                false,
+                Some((1008, "resetting".to_string())),
+                true,
+                true,
+                board.to_string()
+            ),
+            "(the push heard resetting last, a push-ok, the close, the scene and its version \
+             as they were, the store as it was, the file) after {heard:?}"
+        );
+        drop(workspace);
+        server.abort();
+    }
+
+    /// A resumed sync held right after its attach, made in one generation,
+    /// while a reset restores the workspace it could not drain in the next:
+    /// the held exchange keeps the workspace it attached in until its flush,
+    /// and the drain, shortened for this, runs out, so the restore ends well
+    /// inside the push's record budget and the sync's answer limit. Let go,
+    /// the push is refused, since the attachment is of the generation the
+    /// reset left, and the answer is 200 whose last frame is the `resetting`
+    /// error frame. The session's text, its record and journal, and the file
+    /// are as they were.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sync_held_after_its_attach_across_a_busy_restore_ends_with_resetting() {
+        use crate::path_gate::session::doc::tests::post_sync;
+        use sha2::Digest;
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let lock_dir = workspace.paths().lock.clone();
+        drop(workspace);
+        let (status, opened) = post_sync(
+            &state,
+            serde_json::json!({"path": "live.md", "w": "win-1", "client": "c0"}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "fixture: the opening sync: {opened}"
+        );
+        let epoch = opened["frames"][1]["epoch"].clone();
+        assert!(
+            epoch.is_string(),
+            "fixture: the snapshot names its object: {opened}"
+        );
+        super::super::metadata::set_test_wait_bounds(
+            &lock_dir,
+            super::super::metadata::TestWaitBounds {
+                drain: Some(Duration::from_millis(100)),
+                ..Default::default()
+            },
+        );
+        let (attached, release) =
+            crate::path_gate::session::doc::test_wait_after_next_sync_attach(&state.workspace_root);
+        let body = serde_json::json!({
+            "path": "live.md", "w": "win-1", "client": "c1",
+            "epoch": epoch, "version": 0,
+            "base_sha256": format!("{:x}", sha2::Sha256::digest(b"one")),
+            "push": {
+                "type": "push", "version": 0, "epoch": epoch,
+                "updates": [{"clientID": "c1", "seq": 1, "changes": [3, [0, "Y"]]}],
+            },
+        });
+        let answering = tokio::spawn({
+            let state = state.clone();
+            async move { post_sync(&state, body).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), attached)
+            .await
+            .expect("the sync attaches within the window")
+            .expect("the hold says so");
+        let generation = state.gate.test_generation();
+        let (reset_status, reset_body) = reset(&state, ResetModeView::Workspace).await;
+        let restored = (state.gate.test_open(), state.gate.test_generation());
+        let stored = stored_for(&state, "documents", "live.md");
+        let _ = release.send(());
+        let (status, answer) = tokio::time::timeout(Duration::from_secs(10), answering)
+            .await
+            .expect("the sync answers")
+            .unwrap();
+        let last = answer["frames"]
+            .as_array()
+            .and_then(|frames| frames.last())
+            .cloned()
+            .unwrap_or_default();
+        let text = state
+            .doc_sessions
+            .get("live.md")
+            .map(|session| session.http_read_view().content);
+        assert_eq!(
+            (
+                reset_status,
+                restored,
+                status,
+                (&last["type"], &last["reason"]),
+                text.as_deref(),
+                stored_for(&state, "documents", "live.md") == stored,
+                std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap()
+            ),
+            (
+                StatusCode::CONFLICT,
+                (true, generation + 1),
+                StatusCode::OK,
+                (&serde_json::json!("error"), &serde_json::json!("resetting")),
+                Some("one"),
+                true,
+                "one".to_string()
+            ),
+            "(the reset's answer, the gate (open, generation) after it, the sync's answer, \
+             its last frame, the session's text, the store as it was, the file); the reset \
+             said {reset_body}, the sync {answer}"
+        );
     }
 
     /// A removal's hold on the editors, taken as a removal takes it, which
