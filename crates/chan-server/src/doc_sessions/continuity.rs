@@ -1082,10 +1082,10 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn a_change_after_the_proof_sends_the_attach_back_to_its_proof() {
-        // Each successful observation lists the name on both walks. Swap
-        // before the final observation or between its read and closing
-        // walk. A swap inside read itself can instead fail the stat check.
-        for (point, after, total) in [(Point::ObserveList, 2, 6), (Point::ObserveRewalk, 1, 3)] {
+        // The cold read and reopening its folder for sync each walk
+        // twice. Swap at the start of the final proof or between its
+        // read and closing walk. The retry must observe the replacement.
+        for (point, after, total) in [(Point::ObserveList, 4, 8), (Point::ObserveRewalk, 2, 4)] {
             let (fx, _volume, carried) = cold("base");
             let root = fx.workspace.root().to_path_buf();
             let count = Arc::new(AtomicUsize::new(0));
