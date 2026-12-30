@@ -718,7 +718,8 @@ impl PathGate {
 
     /// The generation the gate is in now. A hosted call reads it with its
     /// snapshot of the workspace cell ([`TenantWorkspace::snapshot_at`]) and
-    /// holds only leases admitted in it ([`Lease::in_generation`]).
+    /// carries it to each admission it makes, which the gate refuses once
+    /// it has left that generation.
     pub(crate) fn generation(&self) -> u64 {
         self.life().generation
     }
@@ -1224,19 +1225,6 @@ impl Lease {
     pub(crate) fn generation(&self) -> u64 {
         self.0.generation
     }
-
-    /// This lease, where it was admitted in `generation`: the generation a
-    /// hosted call read with its snapshot of the workspace cell
-    /// ([`PathGate::generation`]). A lease of another generation was
-    /// admitted after a reset or an import swapped the workspace the call
-    /// took, so it covers a workspace the call never looked at: it is let
-    /// go, and the call is [`Busy`].
-    pub(crate) fn in_generation(self, generation: u64) -> Result<Lease, Busy> {
-        if self.generation() != generation {
-            return Err(Busy);
-        }
-        Ok(self)
-    }
 }
 
 #[cfg(test)]
@@ -1701,10 +1689,10 @@ impl TenantWorkspace {
     /// the gate into a new generation, so the two are of one workspace. The
     /// workspace comes back weak, never as the strong clone
     /// [`Self::snapshot`] answers: a hosted call that holds it while it
-    /// waits keeps no reset's or import's drain from completing, and checks
-    /// each lease it is admitted to against the generation
-    /// ([`Lease::in_generation`]), so none reaches a workspace swapped in
-    /// after the snapshot.
+    /// waits keeps no reset's or import's drain from completing, and each
+    /// admission it makes carries the generation, which the gate refuses
+    /// once a reset or an import began another, so none reaches a workspace
+    /// swapped in after the snapshot.
     pub(in crate::path_gate) fn snapshot_at(
         &self,
     ) -> Result<(std::sync::Weak<Workspace>, u64), StateAccessError> {
@@ -2303,13 +2291,14 @@ mod tests {
     #[tokio::test]
     async fn a_registry_entry_opens_an_operation_only_for_a_bare_test_body() {
         let registry = Arc::new(crate::path_gate::doc_sessions::DocRegistry::new());
+        let generation = registry.gate().test_generation();
         assert!(
-            registry.http_read("a.md", None, None).await.is_ok(),
+            registry.http_read("a.md", None, generation).await.is_ok(),
             "a bare test body is an operation of its own"
         );
         let spawned = tokio::spawn({
             let registry = Arc::clone(&registry);
-            async move { registry.http_read("a.md", None, None).await.map(drop) }
+            async move { registry.http_read("a.md", None, generation).await.map(drop) }
         });
         let failed = spawned
             .await

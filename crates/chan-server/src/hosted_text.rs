@@ -11,22 +11,23 @@
 //! that workspace weak until it first uses it, so no reset's or import's
 //! drain waits for a call that is parked. A gate closed to the call answers
 //! it busy right after that snapshot, before anything of the workspace is
-//! looked at; one that closes later refuses the call's first admission.
-//! Every admission of the call is checked against that generation. A wait
-//! before the call issues anything ends by [`HOSTED_ISSUE_WAIT`] from the
-//! call's start, answering busy with nothing issued, wherever ending it
-//! leaves nothing done; the few a cut could leave half done run on and are
-//! named where they wait (on the disk path the job that opens the stage, the
-//! body's feed, and the eviction or retirement before its publication), and
-//! each issue point reads the deadline again, so nothing issues past it. A
-//! settlement of a document session's standing intent, which a merge runs
-//! first, is not cut either, but the call waits for its record slot and for
-//! it only until the deadline: a settlement begun runs on to its end in a
-//! task of its own. A disk-path write that published nothing takes back the
-//! folders it made under admissions of their own, bounded by their own waits
-//! and of no generation, after its answer is decided: where its call stopped
-//! waiting for its commit's job at the deadline, once that job has ended, on
-//! a task of its own.
+//! looked at; one that closes later refuses the call's first admission. Every
+//! admission of the call is made in that generation, and the gate refuses one
+//! once a reset or an import began another. A wait before the call issues
+//! anything ends by [`HOSTED_ISSUE_WAIT`] from the call's start, answering
+//! busy with nothing issued, wherever ending it leaves nothing done; the few
+//! a cut could leave half done run on and are named where they wait (on the
+//! disk path the job that opens the stage, the body's feed, and the eviction
+//! or retirement before its publication), and each issue point reads the
+//! deadline again, so nothing issues past it. A settlement of a document
+//! session's standing intent, which a merge runs first, is not cut either,
+//! but the call waits for its record slot and for it only until the deadline:
+//! a settlement begun runs on to its end in a task of its own. A disk-path
+//! write that published nothing takes back the folders it made under
+//! admissions of their own, bounded by their own waits and of no generation,
+//! after its answer is decided: where its call stopped waiting for its
+//! commit's job at the deadline, once that job has ended, on a task of its
+//! own.
 //!
 //! A call runs as a typed operation of the tenant
 //! ([`TenantWorkspace::op_hosted_read`],
@@ -73,8 +74,8 @@ use chan_workspace::{ChanError, ColdTextRead, Published, Workspace, WorkspacePat
 use tokio::time::Instant;
 
 use crate::path_gate::doc_sessions::{
-    classify_cold, in_generation, AttachError, ColdAuthority, DocRead, DocSession,
-    HttpReplaceOutcome, Issue, PathHold, MCP_CLIENT,
+    classify_cold, AttachError, ColdAuthority, DocRead, DocSession, HttpReplaceOutcome, Issue,
+    PathHold, MCP_CLIENT,
 };
 use crate::path_gate::files::{ReadFileInput, WriteFileInput};
 use crate::path_gate::http::Nonce;
@@ -412,7 +413,7 @@ impl Call {
             .state
             .workspace
             .docs
-            .http_read(&self.key, Some(self.deadline), Some(self.generation))
+            .http_read(&self.key, Some(self.deadline), self.generation)
             .await
             .map_err(|path_gate::Busy| HostedTextError::Busy)?;
         let served = match admitted {
@@ -545,7 +546,7 @@ impl Call {
                     &self.key,
                     true,
                     Some(self.deadline),
-                    Some(self.generation),
+                    self.generation,
                 )
                 .await
                 .map_err(|error| self.lookup_refused(error))?;
@@ -560,7 +561,7 @@ impl Call {
                     .state
                     .workspace
                     .docs
-                    .admit_write(&self.key, Some(self.deadline), Some(self.generation))
+                    .admit_write(&self.key, Some(self.deadline), self.generation)
                     .await
                     .map_err(|path_gate::Busy| HostedTextError::Busy)?;
                 let written = self
@@ -665,12 +666,11 @@ impl Call {
             .gate
             .admit(
                 Op::Write,
-                self.state.workspace.gate.generation_at_call(),
+                self.generation,
                 vec![self.key.clone()],
                 Some(self.deadline),
             )
             .await
-            .and_then(|lease| in_generation(lease, Some(self.generation)))
             .map_err(|path_gate::Busy| HostedTextError::Busy)?;
         let live = self.state.workspace.scenes.get(&self.key);
         if !live.is_some_and(|live| Arc::ptr_eq(session, &live)) {
@@ -792,7 +792,6 @@ impl Call {
         };
         let hosted = HostedIssue {
             deadline: self.deadline,
-            generation: self.generation,
             cancel: Arc::clone(cancel),
             turn: Arc::new(IssueTurn::new()),
             body: Arc::from(content),
@@ -803,6 +802,7 @@ impl Call {
             self.key.clone(),
             preconditions,
             hosted,
+            self.generation,
         )
         .await;
         self.disk_answer(written).map_err(|refused| *refused)
@@ -922,6 +922,7 @@ impl Call {
                 None,
                 MCP_CLIENT,
                 issue,
+                self.generation,
             )
             .await;
             match written {
@@ -5243,7 +5244,7 @@ mod tests {
                         "d.md",
                         path_gate::ROOT_KEY,
                         Some(cutoff),
-                        None,
+                        fx.state.workspace.gate.test_generation(),
                     )
                     .await;
                 match admitted {
@@ -7208,6 +7209,33 @@ mod tests {
                 (fx.cold_reads(NOTE), fx.text(NOTE)),
                 (0, "kept\n".to_owned())
             );
+        }
+
+        /// A hosted read and a hosted write whose calls were dispatched
+        /// before the gate began a new generation, the gate open and the
+        /// workspace alive, are each refused inside their first admission,
+        /// which is made in the generation of the call's snapshot: both are
+        /// busy, nothing is read cold, the file is as it was, and the gate
+        /// granted no admission of the note at all.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hosted_call_of_an_advanced_generation_is_refused_inside_its_admission() {
+            let fx = fixture();
+            fx.put(NOTE, "kept\n");
+            let tenant = &fx.state.workspace;
+            let (read, write) = (hosted_read(&fx), hosted_write(&fx, "new\n"));
+            tenant.gate.test_advance_generation();
+            let read = top_level(tenant.op_hosted_read(&fx.state, read)).await;
+            let written = top_level(tenant.op_hosted_write(&fx.state, write)).await;
+            assert_eq!((read_answer(read), answer(&written)), (busy(), busy()));
+            assert_eq!(
+                (fx.cold_reads(NOTE), fx.text(NOTE)),
+                (0, "kept\n".to_owned())
+            );
+            let of_the_note: Vec<AdmissionRecord> = admissions(&fx)
+                .into_iter()
+                .filter(|record| record.keys.iter().any(|key| key == NOTE))
+                .collect();
+            assert_eq!(of_the_note, [], "no admission of the note was granted");
         }
     }
 }

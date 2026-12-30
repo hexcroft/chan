@@ -831,7 +831,11 @@ impl TenantWorkspace {
         };
         // Copy a live view atomically. A cold lookup carries the path's lease
         // and the pin only as far as the disk read, never into the response body.
-        let held = match self.docs.http_read(&path, None, None).await {
+        let held = match self
+            .docs
+            .http_read(&path, None, self.gate.generation_at_call())
+            .await
+        {
             Ok(crate::path_gate::doc_sessions::DocRead::Live(view, _)) => {
                 return read_via_session(&workspace, view, &path, &query, None).await;
             }
@@ -2266,10 +2270,8 @@ impl IntoResponse for LaneRefusal {
 /// folders, each admission of the write, the looks under the publication's
 /// and the wait for the commit's job, as [`write_text_to_disk`] names
 /// them), and which the commit's job reads again as it begins, before it
-/// answers an equal body and at its issue point; the gate generation the
-/// call took its workspace in, which each of those admissions must be of
-/// ([`crate::path_gate::doc_sessions::in_generation`]); the call's cancel flag, read
-/// where a classic write takes its last look at its request, before the
+/// answers an equal body and at its issue point; the call's cancel flag,
+/// read where a classic write takes its last look at its request, before the
 /// commit's handover, and wherever the commit's job reads the deadline; the
 /// turn by which the commit's job, before it answers an equal body or
 /// publishes, and the call, once its deadline passed with the job not yet
@@ -2278,7 +2280,6 @@ impl IntoResponse for LaneRefusal {
 #[derive(Clone)]
 pub(crate) struct HostedIssue {
     pub(crate) deadline: tokio::time::Instant,
-    pub(crate) generation: u64,
     pub(crate) cancel: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) turn: Arc<IssueTurn>,
     pub(crate) body: Arc<str>,
@@ -3833,25 +3834,25 @@ const MOVE_CUTOFF: std::time::Duration = std::time::Duration::from_secs(8);
 ///   while its commit's job ran hands that local to the task that ends the
 ///   write once the job has ([`publish_text`]).
 ///
-/// A hosted write's stage carries its call ([`HostedIssue`]): the wait for
-/// the lane's slot, the look at the folders above the path, and the waits of
-/// the publication's admission (the inventory of the history index, the
-/// admission itself and the look at the path's history,
+/// A hosted write's stage carries its call ([`HostedIssue`]): the wait for the
+/// lane's slot, the look at the folders above the path, and the waits of the
+/// publication's admission (the inventory of the history index, the admission
+/// itself and the look at the path's history,
 /// [`DocRegistry::disk_writer`](crate::path_gate::doc_sessions::DocRegistry::disk_writer))
 /// also end by the call's deadline, as busy, each leaving nothing done; the
-/// admission that opens the stage does too. Each admission of the stage and
-/// the publication must be of the call's generation. The cancel flag is read
-/// where a classic write takes its last look at its request, before the
-/// commit's handover, and the commit's job reads the flag and the deadline
-/// again as it begins, before any look at the file, before it answers an
-/// equal body, and after its last look at the freeze and before anything is
-/// reserved or published, the write's issue point; at the last two it takes
-/// the write's issue from the call ([`IssueTurn`]). The call waits for the
-/// commit's job by its deadline too: past it, unless the job took the issue
-/// first, the call gives the issue up and answers busy, and the job
-/// publishes nothing ([`publish_text`]). A written file is read back against
-/// the body on the commit's job, under the write's admission, for the time
-/// it may answer.
+/// admission that opens the stage does too. Each admission of the stage and the
+/// publication is made in the generation the stage carries, the call's
+/// ([`TextStage`]). The cancel flag is read where a classic write takes its
+/// last look at its request, before the commit's handover, and the commit's job
+/// reads the flag and the deadline again as it begins, before any look at the
+/// file, before it answers an equal body, and after its last look at the freeze
+/// and before anything is reserved or published, the write's issue point; at
+/// the last two it takes the write's issue from the call ([`IssueTurn`]). The
+/// call waits for the commit's job by its deadline too: past it, unless the job
+/// took the issue first, the call gives the issue up and answers busy, and the
+/// job publishes nothing ([`publish_text`]). A written file is read back
+/// against the body on the commit's job, under the write's admission, for the
+/// time it may answer.
 ///
 /// Some waits before that issue point are not cut by the deadline, since a
 /// cut could leave work done that nothing would then undo, and the write can
@@ -3967,7 +3968,8 @@ impl MadeFolders {
 /// task has ended ([`disk_write_response`]), its failure, or the answer of a
 /// lane that refused the write or of a look at the folders that failed. A
 /// publication not confirmed is answered as its failure, and a job of the
-/// write that did not return as an I/O failure in its words.
+/// write that did not return as an I/O failure in its words. Each admission
+/// of the write is made in the generation `expected`.
 async fn write_streamed_text(
     state: &Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
@@ -3975,11 +3977,13 @@ async fn write_streamed_text(
     preconditions: WritePreconditions,
     body: Body,
     request_gone: RequestGone,
+    expected: u64,
 ) -> Result<chan_workspace::Result<DiskWrite>, Response> {
     let stage = TextStage {
         workspace,
         path,
         preconditions,
+        expected,
         hosted: None,
     };
     match write_text_to_disk(state, stage, body, request_gone).await {
@@ -3998,13 +4002,15 @@ async fn write_streamed_text(
 /// the call's cancel flag is read where a classic write takes its last look
 /// at its request, and on the commit's job as it begins, before an equal
 /// body is answered and at the issue point, and the request this write
-/// passes never goes.
+/// passes never goes. Each admission of the write is made in the generation
+/// `expected`, the one the call took its workspace in.
 pub(crate) async fn write_hosted_text(
     state: &Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     preconditions: WritePreconditions,
     hosted: HostedIssue,
+    expected: u64,
 ) -> Result<DiskWrite, DiskWriteError> {
     let body = Body::from(String::from(&*hosted.body));
     let (_request, request_gone) = RequestGone::new();
@@ -4012,6 +4018,7 @@ pub(crate) async fn write_hosted_text(
         workspace,
         path,
         preconditions,
+        expected,
         hosted: Some(hosted),
     };
     write_text_to_disk(state, stage, body, request_gone).await
@@ -4024,6 +4031,9 @@ struct TextStage {
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     preconditions: WritePreconditions,
+    /// The generation each admission of the write is made in: a gate that
+    /// left it refuses the admission as busy.
+    expected: u64,
     hosted: Option<HostedIssue>,
 }
 
@@ -4036,11 +4046,6 @@ impl TextStage {
             (Some(hosted), None) => Some(hosted.deadline),
             (None, cutoff) => cutoff,
         }
-    }
-
-    /// The gate generation each admission of a hosted write must be of.
-    fn generation(&self) -> Option<u64> {
-        self.hosted.as_ref().map(|hosted| hosted.generation)
     }
 }
 
@@ -4169,12 +4174,13 @@ fn write_incomplete() -> Response {
 /// folder first), the hold is handed out in `made` with those folders, for
 /// its caller to keep until the write has ended.
 ///
-/// A hosted write's admission here ends by its call's deadline, as busy.
-/// The wait for the opening job does not: the job may be making the folders
-/// the path lacks, which only its answer names for their take-back, so a
-/// write that stopped waiting would leave them behind. A job that ends past
-/// the deadline has published nothing, and the commit reads the deadline
-/// again at its issue point.
+/// Each admission is made in the generation the stage carries ([`TextStage`]),
+/// and a gate that left it refuses it as busy. A hosted write's admission here
+/// ends by its call's deadline, as busy. The wait for the opening job does not:
+/// the job may be making the folders the path lacks, which only its answer
+/// names for their take-back, so a write that stopped waiting would leave them
+/// behind. A job that ends past the deadline has published nothing, and the
+/// commit reads the deadline again at its issue point.
 async fn open_text(
     state: &AppState,
     stage: &TextStage,
@@ -4196,14 +4202,11 @@ async fn open_text(
             .gate
             .admit(
                 crate::path_gate::Op::Write,
-                state.workspace.gate.generation_at_call(),
+                stage.expected,
                 keys,
                 stage.cutoff(cutoff),
             )
-            .await
-            .and_then(|lease| {
-                crate::path_gate::doc_sessions::in_generation(lease, stage.generation())
-            });
+            .await;
         let Ok(lease) = admitted else {
             return Ok(Err(DiskWrite::Busy));
         };
@@ -4566,11 +4569,12 @@ async fn publish_text(
     made: &mut Option<MadeFolders>,
 ) -> Result<DiskWrite, DiskWriteError> {
     use crate::path_gate::doc_sessions::DiskAdmission;
-    let (cutoff, generation) = (stage.cutoff(None), stage.generation());
+    let cutoff = stage.cutoff(None);
     let TextStage {
         workspace,
         path,
         mut preconditions,
+        expected,
         hosted,
     } = stage;
     let mut attempts = 0;
@@ -4582,7 +4586,7 @@ async fn publish_text(
             admitted = state
                 .workspace
                 .docs
-                .disk_writer(&workspace, &path, folder_key(&path), cutoff, generation) => {
+                .disk_writer(&workspace, &path, folder_key(&path), cutoff, expected) => {
                 Some(admitted)
             }
         };
@@ -5402,9 +5406,18 @@ impl TenantWorkspace {
         let (_request, request_gone) = RequestGone::new();
         let ended = crate::routes::run_to_end("write", {
             let (state, path) = (Arc::clone(&state), path.clone());
+            let expected = self.gate.generation_at_call();
             async move {
-                write_streamed_text(&state, workspace, path, preconditions, body, request_gone)
-                    .await
+                write_streamed_text(
+                    &state,
+                    workspace,
+                    path,
+                    preconditions,
+                    body,
+                    request_gone,
+                    expected,
+                )
+                .await
             }
         })
         .await;
@@ -5445,6 +5458,7 @@ pub(crate) async fn document_writer(
 ) -> Result<Option<crate::path_gate::doc_sessions::DocWriter>, Response> {
     use crate::path_gate::doc_sessions::AttachError;
 
+    let expected = state.workspace.gate.generation_at_call();
     let load = crate::routes::run_to_end("document lookup", {
         let (docs, workspace, path) = (
             Arc::clone(&state.workspace.docs),
@@ -5452,7 +5466,7 @@ pub(crate) async fn document_writer(
             path.to_owned(),
         );
         async move {
-            docs.http_writer(&workspace, &path, may_stage, None, None)
+            docs.http_writer(&workspace, &path, may_stage, None, expected)
                 .await
         }
     })
@@ -6187,6 +6201,7 @@ async fn write_via_session(
         None,
         crate::path_gate::doc_sessions::HTTP_CLIENT,
         Issue::unbounded(),
+        state.workspace.gate.generation_at_call(),
     )
     .await
     .into_response()
@@ -6242,21 +6257,22 @@ async fn write_via_session(
 /// the disk path never writes the file behind it.
 ///
 /// Under the route's own admission ([`WriteLease::Admitted`]), a write to a
-/// session with no file time keeps the path's lease through its final
-/// judgment and its forced flush, which runs under it
-/// ([`flush_written_under`]). Other writes under it release it after the
-/// identity check and rely on the session slot and generation through the
-/// record step, and their forced flush is admitted to the path again: one
-/// not admitted in time is [`SessionWrite::Unflushed`], as a flush that did
-/// not land. Under a caller's lease ([`WriteLease::Held`]) the write keeps
-/// its share from the first look to the end of the forced flush, which runs
-/// under it whatever the session's file time, and admits nothing.
-/// A write that names nothing over a session with a stored history is
-/// merged by the session under its io lock, taken under a share of the
-/// lease, which the session lets go before the flush below takes it. Its
-/// caller's check of the merged text (`accept`, [`replace_held_validated`])
-/// is handed to the session, which asks it of that merge alone: its refusal
-/// is [`SessionWrite::Refused`] with the stale outcome, nothing applied.
+/// session with no file time keeps the path's lease through its final judgment
+/// and its forced flush, which runs under it ([`flush_written_under`]). Other
+/// writes under it release it after the identity check and rely on the session
+/// slot and generation through the record step, and their forced flush is
+/// admitted to the path again, in the generation `expected`: one not admitted
+/// in time, or refused because the gate left that generation, is
+/// [`SessionWrite::Unflushed`], as a flush that did not land. Under a caller's
+/// lease ([`WriteLease::Held`]) the write keeps its share from the first look
+/// to the end of the forced flush, which runs under it whatever the session's
+/// file time, and admits nothing. A write that names nothing over a session
+/// with a stored history is merged by the session under its io lock, taken
+/// under a share of the lease, which the session lets go before the flush below
+/// takes it. Its caller's check of the merged text (`accept`,
+/// [`replace_held_validated`]) is handed to the session, which asks it of that
+/// merge alone: its refusal is [`SessionWrite::Refused`] with the stale
+/// outcome, nothing applied.
 ///
 /// `issue` is the session's ([`Issue`]): a route's write passes
 /// [`Issue::unbounded`]. With a deadline, the look at the path ends by it
@@ -6273,6 +6289,7 @@ pub(crate) async fn write_session_under(
     accept: Option<&crate::path_gate::doc_sessions::MergedCheck>,
     author: &str,
     issue: Issue<'_>,
+    expected: u64,
 ) -> SessionWrite {
     use crate::path_gate::doc_sessions::DocReplaceOutcome;
 
@@ -6386,7 +6403,7 @@ pub(crate) async fn write_session_under(
             .gate
             .admit(
                 crate::path_gate::Op::Flush,
-                state.workspace.gate.generation_at_call(),
+                expected,
                 vec![session.path.clone()],
                 None,
             )
@@ -6599,6 +6616,9 @@ async fn replace_held_checked(
                 Err(error) => return HeldReplace::Failed(error),
             };
             let (preconditions, _) = held_preconditions(&writer.session);
+            // Under the caller's lease nothing is admitted: the generation
+            // handed on is the one that lease was admitted in.
+            let expected = cover.generation();
             let written = write_session_under(
                 &state,
                 &workspace,
@@ -6609,6 +6629,7 @@ async fn replace_held_checked(
                 accept.as_deref(),
                 crate::path_gate::doc_sessions::HTTP_CLIENT,
                 Issue::unbounded(),
+                expected,
             )
             .await;
             HeldReplace::Session(written)
@@ -6667,6 +6688,7 @@ async fn replace_held_at(
         None,
         crate::path_gate::doc_sessions::LINKS_CLIENT,
         issue,
+        held.generation(),
     )
     .await
 }
@@ -8281,6 +8303,7 @@ async fn stream_workspace_upload(
         source_w,
         tenant,
         op,
+        expected: gate.generation_at_call(),
         held: held.clone(),
     };
     let mut admission = Some(admission);
@@ -8443,6 +8466,7 @@ async fn commit_parked_upload(
                 &key,
                 folder,
                 commit.op,
+                commit.expected,
                 commit.serving(),
             ) => admission,
         };
@@ -8961,6 +8985,7 @@ impl UploadFinalizer {
                     &lock_key,
                     folder_key(&lock_key),
                     commit.op,
+                    commit.expected,
                     commit.serving(),
                 )
                 .await;
@@ -9325,6 +9350,9 @@ struct WorkspaceUploadCommit {
     /// What each admission of the publication admits the path as: the
     /// writer's own ([`WorkspaceUploadWriter`]).
     op: crate::path_gate::Op,
+    /// The generation each admission of the publication is made in: a gate
+    /// that left it refuses the admission as busy.
+    expected: u64,
     /// The directory of the filesystem the upload is held to, the writer's
     /// own ([`WorkspaceUploadWriter`]); none for an upload that named a
     /// path of the workspace.
@@ -18091,7 +18119,7 @@ enum Expected {
 /// What [`rewrite_note`] did with one note of a move's link rewrite.
 enum NoteRewrite {
     /// The load of the note's stored history was not had: its admission was
-    /// not had by its deadline, as the note's own below, or was let go in
+    /// not had by its deadline, as the note's own below, or was refused in
     /// another generation, its wait for the history index's inventory or its
     /// look at the history had not answered by the cutoff, or its job read
     /// the cutoff passed before it loaded; the note was not admitted. Or the
@@ -18100,9 +18128,9 @@ enum NoteRewrite {
     /// cutoff (another operation held the key, a fence covered it, or a
     /// prefix claim over the path refused the pin, which the gate asks again
     /// until then); the cutoff had passed or the gate was closed (a reset or
-    /// an import under way), which answers at once with no wait; or it was
-    /// admitted in another generation than the move's, after a reset or an
-    /// import, and let go. Or its job began once the cutoff had passed.
+    /// an import under way), which answers at once with no wait; or the gate
+    /// had left the move's generation, after a reset or an import, which
+    /// refuses it at once too. Or its job began once the cutoff had passed.
     /// Nothing was looked at. Or the lookup of the session at the note, which
     /// every visit admitted makes, had not answered by the cutoff, or the
     /// note's write through a session found the cutoff passed before it read
@@ -18177,9 +18205,9 @@ enum NoteRewrite {
 /// `generation`, the move's, whose deadline is the earlier of one admission
 /// wait and `cutoff`, the move's ([`MOVE_CUTOFF`]), and whose pin a prefix
 /// claim over the path refuses until then. A note not admitted by its
-/// deadline, at once and with no wait where the cutoff has passed or in a
-/// gate a reset or an import has closed, or admitted in another generation,
-/// after a reset or an import, and let go, is [`NoteRewrite::Busy`] and
+/// deadline, at once and with no wait where the cutoff has passed, in a
+/// gate a reset or an import has closed, or in a gate that left the move's
+/// generation after a reset or an import, is [`NoteRewrite::Busy`] and
 /// never asked again. The pass waits for the task no longer than the
 /// cutoff.
 ///
@@ -18302,7 +18330,7 @@ async fn rewrite_note(
         let loaded = state
             .workspace
             .docs
-            .http_writer(&workspace, &path, true, Some(cutoff), Some(generation))
+            .http_writer(&workspace, &path, true, Some(cutoff), generation)
             .await;
         match loaded {
             Ok(writer) => writer,
@@ -18334,7 +18362,7 @@ async fn rewrite_note(
     let Ok(hold) = state
         .workspace
         .docs
-        .admit_write(&path, Some(cutoff), Some(generation))
+        .admit_write(&path, Some(cutoff), generation)
         .await
     else {
         return Ok(NoteRewrite::Busy);
@@ -23502,7 +23530,11 @@ mod doc_divert_tests {
             gate.fences().covers(crate::path_gate::ROOT_KEY),
             gate.fences().covers("new.md"),
         );
-        let mut read = Box::pin(state.doc_sessions.http_read("other.md", None, None));
+        let mut read = Box::pin(state.doc_sessions.http_read(
+            "other.md",
+            None,
+            state.gate.test_generation(),
+        ));
         let held_back = futures::poll!(read.as_mut()).is_pending();
         let lease = lease.downgrade();
         let answered = read.await.is_ok();
@@ -29253,7 +29285,8 @@ mod text_safety_tests {
         let _ = removing.await;
         assert!(!workspace.try_exists("notes").unwrap());
         assert_eq!(docs.gate().test_users("notes/a.md"), 1);
-        let mut pending = std::pin::pin!(docs.http_read("notes/new.md", None, None));
+        let mut pending =
+            std::pin::pin!(docs.http_read("notes/new.md", None, state.gate.test_generation()));
         assert!(futures::poll!(&mut pending).is_pending());
         assert!(!docs.has_read_pin("notes/new.md"));
         held.release();
@@ -35734,14 +35767,15 @@ mod text_safety_tests {
         assert_eq!(destination(), None);
         assert!(source().is_some());
         assert_eq!(docs.gate().test_users("to/sub/a.md"), 0);
-        let mut pending_source = std::pin::pin!(docs.http_read("from/new.md", None, None));
+        let generation = state.gate.test_generation();
+        let mut pending_source = std::pin::pin!(docs.http_read("from/new.md", None, generation));
         assert!(futures::poll!(&mut pending_source).is_pending());
         assert!(!docs.has_read_pin("from/new.md"));
-        let mut pending = std::pin::pin!(docs.http_read("to/new.md", None, None));
+        let mut pending = std::pin::pin!(docs.http_read("to/new.md", None, generation));
         assert!(futures::poll!(&mut pending).is_pending());
         assert!(!docs.has_read_pin("to/new.md"));
         assert_eq!(docs.gate().test_users("from/sub/a.md"), 0);
-        let mut sibling = std::pin::pin!(docs.http_read("together/new.md", None, None));
+        let mut sibling = std::pin::pin!(docs.http_read("together/new.md", None, generation));
         assert!(futures::poll!(&mut sibling).is_ready());
         assert!(held.send(()).is_ok());
         let _read = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
@@ -44992,6 +45026,7 @@ mod text_safety_tests {
                     crate::self_writes::WritePreconditions::default(),
                     Body::from("text"),
                     request_gone,
+                    state.gate.test_generation(),
                 )
                 .await;
                 written_as(&written)
@@ -61383,6 +61418,7 @@ mod workspace_upload_ordering_tests {
                 source_w: None,
                 tenant: Some(tenant),
                 op: crate::path_gate::Op::Upload,
+                expected: workspace.state.gate.test_generation(),
                 held: None,
             }
         }
@@ -63370,6 +63406,7 @@ mod workspace_upload_ordering_tests {
             source_w: None,
             tenant: None,
             op: crate::path_gate::Op::Upload,
+            expected: state.gate.test_generation(),
             held: None,
         };
         let task = runtime.block_on(crate::path_gate::top_level({
@@ -63384,6 +63421,7 @@ mod workspace_upload_ordering_tests {
                         &key,
                         &folder,
                         commit.op,
+                        commit.expected,
                         commit.serving(),
                     )
                     .await;

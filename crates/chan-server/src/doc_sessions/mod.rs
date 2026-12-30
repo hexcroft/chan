@@ -396,18 +396,6 @@ impl PathHold {
     }
 }
 
-/// `lease`, where `generation`, a hosted call's or a move's link rewrite's,
-/// names the one it was admitted in, else let go as busy
-/// ([`Lease::in_generation`]); any lease where no generation is named. The
-/// one generation check of every hosted admission and of every admission of
-/// a move's link rewrite.
-pub(crate) fn in_generation(lease: Lease, generation: Option<u64>) -> Result<Lease, Busy> {
-    match generation {
-        Some(generation) => lease.in_generation(generation),
-        None => Ok(lease),
-    }
-}
-
 /// `wait`, ended by `cutoff`, a hosted call's issue deadline, where there is
 /// one: [`Busy`] past it, `wait` dropped, so only a wait whose drop leaves
 /// nothing done is passed here. With none, `wait` runs to its end, as a
@@ -15290,23 +15278,17 @@ impl DocRegistry {
 
     /// The lease serializes a cold read with insertion and publication. A
     /// prefix claim refuses the pin, and the gate tries again outside it,
-    /// until `cutoff` where the caller owes its answer by one. A hosted call
-    /// passes the `generation` it took its workspace in, and a lease of
-    /// another is let go as busy ([`Lease::in_generation`]).
+    /// until `cutoff` where the caller owes its answer by one. The read is
+    /// admitted in the generation `expected` its caller names: a gate that
+    /// left it refuses the admission as busy, with nothing held.
     pub(crate) async fn http_read(
         &self,
         path: &str,
         cutoff: Option<tokio::time::Instant>,
-        generation: Option<u64>,
+        expected: u64,
     ) -> Result<DocRead, Busy> {
-        let (lease, pin) = path_gate::entry(self.admit_pinned(
-            Op::Read,
-            self.gate.generation_at_call(),
-            path,
-            cutoff,
-        ))
-        .await?;
-        let lease = in_generation(lease, generation)?;
+        let (lease, pin) =
+            path_gate::entry(self.admit_pinned(Op::Read, expected, path, cutoff)).await?;
         let hold = PathHold { lease, _pin: pin };
         let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
         let sessions = self.lock_sessions();
@@ -15548,31 +15530,32 @@ impl DocRegistry {
     /// A PUT with no indexed history can start staging immediately. Its
     /// final admission checks the sidecars under the path guard regardless.
     ///
-    /// A hosted call passes its issue deadline as `cutoff` and the
-    /// `generation` it took its workspace in, and a move's link rewrite its
-    /// cutoff and the generation the move was admitted in: the wait for the
-    /// history index's inventory, each admission and each look at the path's
-    /// history end by the cutoff, each admission is let go where it is of
-    /// another generation ([`in_generation`]), and a detached load reads the
-    /// cutoff before it loads anything ([`Self::load_guarded`]), each
-    /// answering [`AttachError::Busy`]. A cut wait for the inventory or for a
-    /// look at the path's history leaves nothing done: the inventory goes on
-    /// in its own task for the next caller ([`Self::ensure_inventory`]), and
-    /// a look's job only reads. A detached load whose job read the cutoff
-    /// before it passed is not undone by a cut wait: the job runs
-    /// [`attach_load`] to its end, with what that settles in the store (the
-    /// drafts it keeps, the files it sets aside), and the session it built is
-    /// dropped, never put in the registry. Whether the path's recovery is
-    /// marked is read from memory ([`recovery::marked`]), with nothing to
-    /// wait for. Every other caller passes neither, and waits as long as each
-    /// of those takes.
+    /// Each admission is made in the generation `expected` its caller names (a
+    /// hosted call's is the one it took its workspace in, a move's link
+    /// rewrite's the one the move was admitted in), and a gate that left it
+    /// refuses the admission as [`AttachError::Busy`], with nothing held. A
+    /// hosted call passes its issue deadline as `cutoff`, and a move's link
+    /// rewrite its cutoff: the wait for the history index's inventory, each
+    /// admission and each look at the path's history end by the cutoff, and a
+    /// detached load reads the cutoff before it loads anything
+    /// ([`Self::load_guarded`]), each answering [`AttachError::Busy`]. A cut
+    /// wait for the inventory or for a look at the path's history leaves
+    /// nothing done: the inventory goes on in its own task for the next caller
+    /// ([`Self::ensure_inventory`]), and a look's job only reads. A detached
+    /// load whose job read the cutoff before it passed is not undone by a cut
+    /// wait: the job runs [`attach_load`] to its end, with what that settles in
+    /// the store (the drafts it keeps, the files it sets aside), and the
+    /// session it built is dropped, never put in the registry. Whether the
+    /// path's recovery is marked is read from memory ([`recovery::marked`]),
+    /// with nothing to wait for. Every other caller passes no cutoff, and waits
+    /// as long as each of those takes.
     pub(crate) async fn http_writer(
         &self,
         workspace: &Arc<Workspace>,
         path: &str,
         may_stage: bool,
         cutoff: Option<tokio::time::Instant>,
-        generation: Option<u64>,
+        expected: u64,
     ) -> Result<Option<DocWriter>, AttachError> {
         if let Some(writer) = self.pin_writer(path) {
             return Ok(Some(writer));
@@ -15588,10 +15571,9 @@ impl DocRegistry {
         }
         loop {
             let (guard, pin) = self
-                .admit_pinned(Op::Write, self.gate.generation_at_call(), path, cutoff)
+                .admit_pinned(Op::Write, expected, path, cutoff)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
-            let guard = in_generation(guard, generation).map_err(|Busy| AttachError::Busy)?;
             if let Some(writer) = self.pin_writer(path) {
                 return Ok(Some(writer));
             }
@@ -15613,8 +15595,8 @@ impl DocRegistry {
     }
 
     /// The admission of a whole-text write to `path`: `Op::Write` with the
-    /// path's history pin, tried until `cutoff`, and let go as [`Busy`] where
-    /// it is of another `generation` than its caller's ([`in_generation`]).
+    /// path's history pin, tried until `cutoff` in the generation `expected`
+    /// its caller names, and refused as [`Busy`] where the gate left it.
     /// A hosted call takes it once its session is pinned
     /// ([`Self::http_writer`]), and its write's look, merge, step and forced
     /// flush run under shares of this one lease ([`PathHold::lease`]). A
@@ -15628,16 +15610,10 @@ impl DocRegistry {
         &self,
         path: &str,
         cutoff: Option<tokio::time::Instant>,
-        generation: Option<u64>,
+        expected: u64,
     ) -> Result<PathHold, Busy> {
-        let (lease, pin) = path_gate::entry(self.admit_pinned(
-            Op::Write,
-            self.gate.generation_at_call(),
-            path,
-            cutoff,
-        ))
-        .await?;
-        let lease = in_generation(lease, generation)?;
+        let (lease, pin) =
+            path_gate::entry(self.admit_pinned(Op::Write, expected, path, cutoff)).await?;
         Ok(PathHold { lease, _pin: pin })
     }
 
@@ -15684,13 +15660,13 @@ impl DocRegistry {
     /// folder the path names (the root's, [`path_gate::ROOT_KEY`], for a
     /// path at the root), and pins the path alone, as
     /// [`Self::admit_pinned`] does: a publication is ordered with a create,
-    /// a write or a take-back of a folder in that folder. A hosted write
-    /// passes its issue deadline as `cutoff` and the `generation` it took its
-    /// workspace in: the wait for the history index's inventory, the
-    /// admission and the look at the path's history end by the cutoff, as
-    /// busy, none of them leaving anything done ([`Self::http_writer`]), and
-    /// the admission is let go as busy where it is of another generation
-    /// ([`in_generation`]). A route passes neither.
+    /// a write or a take-back of a folder in that folder. The admission is
+    /// made in the generation `expected` its caller names, and a gate that
+    /// left it refuses it as busy, with nothing held. A hosted write passes
+    /// its issue deadline as `cutoff`: the wait for the history index's
+    /// inventory, the admission and the look at the path's history end by
+    /// the cutoff, as busy, none of them leaving anything done
+    /// ([`Self::http_writer`]). A route passes no cutoff.
     ///
     /// Answers the path's lock ([`DiskAdmission::Writer`]) where no session
     /// and no stored history holds the path, or once a removed session is
@@ -15719,7 +15695,7 @@ impl DocRegistry {
         path: &str,
         folder: &str,
         cutoff: Option<tokio::time::Instant>,
-        generation: Option<u64>,
+        expected: u64,
     ) -> Result<DiskAdmission, Refused<ChanError>> {
         by_cutoff(cutoff, self.ensure_inventory(workspace))
             .await
@@ -15728,14 +15704,13 @@ impl DocRegistry {
         let pin = |_: &[String]| Ok(self.histories.try_pin(path));
         let (lease, pin) = match self
             .gate
-            .admit_fenced(Op::Write, self.gate.generation_at_call(), cutoff, plan, pin)
+            .admit_fenced(Op::Write, expected, cutoff, plan, pin)
             .await
         {
             Ok(admitted) => admitted,
             Err(Refused::Busy) => return Err(Refused::Busy),
             Err(Refused::Failed(never)) => match never {},
         };
-        let lease = in_generation(lease, generation).map_err(|Busy| Refused::Busy)?;
         let hold = PathHold { lease, _pin: pin };
         let retired = match self.pin_writer(path) {
             Some(writer) if writer.session.is_removed() => Some(writer),
@@ -15826,22 +15801,25 @@ impl DocRegistry {
         }))
     }
 
-    /// Admit an upload of `path` as `op`, in a task of its own: a caller
-    /// dropped while it waits drops the wait alone, so a load the admission
-    /// began ends with its session in the registry. `folder` is the key of
-    /// the folder the path names. See [`Self::admit_upload`].
+    /// Admit an upload of `path` as `op` in the generation `expected`, in a
+    /// task of its own: a caller dropped while it waits drops the wait alone,
+    /// so a load the admission began ends with its session in the registry.
+    /// `folder` is the key of the folder the path names. See
+    /// [`Self::admit_upload`].
     pub(crate) async fn upload_writer(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
         folder: &str,
         op: Op,
+        expected: u64,
         serving: UploadGate,
     ) -> Result<UploadWriter, UploadAdmitError> {
         let (docs, ws) = (Arc::clone(self), Arc::clone(workspace));
         let (path, folder) = (path.to_owned(), folder.to_owned());
         tokio::spawn(path_gate::carry(async move {
-            docs.admit_upload(&ws, &path, &folder, op, serving).await
+            docs.admit_upload(&ws, &path, &folder, op, expected, serving)
+                .await
         }))
         .await
         .map_err(|e| UploadAdmitError::Load(AttachError::Task(e.to_string())))?
@@ -15867,13 +15845,15 @@ impl DocRegistry {
     /// again under a fresh admission, up to [`UPLOAD_ADMISSION_TURNS`]
     /// turns in all, every turn's admission ending at the first one's
     /// deadline: turns exhausted, or that deadline passed, is busy. Every
-    /// turn admits the path as `op`.
+    /// turn admits the path as `op` in the generation `expected`, and a gate
+    /// that left it refuses the turn as busy.
     async fn admit_upload(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
         folder: &str,
         op: Op,
+        expected: u64,
         serving: UploadGate,
     ) -> Result<UploadWriter, UploadAdmitError> {
         self.ensure_inventory(workspace).await;
@@ -15886,13 +15866,7 @@ impl DocRegistry {
             let pin = |_: &[String]| Ok(self.histories.try_pin(path));
             let (guard, pin) = match self
                 .gate
-                .admit_fenced(
-                    op,
-                    self.gate.generation_at_call(),
-                    Some(deadline),
-                    plan,
-                    pin,
-                )
+                .admit_fenced(op, expected, Some(deadline), plan, pin)
                 .await
             {
                 Ok(admitted) => admitted,
@@ -38792,7 +38766,9 @@ mod tests {
                 let (start, before) = (tokio::time::Instant::now(), gate.test_attempts());
                 let busy = if what == "read" {
                     matches!(
-                        fx.registry.http_read("notes/a.md", None, None).await,
+                        fx.registry
+                            .http_read("notes/a.md", None, gate.test_generation())
+                            .await,
                         Err(Busy)
                     )
                 } else {
@@ -38811,7 +38787,7 @@ mod tests {
             drop(claim);
             assert!(fx
                 .registry
-                .http_read("notes/a.md", None, None)
+                .http_read("notes/a.md", None, gate.test_generation())
                 .await
                 .is_ok());
             assert!(fx
