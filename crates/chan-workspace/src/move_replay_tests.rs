@@ -7,6 +7,9 @@
 //! probe name are of the Unix shape: the tests and the arms that need one
 //! are Unix only, and every other test runs on every platform.
 
+#[path = "move_replay_crash_tests.rs"]
+mod crash;
+
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
