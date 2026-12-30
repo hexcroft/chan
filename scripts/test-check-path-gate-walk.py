@@ -3095,13 +3095,13 @@ class InventoryTests(FixtureCase):
         for klass in walk.DEFAULT_POLICY.inventory.values():
             counts[klass] = counts.get(klass, 0) + 1
         self.assertEqual(counts, {
-            "content": 33, "sidecar": 7, "settings": 10, "derived": 13, "recovery": 9,
-            "handles": 10, "raw-paths": 8, "maintenance": 11, "reads": 85,
+            "content": 58, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
+            "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 11, "reads": 85,
         })
-        self.assertEqual(len(walk.DEFAULT_POLICY.inventory), 186)
+        self.assertEqual(len(walk.DEFAULT_POLICY.inventory), 234)
 
 
-# The writer inventory's base classes, name by class, written out from its
+# The writer inventory's classes, name by class, written out from its
 # specification rather than read from the checker. The checker's table must
 # equal it whole, and the member seeds take their classes from it, so a name
 # moved from one class to another in the checker fails here instead of
@@ -3115,10 +3115,16 @@ WRITTEN_INVENTORY = {
         "create_dir_new", "remove", "remove_if_empty", "trash_restore", "trash_purge", "trash_empty", "import_contacts",
         "import_contacts_with", "rename", "copy", "rename_with_link_rewrite", "rename_with_link_rewrite_checked",
         "rename_with_link_rewrite_with", "promote_draft", "ensure_writable",
+        "create_file_in_existing", "create_file_in_existing_reported", "write_text_reported", "make_folder",
+        "remove_owned_folder", "feed_stage", "sync_staged_create", "sync_staged_replace", "sync_staged_judged",
+        "rename_planned", "stage_copy", "publish_staged_copy", "discard_removal", "remove_planned", "stage_removal",
+        "discard_staged", "remove_staged", "recopy_drifted", "remove_verified", "release_leftovers",
+        "stage_promotion", "publish_promotion", "settle_promotion", "discard_promotion", "apply_contact",
     ),
     "sidecar": (
         "create_draft", "keep_recovered_draft", "create_draft_dir", "discard_draft", "discard_broken_draft",
-        "put_session", "delete_session",
+        "put_session", "delete_session", "retire_promoted_draft", "publish_recovered_original",
+        "reprove_recovered_draft",
     ),
     "settings": (
         "set_semantic_enabled", "set_semantic_model", "clear_semantic_index", "set_reports_enabled",
@@ -3128,7 +3134,7 @@ WRITTEN_INVENTORY = {
     "derived": (
         "reindex", "reindex_with", "reindex_with_aggression", "run_full_rebuild_pass", "index_file",
         "index_file_or_source_error", "forget_file", "forget_subtree", "replay_pending_writes", "reconcile", "boot",
-        "refresh_persisted_report_if_owed", "prepare_report",
+        "refresh_persisted_report_if_owed", "prepare_report", "record_renames", "forget_removed",
     ),
     "recovery": (
         "stop_open_recovery", "set_recovery_driver", "clear_recovery_driver", "request_recovery",
@@ -3136,7 +3142,9 @@ WRITTEN_INVENTORY = {
     ),
     "handles": (
         "draft_files", "pin_draft", "begin_draft_lifecycle", "editor_sessions", "graph", "listed_files", "scope_policy",
-        "read_bytes_bounded", "read_bytes_bounded_slice", "read_cold_text",
+        "read_bytes_bounded", "read_bytes_bounded_slice", "read_cold_text", "open_stage_in_existing",
+        "open_create_stage_in_existing", "copy_source", "copy_folder", "reserve_removal",
+        "try_begin_draft_lifecycle", "stage_recovered_original",
     ),
     "raw-paths": (
         "root", "canonical_root", "resolve_physical_path", "resolve_write_target", "resolve_physical_dir", "paths",
@@ -3146,6 +3154,11 @@ WRITTEN_INVENTORY = {
         "ensure_root_available", "report", "report_cancelable", "report_if_available", "report_for_prefix",
         "report_for_prefix_cancelable", "report_for_files", "report_for_files_cancelable", "report_for_dir",
         "language_page", "trash_list",
+    ),
+    "plans": (
+        "missing_folders", "plan_rename", "plan_removal", "verify_removal", "rewrite_candidates",
+        "rewrite_candidate", "plan_promotion", "plan_contacts_import", "verify_promotion_source", "classify_side",
+        "preview_rewrite",
     ),
     "reads": (
         "bootstrap", "bootstrap_dir", "classify_workspace_path", "contacts", "contacts_filtered", "dashboard_snapshot",
@@ -3194,11 +3207,11 @@ class WrittenInventoryTests(unittest.TestCase):
         self.assertEqual(
             {klass: len(names) for klass, names in WRITTEN_INVENTORY.items()},
             {
-                "content": 33, "sidecar": 7, "settings": 10, "derived": 13, "recovery": 9,
-                "handles": 10, "raw-paths": 8, "maintenance": 11, "reads": 85,
+                "content": 58, "sidecar": 10, "settings": 10, "derived": 15, "recovery": 9,
+                "handles": 17, "raw-paths": 8, "maintenance": 11, "plans": 11, "reads": 85,
             },
         )
-        self.assertEqual(len(written_inventory()), 186)
+        self.assertEqual(len(written_inventory()), 234)
 
     def test_checker_inventory_equals_the_written_inventory(self) -> None:
         written = written_inventory()
@@ -3225,8 +3238,8 @@ class NestedImplInventoryTests(FixtureCase):
     SEARCH_RS = f"{WORKSPACE}/workspace_search.rs"
 
     def assertExtraUnlisted(self, result: walk.WalkResult) -> None:
-        self.assertEqual(len(FIXTURE_INVENTORY), 186)
-        self.assertEqual(len(result.inventory), 187)
+        self.assertEqual(len(FIXTURE_INVENTORY), 234)
+        self.assertEqual(len(result.inventory), 235)
         line = line_of(self.tree.read(self.SEARCH_RS), "pub fn extra")
         finding = self.assertFinding(result, "inventory-unlisted", self.SEARCH_RS, line)
         self.assertIn("`pub fn extra`", finding.message)
@@ -3287,7 +3300,7 @@ class NestedImplInventoryTests(FixtureCase):
         )
         result = self.tree.walk(walk.MODE_INVENTORY)
         self.assertClean(result)
-        self.assertEqual(len(result.inventory), 186)
+        self.assertEqual(len(result.inventory), 234)
 
     def test_nested_block_that_cannot_be_read_is_a_finding(self) -> None:
         self.tree.append(
@@ -3361,7 +3374,7 @@ class WorkspaceAliasInventoryTests(FixtureCase):
         )
         result = self.tree.walk(walk.MODE_INVENTORY)
         self.assertClean(result)
-        self.assertEqual(len(result.inventory), 186)
+        self.assertEqual(len(result.inventory), 234)
 
 
 class OpNameFreeFnTests(FixtureCase):

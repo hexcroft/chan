@@ -6822,7 +6822,7 @@ def collision_names(policy: "PolicyConfig") -> frozenset:
 # Policy
 # ---------------------------------------------------------------------------
 
-# Base classes of the `impl Workspace` public methods.
+# The classes of the `impl Workspace` public methods.
 INVENTORY_CONTENT = (
     "stage_atomic_stream", "commit_staged", "commit_staged_create_only", "stage_create_stream",
     "commit_staged_create_new", "commit_staged_judged", "publish_staged_text_judged",
@@ -6832,12 +6832,22 @@ INVENTORY_CONTENT = (
     "remove", "remove_if_empty", "trash_restore", "trash_purge", "trash_empty", "import_contacts",
     "import_contacts_with", "rename", "copy", "rename_with_link_rewrite",
     "rename_with_link_rewrite_checked", "rename_with_link_rewrite_with", "promote_draft",
+    "create_file_in_existing", "create_file_in_existing_reported", "write_text_reported", "make_folder",
+    "remove_owned_folder", "feed_stage", "sync_staged_create", "sync_staged_replace", "sync_staged_judged",
+    "rename_planned", "stage_copy", "publish_staged_copy", "discard_removal", "remove_planned",
+    "stage_removal", "discard_staged", "remove_staged", "recopy_drifted", "remove_verified",
+    "release_leftovers", "stage_promotion", "publish_promotion", "settle_promotion",
+    "discard_promotion", "apply_contact",
     # A write preflight: it creates missing parent folders and an atomic temporary.
     "ensure_writable",
 )
 INVENTORY_SIDECAR = (
     "create_draft", "keep_recovered_draft", "create_draft_dir", "discard_draft",
     "discard_broken_draft", "put_session", "delete_session",
+    "retire_promoted_draft",
+    # A recovered original's stage published as a draft, and a kept draft's
+    # files synced and proven again.
+    "publish_recovered_original", "reprove_recovered_draft",
 )
 INVENTORY_SETTINGS = (
     "set_semantic_enabled", "set_semantic_model", "clear_semantic_index", "set_reports_enabled",
@@ -6848,6 +6858,7 @@ INVENTORY_DERIVED = (
     "reindex", "reindex_with", "reindex_with_aggression", "run_full_rebuild_pass", "index_file",
     "index_file_or_source_error", "forget_file", "forget_subtree", "replay_pending_writes",
     "reconcile", "boot", "refresh_persisted_report_if_owed", "prepare_report",
+    "record_renames", "forget_removed",
 )
 INVENTORY_RECOVERY = (
     "stop_open_recovery", "set_recovery_driver", "clear_recovery_driver", "request_recovery",
@@ -6857,6 +6868,11 @@ INVENTORY_HANDLES = (
     "draft_files", "pin_draft", "begin_draft_lifecycle", "editor_sessions", "graph",
     "listed_files", "scope_policy", "read_bytes_bounded", "read_bytes_bounded_slice",
     "read_cold_text",
+    "open_stage_in_existing", "open_create_stage_in_existing", "copy_source", "copy_folder",
+    "reserve_removal", "try_begin_draft_lifecycle",
+    # It writes a recovered original's stage beside the drafts and answers
+    # it for its caller to publish or drop.
+    "stage_recovered_original",
 )
 INVENTORY_RAW_PATHS = (
     "root", "canonical_root", "resolve_physical_path", "resolve_write_target",
@@ -6868,6 +6884,16 @@ INVENTORY_MAINTENANCE = (
     "report_for_files_cancelable", "report_for_dir", "language_page",
     # It sweeps expired trash entries before it lists.
     "trash_list",
+)
+# Trusted-only reads that plan a write or check one.
+INVENTORY_PLANS = (
+    "missing_folders", "plan_rename", "plan_removal", "verify_removal", "rewrite_candidates",
+    "rewrite_candidate", "plan_promotion", "plan_contacts_import", "verify_promotion_source",
+    # A look at one side of a choice; the handles it keeps open are the
+    # ones a recovered original's stage copies the side through.
+    "classify_side",
+    # A move's link rewrite planned; it changes no file, graph row or log.
+    "preview_rewrite",
 )
 INVENTORY_READS = (
     "bootstrap", "bootstrap_dir", "classify_workspace_path", "contacts", "contacts_filtered",
@@ -6900,11 +6926,11 @@ INVENTORY_TABLE = (
     ("handles", INVENTORY_HANDLES),
     ("raw-paths", INVENTORY_RAW_PATHS),
     ("maintenance", INVENTORY_MAINTENANCE),
+    ("plans", INVENTORY_PLANS),
     ("reads", INVENTORY_READS),
 )
-# Every class an inventory entry may carry; `plans` (trusted-only reads that
-# plan a write) joins the table once such methods exist.
-INVENTORY_CLASSES = tuple(name for name, _ in INVENTORY_TABLE) + ("plans",)
+# Every class an inventory entry may carry.
+INVENTORY_CLASSES = tuple(name for name, _ in INVENTORY_TABLE)
 
 TARGET_OSES = ("linux", "macos", "windows")
 # chan-server's feature sets: none, the default `embeddings`, and the
