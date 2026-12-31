@@ -63,7 +63,7 @@ describe("VNC URI parsing and formatting", () => {
       "vnc://-bad.host",
       "vnc://bad-.host",
       "vnc+unix:///tmp/../a.sock",
-      "vnc+unix:///" + "é".repeat(54),
+      "vnc+unix:///" + "\u00e9".repeat(54),
       "vnc://user:secret@127.0.0.1:5900",
       "vnc://127.0.0.1:0",
       "vnc://127.0.0.1:70000",

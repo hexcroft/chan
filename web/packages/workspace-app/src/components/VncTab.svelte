@@ -62,9 +62,11 @@
     VNC_MODIFIER_BY_ID,
     VNC_MODIFIERS,
     vncKeysymForChar,
+    vncUsKey,
     XK_BackSpace,
     XK_Escape,
     XK_Return,
+    XK_Shift_L,
     XK_Tab,
     type VncBarKeyId,
     type VncModifierId,
@@ -120,6 +122,7 @@
 
   let rfb: VncRfbInstance | null = null;
   let activeSocket: WebSocket | null = null;
+  let closeFallback: number | undefined;
   let connectAttempt = 0;
   let destroyed = false;
   let lastFocusPulse = -1;
@@ -244,9 +247,19 @@
     for (const ch of text) {
       const keysym = vncKeysymForChar(ch);
       if (keysym === null) continue;
-      // A soft keyboard supplies text, not physical keys. An XT scancode
-      // would override the shifted keysym on QEMU.
-      sendKeyPress(keysym, null);
+      // QEMU needs physical Shift for capitals and punctuation. Leave a
+      // latched Shift to the key bar and keep the keysym for X11 servers.
+      const key = vncUsKey(ch);
+      if (key?.shift && modifiers.shift === "off") {
+        rfb.sendKey(XK_Shift_L, "ShiftLeft", true);
+        try {
+          sendKeyPress(keysym, key.code);
+        } finally {
+          rfb.sendKey(XK_Shift_L, "ShiftLeft", false);
+        }
+      } else {
+        sendKeyPress(keysym, key?.code ?? null);
+      }
     }
   }
 
@@ -317,6 +330,8 @@
 
   function teardownConnection(reason: string | null = null): void {
     connectAttempt += 1;
+    window.clearTimeout(closeFallback);
+    closeFallback = undefined;
     releaseAllModifiers(true);
     clearCredentials();
     const currentRfb = rfb;
@@ -384,18 +399,24 @@
     }
 
     activeSocket = socket;
-    let closeDetail: { code: number; reason: string } | null = null;
+    let closeDetail: CloseEvent | null = null;
     let securityFailureReason: string | null = null;
 
+    function closeReason(clean: boolean): string {
+      if (closeDetail?.code === 4001) return "Session detached";
+      return closeDetail?.reason || securityFailureReason ||
+        (clean ? "Disconnected" : "Connection closed unexpectedly");
+    }
+
     socket.addEventListener("close", (ev) => {
-      closeDetail = { code: ev.code, reason: ev.reason };
-      // Give noVNC's onclose a chance to emit disconnect first. The
-      // transport can clear property handlers while detaching a session.
-      queueMicrotask(() => {
+      if (destroyed || activeSocket !== socket || attempt !== connectAttempt) return;
+      closeDetail = ev;
+      // Browsers can drain microtasks between listeners. Wait a task for
+      // noVNC's onclose unless the transport cleared it during detach.
+      closeFallback = window.setTimeout(() => {
         if (destroyed || activeSocket !== socket || attempt !== connectAttempt) return;
-        teardownConnection(ev.code === 4001 ? "Session detached" :
-          ev.reason || securityFailureReason || "Disconnected");
-      });
+        teardownConnection(closeReason(ev.wasClean));
+      }, 0);
     });
 
     let instance: VncRfbInstance;
@@ -432,22 +453,14 @@
 
     instance.addEventListener("disconnect", (ev) => {
       if (destroyed || attempt !== connectAttempt) return;
+      window.clearTimeout(closeFallback);
+      closeFallback = undefined;
       const detail = (ev as CustomEvent<{ clean?: boolean }>).detail;
       releaseAllModifiers(false);
       clearCredentials();
       rfb = null;
       activeSocket = null;
-      if (closeDetail?.reason) {
-        disconnectReason = closeDetail.reason;
-      } else if (closeDetail?.code === 4001) {
-        disconnectReason = "Session detached";
-      } else if (securityFailureReason) {
-        disconnectReason = securityFailureReason;
-      } else if (detail?.clean) {
-        disconnectReason = "Disconnected";
-      } else {
-        disconnectReason = "Connection closed unexpectedly";
-      }
+      disconnectReason = closeReason(detail?.clean === true);
       status = "disconnected";
       setVncConnectionState(tab.id, "disconnected");
     });

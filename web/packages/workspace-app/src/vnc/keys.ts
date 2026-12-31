@@ -119,6 +119,28 @@ export const VNC_FUNCTION_KEYS: readonly { readonly id: VncBarKeyId; readonly la
   { id: "f12", label: "F12" },
 ];
 
+// Each pair is the plain and shifted text on one US physical key.
+const US_KEYS = [
+  ["`~", "Backquote"], ["1!", "Digit1"], ["2@", "Digit2"], ["3#", "Digit3"],
+  ["4$", "Digit4"], ["5%", "Digit5"], ["6^", "Digit6"], ["7&", "Digit7"],
+  ["8*", "Digit8"], ["9(", "Digit9"], ["0)", "Digit0"], ["-_", "Minus"],
+  ["=+", "Equal"], ["[{", "BracketLeft"], ["]}", "BracketRight"], ["\\|", "Backslash"],
+  [";:", "Semicolon"], ["'\"", "Quote"], [",<", "Comma"], [".>", "Period"],
+  ["/?", "Slash"], [" ", "Space"],
+] as const;
+
+/// Physical key for soft-keyboard ASCII on a US layout. Other text only has a keysym.
+export function vncUsKey(ch: string): { code: string; shift: boolean } | null {
+  if (/^[a-zA-Z]$/.test(ch)) {
+    const upper = ch.toUpperCase();
+    return { code: `Key${upper}`, shift: ch === upper };
+  }
+  for (const [pair, code] of US_KEYS) {
+    if (ch === pair[0] || ch === pair[1]) return { code, shift: ch === pair[1] };
+  }
+  return null;
+}
+
 /// Map a single Unicode character to its RFB X11 keysym (Latin-1 maps
 /// directly to its codepoint; other BMP/Unicode codepoints use the standard
 /// `0x01000000 | codepoint` offset).

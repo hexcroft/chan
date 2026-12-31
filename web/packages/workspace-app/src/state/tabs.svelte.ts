@@ -11375,7 +11375,7 @@ function paneModeIncludedTabFieldEqual(
     return (baseline.vp ?? 5900) === (incoming.vp ?? 5900);
   }
   if (field === "vu") {
-    return (baseline.vu?.trim() ?? "") === (incoming.vu?.trim() ?? "");
+    return (baseline.vu ?? "") === (incoming.vu ?? "");
   }
   if (field === "n" && kind === "t") {
     return (

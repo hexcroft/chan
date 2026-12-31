@@ -18,7 +18,7 @@
 
 <section class="manual-block" id="open">
   <h2><a class="heading-anchor" href="#open">Open a VNC tab</a></h2>
-  <p>A VNC tab connects through the chan server behind the window, so a local window reaches VNC servers on this machine and a devserver window reaches VNC servers on that devserver. It works in workspace and standalone terminal windows alike, on Chan Desktop, in a browser and on mobile.</p>
+  <p>A VNC tab connects through the chan server behind the window, so a local window reaches VNC servers on the local machine and a devserver window reaches VNC servers on that devserver. It works in workspace and standalone terminal windows alike, on Chan Desktop, in a browser and on mobile.</p>
   <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>cs open vnc://127.0.0.1:5900 --focus</b></code>{{copyButton}}</div>
   <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>cs open vnc+unix:///tmp/qemu.sock --focus</b></code>{{copyButton}}</div>
   <div class="manual-table-wrap">
@@ -53,7 +53,7 @@
 
 <section class="manual-block" id="keyboard">
   <h2><a class="heading-anchor" href="#keyboard">Keyboard input and the key bar</a></h2>
-  <p>A VNC tab never grabs the keyboard. Normal typing goes to the remote desktop while chan's own window, pane and tab chords stay reachable, including the command launcher (<kbd>Cmd+K</kbd> on macOS, <kbd>Ctrl+Alt+K</kbd> elsewhere), Hybrid Nav (<kbd>Cmd+.</kbd> or <kbd>Ctrl+.</kbd>) and macOS menubar shortcuts. <kbd>Ctrl+D</kbd> stays with the remote desktop instead of closing the tab, and off macOS plain <kbd>Ctrl+F</kbd> and <kbd>Ctrl+G</kbd> stay with the remote desktop too.</p>
+  <p>A VNC tab never grabs the keyboard. Normal typing goes to the remote desktop while chan's own window, pane and tab chords stay reachable, including the command launcher (<kbd>Cmd+K</kbd> on macOS, <kbd>Ctrl+Alt+K</kbd> elsewhere), Hybrid Nav (<kbd>Cmd+.</kbd> or <kbd>Ctrl+.</kbd>) and macOS menubar shortcuts. A focused VNC tab sends <kbd>Ctrl+D</kbd>, <kbd>Ctrl+F</kbd> and <kbd>Ctrl+G</kbd> to the remote desktop. On macOS and iPadOS it also sends <kbd>Ctrl+[</kbd>, <kbd>Ctrl+]</kbd> and <kbd>Ctrl+/</kbd>.</p>
   <p>To send keys that the browser, operating system or chan would normally intercept, each VNC tab includes a key bar below the screen. It is shown by default on desktop and web, can be hidden per tab with <strong>Key bar</strong> in the tab menu or command launcher, and shows automatically on mobile when you open the soft keyboard.</p>
   <div class="manual-table-wrap">
     <table class="manual-table">
@@ -100,6 +100,7 @@
       <li>The hop from <code>chan-server</code> to the VNC server speaks plain RFB with no TLS or VeNCrypt. It is meant for localhost, local VMs, Unix sockets or a trusted LAN. Between the window and chan, traffic rides your existing chan connection (loopback, SSH tunnel, or gateway TLS and WireGuard).</li>
       <li>A tenant holds at most 32 active VNC connections at once.</li>
       <li><code>vnc+unix://</code> needs a Unix server host (Linux, macOS or FreeBSD); a Windows chan server refuses Unix sockets.</li>
+      <li>Point <code>vnc+unix://</code> directly at a socket. Chan refuses symbolic links to sockets, sockets with multiple hard links, non-socket files and its own control, MCP, desktop and devserver sockets. You can use a QEMU or libvirt socket under <code>$XDG_RUNTIME_DIR</code>.</li>
       <li>VNC tabs are not available in a devserver's control terminal window or in a tmux pane.</li>
       <li>Live VNC connections are listed under the viewing client in <code>cs session list</code> and close if that client is detached with <code>cs session detach</code>.</li>
       <li>The VNC client bundle loads only when you open a VNC tab, so windows that never open one pay no startup cost.</li>

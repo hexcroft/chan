@@ -9,11 +9,13 @@ import {
   allPaneTabs,
   layout,
   openVncInActivePane,
+  paneModeLayoutsSemanticallyEqual,
   restoreLayout,
   serializeLayout,
   tabLabel,
   tabTooltip,
   type LeafNode,
+  type SerLeaf,
   type VncTab,
 } from "./tabs.svelte";
 import { vncPlacements } from "./vncDock.svelte";
@@ -21,6 +23,13 @@ import { classifyTerminalLink } from "../terminal/linkTarget";
 import { resetLayout } from "../__tests__/tabs";
 
 describe("VNC tab lifecycle, persistence, docking, and terminal links", () => {
+  test("pane mode compares Unix socket paths including trailing spaces", () => {
+    const leaf = (vu: string): SerLeaf => ({ k: "l", t: [{ k: "v", vu }] });
+    const baseline = leaf("/tmp/qemu.sock");
+    expect(paneModeLayoutsSemanticallyEqual(baseline, leaf("/tmp/qemu.sock"))).toBe(true);
+    expect(paneModeLayoutsSemanticallyEqual(baseline, leaf("/tmp/qemu.sock "))).toBe(false);
+  });
+
   test("each open_vnc command opens a new individual VNC tab without replacing existing tabs", () => {
     resetLayout([], { id: "pane-1" });
     const winId = sessionWindowId();

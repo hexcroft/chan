@@ -8,7 +8,7 @@ import * as desktop from "../api/desktop";
 import { markClientDetached } from "../api/clientSession";
 import { promptState, setCoverBlocking } from "../state/store.svelte";
 import { setVncRfbLoaderForTests, type VncRfbInstance, type VncRfbOptions } from "../vnc/loader";
-import { XK_Alt_L, XK_Control_L, XK_Escape } from "../vnc/keys";
+import { XK_Alt_L, XK_Control_L, XK_Escape, XK_Shift_L } from "../vnc/keys";
 import { commandById } from "../state/commands";
 import { activePane, activeTabInPane, serializeLayout, type VncTab as VncTabState } from "../state/tabs.svelte";
 import { resetLayout } from "../__tests__/tabs";
@@ -41,9 +41,7 @@ class FakeSocket extends EventTarget {
 
   emitClose(code: number, reason: string): void {
     this.readyState = WebSocket.CLOSED;
-    const ev = new Event("close") as CloseEvent;
-    Object.defineProperty(ev, "code", { value: code });
-    Object.defineProperty(ev, "reason", { value: reason });
+    const ev = new CloseEvent("close", { code, reason, wasClean: code !== 1006 });
     this.dispatchEvent(ev);
     this.onclose?.(ev);
   }
@@ -345,6 +343,30 @@ describe("VncTab", () => {
     }
   });
 
+  test("noVNC disconnect wins across a browser microtask checkpoint between close listeners", async () => {
+    const el = await mountVnc(makeVncTab());
+    const rfb = FakeRfb.instances[0]!;
+    rfb.emitConnect();
+    const socket = sockets[0]!;
+    socket.onclose = () => queueMicrotask(() => rfb.emitDisconnect(false));
+    socket.emitClose(1000, "");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+    expect(rfb.disconnected).toBe(false);
+    expect(el.textContent).toContain("Connection closed unexpectedly");
+  });
+
+  test("an unclean close without an onclose handler reports connection loss", async () => {
+    const el = await mountVnc(makeVncTab());
+    const rfb = FakeRfb.instances[0]!;
+    rfb.emitConnect();
+    sockets[0]!.emitClose(1006, "");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+    expect(rfb.disconnected).toBe(true);
+    expect(el.textContent).toContain("Connection closed unexpectedly");
+  });
+
   test("a bare socket close disconnects and privacy hides remote names and reasons", async () => {
     const el = await mountVnc(makeVncTab());
     const rfb = FakeRfb.instances[0]!;
@@ -357,7 +379,7 @@ describe("VncTab", () => {
     flushSync();
     expect(panel.getAttribute("aria-label")).toBe("VNC");
     sockets[0]!.emitClose(4002, "private-address");
-    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     flushSync();
     expect(panel.getAttribute("data-vnc-status")).toBe("disconnected");
     expect(el.textContent).not.toContain("private-address");
@@ -372,7 +394,7 @@ describe("VncTab", () => {
     const rfb = FakeRfb.instances[0]!;
     rfb.emitConnect();
     const copy = (text: string) => rfb.dispatchEvent(new CustomEvent("clipboard", { detail: { text } }));
-    const limit = "é".repeat(512 * 1024);
+    const limit = "\u00e9".repeat(512 * 1024);
     copy(limit + "a");
     expect(write).not.toHaveBeenCalled();
     copy(limit);
@@ -392,19 +414,54 @@ describe("VncTab", () => {
     expect(rfb.sentKeys.map((key) => key.down)).toEqual([true, false]);
   });
 
-  test("soft keyboard sends the exact keysym without a QEMU scancode override", async () => {
+  async function mobileKeyboard() {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)");
     const el = await mountVnc(makeVncTab());
     const rfb = FakeRfb.instances[0]!;
     rfb.emitConnect();
     flushSync();
     const input = el.querySelector<HTMLTextAreaElement>(".vnc-mobile-input")!;
-    const text = "Q:?_+!@#$%^&*()";
-    input.value = text;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    expect(rfb.sentKeys).toEqual([...text].flatMap(ch =>
-      [true, false].map(down => ({ keysym: ch.charCodeAt(0), code: null, down })),
-    ));
+    const shift = el.querySelector<HTMLButtonElement>('[data-vnc-modifier="shift"]')!;
+    function type(text: string) {
+      input.value = text;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    }
+    return { rfb, shift, type };
+  }
+
+  const shiftDown = { keysym: XK_Shift_L, code: "ShiftLeft", down: true };
+  const shiftUp = { ...shiftDown, down: false };
+  function press(keysym: number, code: string | null) {
+    return [true, false].map((down) => ({ keysym, code, down }));
+  }
+
+  test("soft keyboard pairs Shift only for shifted ASCII and preserves Unicode keysyms", async () => {
+    const { rfb, type } = await mobileKeyboard();
+    type("A!a1 \u00e9\u20ac");
+    expect(rfb.sentKeys).toEqual([
+      shiftDown, ...press(0x41, "KeyA"), shiftUp,
+      shiftDown, ...press(0x21, "Digit1"), shiftUp,
+      ...press(0x61, "KeyA"), ...press(0x31, "Digit1"), ...press(0x20, "Space"),
+      ...press(0xe9, null), ...press(0x010020ac, null),
+    ]);
+  });
+
+  test("soft keyboard consumes one-shot Shift once and leaves locked Shift down", async () => {
+    const { rfb, shift, type } = await mobileKeyboard();
+    shift.click();
+    type("A!");
+    expect(shift.dataset.latchMode).toBe("off");
+    expect(rfb.sentKeys).toEqual([
+      shiftDown, ...press(0x41, "KeyA"), shiftUp,
+      shiftDown, ...press(0x21, "Digit1"), shiftUp,
+    ]);
+    rfb.sentKeys = [];
+    shift.click();
+    shift.click();
+    type("A!");
+    expect(shift.dataset.latchMode).toBe("locked");
+    expect(rfb.sentKeys).toEqual([shiftDown, ...press(0x41, "KeyA"), ...press(0x21, "Digit1")]);
   });
 
   test("masks host and port in privacy mode", async () => {
