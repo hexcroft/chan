@@ -40,6 +40,8 @@ Platform Back on Android and left-edge swipe on iOS enter `request_back_to_compu
 
 The app runs an embedded chan server on the phone's loopback, and the launcher is its page. It manages remote gateways and devservers and hosts nothing itself: it builds no workspace or terminal tenant, and its local workspace and window requests answer 403. The app proves it still owns its loopback listeners before the launcher first loads and at every return to the foreground, and replaces one it cannot prove on a fresh port.
 
+A [gateway WireGuard route](../gateway/README.md#wireguard-ingress) overlapping Tailscale's `100.64.0.0/10` can send direct devserver traffic through the gateway and block it after disconnect while route protection remains active.
+
 ## Why terminal sessions are remote
 
 A chan session lives in the process that hosts it, not in the view. The app suspends its connections when it leaves the foreground, and the platform can end a suspended app, so a phone cannot be that host. Terminals and workspaces run on a devserver and the phone is one more viewer: a terminal keeps running while the phone sleeps, loses its network or closes the app, and when its view attaches again it replays what the host's scrollback ring still holds, with a count of anything older that fell out of the ring. A `cs tunnel` listener runs on the phone instead, so it lives only in the foreground ([On a phone](../crates/chan-revtunnel/design.md#on-a-phone)).

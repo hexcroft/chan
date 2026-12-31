@@ -148,6 +148,8 @@ For the simplest single-host self-hosted deployment (Docker Compose + Caddy with
 
 ### WireGuard ingress
 
+Keep `WIREGUARD_POOL_V4` and every route in `WIREGUARD_ALLOWED_IPS` outside Tailscale's `100.64.0.0/10`. If a direct devserver's address falls in a gateway route, the phone sends its traffic through the gateway instead of Tailscale. Retained route protection can block it after disconnect. `configure.sh` warns about overlap in the existing files or the new settings and lets you continue. Check any routes you add by hand too.
+
 A gateway can enroll a desktop's WireGuard key at sign-in, so that the desktop reaches the proxy nodes through WireGuard. It is optional, and it has three parts: each proxy node that offers it terminates WireGuard in a kernel interface of its own and runs the WireGuard agent, identity lists those nodes, and profile allocates each enrolled key's addresses. The design is in [`design.md`](design.md#wireguard-ingress).
 
 1. **On each node, bring up the interface** ([`crates/wireguard-agent/README.md`](crates/wireguard-agent/README.md#bring-up-the-interface-first) shows the commands). Each node has its own private key and a UDP listen port that desktops can reach. Every node gives its interface the same tunnel address, `10.7.0.1` below, and the node's TLS edge must answer on it for the node's names, as it does on the node's public address.

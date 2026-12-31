@@ -250,15 +250,27 @@ done <<'EOF'
 EOF
 [[ $configure_failures -eq 0 ]] || die "$configure_failures configure WireGuard refusals failed"
 
-# The pools beside those blocks and at the /8 bound are taken, and give the
-# tunnel address, its /32 and the interface address. The copy stops after
-# the pool check.
-sed '/^    WG_INTERFACE_ADDRESS=\${WG_POOL\[3\]}$/a\
-    printf "%s|%s|%s|%s\\n" "$WG_POOL_V4" "$WG_INGRESS_ADDRESS" "$WG_ALLOWED_IPS" "$WG_INTERFACE_ADDRESS"\
-    exit 0' "$WORK/configure.sh" > "$WORK/configure-pool.sh"
+check_tailscale_warning() {
+    local expected=$1 settings=$2 errors
+    errors=$(cat "$3")
+    if [[ $expected == yes ]]; then
+        [[ $errors == *'overlaps Tailscale'* && $errors == *'100.64.0.0/10'* ]] \
+            || die "configure did not warn on stderr that $settings overlaps Tailscale's 100.64.0.0/10"
+    else
+        [[ $errors != *Tailscale* && $errors != *'100.64.0.0/10'* ]] \
+            || die "configure warned about Tailscale for $settings"
+    fi
+}
+
+# Overlap warns without changing the tunnel address, its /32 or the
+# interface address. Stop the copy after WireGuard, before provider setup.
+sed '/^echo "Configure at least one sign-in provider:/i\
+printf "%s|%s|%s|%s\\n" "$WG_POOL_V4" "$WG_INGRESS_ADDRESS" "$WG_ALLOWED_IPS" "$WG_INTERFACE_ADDRESS"\
+exit 0' "$WORK/configure.sh" > "$WORK/configure-pool.sh"
 grep -Fq 'exit 0' "$WORK/configure-pool.sh" || die "the pool check copy does not stop after the pool"
 for valid_pool in 10.0.0.0/8 1.0.0.0/8 126.255.255.252/30 128.0.0.0/8 169.253.0.0/16 \
-    169.255.0.0/16 223.255.255.252/30 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 10.7.0.0/24; do
+    169.255.0.0/16 223.255.255.252/30 172.16.0.0/12 192.168.0.0/16 10.7.0.0/24 \
+    100.63.255.0/24 100.128.0.0/10 100.64.0.0/10 100.64.1.0/24 100.0.0.0/8; do
     address=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv4Network(sys.argv[1]).network_address + 1)' "$valid_pool")
     printf '%s' "$wg_answers$p1_entry"$'\n'"$valid_pool"$'\n' \
         | PATH="$WORK/postinst-bin:$PATH" bash "$WORK/configure-pool.sh" \
@@ -266,8 +278,13 @@ for valid_pool in 10.0.0.0/8 1.0.0.0/8 126.255.255.252/30 128.0.0.0/8 169.253.0.
         || die "configure refused the WireGuard address pool $valid_pool: $(cat "$WORK/configure.err")"
     grep -Fqx "$valid_pool|$address|$address/32|$address/${valid_pool#*/}" "$WORK/configure.out" \
         || die "configure derived the wrong addresses from $valid_pool: $(tail -n 1 "$WORK/configure.out")"
+    case $valid_pool in
+        100.64.0.0/10|100.64.1.0/24|100.0.0.0/8) warn=yes ;;
+        *) warn=no ;;
+    esac
+    check_tailscale_warning "$warn" "$valid_pool" "$WORK/configure.err"
 done
-printf 'PASS configure: pools beside the refused blocks and at the /8 bound are taken\n'
+printf 'PASS configure: valid pools derive the same addresses and warn only on Tailscale overlap\n'
 
 # OpenID Connect answers, after an empty WireGuard list and Enter at the
 # three OAuth providers. A refusal names variables and never prints the
@@ -678,6 +695,22 @@ require_output 'The pool changes from 10.9.8.0/22 to 10.7.0.0/24. Enrolled keys 
 require_output 'nothing moves them into the new pool. Each node'"'"'s interface takes the Address printed at the end.'
 require_output 'Address = 10.7.0.1/24'
 printf 'PASS configure: a new pool over a replaced one says what it does to enrolled keys\n'
+
+# An empty ingress answer leaves only the replaced files to warn about.
+# The pool and the quoted list each overlap independently.
+while IFS='|' read -r pool routes warn; do
+    plant_enrollment "$pool"
+    printf 'WIREGUARD_ALLOWED_IPS="%s"\n' "$routes" >> "$full_root/identity.env"
+    configure_run "replaced pool $pool, routes $routes" "$WORK/postinst-bin" \
+        "$full_answers"$'wg0\n\n'"$oauth_answers"
+    check_tailscale_warning "$warn" "pool $pool, routes $routes" "$WORK/configure-full.err"
+done <<'EOF'
+100.127.255.252/30|10.7.0.1/32|yes
+10.7.0.0/24| 2001:db8::/32, 100.100.0.1/32 , 10.7.0.1/32 |yes
+10.7.0.0/24|10.7.0.1/32,0.0.0.0/0|yes
+10.7.0.0/24|100.63.255.255/32, ::/0, 100.128.0.0/10|no
+EOF
+printf 'PASS configure: replaced WireGuard pools and routes warn only on Tailscale overlap\n'
 
 # A replaced list the check refuses as it stands is shown as the file sets
 # it, with the reason, and is not offered as a line to answer with.
