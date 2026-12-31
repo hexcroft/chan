@@ -259,8 +259,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       FREEBSD_TARGET: x86_64-unknown-freebsd
-      FREEBSD_BASE_URL: https://download.freebsd.org/releases/amd64/amd64/15.0-RELEASE/base.txz
-      FREEBSD_BASE_SHA256: ac0c933cc02ee8af4da793f551e4a9a15cdcf0e67851290b1e8c19dd6d30bba8
+      FREEBSD_BASE_URL: https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/base.txz
+      FREEBSD_BASE_SHA256: 3768988b151c20f965679062b065c63a977d6bbb9f47fd83695ec2c40790c18f
     steps:
       - uses: actions/checkout@v6
         with:
@@ -296,7 +296,7 @@ jobs:
           llvm-ar --version
           llvm-ranlib --version
 
-      - name: Fetch pinned FreeBSD 15.0 sysroot
+      - name: Fetch pinned FreeBSD 15.1 sysroot
         run: |
           set -e
           archive="$RUNNER_TEMP/freebsd-base.txz"
@@ -352,8 +352,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       FREEBSD_TARGET: aarch64-unknown-freebsd
-      FREEBSD_BASE_URL: https://download.freebsd.org/releases/arm64/aarch64/15.0-RELEASE/base.txz
-      FREEBSD_BASE_SHA256: d63d5c5bd01a1e2d8b990102abd5077a26e8232bb1d02234deaed420e71f1343
+      FREEBSD_BASE_URL: https://download.freebsd.org/releases/arm64/aarch64/15.1-RELEASE/base.txz
+      FREEBSD_BASE_SHA256: 5b7a46a0abfbe23a1d4454b5600e2efcfce16b705bc7e9c851c37470c035ef98
     steps:
       - uses: actions/checkout@v6
         with:
@@ -387,7 +387,7 @@ jobs:
           llvm-ar --version
           llvm-ranlib --version
 
-      - name: Fetch pinned FreeBSD 15.0 arm64 sysroot
+      - name: Fetch pinned FreeBSD 15.1 arm64 sysroot
         run: |
           set -e
           archive="$RUNNER_TEMP/freebsd-base.txz"
