@@ -20,6 +20,8 @@ pub mod ios_proxy_floor;
 
 pub(crate) mod last_window;
 pub(crate) mod mobile_auth;
+mod proxy_cache;
+pub use proxy_cache::download_proxy;
 pub(crate) mod native_transfer;
 mod navigation;
 mod platform;
@@ -41,6 +43,7 @@ pub use auth::{
     constant_time_state_equal, mobile_pat_label, pkce_s256_challenge, signin_attempt_is_current,
 };
 pub use boot::run;
+pub use chan_wireguard::{ProxyClient, WebViewProof};
 pub use close_preflight::{
     on_android_activity_destroyed, on_android_commit_visible, on_android_main_frame_error,
     on_android_page_finished, on_android_page_started, on_android_webview_attached,
@@ -744,6 +747,17 @@ pub(crate) fn commit_navigation<R: tauri::Runtime>(
         if let Some(window) = app.get_webview_window("main") {
             navigation::send_main_home(app, &window, state);
         }
+    }
+    if res.committed
+        && committed_url.scheme() == "data"
+        && *committed_url == computers_unavailable_url()
+        && state
+            .listeners_proved
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        // The listener proof and the native page commit can finish in either
+        // order. The later one must see the other before it tries to reopen.
+        mobile_auth::reopen_parked_launcher(app, state);
     }
     res.committed
 }
@@ -4265,8 +4279,12 @@ mod tests {
         assert_eq!(current_page(&state), 1, "a reload");
         mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
         assert_eq!(current_page(&state), 2, "the way back to Computers");
+        state.listeners_proved.store(false, Ordering::Release);
         show_computers_unavailable(&main, &state);
+        assert!(state.is_computers_error_page());
+        assert!(state.committed_url() == Some(computers_unavailable_url()));
         assert_eq!(current_page(&state), 3, "the Computers error page");
+        state.listeners_proved.store(true, Ordering::Release);
         let conn = devserver::DevserverConn {
             https: true,
             host: "example.com".into(),
@@ -7042,7 +7060,7 @@ mod tests {
         .unwrap();
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
 
-        devserver::with_test_wireguard_http(fabric.address(), async {
+        devserver::with_test_wireguard_http(fabric.proxy_client(), async {
             connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("initial rostered connect over WireGuard");
@@ -8008,7 +8026,7 @@ mod tests {
         .unwrap();
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
 
-        devserver::with_test_wireguard_http(fabric.address(), async {
+        devserver::with_test_wireguard_http(fabric.proxy_client(), async {
             connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("initial rostered connect over WireGuard");
@@ -8834,7 +8852,7 @@ mod tests {
         .unwrap();
         let synth_id = gateway::synthesized_row_id(gateway_id, "bob", &ds64);
 
-        devserver::with_test_wireguard_http(fabric.address(), async {
+        devserver::with_test_wireguard_http(fabric.proxy_client(), async {
             connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("initial rostered connect over WireGuard");
@@ -9136,7 +9154,7 @@ mod tests {
         .unwrap();
         let synth_id = gateway::synthesized_row_id(gateway_id, "bob", &ds64);
 
-        devserver::with_test_wireguard_http(fabric.address(), async {
+        devserver::with_test_wireguard_http(fabric.proxy_client(), async {
             connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("initial rostered connect over WireGuard");
@@ -9469,7 +9487,7 @@ mod tests {
         let app = runtime_capability::tests::mock_mobile_app();
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
         let loopback_fabric = wireguard::tests::fabric().await;
-        devserver::with_test_wireguard_http(loopback_fabric.address(), async {
+        devserver::with_test_wireguard_http(loopback_fabric.proxy_client(), async {
             connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("connect rostered devserver");
@@ -9806,7 +9824,7 @@ mod tests {
         let synth_id = gateway::synthesized_row_id(gateway_id, "alice", &ds64);
         let loopback_fabric = wireguard::tests::fabric().await;
 
-        devserver::with_test_wireguard_http(loopback_fabric.address(), async {
+        devserver::with_test_wireguard_http(loopback_fabric.proxy_client(), async {
             connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("connect rostered devserver");
@@ -10639,7 +10657,7 @@ mod tests {
             fn build_id(&self) -> &'static str {
                 "held"
             }
-            fn install_webview_proxy(&self, _: std::net::SocketAddr) -> Result<(), String> {
+            fn install_webview_proxy(&self, _: &crate::ProxyClient) -> Result<(), String> {
                 unreachable!("the edit only stores a token")
             }
             fn install_cookies(
@@ -13579,7 +13597,7 @@ mod tests {
             fn build_id(&self) -> &'static str {
                 "default-build"
             }
-            fn install_webview_proxy(&self, _addr: std::net::SocketAddr) -> Result<(), String> {
+            fn install_webview_proxy(&self, _: &crate::ProxyClient) -> Result<(), String> {
                 Ok(())
             }
             fn install_cookies(
@@ -14100,7 +14118,7 @@ mod tests {
         client
             .write_all(
                 format!(
-                    "GET http://{embedded_addr}/ HTTP/1.1\r\nHost: {embedded_addr}\r\nConnection: close\r\n\r\n"
+                    "GET http://{embedded_addr}/ HTTP/1.1\r\nHost: {embedded_addr}\r\nProxy-Authorization: {}\r\nConnection: close\r\n\r\n", fabric.proxy_client().authorization()
                 )
                 .as_bytes(),
             )

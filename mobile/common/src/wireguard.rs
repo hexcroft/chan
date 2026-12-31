@@ -2,12 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use base64::Engine;
-use chan_wireguard::{ConnectProxy, HostRoute, ProtectedDestinations, ProxyRoute, Tunnel};
+use chan_wireguard::{
+    ConnectProxy, HostRoute, ProtectedDestinations, ProxyClient, ProxyRoute, Tunnel,
+};
 use futures::future::{BoxFuture, FutureExt, Shared};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,42 +27,23 @@ const STOPPED: &str = "stopped; connect the gateway again";
 /// Generic refusal for destinations routed through another gateway so remote
 /// pages do not observe sibling gateway identifiers.
 const CONFLICTING_OWNER: &str = "WireGuard: destination is routed by another gateway";
-static NATIVE_PROXY: OnceLock<url::Url> = OnceLock::new();
+static NATIVE_PROXY: OnceLock<ProxyClient> = OnceLock::new();
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WsRoute {
-    pub proxy: SocketAddr,
-    pub host: String,
-    pub port: u16,
+    proxy: ProxyClient,
+    host: String,
+    port: u16,
 }
 
 fn is_direct_host(host: &str) -> bool {
-    match host.parse::<IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => host.eq_ignore_ascii_case("localhost"),
-    }
-}
-
-fn proxy_socket_addr(proxy: &url::Url) -> Result<SocketAddr, String> {
-    let host = proxy
-        .host_str()
-        .ok_or_else(|| "WireGuard: proxy URL has no host".to_string())?
-        .trim_matches(|c| c == '[' || c == ']');
-    let ip: IpAddr = host
-        .parse()
-        .map_err(|e| format!("WireGuard: invalid proxy host {host:?}: {e}"))?;
-    let port = proxy
-        .port_or_known_default()
-        .ok_or_else(|| "WireGuard: proxy URL has no port".to_string())?;
-    Ok(SocketAddr::new(ip, port))
+    matches!(host, "127.0.0.1" | "::1" | "[::1]") || host.eq_ignore_ascii_case("localhost")
 }
 
 /// Resolve the WireGuard CONNECT route for a WebSocket upgrade URI, mirroring
-/// [`client_builder`]: loopback dials directly, and every non-loopback target
-/// routes through `override_proxy` (tests) or `NATIVE_PROXY` (fail-closed on mobile).
+/// [`client_builder`]. Only exact loopback hosts are exempt from proxying.
 pub(crate) fn ws_route(
     uri: &Uri,
-    override_proxy: Option<&url::Url>,
+    override_proxy: Option<&ProxyClient>,
 ) -> Result<Option<WsRoute>, String> {
     let Some(raw_host) = uri.host() else {
         return Ok(None);
@@ -74,8 +57,8 @@ pub(crate) fn ws_route(
         _ => 80,
     });
     match override_proxy.or_else(|| NATIVE_PROXY.get()) {
-        Some(proxy_url) => Ok(Some(WsRoute {
-            proxy: proxy_socket_addr(proxy_url)?,
+        Some(proxy) => Ok(Some(WsRoute {
+            proxy: proxy.clone(),
             host,
             port,
         })),
@@ -88,37 +71,30 @@ pub(crate) fn ws_route(
     }
 }
 
-pub(crate) async fn connect_through(
-    proxy: SocketAddr,
-    host: &str,
-    port: u16,
-) -> std::io::Result<TcpStream> {
-    tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        connect_through_unbounded(proxy, host, port),
-    )
-    .await
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("CONNECT {host}:{port} through the WireGuard proxy timed out"),
-        )
-    })?
+pub(crate) async fn connect_through(route: WsRoute) -> std::io::Result<TcpStream> {
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_through_unbounded(route))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "CONNECT through the WireGuard proxy timed out",
+            )
+        })?
 }
 
-async fn connect_through_unbounded(
-    proxy: SocketAddr,
-    host: &str,
-    port: u16,
-) -> std::io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(proxy).await?;
+async fn connect_through_unbounded(route: WsRoute) -> std::io::Result<TcpStream> {
+    let WsRoute { proxy, host, port } = route;
+    let mut stream = TcpStream::connect(proxy.address()).await?;
     stream.set_nodelay(true)?;
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: {}\r\n\r\n",
+        proxy.authorization(),
+    );
     stream.write_all(request.as_bytes()).await?;
     let mut head = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
@@ -126,7 +102,7 @@ async fn connect_through_unbounded(
         if stream.read(&mut byte).await? == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                format!("the WireGuard proxy closed during CONNECT {authority}"),
+                "the WireGuard proxy closed during CONNECT",
             ));
         }
         head.push(byte[0]);
@@ -136,20 +112,20 @@ async fn connect_through_unbounded(
         if head.len() >= MAX_RESPONSE_HEAD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("the WireGuard proxy's CONNECT {authority} response head never ended"),
+                "the WireGuard proxy's CONNECT response head never ended",
             ));
         }
     }
     let status = connect_status(&head).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("the WireGuard proxy answered CONNECT {authority} with no HTTP status line"),
+            "the WireGuard proxy answered CONNECT with no HTTP status line",
         )
     })?;
     if status != 200 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
-            format!("the WireGuard proxy answered {status} to CONNECT {authority}"),
+            format!("the WireGuard proxy answered {status} to CONNECT"),
         ));
     }
     Ok(stream)
@@ -166,25 +142,36 @@ fn connect_status(head: &[u8]) -> Option<u16> {
     parts.next()?.parse().ok()
 }
 
+pub(crate) fn client_builder_with_proxy(
+    builder: reqwest::ClientBuilder,
+    proxy: &ProxyClient,
+) -> Result<reqwest::ClientBuilder, String> {
+    let endpoint = url::Url::parse(&format!("http://{}", proxy.address()))
+        .map_err(|error| format!("WireGuard: invalid proxy address: {error}"))?;
+    // Only the selected hop may have proxy credentials. Redirects must
+    // rebuild the request so a change of scheme also reselects that hop.
+    let rule = reqwest::Proxy::custom(move |url| {
+        (!url.host_str().is_some_and(is_direct_host)).then(|| endpoint.clone())
+    })
+    .basic_auth(proxy.username(), proxy.password());
+    Ok(builder
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .proxy(rule))
+}
+
 pub(crate) fn client_builder(
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::ClientBuilder, String> {
-    let builder = builder.no_proxy();
     match NATIVE_PROXY.get() {
-        Some(proxy) => {
-            let proxy = proxy.clone();
-            Ok(
-                builder.proxy(reqwest::Proxy::custom(move |url| match url.host_str() {
-                    Some("localhost" | "127.0.0.1" | "::1" | "[::1]") => None,
-                    _ => Some(proxy.clone()),
-                })),
-            )
-        }
+        Some(proxy) => client_builder_with_proxy(builder, proxy),
         None => {
             #[cfg(any(not(test), target_os = "ios", target_os = "android"))]
             return Err("WireGuard: native proxy has not been initialized".into());
             #[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
-            Ok(builder)
+            Ok(builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none()))
         }
     }
 }
@@ -562,6 +549,9 @@ pub(crate) struct ScriptedRefreshStep {
 
 pub(crate) struct Fabric {
     proxy: Arc<ConnectProxy>,
+    proxy_client: ProxyClient,
+    pub(crate) cache_ready: AtomicBool,
+    pub(crate) cache_attempted: AtomicBool,
     runtime: tokio::runtime::Handle,
     capability: OnceLock<Result<(), String>>,
     policy: Mutex<Policy>,
@@ -609,7 +599,7 @@ pub(crate) struct Fabric {
 
 impl Fabric {
     async fn bind_open() -> Result<Arc<Self>, String> {
-        let proxy = ConnectProxy::bind_routed_with_loopback_bypass(
+        let (proxy, proxy_client) = ConnectProxy::bind_authenticated(
             Vec::new(),
             "127.0.0.1:0".parse().expect("loopback socket"),
         )
@@ -617,6 +607,9 @@ impl Fabric {
         .map_err(|error| format!("WireGuard: binding local proxy: {error}"))?;
         Ok(Arc::new(Self {
             proxy: Arc::new(proxy),
+            proxy_client,
+            cache_ready: AtomicBool::new(true),
+            cache_attempted: AtomicBool::new(false),
             runtime: tokio::runtime::Handle::current(),
             capability: OnceLock::new(),
             policy: Mutex::new(Policy::default()),
@@ -665,7 +658,13 @@ impl Fabric {
     pub(crate) async fn bind_for_mobile() -> Result<Arc<Self>, String> {
         let fabric = Self::bind_open().await?;
         fabric.set_proxy_loopback_allowed(false);
+        #[cfg(target_os = "android")]
+        fabric.cache_ready.store(false, Ordering::Release);
         Ok(fabric)
+    }
+
+    pub(crate) fn proxy_client(&self) -> &ProxyClient {
+        &self.proxy_client
     }
 
     pub(crate) fn address(&self) -> SocketAddr {
@@ -753,10 +752,8 @@ impl Fabric {
     }
 
     pub(crate) fn install_native_proxy(&self) -> Result<(), String> {
-        let url = url::Url::parse(&format!("http://{}", self.address()))
-            .map_err(|error| error.to_string())?;
         NATIVE_PROXY
-            .set(url)
+            .set(self.proxy_client().clone())
             .map_err(|_| "WireGuard: native proxy already initialized".into())
     }
 
@@ -1765,14 +1762,13 @@ impl Fabric {
                 .tunnel
                 .clone()
         };
-        let scratch = Arc::new(
-            ConnectProxy::bind_routed_with_loopback_bypass(
-                Vec::new(),
-                "127.0.0.1:0".parse().expect("loopback socket"),
-            )
-            .await
-            .unwrap(),
-        );
+        let (scratch, _) = ConnectProxy::bind_authenticated(
+            Vec::new(),
+            "127.0.0.1:0".parse().expect("loopback socket"),
+        )
+        .await
+        .unwrap();
+        let scratch = Arc::new(scratch);
         let _install = scratch
             .replace_protected_routes(
                 vec![(
@@ -3013,6 +3009,148 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn native_clients_bypass_only_exact_loopback_and_do_not_follow_redirects() {
+        let fabric = Fabric::bind_for_mobile().await.unwrap();
+        let proxy = fabric.proxy_client();
+        let client = proxy_client(&fabric);
+        for secret in [proxy.password(), proxy.authorization()] {
+            assert!(!format!("{client:?}").contains(secret));
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let status = if headers.contains_key(reqwest::header::PROXY_AUTHORIZATION) {
+                    reqwest::StatusCode::BAD_REQUEST
+                } else {
+                    reqwest::StatusCode::FOUND
+                };
+                (status, [("location", "/next")])
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for host in ["127.0.0.1", "[::1]", "LOCALHOST", "localhost.", "127.0.0.2"] {
+            let uri = format!("wss://{host}:{port}/").parse().unwrap();
+            assert_eq!(
+                ws_route(&uri, Some(proxy)).unwrap().is_none(),
+                !matches!(host, "localhost." | "127.0.0.2")
+            );
+        }
+
+        let direct = format!("http://127.0.0.1:{port}/");
+        let forwarded = format!("http://localhost.:{port}/");
+        assert_eq!(
+            client.get(direct).send().await.unwrap().status(),
+            reqwest::StatusCode::FOUND
+        );
+        assert_eq!(
+            client.get(&forwarded).send().await.unwrap().status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        fabric.set_proxy_loopback_allowed(true);
+        assert_eq!(
+            client.get(&forwarded).send().await.unwrap().status(),
+            reqwest::StatusCode::FOUND
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_port_tls_redirect_keeps_proxy_auth_outside_the_tunnel() {
+        use chan_tls::{rustls, testing::pki};
+        use std::io::{BufRead, BufReader, Write};
+
+        fn read_headers(stream: impl std::io::Read) -> String {
+            let mut head = Vec::new();
+            let mut reader = BufReader::new(stream);
+            while !head.ends_with(b"\r\n\r\n") {
+                assert!(reader.read_until(b'\n', &mut head).unwrap() > 0);
+                assert!(head.len() < MAX_RESPONSE_HEAD);
+            }
+            String::from_utf8(head).unwrap().to_ascii_lowercase()
+        }
+
+        let ca = pki::ca("test redirect CA");
+        let leaf = pki::leaf(&ca);
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(chan_tls::default_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf.cert], leaf.key)
+                .unwrap(),
+        );
+        let builder = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_der(&ca.cert).unwrap());
+        let fabric = fabric().await;
+        let client = client_builder_with_proxy(builder, fabric.proxy_client())
+            .unwrap()
+            .build()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The authority is identical on both hops. Only the second request
+        // travels inside CONNECT and is invisible to the proxy.
+        let request = client
+            .get(format!("http://localhost.:{port}/start"))
+            .bearer_auth("test")
+            .header("cookie", "id=test")
+            .header("x-chan-csrf", "test");
+        let origin = async move {
+            for tls in [false, true] {
+                let (stream, _) = tokio::time::timeout(LONG_WAIT, listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let config = Arc::clone(&config);
+                tokio::task::spawn_blocking(move || {
+                    let mut socket = stream.into_std().unwrap();
+                    socket.set_nonblocking(false).unwrap();
+                    socket.set_read_timeout(Some(LONG_WAIT)).unwrap();
+                    socket.set_write_timeout(Some(LONG_WAIT)).unwrap();
+                    if tls {
+                        let connection = rustls::ServerConnection::new(config).unwrap();
+                        let mut stream = rustls::StreamOwned::new(connection, socket);
+                        let head = read_headers(&mut stream);
+                        assert!(head.starts_with("get /finish "));
+                        for name in [
+                            "proxy-authorization",
+                            "authorization",
+                            "cookie",
+                            "x-chan-csrf",
+                        ] {
+                            assert!(!head.contains(&format!("\r\n{name}:")));
+                        }
+                        stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                    } else {
+                        let head = read_headers(&mut socket);
+                        assert!(head.starts_with("get /start "));
+                        assert!(!head.contains("\r\nproxy-authorization:"));
+                        assert!(head.contains("\r\nauthorization: bearer test\r\n"));
+                        write!(
+                            socket,
+                            "HTTP/1.1 302 Found\r\nLocation: https://localhost.:{port}/finish\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .unwrap();
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        let ((), reply) = tokio::join!(
+            origin,
+            crate::native_transfer::send_with_redirects(request, LONG_WAIT)
+        );
+        assert_eq!(reply.unwrap().status(), reqwest::StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
     async fn removal_keeps_protection_and_retires_an_existing_direct_connection() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3035,11 +3173,7 @@ pub(crate) mod tests {
             );
         });
         let fabric = fabric().await;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .proxy(reqwest::Proxy::all(format!("http://{}", fabric.address())).unwrap())
-            .build()
-            .unwrap();
+        let client = proxy_client(&fabric);
         let url = format!("http://localhost.:{}/sentinel", address.port());
         // Deliberate direct control proves the sentinel is reachable.
         assert_eq!(
@@ -3647,9 +3781,8 @@ pub(crate) mod tests {
     }
 
     fn proxy_client(fabric: &Fabric) -> reqwest::Client {
-        reqwest::Client::builder()
-            .no_proxy()
-            .proxy(reqwest::Proxy::all(format!("http://{}", fabric.address())).unwrap())
+        client_builder_with_proxy(reqwest::Client::builder(), fabric.proxy_client())
+            .unwrap()
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap()
@@ -5316,7 +5449,7 @@ pub(crate) mod tests {
         );
         let client = proxy_client(&fabric);
 
-        crate::devserver::with_test_wireguard_http(fabric.address(), async {
+        crate::devserver::with_test_wireguard_http(fabric.proxy_client(), async {
             assert_eq!(
                 client.get(&p1_url).send().await.unwrap().status(),
                 reqwest::StatusCode::OK

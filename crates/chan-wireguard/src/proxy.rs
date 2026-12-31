@@ -63,6 +63,10 @@ use tokio::time::timeout;
 
 use crate::{config::Cidr, tunnel::Tunnel};
 
+mod auth;
+use auth::{Authentication, FilterTrailers};
+pub use auth::{ProxyClient, WebViewProof};
+
 /// The most a request head may take; one longer is answered `431`. hyper
 /// reads a head into one buffer bounded by this, so a client that never
 /// ends its head cannot grow it forever. A browser's head is a few KiB,
@@ -357,10 +361,9 @@ fn check_route(route: &ProxyRoute) -> io::Result<()> {
 /// An HTTP proxy on a loopback address that routes by destination.
 ///
 /// Serves from the bound address until dropped, and every connection open
-/// through it ends with it. It has no authentication, which is why it
-/// binds loopback only: any process on the host may open a connection
-/// through a tunnel, the same reach a kernel WireGuard interface on the
-/// host would give it, and nothing beyond the host can.
+/// through it ends with it. Only [`bind_authenticated`](Self::bind_authenticated)
+/// requires a per-request credential. The other constructors allow any local
+/// process to use the routes, as with a kernel WireGuard interface.
 ///
 /// The routes are live: [`add_route`](Self::add_route),
 /// [`replace_route`](Self::replace_route) and
@@ -464,7 +467,7 @@ impl ConnectProxy {
         routes: Vec<(String, ProxyRoute)>,
         bind: SocketAddr,
     ) -> io::Result<ConnectProxy> {
-        Self::bind_routed_inner(routes, bind, false, SUMMARY_INTERVAL).await
+        Self::bind_routed_inner(routes, bind, false, None, SUMMARY_INTERVAL).await
     }
 
     /// Bind a routed proxy that connects exact loopback authorities directly
@@ -481,19 +484,42 @@ impl ConnectProxy {
         routes: Vec<(String, ProxyRoute)>,
         bind: SocketAddr,
     ) -> io::Result<ConnectProxy> {
-        Self::bind_routed_inner(routes, bind, true, SUMMARY_INTERVAL).await
+        Self::bind_routed_inner(routes, bind, true, None, SUMMARY_INTERVAL).await
+    }
+
+    /// Bind the mobile loopback proxy with the same local routing exception as
+    /// [`Self::bind_routed_with_loopback_bypass`]. Every forwarding or CONNECT
+    /// request must present the returned client's fresh credential. Listener
+    /// repair preserves it for the lifetime of this instance.
+    pub async fn bind_authenticated(
+        routes: Vec<(String, ProxyRoute)>,
+        bind: SocketAddr,
+    ) -> io::Result<(ConnectProxy, ProxyClient)> {
+        if bind.ip() != Ipv4Addr::LOCALHOST {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mobile proxy requires 127.0.0.1",
+            ));
+        }
+        let auth = Arc::new(Authentication::new()?);
+        let proxy =
+            Self::bind_routed_inner(routes, bind, true, Some(auth.clone()), SUMMARY_INTERVAL)
+                .await?;
+        let client = ProxyClient::new(proxy.local, auth);
+        Ok((proxy, client))
     }
 
     async fn bind_routed_inner(
         routes: Vec<(String, ProxyRoute)>,
         bind: SocketAddr,
         bypass_loopback: bool,
+        auth: Option<Arc<Authentication>>,
         summary_interval: Duration,
     ) -> io::Result<ConnectProxy> {
         if !bind.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the proxy has no authentication and binds a loopback address only",
+                "the proxy binds a loopback address only",
             ));
         }
         let mut table: Vec<(String, ProxyRoute)> = Vec::with_capacity(routes.len());
@@ -512,6 +538,7 @@ impl ConnectProxy {
         #[cfg(test)]
         let test_hooks = Arc::new(TestHooks::new());
         let router = Arc::new(Router {
+            auth,
             table: RwLock::new(Routing {
                 routes: table,
                 protected: None,
@@ -1508,6 +1535,7 @@ impl fmt::Debug for ConnectProxy {
 /// Policy and direct registrations share one lock so publication cannot miss
 /// a direct dial that has already selected its destination.
 struct Router {
+    auth: Option<Arc<Authentication>>,
     table: RwLock<Routing>,
     #[cfg(test)]
     hooks: Arc<TestHooks>,
@@ -2229,7 +2257,7 @@ async fn connection_supervisor(
 
 /// The body of a response to the client: local bytes for CONNECT, a 101
 /// or a refusal, or the destination's response body streamed through.
-type ResponseBody = Either<Full<Bytes>, Incoming>;
+type ResponseBody = Either<Full<Bytes>, FilterTrailers<Incoming>>;
 
 fn empty() -> ResponseBody {
     Either::Left(Full::new(Bytes::new()))
@@ -2387,6 +2415,12 @@ impl Connection {
     async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<ResponseBody> {
         if let Some(response) = self.probe(&request) {
             return response;
+        }
+        if let Some(auth) = &self.router.auth {
+            if let Some(response) = auth.admit(&request, self.local) {
+                self.request_seen.store(true, Ordering::Relaxed);
+                return response;
+            }
         }
         let loopback_allowed = self.loopback_allowed.load(Ordering::Acquire);
         let result = if request.method() == Method::CONNECT {
@@ -2578,7 +2612,7 @@ impl Connection {
         }
         tracing::debug!(%peer, %target, route, "forwarding");
 
-        let mut response = match sender.send_request(request).await {
+        let mut response = match sender.send_request(request.map(FilterTrailers)).await {
             Ok(response) => response,
             Err(e) => {
                 tracing::debug!(%peer, %target, error = %e, "proxy destination gave no response");
@@ -2590,6 +2624,12 @@ impl Connection {
                 return Err(StatusCode::BAD_GATEWAY);
             }
         };
+        if self.router.auth.is_some()
+            && response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        {
+            guard.fail(StatusCode::BAD_GATEWAY, Stage::Head, None);
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             // A 101 to a request that asked for no upgrade is the
             // destination's error, and hyper could not hand the client
@@ -2637,7 +2677,10 @@ impl Connection {
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers, false);
         parts.version = version;
-        Ok(Response::from_parts(parts, Either::Right(body)))
+        Ok(Response::from_parts(
+            parts,
+            Either::Right(FilterTrailers(body)),
+        ))
     }
 
     /// Resolve the authority and open the connection to it, under the
@@ -3824,7 +3867,7 @@ mod tests {
             bypass_loopback: bool,
             summary_interval: Duration,
         ) -> io::Result<ConnectProxy> {
-            Self::bind_routed_inner(routes, bind, bypass_loopback, summary_interval).await
+            Self::bind_routed_inner(routes, bind, bypass_loopback, None, summary_interval).await
         }
 
         fn set_connect_timeout_for_test(&self, duration: Duration) {

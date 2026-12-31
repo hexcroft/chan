@@ -1,6 +1,5 @@
 //! Native operations required by the shared mobile runtime.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -70,7 +69,18 @@ pub trait MobilePlatform: Send + Sync + 'static {
     fn build_id(&self) -> &'static str;
 
     /// Confirm the native WebView proxy before constructing a WebView.
-    fn install_webview_proxy(&self, addr: SocketAddr) -> Result<(), String>;
+    fn install_webview_proxy(&self, client: &crate::ProxyClient) -> Result<(), String>;
+
+    /// Whether the WebView needs its own authenticated proxy cache.
+    fn needs_proxy_cache(&self) -> bool {
+        false
+    }
+
+    /// Prove a cached credential or seed one using a disposable view. The
+    /// caller runs this off the UI thread after proving the listener.
+    fn check_proxy_cache(&self, _client: &crate::ProxyClient, _prime: bool) -> bool {
+        false
+    }
 
     /// Confirm both session cookies, retaining the origin writer until the
     /// native completion callback finishes even if the caller times out.
@@ -168,6 +178,8 @@ pub trait MobilePlatform: Send + Sync + 'static {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct FakePlatform {
+    pub(crate) proxy_checks: std::sync::Mutex<Option<std::collections::VecDeque<(bool, bool)>>>,
+    pub(crate) fail_install: std::sync::atomic::AtomicBool,
     pub(crate) calls: std::sync::Mutex<Vec<String>>,
     pub(crate) pat: std::sync::Mutex<Option<StoredPat>>,
     pub(crate) fail_signin: std::sync::atomic::AtomicBool,
@@ -195,7 +207,25 @@ impl MobilePlatform for FakePlatform {
     fn build_id(&self) -> &'static str {
         "fake-build"
     }
-    fn install_webview_proxy(&self, _addr: SocketAddr) -> Result<(), String> {
+    fn needs_proxy_cache(&self) -> bool {
+        self.proxy_checks.lock().unwrap().is_some()
+    }
+    fn check_proxy_cache(&self, _: &crate::ProxyClient, prime: bool) -> bool {
+        let (expected, answer) = self
+            .proxy_checks
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .pop_front()
+            .unwrap();
+        assert_eq!(prime, expected);
+        answer
+    }
+    fn install_webview_proxy(&self, _: &crate::ProxyClient) -> Result<(), String> {
+        if self.fail_install.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("unavailable".into());
+        }
         Ok(())
     }
     fn install_cookies(

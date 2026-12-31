@@ -40,7 +40,10 @@ mod stream;
 mod testing;
 mod tunnel;
 
-pub use proxy::{ConnectProxy, HostRoute, ProtectedDestinations, ProxyRoute, Retirement};
+pub use proxy::{
+    ConnectProxy, HostRoute, ProtectedDestinations, ProxyClient, ProxyRoute, Retirement,
+    WebViewProof,
+};
 pub use stream::{Listener, Stream};
 pub use tunnel::{HandshakeState, Status, Tunnel};
 

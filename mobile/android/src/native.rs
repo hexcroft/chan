@@ -151,6 +151,27 @@ impl Native {
         result
     }
 
+    pub(crate) fn check_proxy(
+        &self,
+        env: &mut JNIEnv<'_>,
+        url: &str,
+        prime: bool,
+    ) -> Result<bool, String> {
+        let class: &JClass<'_> = self.bridge.as_obj().into();
+        let url = env
+            .new_string(url)
+            .map_err(|_| "Cannot encode proxy proof")?;
+        let result = env.call_static_method(
+            class,
+            "checkProxy",
+            "(Ljava/lang/String;ZI)Z",
+            &[(&url).into(), JValue::Bool(prime.into()), JValue::Int(4000)],
+        );
+        checked(env, result)?
+            .z()
+            .map_err(|_| "Invalid proxy proof result".into())
+    }
+
     pub(crate) fn bridge(
         &self,
         env: &mut JNIEnv<'_>,

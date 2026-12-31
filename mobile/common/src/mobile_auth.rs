@@ -22,6 +22,7 @@
 //! the timers anyway, and the foreground transition resyncs immediately
 //! instead of waiting out the poll period.
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -3068,7 +3069,7 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
     restart_listeners_for_epoch(app, state, None).await
 }
 
-async fn restart_listeners_for_epoch<R: tauri::Runtime>(
+pub(crate) async fn restart_listeners_for_epoch<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
     expected_suspend_epoch: Option<u64>,
@@ -3141,7 +3142,12 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
     }
     if proxy_unsafe || embedded_unsafe {
         if park_on_failure && !state.is_non_parking_reload_active() {
-            park_for_listener_failure(app, state, proxy_unsafe);
+            let failure = if proxy_unsafe {
+                ListenerFailure::Proxy
+            } else {
+                ListenerFailure::Embedded
+            };
+            park_for_listener_failure(app, state, failure);
         } else if let Some(server) = state.embedded() {
             server.rotate_launcher_bearer();
         }
@@ -3259,6 +3265,9 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
         (Ok(()), Err(embedded)) => Err(embedded),
         (Err(proxy), Err(embedded)) => Err(format!("{proxy}; {embedded}")),
     }?;
+    if let Some(fabric) = proxy {
+        crate::proxy_cache::ensure(app, state, fabric, proof_epoch).await?;
+    }
     {
         let epoch = state.listener_proof_epoch.lock().unwrap();
         if *epoch != proof_epoch
@@ -3271,32 +3280,16 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
         {
             return Err("mobile listener proof was superseded by a background transition".into());
         }
-        state
-            .listeners_proved
-            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(fabric) = proxy {
+            fabric
+                .cache_ready
+                .store(true, std::sync::atomic::Ordering::Release);
             fabric.set_proxy_loopback_allowed(true);
         }
+        // Publish readiness before looking for a committed unavailable page.
+        state.listeners_proved.store(true, SeqCst);
     }
-    if state.is_computers_error_page() {
-        if let Some(window) = app.get_webview_window("main") {
-            if let Some(state_arc) = app.try_state::<Arc<crate::AppState>>() {
-                let state_for_ui = Arc::clone(state_arc.inner());
-                if let Err(error) = app.run_on_main_thread(move || {
-                    if !state_for_ui.is_computers_error_page() {
-                        return;
-                    }
-                    if let Err(error) = navigate_main_to_launcher(&window, &state_for_ui) {
-                        tracing::warn!(%error, "leaving Computers error page failed");
-                    }
-                }) {
-                    tracing::warn!(%error, "scheduling return from Computers error page failed");
-                }
-            } else {
-                navigate_main_to_launcher(&window, state)?;
-            }
-        }
-    }
+    reopen_parked_launcher(app, state);
 
     // Sample committed remote page and transport generations outside
     // `recovery_event_lock` so lock ordering remains acyclic.
@@ -3459,10 +3452,50 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
     Ok(())
 }
 
-fn park_for_listener_failure<R: tauri::Runtime>(
+pub(crate) fn reopen_parked_launcher<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
-    proxy_unsafe: bool,
+) {
+    let Some(ticket) = state.parked_launcher_ticket() else {
+        return;
+    };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let reopen = move |state: &crate::AppState| {
+        if !state.listeners_proved.load(SeqCst) {
+            return;
+        }
+        if let Err(error) = navigate_main_to_launcher_with_claim(
+            window.app_handle(),
+            &window,
+            state,
+            crate::state::NavigationClaim::Exact(ticket),
+        ) {
+            tracing::warn!(%error, "leaving Computers error page failed");
+        }
+    };
+    if let Some(state_arc) = app.try_state::<Arc<crate::AppState>>() {
+        let state_for_ui = Arc::clone(state_arc.inner());
+        if let Err(error) = app.run_on_main_thread(move || reopen(&state_for_ui)) {
+            tracing::warn!(%error, "scheduling return from Computers error page failed");
+        }
+    } else {
+        reopen(state);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerFailure {
+    Embedded,
+    Proxy,
+    ProxyCache,
+}
+
+pub(crate) fn park_for_listener_failure<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+    failure: ListenerFailure,
 ) {
     if let Some(server) = state.embedded() {
         server.rotate_launcher_bearer();
@@ -3471,14 +3504,18 @@ fn park_for_listener_failure<R: tauri::Runtime>(
         return;
     };
     let park_on_ui = move |window: &tauri::WebviewWindow<R>, state: &crate::AppState| {
-        if state.is_non_parking_reload_active() {
+        // A queued park can outlive the failure. While the cache is missing,
+        // even a concurrent reload must give way to the unavailable page.
+        if state.listeners_proved.load(SeqCst)
+            || (failure != ListenerFailure::ProxyCache && state.is_non_parking_reload_active())
+        {
             return;
         }
         let remote_page = state
             .committed_url()
             .or_else(|| window.url().ok())
             .is_some_and(|url| crate::is_remote_devserver_page(state, &url));
-        if proxy_unsafe || !remote_page {
+        if failure != ListenerFailure::Embedded || !remote_page {
             crate::show_computers_unavailable_on_ui_thread(window, state);
         }
     };
@@ -4179,7 +4216,7 @@ mod tests {
         client
             .write_all(
                 format!(
-                    "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+                    "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {}\r\nConnection: close\r\n\r\n", fabric.proxy_client().authorization()
                 )
                 .as_bytes(),
             )
@@ -4336,8 +4373,9 @@ mod tests {
             connection
                 .write_all(
                     format!(
-                        "GET http://{}/ HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                        "GET http://{}/ HTTP/1.1\r\nProxy-Authorization: {}\r\nHost: {}\r\nConnection: close\r\n\r\n",
                         state.embedded().unwrap().addr(),
+                        fabric.proxy_client().authorization(),
                         state.embedded().unwrap().addr()
                     )
                     .as_bytes(),
@@ -7663,7 +7701,7 @@ mod tests {
         .unwrap();
 
         let synth_id = crate::gateway::synthesized_row_id(gateway_id, "alice", &ds64);
-        crate::devserver::with_test_wireguard_http(fabric.address(), async {
+        crate::devserver::with_test_wireguard_http(fabric.proxy_client(), async {
             crate::connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("connect_devserver through WireGuard");

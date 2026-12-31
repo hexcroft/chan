@@ -768,6 +768,15 @@ impl AppState {
             && nav.navigation_epoch == ticket.navigation_epoch
     }
 
+    fn proxy_cache_ready_for_reload(&self) -> bool {
+        !self.platform.get().is_some_and(|p| p.needs_proxy_cache())
+            || self.gateway_manager.fabric.get().is_some_and(|fabric| {
+                fabric
+                    .cache_ready
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
+
     /// Arm non-parking listener recovery for the currently mounted page and
     /// foreground lifecycle generation so retries and joined recovery runs keep
     /// an unfrozen editor mounted until a new navigation, matching foreground
@@ -792,6 +801,7 @@ impl AppState {
                 .get()
                 .map(|fabric| fabric.resume_ticket())
                 != fabric_ticket
+            || !self.proxy_cache_ready_for_reload()
         {
             return false;
         }
@@ -877,6 +887,7 @@ impl AppState {
                     .get()
                     .map(|fabric| fabric.resume_ticket())
                     == guard.fabric_ticket
+                && self.proxy_cache_ready_for_reload()
         })
     }
 
@@ -1068,6 +1079,15 @@ impl AppState {
         lock_or_recover(&self.navigation_lock)
             .committed
             .computers_error_page
+    }
+
+    /// A delayed return from the native page must never replace a newer navigation.
+    pub(crate) fn parked_launcher_ticket(&self) -> Option<NavigationTicket> {
+        let nav = lock_or_recover(&self.navigation_lock);
+        (nav.committed.computers_error_page && nav.pending.is_none()).then_some(NavigationTicket {
+            page_generation: nav.committed.committed_gen,
+            navigation_epoch: nav.navigation_epoch,
+        })
     }
 
     /// Record whether the committed page is the native Computers error page.

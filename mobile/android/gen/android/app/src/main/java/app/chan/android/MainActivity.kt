@@ -21,6 +21,7 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // Before super.onCreate, so no WebView exists yet.
         WebViewCacheCleanup.runOnce(this)
+        ProxyProbe.activate(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         ChanAndroidBridge.attach(this)
@@ -83,11 +84,13 @@ class MainActivity : TauriActivity() {
 
     override fun onStart() {
         super.onStart()
+        ProxyProbe.activate(this)
         ChanAndroidBridge.onStart()
     }
 
     override fun onResume() {
         super.onResume()
+        ProxyProbe.activate(this)
         webView?.let {
             focusWebView(it)
             prioritizeChanBack()
@@ -96,11 +99,13 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onPause() {
+        ProxyProbe.cancel(this)
         ChanAndroidBridge.onPause()
         super.onPause()
     }
 
     override fun onStop() {
+        ProxyProbe.cancel(this)
         ChanAndroidBridge.onStop()
         super.onStop()
     }
@@ -124,6 +129,7 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        ProxyProbe.cancel(this)
         TunnelView.close(this)
         webView = null
         ChanAndroidBridge.detach(this)

@@ -389,11 +389,7 @@ impl Transport for FabricTransport {
                 .map_err(std::io::Error::other)?;
             match route {
                 None => Ok(None),
-                Some(route) => {
-                    crate::wireguard::connect_through(route.proxy, &route.host, route.port)
-                        .await
-                        .map(Some)
-                }
+                Some(route) => crate::wireguard::connect_through(route).await.map(Some),
             }
         })
     }

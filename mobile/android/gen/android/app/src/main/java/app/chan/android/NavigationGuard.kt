@@ -1,6 +1,7 @@
 package app.chan.android
 
 import android.graphics.Bitmap
+import android.webkit.HttpAuthHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -23,8 +24,7 @@ import java.io.ByteArrayInputStream
  * without treating provisional onPageStarted or synthetic error pages as
  * committed navigations.
  *
- * Every method wry's client overrides is forwarded to it unchanged; the rest
- * keep WebViewClient's defaults, as in wry's client. [allowed] is asked on
+ * The guard cancels HTTP authentication itself. [allowed] is asked on
  * Chromium's request thread as well as the UI thread.
  */
 internal class NavigationGuard(
@@ -53,6 +53,10 @@ internal class NavigationGuard(
         var committed: Boolean = false,
         var finished: Boolean = false,
     )
+
+    override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String?, realm: String?) {
+        handler.cancel()
+    }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         if (!request.isForMainFrame) return !allowed(request)

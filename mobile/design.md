@@ -58,6 +58,12 @@ Replaced-transport redial tracks the committed remote document's underlying tran
 
 The shared runtime decides transport and trust: gateway and WireGuard policy, the IPC commands and which origins get them, sign-in settlement, the navigation allow-list and recovery. Each adapter supplies, behind one native interface, what only its platform can do: the WebView's proxy and cookies, the system sign-in session (`ASWebAuthenticationSession` or Chrome Custom Tabs), the credential store, lifecycle and Back, backup exclusion, cache clearing, the native view a `cs tunnel` page opens in, and the share sheet. The platforms also set limits: protected pages need the WebView proxy of iOS 17 or later, and Android loads plain http only from loopback.
 
+## Loopback proxy
+
+The mobile proxy authenticates each HTTP request and CONNECT tunnel before routing. The proxy and its native clients share a random credential for one process lifetime. Listener repair keeps the credential and requires a fresh listener identity check. The proxy removes hop headers and trailers before forwarding. Native HTTP clients choose the proxy anew on each redirect and WebSocket clients authenticate only the outer CONNECT.
+
+On iOS the default WebKit data store holds the proxy configuration with failover disabled. On Android only a disposable WebView can answer a proxy challenge, after the native listener confirms its single-use local request. Content views cancel every challenge. A second disposable view checks the cache without supplying a password. A missing credential on the proxy prompts a rate-limited check. Recovery keeps the launcher parked until both listeners and the cache are ready. Android downloads use their own explicit proxy and recheck listener ownership before answering a challenge.
+
 ## What the phone keeps
 
 The shared runtime keeps saved gateways, direct devservers, shared devservers trusted with native commands, and app settings in one config file under the app's chan home, on both platforms. Gateway sign-in tokens and direct devserver tokens go to the platform credential store under separate accounts, and a start moves any direct token it finds in the config file into the store. A WireGuard private key the app generates for a gateway is an owner-only file kept out of backups. The desktop keeps its own records under its own rules ([State and ownership](../design.md#state-and-ownership)).

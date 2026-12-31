@@ -1,11 +1,10 @@
 //! Android operations and callbacks for the shared mobile runtime.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chan_mobile::{AccessGuard, GatewayAttempt, MobileAuthOutcome, MobilePlatform, StoredPat};
 use jni::objects::{JClass, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use tokio::sync::watch;
 
@@ -25,6 +24,7 @@ pub(crate) struct AndroidPlatform {
     native: Arc<Native>,
     signin: Mutex<Option<SignIn>>,
     cookies: CookieRequests,
+    proxy_proof: Mutex<Option<chan_mobile::WebViewProof>>,
 }
 
 impl AndroidPlatform {
@@ -34,6 +34,7 @@ impl AndroidPlatform {
             native,
             signin: Mutex::new(None),
             cookies: CookieRequests::default(),
+            proxy_proof: Mutex::new(None),
         });
         assert!(
             PLATFORM.set(Arc::clone(&platform)).is_ok(),
@@ -86,7 +87,8 @@ impl MobilePlatform for AndroidPlatform {
         crate::BUILD_ID
     }
 
-    fn install_webview_proxy(&self, addr: SocketAddr) -> Result<(), String> {
+    fn install_webview_proxy(&self, client: &chan_mobile::ProxyClient) -> Result<(), String> {
+        let addr = client.address();
         self.native.with_env(|env| {
             let host = env
                 .new_string(addr.ip().to_string())
@@ -100,6 +102,30 @@ impl MobilePlatform for AndroidPlatform {
             tracing::info!("Android WebView proxy confirmed");
             Ok(())
         })
+    }
+
+    fn needs_proxy_cache(&self) -> bool {
+        true
+    }
+
+    fn check_proxy_cache(&self, client: &chan_mobile::ProxyClient, prime: bool) -> bool {
+        let Ok(proof) = client.begin_webview_proof(prime) else {
+            return false;
+        };
+        let url = proof.url().to_owned();
+        let Ok(mut slot) = self.proxy_proof.lock() else {
+            return false;
+        };
+        *slot = Some(proof);
+        drop(slot);
+        let loaded = self
+            .native
+            .with_env(|env| self.native.check_proxy(env, &url, prime));
+        let Ok(mut slot) = self.proxy_proof.lock() else {
+            return false;
+        };
+        slot.take_if(|proof| proof.url() == url)
+            .is_some_and(|proof| loaded == Ok(true) && proof.confirmed())
     }
 
     fn install_cookies(
@@ -332,6 +358,60 @@ impl MobilePlatform for AndroidPlatform {
 }
 
 #[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeProxyPassword(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    url: JString<'_>,
+) -> jstring {
+    let Some(platform) = PLATFORM.get() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(Some(url)) = crate::native::string(&mut env, url.into()) else {
+        return std::ptr::null_mut();
+    };
+    let password = platform
+        .proxy_proof
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref()?.challenge_password(&url).map(str::to_owned));
+    password
+        .and_then(|s| env.new_string(s).ok())
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+fn download_proxy(port: jint) -> Option<(i64, chan_mobile::ProxyClient)> {
+    let platform = PLATFORM.get()?;
+    let port = u16::try_from(port).ok()?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tauri::async_runtime::block_on(chan_mobile::download_proxy(&platform.app, port))
+    }))
+    .ok()
+    .flatten()
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeDownloadGeneration(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    port: jint,
+) -> jlong {
+    download_proxy(port).map_or(-1, |(generation, _)| generation)
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeDownloadAuthorization(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    port: jint,
+    expected: jlong,
+) -> jstring {
+    download_proxy(port)
+        .filter(|(generation, _)| *generation == expected)
+        .and_then(|(_, client)| env.new_string(client.authorization()).ok())
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}
+
+#[no_mangle]
 extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeRunUi(
     mut env: JNIEnv<'_>,
     _: JClass<'_>,
@@ -381,6 +461,9 @@ extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeSuspend(
     _: JClass<'_>,
 ) {
     if let Some(platform) = PLATFORM.get() {
+        if let Ok(mut proof) = platform.proxy_proof.lock() {
+            proof.take();
+        }
         if chan_mobile::suspend_mobile(&platform.app).is_err() {
             tracing::warn!("Android background suspension failed");
         }
@@ -512,6 +595,9 @@ extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeActivityDestroy
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(platform) = PLATFORM.get() {
+            if let Ok(mut proof) = platform.proxy_proof.lock() {
+                proof.take();
+            }
             chan_mobile::on_android_activity_destroyed(&platform.app);
         }
     }));

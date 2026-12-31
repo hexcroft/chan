@@ -885,11 +885,30 @@ async fn enroll_mock_gateway(
     redeemed
 }
 
+async fn authenticated_proxy(timeout_secs: u64) -> (Arc<ConnectProxy>, reqwest::Client) {
+    let (proxy, access) =
+        ConnectProxy::bind_authenticated(Vec::new(), SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind proxy");
+    let endpoint = format!("http://{}", access.address());
+    let rule = reqwest::Proxy::custom(move |_| Some(endpoint.clone()))
+        .basic_auth(access.username(), access.password());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(rule)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .expect("proxied http client");
+    (Arc::new(proxy), client)
+}
+
 async fn setup_enrolled_proxy_fixture(
     seed: u8,
 ) -> (
     String,
     Arc<ConnectProxy>,
+    reqwest::Client,
     Tunnel,
     Tunnel,
     tokio::task::JoinHandle<()>,
@@ -940,14 +959,7 @@ async fn setup_enrolled_proxy_fixture(
             addresses: h.addresses.clone(),
         })
         .collect();
-    let proxy = Arc::new(
-        ConnectProxy::bind_routed_with_loopback_bypass(
-            Vec::new(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .expect("bind proxy"),
-    );
+    let (proxy, proxied_http) = authenticated_proxy(10).await;
     let protected = ProtectedDestinations {
         hosts: vec!["p1.wg-e2e.invalid".into(), "*.p1.wg-e2e.invalid".into()],
         networks: vec![cidr_v4(10, 7, 0, 2, 32)],
@@ -970,6 +982,7 @@ async fn setup_enrolled_proxy_fixture(
     (
         origin,
         proxy,
+        proxied_http,
         client_tunnel,
         peer_tunnel,
         peer_task,
@@ -979,14 +992,9 @@ async fn setup_enrolled_proxy_fixture(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn f2_wg_tunnel_proxy_forwards_protected_host() {
-    let (_origin, proxy, client_tunnel, peer_tunnel, peer_task, gw_task) =
+    let (_origin, proxy, proxied_http, client_tunnel, peer_tunnel, peer_task, gw_task) =
         setup_enrolled_proxy_fixture(7).await;
 
-    let proxied_http = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{}", proxy.local_addr())).unwrap())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("proxied http client");
     let body = proxied_http
         .get("http://alice.p1.wg-e2e.invalid:8080/ping")
         .send()
@@ -1006,14 +1014,9 @@ async fn f2_wg_tunnel_proxy_forwards_protected_host() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn f2_loopback_bypass_stays_direct_with_protected_routes() {
-    let (origin, proxy, client_tunnel, peer_tunnel, peer_task, gw_task) =
+    let (origin, proxy, proxied_http, client_tunnel, peer_tunnel, peer_task, gw_task) =
         setup_enrolled_proxy_fixture(9).await;
 
-    let proxied_http = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{}", proxy.local_addr())).unwrap())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("proxied http client");
     let disc_via_proxy = proxied_http
         .get(format!("{origin}/.well-known/chan-gateway"))
         .send()
@@ -1143,14 +1146,7 @@ async fn f2_neg_wrong_wg_peer_key_fails_tunnel_proxy() {
     )
     .unwrap();
     let bad_tunnel = Tunnel::start(bad_wg_conf).unwrap();
-    let proxy = Arc::new(
-        ConnectProxy::bind_routed_with_loopback_bypass(
-            Vec::new(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .unwrap(),
-    );
+    let (proxy, proxied) = authenticated_proxy(6).await;
     proxy
         .replace_protected_routes(
             vec![(
@@ -1172,11 +1168,6 @@ async fn f2_neg_wrong_wg_peer_key_fails_tunnel_proxy() {
         .wait()
         .await;
 
-    let proxied = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{}", proxy.local_addr())).unwrap())
-        .timeout(Duration::from_secs(6))
-        .build()
-        .unwrap();
     let err_or_status = proxied
         .get("http://bad.wg-e2e.invalid:8080/ping")
         .send()
@@ -1275,14 +1266,7 @@ async fn setup_two_ingress_fixture(base_seed: u8) -> TwoIngressFixture {
         networks: vec![cidr_v4(10, 7, 0, 2, 32)],
     };
 
-    let proxy = Arc::new(
-        ConnectProxy::bind_routed_with_loopback_bypass(
-            Vec::new(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .unwrap(),
-    );
+    let (proxy, client) = authenticated_proxy(10).await;
     proxy
         .replace_protected_routes(
             vec![
@@ -1306,12 +1290,6 @@ async fn setup_two_ingress_fixture(base_seed: u8) -> TwoIngressFixture {
         .unwrap()
         .wait()
         .await;
-
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{}", proxy.local_addr())).unwrap())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
 
     TwoIngressFixture {
         proxy,
@@ -1957,25 +1935,12 @@ async fn live_wg_peer_matrix() {
         hosts: protected_hosts,
         networks: vec![cidr_v4(10, 7, 0, 2, 32)],
     };
-    let proxy = Arc::new(
-        ConnectProxy::bind_routed_with_loopback_bypass(
-            Vec::new(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .unwrap(),
-    );
+    let (proxy, proxied) = authenticated_proxy(12).await;
     proxy
         .replace_protected_routes(routes, protected.clone())
         .unwrap()
         .wait()
         .await;
-
-    let proxied = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{}", proxy.local_addr())).unwrap())
-        .timeout(Duration::from_secs(12))
-        .build()
-        .unwrap();
 
     // 4. Verify live HTTP traffic flows through BOTH wg-peer forwarders into mock-gateway.mjs.
     for (id, _, hosts) in &tunnels {

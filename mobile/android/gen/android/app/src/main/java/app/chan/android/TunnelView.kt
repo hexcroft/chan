@@ -3,6 +3,7 @@ package app.chan.android
 import android.app.Dialog
 import android.net.Uri
 import android.view.ViewGroup
+import android.webkit.HttpAuthHandler
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -27,6 +28,30 @@ internal object TunnelView {
 
     private fun onTunnel(uri: Uri, port: Int): Boolean =
         uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == port
+
+    internal fun client(port: Int) = object : WebViewClient() {
+        override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String?, realm: String?) {
+            handler.cancel()
+        }
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+            !onTunnel(request.url, port)
+
+        // Called off the UI thread, for every request, POST included.
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+            if (request.isForMainFrame && !onTunnel(request.url, port)) {
+                WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    403,
+                    "Forbidden",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0)),
+                )
+            } else {
+                null
+            }
+    }
 
     /** Close the dialog `activity` shows, if it shows one, so its page stops. */
     fun close(activity: MainActivity) {
@@ -54,25 +79,7 @@ internal object TunnelView {
         val web = WebView(activity)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
-        web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                !onTunnel(request.url, port)
-
-            // Called off the UI thread, for every request, POST included.
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                if (request.isForMainFrame && !onTunnel(request.url, port)) {
-                    WebResourceResponse(
-                        "text/plain",
-                        "utf-8",
-                        403,
-                        "Forbidden",
-                        emptyMap(),
-                        ByteArrayInputStream(ByteArray(0)),
-                    )
-                } else {
-                    null
-                }
-        }
+        web.webViewClient = client(port)
         val done = Button(activity).apply {
             text = "Done"
             setOnClickListener { dialog.dismiss() }
