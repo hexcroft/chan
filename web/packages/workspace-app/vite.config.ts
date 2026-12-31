@@ -11,7 +11,7 @@
 // URLs relative.
 
 import { svelte } from "@sveltejs/vite-plugin-svelte";
-import { createReadStream } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import { cp } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, normalize, posix, sep } from "node:path";
@@ -104,6 +104,27 @@ function sourceCodeProLicense(): Plugin {
     async writeBundle(options) {
       if (!options.dir) return;
       await cp(src, join(options.dir, "static/fonts/OFL.txt"));
+    },
+  };
+}
+
+// Ship the MPL-2.0 licence notice for `@novnc/novnc`, which is bundled lazily
+// for VNC tabs. Same static-copy pattern as `sourceCodeProLicense`.
+function novncLicense(): Plugin {
+  return {
+    name: "novnc-license",
+    async writeBundle(options) {
+      if (!options.dir) return;
+      // noVNC exports only its entry point, so the package.json subpath
+      // cannot be reached through require.resolve.
+      let dir = dirname(require.resolve("@novnc/novnc"));
+      while (!existsSync(join(dir, "LICENSE.txt"))) {
+        if (existsSync(join(dir, "package.json")) || dirname(dir) === dir) {
+          throw new Error("Cannot locate @novnc/novnc/LICENSE.txt");
+        }
+        dir = dirname(dir);
+      }
+      await cp(join(dir, "LICENSE.txt"), join(options.dir, "static/licenses/novnc-MPL-2.0.txt"));
     },
   };
 }
@@ -246,7 +267,7 @@ function appHasOneTerminal(): Plugin {
 
 export default defineConfig({
   base: "./",
-  plugins: [svelte(), excalidrawFonts(), sourceCodeProLicense(), ghosttyWidgetUrl(), appHasOneTerminal()],
+  plugins: [svelte(), excalidrawFonts(), sourceCodeProLicense(), novncLicense(), ghosttyWidgetUrl(), appHasOneTerminal()],
   resolve: {
     alias: {
       "@chan/web-shared/command-deck": join(dirname(fileURLToPath(import.meta.url)), "../web-shared/src/command-deck/model.ts"),
@@ -269,6 +290,7 @@ export default defineConfig({
     // rebuilding the binary on every change.
     proxy: {
       "/api/terminal/ws": { target: "ws://127.0.0.1:8787", ws: true },
+      "/api/vnc/ws": { target: "ws://127.0.0.1:8787", ws: true },
       "/api": "http://127.0.0.1:8787",
       "/ws": { target: "ws://127.0.0.1:8787", ws: true },
     },

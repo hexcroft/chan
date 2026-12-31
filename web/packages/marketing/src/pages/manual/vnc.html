@@ -1,0 +1,118 @@
+<figure class="inline-shot">
+  <video data-loop controls muted playsinline preload="none" poster="/assets/manual/video-posters/vnc-client.jpg" aria-label="Splitting a Chan pane from a terminal and opening a live VNC tab with cs open vnc://127.0.0.1:5901, sending sticky Ctrl+Tab and F4 through the key bar, and opening the command launcher over the VNC session with Ctrl+Alt+K to show the VNC scope.">
+    <source src="/assets/manual/videos/vnc-client.mp4" type="video/mp4" />
+    <a href="/assets/manual/videos/vnc-client.mp4">Watch the VNC client clip.</a>
+  </video>
+  <figcaption>Split a pane and open a VNC tab from a terminal with <code>cs open</code>, send modifiers and function keys from the key bar, and reach the command launcher without grabbing the keyboard.</figcaption>
+</figure>
+
+<section class="manual-block" id="can-do">
+  <h2><a class="heading-anchor" href="#can-do">What you can do</a></h2>
+  <ul class="can-do">
+    <li>Open a VNC server or a QEMU Unix socket as a tab from <code>cs open</code>, a terminal link, the pane menu or the command launcher.</li>
+    <li>Arrange VNC tabs beside terminals, split panes, flip sides and drag them between panes without dropping the connection.</li>
+    <li>Send Esc, Tab, sticky modifiers, function keys and Ctrl+Alt+Del from the key bar while keeping chan's own shortcuts reachable.</li>
+    <li>Reach a VNC server running on a remote devserver through chan without forwarding a port or opening another viewer.</li>
+  </ul>
+</section>
+
+<section class="manual-block" id="open">
+  <h2><a class="heading-anchor" href="#open">Open a VNC tab</a></h2>
+  <p>A VNC tab connects through the chan server behind the window, so a local window reaches VNC servers on the local machine and a devserver window reaches VNC servers on that devserver. It works in workspace and standalone terminal windows alike, on Chan Desktop, in a browser and on mobile.</p>
+  <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>cs open vnc://127.0.0.1:5900 --focus</b></code>{{copyButton}}</div>
+  <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>cs open vnc+unix:///tmp/qemu.sock --focus</b></code>{{copyButton}}</div>
+  <div class="manual-table-wrap">
+    <table class="manual-table">
+      <thead>
+        <tr><th>From</th><th>How</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>A chan terminal</td><td><code>cs open vnc://host[:port]</code> or <code>cs open vnc+unix:///abs/path</code>. Add <code>--focus</code> to select the tab, and <code>--window</code>, <code>--pane</code> or <code>--side</code> to place it.</td></tr>
+        <tr><td>A link printed in a terminal</td><td>Click any underlined <code>vnc://</code> or <code>vnc+unix://</code> address and choose <strong>Open in VNC</strong>, or <kbd>Cmd</kbd>+click on macOS and <kbd>Ctrl</kbd>+click elsewhere to open it at once.</td></tr>
+        <tr><td>Pane menu or command launcher</td><td>Choose <strong>New VNC</strong>, or type <code>New VNC 127.0.0.1:5900</code> in the command launcher. A bare <code>host</code> or <code>host:port</code> assumes <code>vnc://</code>.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="manual-table-wrap">
+    <table class="manual-table">
+      <thead>
+        <tr><th>Address</th><th>Connects to</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>vnc://127.0.0.1</code></td><td>TCP port 5900 on <code>127.0.0.1</code>.</td></tr>
+        <tr><td><code>vnc://127.0.0.1:5901</code></td><td>TCP port 5901 on <code>127.0.0.1</code>.</td></tr>
+        <tr><td><code>vnc://[::1]:5900</code></td><td>IPv6 loopback, port 5900.</td></tr>
+        <tr><td><code>vnc+unix:///tmp/qemu.sock</code></td><td>A Unix domain socket on the serving host, such as QEMU's <code>-vnc unix:/tmp/qemu.sock</code>.</td></tr>
+        <tr><td><code>vnc+unix://qemu.sock</code></td><td>In <code>cs open</code>, resolved against the shell's current directory before it crosses to the server.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Each open creates a new individual VNC tab, so you can keep several displays open at once or drag them into separate panes. Ports are strict TCP port numbers with no display-number shorthand: <code>vnc://127.0.0.1:1</code> means TCP port 1, not 5901.</p>
+  <p>Embedded credentials such as <code>vnc://user:pass@host</code> are refused. When a VNC server asks for a password or username, the tab shows an inline prompt and clears the fields as soon as you submit. Passwords are never saved.</p>
+</section>
+
+<section class="manual-block" id="keyboard">
+  <h2><a class="heading-anchor" href="#keyboard">Keyboard input and the key bar</a></h2>
+  <p>A VNC tab never grabs the keyboard. Normal typing goes to the remote desktop while chan's own window, pane and tab chords stay reachable, including the command launcher (<kbd>Cmd+K</kbd> on macOS, <kbd>Ctrl+Alt+K</kbd> elsewhere), Hybrid Nav (<kbd>Cmd+.</kbd> or <kbd>Ctrl+.</kbd>) and macOS menubar shortcuts. A focused VNC tab sends <kbd>Ctrl+D</kbd>, <kbd>Ctrl+F</kbd> and <kbd>Ctrl+G</kbd> to the remote desktop. On macOS and iPadOS it also sends <kbd>Ctrl+[</kbd>, <kbd>Ctrl+]</kbd> and <kbd>Ctrl+/</kbd>.</p>
+  <p>To send keys that the browser, operating system or chan would normally intercept, each VNC tab includes a key bar below the screen. It is shown by default on desktop and web, can be hidden per tab with <strong>Key bar</strong> in the tab menu or command launcher, and shows automatically on mobile when you open the soft keyboard.</p>
+  <div class="manual-table-wrap">
+    <table class="manual-table">
+      <thead>
+        <tr><th>Control</th><th>What it sends</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Esc</strong>, <strong>Tab</strong></td><td>Escape or Tab to the remote desktop, with any armed bar modifiers applied.</td></tr>
+        <tr><td><strong>Ctrl</strong>, <strong>Alt</strong>, <strong>Super</strong>, <strong>Shift</strong></td><td>Sticky modifiers with three states: tap once for one-shot (released after the next key press), tap a second time to lock held down, tap a third time to release.</td></tr>
+        <tr><td><strong>CAD</strong></td><td>Ctrl+Alt+Del to the remote desktop.</td></tr>
+        <tr><td><strong>Fn</strong></td><td>Shows or hides a row of <strong>F1</strong> through <strong>F12</strong> buttons above the bar.</td></tr>
+        <tr><td><strong>Paste</strong></td><td>Reads text from your clipboard and sends it to the remote desktop.</td></tr>
+        <tr><td>Arrow buttons</td><td>Left, Down, Up and Right. Press and hold to repeat.</td></tr>
+        <tr><td>Keyboard button (mobile)</td><td>Opens or closes the phone or tablet's on-screen keyboard to type text into the remote desktop.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Any held modifier on the key bar releases automatically when you switch tabs, leave the window, turn on <strong>View only</strong> or disconnect, so a modifier is never left stuck down on the guest.</p>
+</section>
+
+<section class="manual-block" id="menu">
+  <h2><a class="heading-anchor" href="#menu">Tab menu and view options</a></h2>
+  <p>Right-click a VNC tab in the tab strip, or open the <a href="/manual/command-launcher/">command launcher</a> while a VNC tab is focused, for its actions:</p>
+  <div class="manual-table-wrap">
+    <table class="manual-table">
+      <thead>
+        <tr><th>Action</th><th>What it does</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Reconnect VNC</strong></td><td>Closes the current RFB connection if any and dials the target again.</td></tr>
+        <tr><td><strong>Send Ctrl+Alt+Del</strong></td><td>Sends the Ctrl+Alt+Del sequence to a connected, editable session.</td></tr>
+        <tr><td><strong>Paste clipboard to VNC</strong></td><td>Sends the viewing machine's clipboard text to the remote desktop.</td></tr>
+        <tr><td><strong>Key bar</strong></td><td>Shows or hides the key bar for this tab.</td></tr>
+        <tr><td><strong>Fit to pane</strong> / <strong>Actual size (1:1)</strong></td><td>Scales the remote framebuffer to fit the pane, or shows it at native pixel size with scrollbars. Listed under <strong>Scaling</strong> in the command launcher.</td></tr>
+        <tr><td><strong>View only</strong></td><td>Disables keyboard and pointer input to the remote desktop and disables the key bar while keeping the live screen visible.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>While the VNC tab is active and focused, text copied on the remote desktop can replace your local clipboard. Chan accepts up to 1 MiB of UTF-8 text and ignores larger updates. Turn on <strong>View only</strong> to disable clipboard transfer in both directions.</p>
+  <p>Splitting a pane, flipping a pane between sides A and B, or dragging a VNC tab to another pane in the same window keeps its connection and display live. On a window reload, the tab restores its target, scaling, view-only and key bar settings and reconnects, asking for credentials again if the server requires them. In <a href="/manual/settings/#privacy">privacy mode</a>, the tab's label, tooltip and status overlays show <code>VNC</code> instead of the host, port or socket path.</p>
+  <details class="doc-details">
+    <summary>What limits apply to VNC tabs?</summary>
+    <ul>
+      <li>The hop from <code>chan-server</code> to the VNC server speaks plain RFB with no TLS or VeNCrypt. It is meant for localhost, local VMs, Unix sockets or a trusted LAN. Between the window and chan, traffic rides your existing chan connection (loopback, SSH tunnel, or gateway TLS and WireGuard).</li>
+      <li>A tenant holds at most 32 active VNC connections at once.</li>
+      <li><code>vnc+unix://</code> needs a Unix server host (Linux, macOS or FreeBSD); a Windows chan server refuses Unix sockets.</li>
+      <li>Point <code>vnc+unix://</code> directly at a socket. Chan refuses symbolic links to sockets, sockets with multiple hard links, non-socket files and its own control, MCP, desktop and devserver sockets. You can use a QEMU or libvirt socket under <code>$XDG_RUNTIME_DIR</code>.</li>
+      <li>VNC tabs are not available in a devserver's control terminal window or in a tmux pane.</li>
+      <li>Live VNC connections are listed under the viewing client in <code>cs session list</code> and close if that client is detached with <code>cs session detach</code>.</li>
+      <li>The VNC client bundle loads only when you open a VNC tab, so windows that never open one pay no startup cost.</li>
+    </ul>
+  </details>
+</section>
+
+<section class="manual-block" id="next">
+  <h2><a class="heading-anchor" href="#next">Next</a></h2>
+  <div class="next-cards">
+    <a class="next-card" href="/manual/cs/#verbs"><strong>Script it with cs</strong><span>Open VNC tabs, files, terminals and panes from a shell.</span></a>
+    <a class="next-card" href="/manual/navigation/#panes"><strong>Windows, panes and tabs</strong><span>Split panes and drag tabs without dropping live sessions.</span></a>
+    <a class="next-card" href="/manual/remote-tools/#tunnel"><strong>Tunnels, transfers and clipboard</strong><span>Forward other TCP ports and move files with a devserver.</span></a>
+  </div>
+</section>

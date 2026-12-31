@@ -83,6 +83,7 @@ pub(crate) mod transfer;
 mod tunnel;
 #[cfg(test)]
 mod upload_incomplete_tests;
+pub(crate) mod vnc;
 mod window;
 // Tenant-scoped `GET /api/windows` saved/live session view, separate from the
 // control socket's library rows.
@@ -390,6 +391,7 @@ pub use terminal::{
     api_terminals_roster, spawn_roster_broadcaster,
 };
 pub(crate) use terminal::{normalize_terminal_command, validate_terminal_env};
+pub use vnc::api_vnc_ws;
 pub use window::api_window_reply;
 pub use windows::api_list_windows;
 pub use workspace::{api_cloud_workspaces, api_get_workspace, api_workspace_bootstrap};

@@ -251,6 +251,7 @@ const HAMBURGER_LABELS = [
   "New slide deck",
   "New team",
   "New terminal",
+  "New VNC",
   "blue",
   "orange",
   "green",
@@ -345,6 +346,7 @@ describe("Pane right-click menus", () => {
         "Hybrid Nav",
         "New dashboard",
         "New terminal",
+        "New VNC",
         "blue",
         "orange",
         "green",
@@ -361,7 +363,7 @@ describe("Pane right-click menus", () => {
       const between = items
         .slice(sepIdx[0]! + 1, sepIdx[1]!)
         .map((li) => li.querySelector(".menu-row-label")?.textContent?.trim());
-      expect(between).toEqual(["New dashboard", "New terminal"]);
+      expect(between).toEqual(["New dashboard", "New terminal", "New VNC"]);
       const chord = items[sepIdx[0]! + 1]?.querySelector(".menu-row-chord");
       expect(chord).not.toBeNull();
     } finally {
@@ -401,6 +403,7 @@ describe("Pane right-click menus", () => {
       "New slide deck",
       "New team",
       "New terminal",
+      "New VNC",
     ]);
     // Every Apps row renders a chord slot so the right column stays
     // aligned even for the chordless catalog spawns.

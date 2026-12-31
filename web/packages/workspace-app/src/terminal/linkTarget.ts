@@ -1,4 +1,5 @@
 import { isOpenableExternalUrl } from "../editor/external_links";
+import { isVncUri, parseVncUri, vncTargetLabel, type VncTarget } from "../vnc/target";
 
 // What a link a terminal underlines points at, read from its real target:
 // the URI an OSC 8 hyperlink carries as the program wrote it, or the URL the
@@ -36,6 +37,17 @@ export type TerminalLinkTarget =
       relative: boolean;
       /// Why the editor does not open it, or null when it may.
       refusal: string | null;
+    }
+  | {
+      kind: "vnc";
+      /// The target as written.
+      url: string;
+      /// Human-readable host:port or socket path.
+      label: string;
+      /// Parsed VNC target when valid, or null when refused.
+      target: VncTarget | null;
+      /// Why the VNC tab cannot open it, or null when it may.
+      refusal: string | null;
     };
 
 const SCHEME = /^([a-z][a-z0-9+.-]*):/i;
@@ -53,6 +65,24 @@ export async function classifyTerminalLink(
   if (DRIVE_PATH.test(text)) return { kind: "file", path: text, relative: false, refusal: null };
   const scheme = SCHEME.exec(text)?.[1]?.toLowerCase();
   if (scheme === "file") return fileUri(text, serverHost);
+  if (isVncUri(text)) {
+    const parsed = parseVncUri(text);
+    return parsed.ok
+      ? {
+          kind: "vnc",
+          url: text,
+          label: vncTargetLabel(parsed.target),
+          target: parsed.target,
+          refusal: null,
+        }
+      : {
+          kind: "vnc",
+          url: text,
+          label: text,
+          target: null,
+          refusal: parsed.error,
+        };
+  }
   if (scheme) {
     return {
       kind: "web",

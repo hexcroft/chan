@@ -11718,6 +11718,8 @@ pub(crate) fn execute_terminal_shutdown_action(
     final_action: close_preflight::ShutdownTargetAction,
     explicit_action: Option<ShutdownAction>,
 ) {
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let _ = &state;
     if final_action == close_preflight::ShutdownTargetAction::MacOsTerminateReply {
         // AppKit owns final termination after receiving `replyToApplicationShouldTerminate:true`.
         return;

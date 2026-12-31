@@ -1093,6 +1093,7 @@ Apps you can spawn from it (Pane > New tab):
   New graph           the project link graph
   New file browser    the file tree
   New dashboard       metrics, workspace and search status, about
+  New VNC             a VNC client tab
   New slide deck      a deck
   New diagram         an Excalidraw canvas
 
@@ -1102,8 +1103,8 @@ and New draft, New slide deck and New diagram in one whose server also
 keeps drafts.
 
 Every command also has a category (Global, Workspace, Search, Apps, Tabs,
-Panes, Editor, File Browser, Terminal, Dashboard, Graph): typing one in
-the launcher matches its commands, and Settings > Keyboard Shortcuts
+Panes, Editor, File Browser, Terminal, Dashboard, Graph, VNC): typing one
+in the launcher matches its commands, and Settings > Keyboard Shortcuts
 lists the commands under their categories, with a chord per platform.
 "#;
 
@@ -1159,8 +1160,9 @@ standalone terminal, and say so.
     Fully automatable: every `cs pane` command and every `cs terminal`
     command but team works (terminal new PATH needs a host that serves
     a filesystem), so scripting it is supported and expected. It has
-    the command launcher, tabs, panes and a Dashboard, and when its
-    host serves a filesystem, the file browser and the editor over it.
+    the command launcher, tabs, panes, VNC client tabs and a Dashboard,
+    and when its host serves a filesystem, the file browser and the
+    editor over it.
     It is the right place to manage the chan library -- `chan serve`,
     `chan close`, `chan workspace forget`, `chan ps` -- and the wrong
     place for heavy work, because search, the graph and Team Work need

@@ -1137,6 +1137,46 @@ fn finish_rebuilt_main_for_scene<R: tauri::Runtime>(
     }
 }
 
+// Reserve before spawning so even cancellation before the first poll
+// releases the ticket. A newer suspension can supersede a running task.
+struct ForegroundResume {
+    state: Arc<AppState>,
+    epoch: u64,
+}
+
+impl ForegroundResume {
+    fn reserve(state: &Arc<AppState>, epoch: u64) -> Option<Self> {
+        let mut active = state.foreground_resume_epoch.lock().unwrap();
+        if *active == Some(epoch)
+            || epoch & 1 == 0
+            || state
+                .suspend_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != epoch
+        {
+            return None;
+        }
+        *active = Some(epoch);
+        Some(Self {
+            state: Arc::clone(state),
+            epoch,
+        })
+    }
+}
+
+impl Drop for ForegroundResume {
+    fn drop(&mut self) {
+        let mut active = self
+            .state
+            .foreground_resume_epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *active == Some(self.epoch) {
+            *active = None;
+        }
+    }
+}
+
 /// Start foreground resume if mobile state is still marked suspended (for
 /// example after an iPadOS scene reconnect that bypassed
 /// `UIApplicationWillEnterForegroundNotification`).
@@ -1157,30 +1197,13 @@ pub fn resume_if_suspended<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             return;
         }
     };
-    // Foreground and activation notifications can arrive before the first
-    // task gets a turn. Reserve this generation synchronously.
-    let epoch = ticket.suspend_epoch;
-    {
-        let mut active = state.foreground_resume_epoch.lock().unwrap();
-        if *active == Some(epoch)
-            || epoch & 1 == 0
-            || state
-                .suspend_epoch
-                .load(std::sync::atomic::Ordering::Acquire)
-                != epoch
-        {
-            return;
-        }
-        *active = Some(epoch);
-    }
+    let Some(reservation) = ForegroundResume::reserve(state.inner(), ticket.suspend_epoch) else {
+        return;
+    };
     let app = app.clone();
-    let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn(async move {
+        let _reservation = reservation;
         let _ = mobile_auth::complete_mobile_foreground_resume(&app, ticket).await;
-        let mut active = state.foreground_resume_epoch.lock().unwrap();
-        if *active == Some(epoch) {
-            *active = None;
-        }
     });
 }
 
@@ -4654,6 +4677,26 @@ mod tests {
             dir.path().join("config.json"),
         )));
         (dir, Arc::new(AppState::with_store(store)))
+    }
+
+    #[test]
+    fn foreground_resume_releases_only_its_own_suspension() {
+        let (_dir, state) = test_state();
+        assert!(ForegroundResume::reserve(&state, 0).is_none());
+        state.suspend_epoch.store(1, Ordering::Release);
+        let first = ForegroundResume::reserve(&state, 1).unwrap();
+        assert!(ForegroundResume::reserve(&state, 1).is_none());
+        state.suspend_epoch.store(3, Ordering::Release);
+        let current = ForegroundResume::reserve(&state, 3).unwrap();
+        drop(first);
+        assert!(ForegroundResume::reserve(&state, 1).is_none());
+        assert_eq!(*state.foreground_resume_epoch.lock().unwrap(), Some(3));
+        let unpolled = async move {
+            let _reservation = current;
+        };
+        drop(unpolled);
+        assert!(ForegroundResume::reserve(&state, 3).is_some());
+        assert_eq!(*state.foreground_resume_epoch.lock().unwrap(), None);
     }
 
     #[tokio::test]

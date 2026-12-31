@@ -38,8 +38,10 @@ import {
   GRAPH_LINK_PREFIX,
   openBrowserInActivePane,
   openInActivePane,
+  openVncInActivePane,
   tmuxRequestCarrier,
 } from "../tabs.svelte";
+import { isVncUri, parseVncUri } from "../../vnc/target";
 import { flushAndCloseWindow, flushAndHideWindow } from "../closeConfirm.svelte";
 import "../windowReload";
 import { reloadWindowFromMenu } from "../menuReload";
@@ -59,6 +61,26 @@ async function testScreenLock(): Promise<void> {
 /// standalone window in a transient status; local frames report themselves.
 /// A refusal stays in the status pill until dismissed.
 async function executeOpen(target: string): Promise<void> {
+  if (isVncUri(target)) {
+    const parsed = parseVncUri(target);
+    if (!parsed.ok) {
+      ui.status = `open failed: ${parsed.error}`;
+      ui.statusKind = "persistent";
+      return;
+    }
+    if (ui.terminalControl) {
+      ui.status = "open failed: no VNC tabs in a control window";
+      ui.statusKind = "persistent";
+      return;
+    }
+    const opened = openVncInActivePane(parsed.target, { focus: true });
+    if (opened) setTransientStatus("opened VNC tab");
+    else {
+      ui.status = "open failed: cannot open VNC tab in this pane";
+      ui.statusKind = "persistent";
+    }
+    return;
+  }
   // A standalone window has no /api/open behind it (that route applies workspace
   // semantics: link targets, drafts, create-on-missing). Resolve the plain
   // path client-side instead: a listable target is a directory and opens in

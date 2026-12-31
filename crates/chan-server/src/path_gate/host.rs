@@ -59,7 +59,7 @@ use crate::routes::{
     api_search_content, api_search_files, api_search_workspace, api_session_handover_reply,
     api_set_terminal_broadcast, api_storage_reset, api_survey_reply, api_team_config_read,
     api_team_config_write, api_terminal_next_name, api_terminal_shells, api_terminal_tmux_request,
-    api_terminal_ws, api_terminals_roster, api_upload_file, api_window_reply,
+    api_terminal_ws, api_terminals_roster, api_upload_file, api_vnc_ws, api_window_reply,
     api_workspace_bootstrap, api_write_file, extension_response_policy, proxy_extension,
     proxy_extension_root, ws_upgrade,
 };
@@ -339,6 +339,7 @@ fn workspace_routes(
             )
             .merge(asm.get("/api/health", api_health))
             .merge(asm.get("/api/terminal/ws", api_terminal_ws))
+            .merge(asm.get("/api/vnc/ws", api_vnc_ws))
             // Live co-editing doc sessions: one duplex socket per (editor
             // mount, document). Wire contract pinned in
             // path_gate/session/doc.rs.
@@ -443,6 +444,7 @@ fn terminal_routes(asm: &mut Assembly, state: &Arc<AppState>) -> Router {
     let api =
         Router::new()
             .merge(asm.get("/api/terminal/ws", api_terminal_ws))
+            .merge(asm.get("/api/vnc/ws", api_vnc_ws))
             // Per-tenant Terminal-N name sequence: standalone terminal windows
             // share this one tenant -> one global sequence. The full router
             // mounts the same route for per-workspace sequences.

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::submit::{ResolvedSubmit, SubmitAgent};
+use crate::vnc::VncTarget;
 
 /// Default `cs terminal survey` reply window, in seconds. The CLI flag
 /// `--timeout` defaults to the same value; this serde default only covers a
@@ -124,6 +125,14 @@ pub enum ControlRequest {
     OpenGraphLink {
         window_id: String,
         link: String,
+        #[serde(default)]
+        focus: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<TabDestination>,
+    },
+    OpenVnc {
+        window_id: String,
+        target: VncTarget,
         #[serde(default)]
         focus: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1065,6 +1074,7 @@ mod survey_wire_tests {
         let requests = [
             serde_json::json!({"type": "open_path", "window_id": "w", "path": "/tmp/a.md"}),
             serde_json::json!({"type": "open_graph_link", "window_id": "w", "link": "chan://graph"}),
+            serde_json::json!({"type": "open_vnc", "window_id": "w", "target": {"kind": "tcp", "host": "127.0.0.1", "port": 5900}}),
             serde_json::json!({"type": "open_graph", "window_id": "w"}),
             serde_json::json!({"type": "open_term_new", "window_id": "w"}),
             serde_json::json!({"type": "open_dashboard", "window_id": "w"}),

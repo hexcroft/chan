@@ -5047,13 +5047,11 @@ mod tests {
             .next()
             .expect("Find ends at Find Next");
         assert!(
-            find_open.contains("if (terminalHasFocus()) return;"),
-            "Find must release to a focused terminal in both modifier forms",
+            find_open.contains("if (terminalHasFocus() || (!e.metaKey && vncHasFocus())) return;"),
+            "Find releases both forms to a terminal and only Ctrl to VNC",
         );
-        assert!(
-            !find_open.contains("e.metaKey"),
-            "Find must not keep its claim on the Cmd form over a terminal",
-        );
+        assert!(KEY_BRIDGE_JS.contains("el.closest('.vnc-tab')"));
+        assert_eq!(KEY_BRIDGE_JS.matches("vncHasFocus()").count(), 6);
 
         // Find Next, pane navigation and Split Right release only the Ctrl
         // form: their Command forms are not shell input, and macOS keeps them.
@@ -5071,8 +5069,8 @@ mod tests {
                 .next()
                 .expect("the arm ends at the next case");
             assert!(
-                arm.contains("if (!e.metaKey && terminalHasFocus()) return;"),
-                "{label} must release its Ctrl form to a focused terminal",
+                arm.contains("if (!e.metaKey && (terminalHasFocus() || vncHasFocus())) return;"),
+                "{label} must release its Ctrl form to a focused terminal or VNC guest",
             );
             // Off macOS pane navigation and the splits are the page's Alt+[ /
             // Alt+] and Ctrl+Alt+/ / Ctrl+Alt+?, so those arms claim neither

@@ -1373,6 +1373,45 @@ mod tests {
         progress
     }
 
+    // Opening VNC only sends a window command. It also works in a
+    // standalone terminal, which has no workspace to read.
+    #[tokio::test]
+    async fn open_vnc_queues_a_window_command_beside_a_held_or_empty_cell() {
+        let (_cfg, _root, state) = open_state();
+        let ctx = context(&state);
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let mut events = state.events_tx.subscribe();
+        let mut check_open = async || {
+            let request = ControlRequest::OpenVnc {
+                window_id: WINDOW.into(),
+                target: chan_shell::parse_vnc_uri("vnc://localhost").unwrap(),
+                focus: false,
+                destination: None,
+            };
+            let reply = tokio::time::timeout(PROGRESS_WITHIN, test_request(request, &ctx))
+                .await
+                .expect("the command does not wait for the workspace");
+            assert_eq!(told(reply), "ok: vnc request queued for localhost:5900");
+            let frames = window_commands(&mut events);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0]["command"], "open_vnc");
+            assert_eq!(frames[0]["focus"], false);
+        };
+
+        let held = HeldCell::hold(&ctx.adapter);
+        check_open().await;
+        held.let_go();
+        let _workspace = ctx
+            .adapter
+            .tenant
+            .cell
+            .try_write()
+            .expect("a free cell")
+            .take()
+            .expect("the fixture holds a workspace");
+        check_open().await;
+    }
+
     /// While a storage reset or a metadata import holds the tenant's cell,
     /// each command that reads the workspace answers at once the sentence
     /// the HTTP handlers answer, and keeps no runtime worker waiting. The

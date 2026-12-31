@@ -1,4 +1,5 @@
 import { reportEvent } from "./codeReport.svelte";
+import { validateVncTarget, type VncTarget } from "../vnc/target";
 import { indexingCache } from "./indexingStatus.svelte";
 import { clientSession, identifyClient, endClientIdentification, syncClientIdentifications } from "./clientSession.svelte";
 // Global app state, written with Svelte 5 runes ($state).
@@ -102,6 +103,7 @@ import {
   openInPane,
   openTerminalInActivePane,
   openTerminalInPane,
+  openVncInPane,
   paneActiveTabId,
   paneMode,
   paneModeDeferRemoteLayout,
@@ -1572,6 +1574,12 @@ type WindowCommandFrame =
   | ({
       type: "window_command";
       window_id: string;
+      command: "open_vnc";
+      target: VncTarget;
+    } & DestinationWindowCommand)
+  | ({
+      type: "window_command";
+      window_id: string;
       command: "open_term_new";
       cwd?: string | null;
       tab_name?: string | null;
@@ -2490,6 +2498,29 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     } else {
       setTransientStatus("could not open graph link");
     }
+    return;
+  }
+  if (frame.command === "open_vnc") {
+    if (ui.terminalControl) {
+      setTransientStatus("no VNC tabs in a control window");
+      return;
+    }
+    const target = validateVncTarget(frame.target);
+    if (!target) {
+      setTransientStatus("invalid VNC target");
+      return;
+    }
+    const destination = resolveWindowCommandDestination(frame);
+    if (!destination) return;
+    const opened = openVncInPane(destination.paneId, target, {
+      side: destination.side,
+      focus: frame.focus === true,
+    });
+    setTransientStatus(
+      opened
+        ? "opened VNC tab"
+        : "cannot open VNC tab in a tmux pane",
+    );
     return;
   }
   if (frame.command === "open_term_new") {
@@ -5878,6 +5909,8 @@ export function resolveSpawnContext(): SpawnContext {
     case "extension":
       // Extensions are external surfaces and carry no workspace path
       // context. Spawn from the workspace root.
+      return { dir: "" };
+    case "vnc":
       return { dir: "" };
   }
 }

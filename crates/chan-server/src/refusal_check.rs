@@ -185,6 +185,7 @@ const WEBSOCKET_REJECTIONS: &[(&str, u16, &str)] = &[
 const WEBSOCKETS: &[&str] = &[
     "/ws",
     "/api/terminal/ws",
+    "/api/vnc/ws",
     "/api/doc/ws",
     "/api/scene/ws",
     "/api/library/windows/watch",

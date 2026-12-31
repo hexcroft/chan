@@ -41,7 +41,7 @@ describe("settings rail derivation", () => {
       expect(sectionCategories.has(category as never)).toBe(false);
     }
     // The current exclusion set, pinned so adding one is a deliberate act:
-    expect(Object.keys(EXCLUDED_CATEGORIES).sort()).toEqual(["Apps", "Panes", "Tabs"]);
+    expect(Object.keys(EXCLUDED_CATEGORIES).sort()).toEqual(["Apps", "Panes", "Tabs", "VNC"]);
   });
 
   test("the rail order is the registry's surface order, shortcuts and workspace last", () => {

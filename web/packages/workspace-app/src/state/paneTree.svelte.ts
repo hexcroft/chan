@@ -177,6 +177,8 @@ export function tabKindLabel(tab: Tab): string {
       return "Dashboard";
     case "extension":
       return "Extension";
+    case "vnc":
+      return "VNC";
   }
 }
 

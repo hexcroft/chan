@@ -28,6 +28,7 @@ use crate::control::{
     send_control_request_held, send_control_request_streaming, OpenEnv,
 };
 use crate::submit::SubmitAgent;
+use crate::vnc::{is_vnc_uri, parse_vnc_uri_resolving_unix};
 use crate::wire::{
     ControlRequest, PaneOp, PaneSide, PastePrefer, SplitDir, SurveySpec, TabDestination, TeamOp,
     TermWriteSubmit, GRAPH_LINK_PREFIX, MAX_CLIPBOARD_BYTES, MAX_TERMINAL_WRITE_BYTES,
@@ -102,9 +103,9 @@ FILESYSTEM REQUIRED:
 `open PATH` and `terminal new PATH` need a workspace window or a
 standalone terminal whose host serves a filesystem.
 
-Other `terminal` commands, `pane`, `dashboard`, `copy`, `paste`, `upload`,
-`download`, `window`, the other `session` commands and `tunnel` work in a
-plain terminal window.
+Other `terminal` commands, `pane`, `dashboard`, `open` of a `vnc://` or
+`vnc+unix://` target, `copy`, `paste`, `upload`, `download`, `window`,
+the other `session` commands and `tunnel` work in a plain terminal window.
 
 No environment variable distinguishes a workspace window from a standalone
 terminal. A workspace-only command's refusal IS the check.
@@ -414,14 +415,14 @@ pub enum ShellAction {
         #[command(flatten)]
         args: DumpSkillArgs,
     },
-    /// Open a path, a directory, or a chan://graph link in this window
+    /// Open a path, a directory, a chan://graph link, or a vnc:// target
     #[command(long_about = help::CS_OPEN)]
     #[command(after_long_help = help::CS_OPEN_AFTER)]
     Open {
         /// Select the opened tab and pane; default keeps the current focus.
         #[arg(long)]
         focus: bool,
-        /// Path or chan://graph link to open; defaults to the current directory.
+        /// Path, chan://graph link, or vnc:// / vnc+unix:// URI; defaults to cwd.
         #[arg(value_hint = clap::ValueHint::AnyPath)]
         path: Option<String>,
         #[command(flatten)]
@@ -1219,6 +1220,21 @@ pub enum TeamAction {
     },
 }
 
+fn open_vnc_target(uri: &str) -> Result<crate::VncTarget> {
+    parse_vnc_uri_resolving_unix(uri, |rel| {
+        // Normalization would otherwise turn a directory into a socket name.
+        if matches!(rel.rsplit('/').next(), Some("" | "." | "..")) {
+            return Err("Unix socket VNC path must name a socket file, not a directory".into());
+        }
+        let abs = absolutize(PathBuf::from(rel)).map_err(|e| e.to_string())?;
+        chan_workspace::paths::lexical_normalize(&abs)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Unix socket VNC path must be valid UTF-8".to_owned())
+    })
+    .map_err(anyhow::Error::msg)
+}
+
 /// Dispatch a `cs <action>`; the embedding CLI supplies its offline manual
 /// renderer because chan-shell cannot depend on the CLI that embeds it.
 pub async fn dispatch(
@@ -1240,6 +1256,21 @@ pub async fn dispatch(
                     ControlRequest::OpenGraphLink {
                         window_id: env.window_id,
                         link: link.to_string(),
+                        focus,
+                        destination: placement,
+                    },
+                )
+                .await?;
+                eprintln!("{message}");
+                return Ok(());
+            }
+            if let Some(uri) = path.as_deref().filter(|p| is_vnc_uri(p)) {
+                let target = open_vnc_target(uri)?;
+                let message = send_control_request(
+                    &env.control_socket,
+                    ControlRequest::OpenVnc {
+                        window_id: env.window_id,
+                        target,
                         focus,
                         destination: placement,
                     },
@@ -3170,6 +3201,29 @@ fn render_terminal_list_markdown(raw: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_vnc_normalizes_only_relative_unix_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        let expected = cwd.parent().unwrap().join("vm.sock");
+        for uri in [
+            "vnc+unix://../vm.sock",
+            "vnc+unix://./missing/../../vm.sock",
+        ] {
+            assert_eq!(
+                open_vnc_target(uri).unwrap().display_label(),
+                expected.to_str().unwrap()
+            );
+        }
+        for uri in [
+            "vnc+unix:///tmp/../vm.sock",
+            "vnc+unix://dir/",
+            "vnc+unix://dir/.",
+        ] {
+            assert!(open_vnc_target(uri).is_err(), "{uri}");
+        }
+    }
 
     #[test]
     fn creators_and_openers_accept_focus_flag() {

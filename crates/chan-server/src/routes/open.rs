@@ -95,6 +95,19 @@ pub async fn api_open(
                 Err(error) => err(StatusCode::BAD_REQUEST, error),
             }
         }
+        OpenArms::Vnc { window_id, target } => {
+            match crate::control_socket::open_vnc(
+                &window_id,
+                target,
+                None,
+                true,
+                &state.session_registry,
+                &state.events_tx,
+            ) {
+                Ok(message) => ok_message(message),
+                Err(error) => err(StatusCode::BAD_REQUEST, error),
+            }
+        }
         OpenArms::HostOpen(Ok(routed)) => {
             Json(serde_json::json!({"message": routed.message, "window": routed.window}))
                 .into_response()
@@ -935,6 +948,25 @@ pub(crate) mod tests {
         assert_eq!(frame["window_id"], "w-1");
         assert_eq!(frame["link"], link);
         assert_eq!(frame["focus"], true);
+    }
+
+    #[tokio::test]
+    async fn vnc_uri_queues_open_vnc_and_refuses_bad_uris() {
+        let (_cfg, _root, mut rx, router, _guard) = test_router();
+        let (status, body) = post_open(router.clone(), "vnc://127.0.0.1:5901").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["message"], "vnc request queued for 127.0.0.1:5901");
+        let frame = next_frame(&mut rx);
+        assert_eq!(frame["command"], "open_vnc");
+        assert_eq!(frame["window_id"], "w-1");
+        assert_eq!(frame["target"]["kind"], "tcp");
+        assert_eq!(frame["target"]["host"], "127.0.0.1");
+        assert_eq!(frame["target"]["port"], 5901);
+        assert_eq!(frame["focus"], true);
+
+        let (status, body) = post_open(router, "vnc://user:secret@127.0.0.1:5900").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("credentials"));
     }
 
     #[tokio::test]
