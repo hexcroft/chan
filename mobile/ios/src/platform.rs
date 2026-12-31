@@ -14,6 +14,8 @@ pub(crate) struct IosPlatform {
 impl IosPlatform {
     pub(crate) fn new(app: tauri::AppHandle) -> Self {
         crate::ios::stash_back_app(&app);
+        crate::keyboard::stash_app(&app);
+        crate::keyboard::install_main_menu_filter();
         Self { app }
     }
 }
@@ -87,6 +89,7 @@ impl MobilePlatform for IosPlatform {
 
     fn on_main_webview_ready(&self) {
         crate::ios::ensure_back_gesture();
+        crate::keyboard::ensure_priority_key_commands();
     }
 
     fn exclude_from_backup(&self, dir: &Path) -> Result<(), String> {

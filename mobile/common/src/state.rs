@@ -201,6 +201,20 @@ impl Default for CommittedDocumentState {
 
 const MAX_TRACKED_ANDROID_LOAD_FENCES: usize = 64;
 
+/// Deferred reload state when iOS/macOS terminates `"main"`'s WebContent
+/// process while suspended or while gateway transport recovery is still
+/// running.
+#[derive(Default)]
+pub(crate) struct WebContentTerminationState {
+    /// Committed document generation whose WebContent process died and still
+    /// owes a reload once listeners and (for gateway pages) WireGuard ingress
+    /// are ready.
+    pub(crate) pending_gen: Option<u64>,
+    /// Timestamp of the last automatic reload triggered for a terminated
+    /// WebContent process, guarding against tight crash-reload loops.
+    pub(crate) last_reload_at: Option<std::time::Instant>,
+}
+
 /// Active non-parking reload guard bound to the mounted document ticket and
 /// foreground lifecycle generation so a superseded foreground resume cannot
 /// strip reload protection from a newer editor.
@@ -534,6 +548,9 @@ pub struct AppState {
     pub(crate) next_recovery_invocation_id: AtomicU64,
     /// Last native reload target and time; another page can reload immediately.
     pub(crate) last_reload: Mutex<Option<(url::Url, std::time::Instant)>>,
+    /// Deferred reload state when iOS/macOS terminates `"main"`'s WebContent
+    /// process while suspended or mid-recovery.
+    pub(crate) web_content_termination: Mutex<WebContentTerminationState>,
     pub(crate) listener_recovery: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
     pub(crate) listener_recovery_lock: tokio::sync::Mutex<()>,
     /// Proxy and embedded restart throttles are independent.
@@ -544,6 +561,10 @@ pub struct AppState {
     /// Lifecycle generation for suspend/resume fencing: even in foreground,
     /// odd while suspended.
     pub(crate) suspend_epoch: AtomicU64,
+    /// The foreground notification already handling this suspended generation.
+    pub(crate) foreground_resume_epoch: Mutex<Option<u64>>,
+    /// Foreground epoch and number of sweeps still registering gateway jobs.
+    pub(crate) gateway_registration: Mutex<Option<(u64, usize)>>,
     pub(crate) mobile_suspended: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) listener_probe_started: tokio::sync::Notify,
@@ -670,12 +691,15 @@ impl AppState {
             recovery_now: Mutex::new(HashMap::new()),
             next_recovery_invocation_id: AtomicU64::new(1),
             last_reload: Mutex::new(None),
+            web_content_termination: Mutex::new(WebContentTerminationState::default()),
             listener_recovery: Mutex::new(None),
             listener_recovery_lock: tokio::sync::Mutex::new(()),
             last_listener_restart: Mutex::new((None, None)),
             listeners_proved: std::sync::atomic::AtomicBool::new(false),
             listener_proof_epoch: Mutex::new(0),
             suspend_epoch: AtomicU64::new(0),
+            foreground_resume_epoch: Mutex::new(None),
+            gateway_registration: Mutex::new(None),
             mobile_suspended: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             listener_probe_started: tokio::sync::Notify::new(),
@@ -766,6 +790,13 @@ impl AppState {
         let nav = lock_or_recover(&self.navigation_lock);
         nav.committed.committed_gen == ticket.page_generation
             && nav.navigation_epoch == ticket.navigation_epoch
+    }
+
+    /// The cache can be revoked before the listener proof is withdrawn.
+    pub(crate) fn webview_transport_ready(&self) -> bool {
+        self.listeners_proved
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && self.proxy_cache_ready_for_reload()
     }
 
     fn proxy_cache_ready_for_reload(&self) -> bool {
@@ -1090,19 +1121,54 @@ impl AppState {
         })
     }
 
-    /// Record whether the committed page is the native Computers error page.
-    pub(crate) fn set_committed_computers_error_page(&self, value: bool) {
-        lock_or_recover(&self.navigation_lock)
-            .committed
-            .computers_error_page = value;
-    }
-
     /// Initialize `"main"`'s committed document state at boot right after
     /// building the WebView.
     pub(crate) fn init_boot_committed_document(&self, url: url::Url, computers_error_page: bool) {
         let mut nav = lock_or_recover(&self.navigation_lock);
         nav.committed.url = Some(url);
         nav.committed.computers_error_page = computers_error_page;
+    }
+
+    /// Retire the old document on both destruction and direct scene replacement.
+    /// A scene can reconnect without a matching destruction callback.
+    pub(crate) fn reset_main_document(&self, url: Option<url::Url>, computers_error_page: bool) {
+        let (notify, departure) = {
+            let mut nav = lock_or_recover(&self.navigation_lock);
+            let departure = nav.pending.take().and_then(|p| p.departure_tx);
+            #[cfg(any(target_os = "ios", target_os = "android", test))]
+            {
+                nav.stopping_dispatch = None;
+            }
+            nav.deferred_retirement = None;
+            nav.non_parking_reload = None;
+            nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
+            nav.native_incarnation = nav.native_incarnation.saturating_add(1);
+            nav.committed.committed_gen = nav.committed.committed_gen.saturating_add(1);
+            nav.committed.url = url;
+            nav.committed.selected_wireguard = None;
+            nav.committed.last_remote_origin = None;
+            nav.committed.computers_error_page = computers_error_page;
+            nav.committed.document_support = crate::close_preflight::DocumentSupport::Unregistered;
+            nav.committed.launcher_listening = false;
+            self.close_preflight.retire_active();
+            *lock_or_recover(&self.web_content_termination) = WebContentTerminationState::default();
+            (Arc::clone(&nav.committed.support_notify), departure)
+        };
+        if let Some(tx) = departure {
+            let _ = tx.send(false);
+        }
+        notify.notify_waiters();
+        {
+            let _events = lock_or_recover(&self.recovery_event_lock);
+            *lock_or_recover(&self.main_transport_state) = None;
+        }
+        crate::close_preflight::reset_back_request_if_stale(self, None);
+    }
+
+    /// Whether a WebContent termination reload is still pending for `"main"`.
+    pub(crate) fn has_pending_web_content_termination(&self) -> bool {
+        let committed_gen = self.committed_gen();
+        lock_or_recover(&self.web_content_termination).pending_gen == Some(committed_gen)
     }
 
     /// Snapshot `(committed_gen, document_support)` for the current committed
@@ -1119,7 +1185,6 @@ impl AppState {
     }
 
     /// Whether a dispatched navigation is currently awaiting commit.
-    #[cfg(test)]
     pub(crate) fn has_pending_navigation(&self) -> bool {
         lock_or_recover(&self.navigation_lock).pending.is_some()
     }

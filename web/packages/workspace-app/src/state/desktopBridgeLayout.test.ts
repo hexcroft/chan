@@ -42,6 +42,7 @@ function keydown({ altGraph, ...init }: KeyInit): KeyboardEvent {
 
 type BridgeHostOptions = {
   mobile?: boolean;
+  withoutTauri?: boolean;
   pathname?: string;
   windowKind?: string;
   top?: object;
@@ -79,6 +80,7 @@ function runBridgeOnHost(
       },
     },
   };
+  if (opts.withoutTauri) delete host.__TAURI__;
   if (opts.mobile) {
     host.__CHAN_KEY_BRIDGE_MODE__ = "mobile";
   }
@@ -763,6 +765,12 @@ function extractMobileKeyBridgeScript(): string {
 }
 
 describe("mobile key bridge red-at-base proofs (boot prefix linkage, IPC isolation, KeyH, idempotency, subframe)", () => {
+  test("macOS desktop leaves Cmd+P to the menubar", () => {
+    expect(pressKeyBridge({ key: "p", code: "KeyP", metaKey: true }, MAC_UA)).toEqual({
+      commands: [], ipc: [], prevented: false,
+    });
+  });
+
   test("desktop control on the same host records zoom_in and reload_window IPC", () => {
     const zoom = runBridgeOnHost({ key: "=", code: "Equal", metaKey: true }, MAC_UA, { mobile: false });
     expect(zoom).toMatchObject({ commands: [], ipc: ["zoom_in"], prevented: true });
@@ -825,7 +833,7 @@ describe("mobile key bridge red-at-base proofs (boot prefix linkage, IPC isolati
       ["Cmd+NumpadSubtract (zoom_out)", { key: "-", code: "NumpadSubtract", metaKey: true }],
       ["Cmd+Numpad0 (zoom_reset)", { key: "0", code: "Numpad0", metaKey: true }],
       ["Ctrl+Shift+N (open_new_window)", { key: "N", code: "KeyN", ctrlKey: true, shiftKey: true }],
-      ["Ctrl+Shift+P (toggle_launcher_panel)", { key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }],
+      ["Cmd+Ctrl+P", { key: "p", code: "KeyP", metaKey: true, ctrlKey: true }],
       ["Cmd+Shift+W (app.window.close)", { key: "W", code: "KeyW", metaKey: true, shiftKey: true }],
       ["Ctrl+Alt+W (app.window.close)", { key: "w", code: "KeyW", ctrlKey: true, altKey: true }],
       ["Ctrl+Shift+H on mac UA (not mac hide chord)", { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true }],
@@ -871,7 +879,7 @@ describe("mobile key bridge red-at-base proofs (boot prefix linkage, IPC isolati
     test.each<[string, KeyInit]>([
       ["Ctrl+Q (shell XON pass-through)", { key: "q", code: "KeyQ", ctrlKey: true }],
       ["Ctrl+Shift+N (open_new_window)", { key: "N", code: "KeyN", ctrlKey: true, shiftKey: true }],
-      ["Ctrl+Shift+P (toggle_launcher_panel)", { key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }],
+      ["Meta+Shift+P", { key: "P", code: "KeyP", metaKey: true, shiftKey: true }],
       ["Ctrl+Alt+I (open_devtools)", { key: "i", code: "KeyI", ctrlKey: true, altKey: true }],
       ["Ctrl+= (zoom_in)", { key: "=", code: "Equal", ctrlKey: true }],
       ["Ctrl+- (zoom_out)", { key: "-", code: "Minus", ctrlKey: true }],
@@ -1215,6 +1223,35 @@ describe("mobile key bridge SPA chord matrix and layout regression pins", () => 
     document.body.append(root);
     input.focus();
   }
+
+  describe.each<[string, string, KeyInit]>([
+    ["iPadOS desktop UA Cmd+P", IPAD_DESKTOP_UA, { key: "p", code: "KeyP", metaKey: true }],
+    ["iPadOS mobile UA Cmd+P", IPAD_MOBILE_UA, { key: "p", code: "KeyP", metaKey: true }],
+    ["Android Ctrl+Shift+P", ANDROID_UA, { key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }],
+  ])("Computers shortcut on %s", (_label, ua, init) => {
+    test("invokes the launcher once even with a focused terminal", () => {
+      const expected = { commands: [], ipc: ["toggle_launcher_panel"], prevented: true };
+      expect(pressMobileBridge(init, ua)).toEqual(expected);
+      focusSurface("terminal");
+      expect(pressMobileBridge(init, ua)).toEqual(expected);
+      expect(pressMobileBridge({ key: "p", code: "KeyP", ctrlKey: true }, ua)).toEqual({
+        commands: [], ipc: [], prevented: false,
+      });
+    });
+
+    test.each(["pane-tree", "hybrid-nav"])("yields to %s", (owner) => {
+      const panel = document.createElement("div");
+      panel.setAttribute("data-chan-keyboard-owner", owner);
+      document.body.append(panel);
+      expect(pressMobileBridge(init, ua)).toEqual({ commands: [], ipc: [], prevented: false });
+    });
+
+    test("passes through without Tauri", () => {
+      expect(pressMobileBridge(init, ua, { withoutTauri: true })).toEqual({
+        commands: [], ipc: [], prevented: false,
+      });
+    });
+  });
 
   describe.each([
     ["iPadOS desktop UA", IPAD_DESKTOP_UA],

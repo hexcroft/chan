@@ -11,7 +11,7 @@ use crate::AppState;
 /// Keyboard chord bridge shared with chan-desktop, prefixed for single-webview
 /// mobile mode so hardware keyboard chords dispatch SPA commands without
 /// invoking desktop-only Tauri IPC commands.
-const MOBILE_KEY_BRIDGE_JS: &str = concat!(
+pub(crate) const MOBILE_KEY_BRIDGE_JS: &str = concat!(
     "window.__CHAN_KEY_BRIDGE_MODE__ = 'mobile';\n",
     include_str!("../../../desktop/src-tauri/src/key_bridge.js"),
 );
@@ -50,7 +50,12 @@ pub fn run(
     let state_for_setup = Arc::clone(&state);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .manage(state)
+        .manage(state);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let app = app.on_web_content_process_terminate(|webview| {
+        crate::on_main_web_content_process_terminated(webview);
+    });
+    let app = app
         .on_page_load(|webview, payload| {
             if webview.label() == "main" {
                 #[cfg(feature = "diagnostic-log")]
@@ -360,8 +365,19 @@ pub fn run(
         .invoke_handler(crate::app_invoke_handler())
         .build(context)
         .expect("error building tauri application");
-    app.run(|_app, _event| {
-        // The platform owns process lifecycle and foreground delivery.
+    app.run(|app, event| match event {
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } if label == "main" => {
+            crate::on_main_window_destroyed(app);
+        }
+        #[cfg(target_os = "ios")]
+        tauri::RunEvent::SceneRequested { .. } => {
+            crate::ensure_main_window_for_scene(app);
+        }
+        _ => {}
     });
 }
 
@@ -369,7 +385,7 @@ pub fn run(
 /// boot's first page `url`. Tauri builds no webview on a `data:` URL without
 /// its `webview-data-url` feature, and navigates to one, so a native page
 /// is opened by building `"main"` blank and navigating there.
-fn main_build_target(url: &url::Url) -> (url::Url, Option<url::Url>) {
+pub(crate) fn main_build_target(url: &url::Url) -> (url::Url, Option<url::Url>) {
     if url.scheme() == "data" {
         let blank = "about:blank".parse().expect("about:blank parses");
         (blank, Some(url.clone()))
@@ -424,18 +440,18 @@ fn record_saved_direct_origins(state: &AppState) {
     }
 }
 
-fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
-    if state
-        .listeners_proved
-        .load(std::sync::atomic::Ordering::Acquire)
+pub(crate) fn launcher_ready(state: &AppState) -> bool {
+    state.webview_transport_ready()
         && state.gateway_manager.fabric.get().is_some()
         && state
             .embedded()
-            .is_some_and(|server| server.listener_started())
-    {
+            .is_some_and(|server| server.listener_started() && !server.origin_unproved())
+}
+
+pub(crate) fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
+    if launcher_ready(state) {
         crate::mobile_auth::mobile_launcher_url(state)
     } else {
-        state.set_committed_computers_error_page(true);
         Ok(crate::computers_unavailable_url())
     }
 }
@@ -462,6 +478,34 @@ mod tests {
                 "\n            crate::on_main_page_load(webview, payload.event(), payload.url());\n        })\n        "
             ),
             "the hook ends by running the page hooks for every event: {hook}"
+        );
+    }
+
+    #[test]
+    fn boot_intercepts_web_content_process_termination_on_apple() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let prod = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        assert!(
+            prod.contains(".on_web_content_process_terminate(|webview| {"),
+            "boot must install on_web_content_process_terminate so Tauri does not reload while WireGuard is suspended"
+        );
+        assert!(
+            prod.contains("crate::on_main_web_content_process_terminated(webview);"),
+            "boot must delegate WebContent process termination to crate::on_main_web_content_process_terminated"
+        );
+    }
+
+    #[test]
+    fn boot_rebuilds_main_on_ios_scene_requested() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let prod = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        assert!(
+            prod.contains("tauri::RunEvent::SceneRequested"),
+            "boot must handle iOS SceneRequested to recreate main after sceneDidDisconnect"
+        );
+        assert!(
+            prod.contains("crate::ensure_main_window_for_scene(app);"),
+            "boot must rebuild main via crate::ensure_main_window_for_scene"
         );
     }
 
@@ -795,7 +839,8 @@ mod tests {
         state.embedded.set(embedded).ok().unwrap();
 
         assert_eq!(boot_page_url(&state).unwrap().scheme(), "data");
-        assert!(state.is_computers_error_page());
+        // Choosing a URL cannot commit it on a WebView that might fail to build.
+        assert!(!state.is_computers_error_page());
         state
             .listeners_proved
             .store(true, std::sync::atomic::Ordering::Release);

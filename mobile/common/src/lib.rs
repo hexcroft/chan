@@ -751,9 +751,7 @@ pub(crate) fn commit_navigation<R: tauri::Runtime>(
     if res.committed
         && committed_url.scheme() == "data"
         && *committed_url == computers_unavailable_url()
-        && state
-            .listeners_proved
-            .load(std::sync::atomic::Ordering::SeqCst)
+        && boot::launcher_ready(state)
     {
         // The listener proof and the native page commit can finish in either
         // order. The later one must see the other before it tries to reopen.
@@ -1031,6 +1029,502 @@ pub(crate) fn on_main_page_load<R: tauri::Runtime>(
     if let Err(error) = webview.eval(launcher_delivery_script(finished_generation)) {
         tracing::warn!(%error, "scheduling the launcher's delivery failed");
     }
+}
+
+/// Minimum interval between automatic reloads triggered by WebContent process
+/// termination, preventing tight reload storms if a page crashes on boot.
+const WEB_CONTENT_TERMINATION_RELOAD_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+/// Maximum wait for a gateway WireGuard recovery worker while `"main"` has a
+/// terminated WebContent process before falling back to the local Computers
+/// launcher so the user is never stranded on a black screen.
+#[cfg(not(test))]
+const WEB_CONTENT_TERMINATION_GATEWAY_FALLBACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(3);
+#[cfg(test)]
+const WEB_CONTENT_TERMINATION_GATEWAY_FALLBACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(50);
+
+/// Retire the current document when the OS destroys `"main"`
+/// (for example when iPadOS calls `sceneDidDisconnect:` in background).
+pub(crate) fn on_main_window_destroyed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        state.reset_main_document(None, false);
+    }
+}
+
+/// Rebuild `"main"` when iOS reconnects a previously discarded `UIWindowScene`
+/// (`RunEvent::SceneRequested` or foreground activation after
+/// `sceneDidDisconnect:`). Always opens on `boot_page_url` (Computers or the
+/// native reconnecting page) and ensures foreground recovery is running so the
+/// app never wakes to an empty black scene. Returns true only for a fresh
+/// WebView, whose initial load must precede any liveness probe.
+pub fn ensure_main_window_for_scene(app: &tauri::AppHandle) -> bool {
+    if app.get_webview_window("main").is_some() {
+        return false;
+    }
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        tracing::warn!("scene reconnect requested before AppState was managed");
+        return false;
+    };
+    let state = Arc::clone(state.inner());
+    let url = match boot::boot_page_url(&state) {
+        Ok(url) => url,
+        Err(error) => {
+            tracing::warn!(%error, "computing boot URL for reconnected scene failed");
+            computers_unavailable_url()
+        }
+    };
+    let (build_url, native_page) = boot::main_build_target(&url);
+    let builder =
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(build_url))
+            .title("Chan")
+            .initialization_script(boot::MOBILE_KEY_BRIDGE_JS);
+    let builder = {
+        let app_for_navigation = app.clone();
+        let state_for_navigation = Arc::clone(&state);
+        let gate = navigation::ExternalOpenGate::default();
+        builder.on_navigation(move |url| {
+            navigation::filter_main(&app_for_navigation, &state_for_navigation, &gate, url)
+        })
+    };
+    #[cfg(target_os = "ios")]
+    let builder = builder.with_input_accessory_view_builder(|_| None);
+    #[cfg(target_os = "ios")]
+    let builder = {
+        let downloads = downloads::Downloads::new(std::env::temp_dir().join("downloads"));
+        builder
+            .on_download(move |webview, event| downloads::on_download(&downloads, webview, event))
+    };
+    let main = match builder.build() {
+        Ok(main) => main,
+        Err(error) => {
+            tracing::error!(%error, "rebuilding main WebView for reconnected scene failed");
+            return false;
+        }
+    };
+    if let Some(page) = native_page {
+        if let Err(error) = main.navigate(page) {
+            tracing::warn!(%error, "navigating rebuilt main WebView to native page failed");
+        }
+    }
+    finish_rebuilt_main_for_scene(app, &state, url);
+    true
+}
+
+fn finish_rebuilt_main_for_scene<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    url: url::Url,
+) {
+    let unavailable = url.scheme() == "data";
+    state.reset_main_document(Some(url), unavailable);
+    if let Ok(platform) = state.platform() {
+        platform.on_main_webview_ready();
+    }
+    tracing::info!(
+        unavailable,
+        "rebuilt main WebView for reconnected iOS scene"
+    );
+    if state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        resume_if_suspended(app);
+    } else if unavailable {
+        mobile_auth::schedule_listener_recovery(app);
+    }
+}
+
+/// Start foreground resume if mobile state is still marked suspended (for
+/// example after an iPadOS scene reconnect that bypassed
+/// `UIApplicationWillEnterForegroundNotification`).
+pub fn resume_if_suspended<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    if !state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let ticket = match mobile_auth::foreground_resume_ticket(app) {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            tracing::warn!(%error, "capturing foreground resume on activation failed");
+            return;
+        }
+    };
+    // Foreground and activation notifications can arrive before the first
+    // task gets a turn. Reserve this generation synchronously.
+    let epoch = ticket.suspend_epoch;
+    {
+        let mut active = state.foreground_resume_epoch.lock().unwrap();
+        if *active == Some(epoch)
+            || epoch & 1 == 0
+            || state
+                .suspend_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != epoch
+        {
+            return;
+        }
+        *active = Some(epoch);
+    }
+    let app = app.clone();
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn(async move {
+        let _ = mobile_auth::complete_mobile_foreground_resume(&app, ticket).await;
+        let mut active = state.foreground_resume_epoch.lock().unwrap();
+        if *active == Some(epoch) {
+            *active = None;
+        }
+    });
+}
+
+/// Report a silent `WKWebView` WebContent death detected by the iOS platform
+/// liveness probe (for example `[wkWebView URL] == nil` or
+/// `WKErrorWebContentProcessTerminated` on foreground activation).
+pub fn report_main_web_content_terminated<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    expected_gen: u64,
+) {
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    record_web_content_termination(app, state.inner(), Some(expected_gen));
+}
+
+/// The document an iOS foreground probe can check, excluding cold boot and
+/// in-flight navigation. A late JavaScript result belongs only to this generation.
+pub fn main_web_content_probe_generation<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<u64> {
+    let state = app.try_state::<Arc<AppState>>()?;
+    let nav = state
+        .navigation_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (nav.committed.url.is_some() && nav.pending.is_none()).then_some(nav.committed.committed_gen)
+}
+
+/// Handle `WKWebView`'s `webViewWebContentProcessDidTerminate:` callback on
+/// `"main"`. Tauri's default handler would call `webview.reload()` immediately
+/// even while `suspend_mobile` still has WireGuard and the CONNECT proxy shut
+/// down, leaving `"main"` on a blank black failed provisional load. Record the
+/// terminated generation and reload only once listeners and (for gateway pages)
+/// WireGuard recovery are ready.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+pub(crate) fn on_main_web_content_process_terminated<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+) {
+    if webview.label() != "main" {
+        return;
+    }
+    let Some(state) = webview.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    on_main_web_content_process_terminated_for_app(webview.app_handle(), state.inner());
+}
+
+pub(crate) fn on_main_web_content_process_terminated_for_app<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+) -> bool {
+    record_web_content_termination(app, state, None)
+}
+
+fn record_web_content_termination<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    probe_gen: Option<u64>,
+) -> bool {
+    let dead_gen = {
+        let nav = state
+            .navigation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dead_gen = nav.committed.committed_gen;
+        if probe_gen.is_some_and(|expected| expected != dead_gen || nav.pending.is_some()) {
+            return false;
+        }
+        let mut term = state
+            .web_content_termination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        term.pending_gen = Some(dead_gen);
+        dead_gen
+    };
+    let suspended = state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let proved = state.webview_transport_ready();
+    if suspended || !proved {
+        if !suspended {
+            // The last listener check may have spared a remote editor
+            // before WebKit reported that its process was gone.
+            mobile_auth::schedule_listener_recovery(app);
+        }
+        tracing::warn!(
+            committed_gen = dead_gen,
+            suspended,
+            listeners_proved = proved,
+            "main WebContent process terminated before transport ready; deferring reload"
+        );
+        return false;
+    }
+    if defer_for_gateway_recovery(app, state, dead_gen) {
+        return false;
+    }
+    tracing::warn!(
+        committed_gen = dead_gen,
+        "main WebContent process terminated in foreground; scheduling reload"
+    );
+    let app = app.clone();
+    let state = Arc::clone(state);
+    tauri::async_runtime::spawn(async move {
+        let _ = reload_terminated_main_inner(&app, &state, dead_gen).await;
+    });
+    true
+}
+
+/// Reload `"main"` if its WebContent process died while waiting for `gateway_id`
+/// to finish foreground WireGuard recovery.
+pub(crate) async fn reload_terminated_main_for_gateway<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    gateway_id: &str,
+) -> bool {
+    let pending = state
+        .web_content_termination
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_gen;
+    let Some(dead_gen) = pending else {
+        return false;
+    };
+    if mobile_auth::committed_gateway_id_for_main(app, state).as_deref() != Some(gateway_id) {
+        return false;
+    }
+    reload_terminated_main_inner(app, state, dead_gen).await
+}
+
+// The termination callback can arrive on either side of the resume hook.
+// Bind the timeout to the document and foreground run that started it.
+fn defer_for_gateway_recovery<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    dead_gen: u64,
+) -> bool {
+    let Some(id) = mobile_auth::committed_gateway_id_for_main(app, state) else {
+        return false;
+    };
+    if !mobile_auth::is_gateway_recovery_in_flight(state, &id) {
+        return false;
+    }
+    let epoch = state
+        .suspend_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let app = app.clone();
+    let state = Arc::clone(state);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(WEB_CONTENT_TERMINATION_GATEWAY_FALLBACK_TIMEOUT).await;
+        if state
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == epoch
+            && state.has_pending_web_content_termination()
+            && state.committed_gen() == dead_gen
+        {
+            navigate_terminated_main(&app, &state, dead_gen, TerminationTarget::Computers).await;
+        }
+    });
+    true
+}
+
+pub(crate) async fn reload_terminated_main_after_resume<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+) -> bool {
+    let pending = state
+        .web_content_termination
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_gen;
+    let Some(dead_gen) = pending else {
+        return false;
+    };
+    if defer_for_gateway_recovery(app, state, dead_gen) {
+        return false;
+    }
+    reload_terminated_main_inner(app, state, dead_gen).await
+}
+
+pub(crate) async fn fallback_terminated_main_to_computers<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    gateway_id: &str,
+) -> bool {
+    let dead_gen = state.committed_gen();
+    if !state.has_pending_web_content_termination()
+        || mobile_auth::committed_gateway_id_for_main(app, state).as_deref() != Some(gateway_id)
+    {
+        return false;
+    }
+    navigate_terminated_main(app, state, dead_gen, TerminationTarget::Computers).await
+}
+
+async fn reload_terminated_main_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    dead_gen: u64,
+) -> bool {
+    if !state.webview_transport_ready() {
+        return false;
+    }
+    navigate_terminated_main(app, state, dead_gen, TerminationTarget::Reload).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminationTarget {
+    Reload,
+    Computers,
+}
+
+async fn navigate_terminated_main<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    dead_gen: u64,
+    destination: TerminationTarget,
+) -> bool {
+    let ticket = state.capture_navigation_ticket();
+    if ticket.page_generation != dead_gen {
+        let mut term = state
+            .web_content_termination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if term.pending_gen == Some(dead_gen) {
+            term.pending_gen = None;
+        }
+        return false;
+    }
+    let Some(main) = app.get_webview_window("main") else {
+        return false;
+    };
+    let state = Arc::clone(state);
+    let navigate = move || {
+        if state
+            .mobile_suspended
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || !state.navigation_ticket_matches(ticket)
+        {
+            return false;
+        }
+        // A listener or cache proof can expire while this turn is queued.
+        // Keep termination pending until the UI can choose the actual target.
+        let current = state.committed_url();
+        // Cache cleanup owns the first navigation off the starting page.
+        // Listener recovery can also have dispatched the launcher already.
+        if current
+            .as_ref()
+            .is_some_and(|url| *url == webview_cache::starting_url())
+            || (state.is_computers_error_page() && state.has_pending_navigation())
+        {
+            return false;
+        }
+        let launcher = current
+            .as_ref()
+            .is_some_and(|url| is_loopback_launcher_page(&state, url));
+        let remote = current.filter(|url| {
+            destination == TerminationTarget::Reload
+                && !launcher
+                && state.webview_transport_ready()
+                && navigation::http_origin(url)
+                    .is_some_and(|origin| state.devservers.entry_for_origin(&origin).is_some())
+        });
+        let reloading = destination == TerminationTarget::Reload && (launcher || remote.is_some());
+        let (target, meta) = if let Some(url) = remote {
+            let meta = staged_meta_for_remote_reload(&state, &url, None);
+            (url, meta)
+        } else if boot::launcher_ready(&state) {
+            let Ok(home) = mobile_auth::mobile_launcher_url(&state) else {
+                return false;
+            };
+            (home, state::StagedNavigationMeta::default())
+        } else {
+            (
+                computers_unavailable_url(),
+                state::StagedNavigationMeta {
+                    target_computers_error_page: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let unavailable = meta.target_computers_error_page;
+        {
+            let mut term = state
+                .web_content_termination
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if term.pending_gen != Some(dead_gen) {
+                return false;
+            }
+            term.pending_gen = None;
+            if reloading
+                && !unavailable
+                && term
+                    .last_reload_at
+                    .is_some_and(|at| at.elapsed() < WEB_CONTENT_TERMINATION_RELOAD_COOLDOWN)
+            {
+                tracing::warn!(
+                    committed_gen = dead_gen,
+                    "suppressing repeated WebContent termination reload within cooldown"
+                );
+                return false;
+            }
+        }
+        let app = main.app_handle();
+        match navigate_main_on_ui_thread(
+            app,
+            &main,
+            &state,
+            target,
+            state::NavigationClaim::Exact(ticket),
+            meta,
+        ) {
+            Ok(_) => {
+                if unavailable {
+                    mobile_auth::schedule_listener_recovery(app);
+                } else if reloading {
+                    state
+                        .web_content_termination
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_reload_at = Some(std::time::Instant::now());
+                }
+                true
+            }
+            Err(error) => {
+                tracing::warn!(committed_gen = dead_gen, %error, "recovering main after WebContent termination failed");
+                if !error.contains("superseded") && state.committed_gen() == dead_gen {
+                    let mut term = state
+                        .web_content_termination
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    term.pending_gen.get_or_insert(dead_gen);
+                }
+                false
+            }
+        }
+    };
+    dispatch_on_main_thread_cancellable(app, None, navigate)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "scheduling WebContent recovery failed");
+            false
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -17639,5 +18133,357 @@ mod tests {
                 detail.action
             );
         }
+    }
+
+    #[tokio::test]
+    async fn web_content_termination_only_reloads_connected_remote_pages() {
+        let (dir, state) = test_state();
+        let server = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(server).ok().unwrap();
+        let fabric = wireguard::tests::fabric().await;
+        state.gateway_manager.fabric.set(fabric).ok().unwrap();
+        state.listeners_proved.store(true, Ordering::Release);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        let origin = "https://disconnected.example";
+        let parked = format!("{origin}/notes?w=w-1").parse::<url::Url>().unwrap();
+        let blank = "about:blank".parse::<url::Url>().unwrap();
+        let mut targets = Vec::new();
+        for current in [parked.clone(), blank] {
+            state.set_committed_url_for_test(Some(current.clone()));
+            if current == parked {
+                state.set_committed_last_remote_origin(Some((origin.into(), "gone".into())));
+                assert_eq!(
+                    navigation::decide_main(&state, &current),
+                    navigation::Decision::Refuse
+                );
+            }
+            state.web_content_termination.lock().unwrap().pending_gen = Some(state.committed_gen());
+            assert!(reload_terminated_main_after_resume(app.handle(), &state).await);
+            targets.push(main.url().unwrap());
+        }
+        assert_eq!(targets, [home.clone(), home]);
+    }
+
+    #[tokio::test]
+    async fn web_content_termination_waits_for_first_run_cache_clear() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let starting = webview_cache::starting_url();
+        let main = runtime_capability::tests::window_at(&app, "main", "about:blank");
+        main.navigate(starting.clone()).unwrap();
+        state.init_boot_committed_document(starting.clone(), false);
+        state.web_content_termination.lock().unwrap().pending_gen = Some(state.committed_gen());
+        assert!(!reload_terminated_main_after_resume(app.handle(), &state).await);
+        assert_eq!(main.url().unwrap(), starting);
+        assert!(!state.has_pending_navigation());
+    }
+
+    #[tokio::test]
+    async fn web_content_termination_preserves_staged_launcher_reopen() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let parked = computers_unavailable_url();
+        let main = runtime_capability::tests::window_at(&app, "main", "about:blank");
+        main.navigate(parked.clone()).unwrap();
+        state.init_boot_committed_document(parked, true);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        close_preflight::stage_pending_navigation_core(
+            &state,
+            home,
+            state::NavigationClaim::Force,
+            Default::default(),
+        )
+        .unwrap();
+        let ticket = state.capture_navigation_ticket();
+        state.web_content_termination.lock().unwrap().pending_gen = Some(ticket.page_generation);
+        assert!(!reload_terminated_main_after_resume(app.handle(), &state).await);
+        assert!(state.navigation_ticket_matches(ticket));
+        assert!(state.has_pending_navigation());
+    }
+
+    #[tokio::test]
+    async fn foreground_probe_cannot_report_a_replaced_or_navigating_document() {
+        let (_dir, state) = test_state();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let page: url::Url = "https://probe.example/doc".parse().unwrap();
+        state.init_boot_committed_document(page.clone(), false);
+        let old = main_web_content_probe_generation(app.handle()).unwrap();
+        state.reset_main_document(Some(page.clone()), false);
+        let current = main_web_content_probe_generation(app.handle()).unwrap();
+        assert_ne!(current, old);
+        report_main_web_content_terminated(app.handle(), old);
+        assert!(!state.has_pending_web_content_termination());
+        close_preflight::stage_pending_navigation_core(
+            &state,
+            page,
+            state::NavigationClaim::Force,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(main_web_content_probe_generation(app.handle()), None);
+        report_main_web_content_terminated(app.handle(), current);
+        assert!(!state.has_pending_web_content_termination());
+    }
+
+    #[tokio::test]
+    async fn web_content_termination_defers_while_suspended_and_reloads_on_resume() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://term-wake.example";
+        let remote_url: url::Url = format!("{origin}/notes?w=w-term").parse().unwrap();
+        state.devservers.set(
+            "dev-term".into(),
+            devserver::direct_conn(origin, "tok").unwrap(),
+        );
+        let _main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url.clone()));
+        state.set_committed_last_remote_origin(Some((origin.into(), "dev-term".into())));
+        let dead_gen = state.committed_gen();
+
+        // While suspended (as on iPad wake before foreground resume finishes),
+        // termination records `pending_gen` and must NOT reload immediately.
+        state.mobile_suspended.store(true, Ordering::SeqCst);
+        state.listeners_proved.store(false, Ordering::SeqCst);
+        assert!(
+            !on_main_web_content_process_terminated_for_app(app.handle(), &state),
+            "termination while suspended must defer reload"
+        );
+        assert_eq!(
+            state.web_content_termination.lock().unwrap().pending_gen,
+            Some(dead_gen)
+        );
+        assert!(
+            !reload_terminated_main_after_resume(app.handle(), &state).await,
+            "resume hook must stay deferred while still suspended"
+        );
+
+        // Once foreground resume proves listeners and clears suspension, the
+        // resume hook consumes `pending_gen` and reloads the committed page.
+        state.listeners_proved.store(true, Ordering::SeqCst);
+        state.mobile_suspended.store(false, Ordering::SeqCst);
+        assert!(
+            reload_terminated_main_after_resume(app.handle(), &state).await,
+            "resume hook must reload terminated main once transport is ready"
+        );
+        assert_eq!(
+            state.web_content_termination.lock().unwrap().pending_gen,
+            None
+        );
+
+        // A second termination immediately within cooldown is suppressed so a
+        // crashing page cannot spin in an infinite reload loop.
+        state.web_content_termination.lock().unwrap().pending_gen = Some(dead_gen);
+        assert!(
+            !reload_terminated_main_after_resume(app.handle(), &state).await,
+            "second reload inside cooldown must be suppressed"
+        );
+        assert_eq!(
+            state.web_content_termination.lock().unwrap().pending_gen,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn web_content_termination_skips_stale_generation_after_newer_commit() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let _main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        state.set_committed_url_for_test(Some(home.clone()));
+        let dead_gen = state.committed_gen();
+
+        state.mobile_suspended.store(true, Ordering::SeqCst);
+        assert!(!on_main_web_content_process_terminated_for_app(
+            app.handle(),
+            &state
+        ));
+
+        // Simulate a newer document committing before foreground resume finishes.
+        commit_navigation(app.handle(), &state, &home, None);
+        assert!(state.committed_gen() > dead_gen);
+
+        state.listeners_proved.store(true, Ordering::SeqCst);
+        state.mobile_suspended.store(false, Ordering::SeqCst);
+        assert!(
+            !reload_terminated_main_after_resume(app.handle(), &state).await,
+            "stale pending_gen must not reload a newer committed document"
+        );
+        assert_eq!(
+            state.web_content_termination.lock().unwrap().pending_gen,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuilt_main_for_scene_resets_committed_state_and_clears_termination() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let remote: url::Url = "https://scene-test.example/ws?w=w-1".parse().unwrap();
+        let _main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        state.set_committed_url_for_test(Some(remote));
+        state.set_committed_last_remote_origin(Some((
+            "https://scene-test.example".into(),
+            "gw-scene".into(),
+        )));
+        let before_gen = state.committed_gen();
+        let before_incarnation = state.native_incarnation();
+        state.web_content_termination.lock().unwrap().pending_gen = Some(before_gen);
+
+        // Simulate scene disconnect followed by rebuilding main on Computers.
+        on_main_window_destroyed(app.handle());
+        assert_eq!(
+            state.web_content_termination.lock().unwrap().pending_gen,
+            None
+        );
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        finish_rebuilt_main_for_scene(app.handle(), &state, home.clone());
+        assert!(state.committed_gen() > before_gen);
+        assert!(state.native_incarnation() > before_incarnation);
+        assert_eq!(state.committed_url(), Some(home));
+        assert!(state.last_remote_origin_snapshot().is_none());
+        assert!(!state.is_computers_error_page());
+    }
+
+    async fn assert_scene_teardown_retires_navigation(destroy_first: bool) {
+        use close_preflight::{BackRequestPhase, ClosePreflightMode, WaiterAbort};
+        use tokio::sync::oneshot;
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let (departure_tx, mut departure_rx) = oneshot::channel();
+        let staged = close_preflight::stage_pending_navigation_core(
+            &state,
+            home.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                departure_tx: Some(departure_tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state.navigation_lock.lock().unwrap().stopping_dispatch = Some(state::PendingStopAttempt {
+            dispatch_id: staged.dispatch_id,
+            associated_seq: None,
+            observed_terminal_error: false,
+            observed_commit: None,
+        });
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        state.back_request.lock().unwrap().phase = BackRequestPhase::Prompting {
+            request_id: 1,
+            page_generation: staged.committed_gen,
+            reply_tx: Some(reply_tx),
+        };
+        let mut waiter = state.close_preflight.begin_preflight_waiter(
+            state.native_incarnation(),
+            staged.committed_gen,
+            None,
+            ClosePreflightMode::Interactive,
+        );
+
+        if destroy_first {
+            on_main_window_destroyed(app.handle());
+        } else {
+            finish_rebuilt_main_for_scene(app.handle(), &state, home.clone());
+        }
+        assert_eq!(departure_rx.try_recv(), Ok(false));
+        assert!(!state.has_pending_navigation());
+        assert!(state
+            .navigation_lock
+            .lock()
+            .unwrap()
+            .stopping_dispatch
+            .is_none());
+        assert!(matches!(
+            state.back_request.lock().unwrap().phase,
+            BackRequestPhase::Idle
+        ));
+        assert_eq!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            waiter.ack_rx.try_recv(),
+            Ok(Err(WaiterAbort::NavigationChanged))
+        );
+        if destroy_first {
+            finish_rebuilt_main_for_scene(app.handle(), &state, home);
+        }
+    }
+
+    #[tokio::test]
+    async fn scene_teardown_on_main_window_destroyed() {
+        assert_scene_teardown_retires_navigation(true).await;
+    }
+
+    #[tokio::test]
+    async fn scene_teardown_on_direct_rebuild() {
+        assert_scene_teardown_retires_navigation(false).await;
+    }
+
+    #[tokio::test]
+    async fn web_content_termination_falls_back_to_computers_when_gateway_recovery_fails() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::SeqCst);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://gw-fallback.example";
+        let remote: url::Url = format!("{origin}/notes?w=w-gw").parse().unwrap();
+        let devserver_id = "d".repeat(64);
+        let synth_id = gateway::synthesized_row_id("gw-fb", "alice", &devserver_id);
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        state.set_committed_url_for_test(Some(remote));
+        state.set_committed_last_remote_origin(Some((origin.into(), synth_id)));
+        let dead_gen = state.committed_gen();
+        state.web_content_termination.lock().unwrap().pending_gen = Some(dead_gen);
+
+        assert!(
+            fallback_terminated_main_to_computers(app.handle(), &state, "gw-fb").await,
+            "failed gateway recovery with terminated WebContent must fall back to Computers"
+        );
+        assert_eq!(
+            state.web_content_termination.lock().unwrap().pending_gen,
+            None
+        );
+        // Without a live WireGuard fabric in the unit fixture, boot_page_url
+        // serves the visible native unavailable page (never leaving a black view).
+        assert_eq!(main.url().unwrap(), computers_unavailable_url());
+        assert!(state.is_computers_error_page());
+        assert!(state
+            .web_content_termination
+            .lock()
+            .unwrap()
+            .last_reload_at
+            .is_none());
     }
 }

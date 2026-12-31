@@ -34,15 +34,14 @@
   // degrades to a working fallback instead of dying: swallowing it with no
   // bridge would leave Cmd+R/devtools/zoom with neither IPC nor a fallback.
   function invokeIpc(e, cmd, args) {
-    // In mobile mode the bridge emits zero Tauri IPC calls directly; reload
-    // routes through the SPA's `app.window.reload` handler (`reloadWindow()`),
-    // which flushes editor buffers and runs `mobile_recover_connection` before
-    // `reload_window`, while desktop-only IPC chords pass through untouched.
+    // Mobile reload uses the page's recovery path. Only Computers goes
+    // straight to the host, which runs the leave preflight before navigating.
     if (MOBILE) {
       if (cmd === 'reload_window') {
         fire(e, 'app.window.reload');
+        return;
       }
-      return;
+      if (cmd !== 'toggle_launcher_panel') return;
     }
     const tauri = window.__TAURI__;
     if (!(tauri && tauri.core && typeof tauri.core.invoke === 'function')) {
@@ -226,6 +225,9 @@
     }
     if (!shift) {
       switch (code) {
+        // iPadOS can present a desktop user agent. Mobile owns Cmd+P,
+        // the macOS menubar owns it on desktop, and Ctrl+P stays with the shell.
+        case 'KeyP': if (MOBILE && e.metaKey && !e.ctrlKey) invokeIpc(e, 'toggle_launcher_panel'); return;
         // Quit on Linux/Windows: Ctrl+Q routes over IPC so a frozen SPA
         // cannot lock away the confirm-then-quit flow. On macOS Ctrl+Q
         // stays with the page, letting a focused shell read XON (0x11),
@@ -342,10 +344,8 @@
         // command bus is dead. !metaKey: macOS Cmd+Shift+N stays with
         // the menubar.
         case 'KeyN': if (!e.metaKey) invokeIpc(e, 'open_new_window'); return;
-        // Toggle the launcher on Linux/Windows: Ctrl+Shift+P, routed over
-        // IPC by the invoking window's label so it works on the connecting
-        // screen too. Plain Ctrl+P stays a readline chord in a focused
-        // shell. !metaKey: macOS Cmd+P belongs to the menubar's View item.
+        // Ctrl+Shift+P opens Computers on Android and toggles the desktop
+        // launcher even on the connecting screen. Leave Cmd+Shift+P alone.
         case 'KeyP': if (!e.metaKey) invokeIpc(e, 'toggle_launcher_panel'); return;
         // Reload on Linux/Windows: Ctrl+Shift+R. Gate on !metaKey so
         // macOS Cmd+Shift+R does NOT reload (macOS reloads on Cmd+R in
