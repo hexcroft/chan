@@ -1866,6 +1866,7 @@ mod tests {
     #[tokio::test]
     async fn a_remote_close_that_never_left_is_unsent_and_a_failed_answer_is_unknown() {
         use crate::native_close::{close_remote_window_outcome, RemoteClose};
+        use std::net::TcpListener;
 
         let record = rec("lib-remote", "w-closed", WindowKind::Workspace);
         let label = native_label(&record);
@@ -1878,13 +1879,14 @@ mod tests {
             }),
             kept: false,
         };
-        for case in ["no connection", "refused connection", "failed answer"] {
-            for terminal_exit in [false, true] {
+        let check = async |case: &str, terminal_exit: bool| {
+            const MAX_ATTEMPTS: usize = 5;
+            for attempt in 1..=MAX_ATTEMPTS {
                 let dir = tempfile::tempdir().unwrap();
                 let state = crate::AppState::with_store(Arc::new(Mutex::new(
                     crate::config::ConfigStore::at_path(dir.path().join("config.json")),
                 )));
-                let (port, server, _refusing) = if case == "failed answer" {
+                let (port, server) = if case == "failed answer" {
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let port = listener.local_addr().unwrap().port();
                     let router = axum::Router::new().fallback(axum::routing::any(|| async {
@@ -1892,17 +1894,15 @@ mod tests {
                     }));
                     let server =
                         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-                    (port, Some(server), None)
+                    (port, Some(server))
+                } else if case == "refused connection" {
+                    // A bound, non-listening socket can silently drop SYNs on macOS.
+                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    drop(listener);
+                    (port, None)
                 } else {
-                    // A port that is bound and never listened on refuses
-                    // every connection, and stays taken until the socket
-                    // drops, so nothing else can come to answer on it.
-                    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
-                    refusing
-                        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
-                        .unwrap();
-                    let port = refusing.local_addr().unwrap().port();
-                    (port, None, Some(refusing))
+                    (0, None)
                 };
                 if case != "no connection" {
                     state.devservers.set(
@@ -1933,18 +1933,35 @@ mod tests {
                     server.abort();
                 }
 
+                // A fresh port could hide a misclassified refusal. Retry only on reuse.
+                if case == "refused connection"
+                    && !matches!(outcome, RemoteClose::Unsent(_))
+                    && attempt < MAX_ATTEMPTS
+                    && TcpListener::bind(("127.0.0.1", port))
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::AddrInUse)
+                {
+                    continue;
+                }
+
                 let left = case == "failed answer";
                 assert_eq!(
                     matches!(outcome, RemoteClose::Ambiguous(_)),
                     left,
-                    "{case}, terminal exit {terminal_exit}: {outcome:?}"
+                    "{case}, terminal exit {terminal_exit}, attempt {attempt}: {outcome:?}"
                 );
                 assert_eq!(
                     matches!(outcome, RemoteClose::Unsent(_)),
                     !left,
-                    "{case}, terminal exit {terminal_exit}: {outcome:?}"
+                    "{case}, terminal exit {terminal_exit}, attempt {attempt}: {outcome:?}"
                 );
                 assert!(!state.pending_window_deletes.contains(&label), "{case}");
+                break;
+            }
+        };
+
+        for case in ["no connection", "refused connection", "failed answer"] {
+            for terminal_exit in [false, true] {
+                check(case, terminal_exit).await;
             }
         }
     }
