@@ -9456,10 +9456,10 @@ fn main() {
             wake_repaint::install(app.handle());
             #[cfg(target_os = "macos")]
             {
-                close_preflight::set_macos_terminate_handler(|app| {
-                    handle_macos_application_should_terminate(app)
-                });
-                macos_terminate::install_application_should_terminate_hook(app.handle());
+                close_preflight::set_macos_terminate_handler(
+                    handle_macos_application_should_terminate,
+                );
+                macos_terminate::install_application_should_terminate_hook(app.handle().clone());
             }
             {
                 let app_for_deferred_exit = app.handle().clone();

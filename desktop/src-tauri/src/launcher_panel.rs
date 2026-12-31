@@ -968,7 +968,7 @@ fn spawn_transition<R: LauncherRuntime>(app: &AppHandle<R>, host: &str, show: bo
         let result = if show {
             steps.show().await.map(|_| ())
         } else {
-            R::hide(&steps.app, &steps.host).await
+            <R as LauncherRuntime>::hide(&steps.app, &steps.host).await
         };
         // A load that finished, or a notice latched by a show that found the
         // host contended, during the toggle was left to it.
@@ -1255,7 +1255,7 @@ impl<R: LauncherRuntime> HostSteps for TauriHost<R> {
     }
 
     async fn show(&self) -> Result<ShowEnd, String> {
-        R::show(&self.app, &self.host).await
+        <R as LauncherRuntime>::show(&self.app, &self.host).await
     }
 
     async fn bring_card(&self, script: String) -> Result<(), String> {
