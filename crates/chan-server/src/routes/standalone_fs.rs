@@ -731,32 +731,44 @@ enum StandaloneWrite {
 /// A conditional save needs the whole file for its byte comparison. Check
 /// the opened handle before buffering and stop if the file grows. A stopped
 /// or failed stream cannot supply a prefix as the baseline.
-fn standalone_write_baseline(fs: &MiniWorkspace, path: &str) -> Option<(String, FileStat)> {
+fn standalone_write_baseline(
+    fs: &MiniWorkspace,
+    path: &str,
+) -> chan_workspace::Result<Option<(String, FileStat)>> {
+    use chan_workspace::ChanError;
     let mut baseline = None;
     let mut done = false;
-    fs.read_text_with_stat_chunked(path, chan_workspace::TEXT_READ_CHUNK_SIZE, |event| {
-        match event {
-            TextReadEvent::Meta(stat) => {
-                if stat.size > chan_workspace::workspace::RECOVERY_RECORD_LIMIT {
-                    return false;
+    let result =
+        fs.read_text_with_stat_chunked(path, chan_workspace::TEXT_READ_CHUNK_SIZE, |event| {
+            match event {
+                TextReadEvent::Meta(stat) => {
+                    if stat.size > chan_workspace::workspace::RECOVERY_RECORD_LIMIT {
+                        return false;
+                    }
+                    baseline = Some((String::with_capacity(stat.size as usize), stat.clone()));
                 }
-                baseline = Some((String::with_capacity(stat.size as usize), stat.clone()));
-            }
-            TextReadEvent::Chunk(chunk) => {
-                let Some((text, stat)) = &mut baseline else {
-                    return false;
-                };
-                if (text.len() + chunk.len()) as u64 > stat.size {
-                    return false;
+                TextReadEvent::Chunk(chunk) => {
+                    let Some((text, stat)) = &mut baseline else {
+                        return false;
+                    };
+                    if (text.len() + chunk.len()) as u64 > stat.size {
+                        return false;
+                    }
+                    text.push_str(chunk);
                 }
-                text.push_str(chunk);
+                TextReadEvent::Done => done = true,
             }
-            TextReadEvent::Done => done = true,
+            true
+        });
+    match result {
+        Ok(()) => Ok(baseline.filter(|(text, stat)| done && text.len() as u64 == stat.size)),
+        // The chunk reader reports truncation, mutation and invalid UTF-8
+        // as I/O errors. None supplies a complete, stable baseline.
+        Err(ChanError::Io(_) | ChanError::NotFound(_) | ChanError::NonUtf8EditableText(_)) => {
+            Ok(None)
         }
-        true
-    })
-    .ok()?;
-    baseline.filter(|(text, stat)| done && text.len() as u64 == stat.size)
+        Err(error) => Err(error),
+    }
 }
 
 fn standalone_write_sync(
@@ -782,7 +794,13 @@ fn standalone_write_sync(
     // below re-verifies.
     let read = match writable.stat.as_ref() {
         Some(stat) if conditional || stat.size == content.len() as u64 => {
-            let baseline = standalone_write_baseline(fs, path);
+            let baseline = match standalone_write_baseline(fs, path) {
+                // A create-only request already collided with an existing file.
+                Err(chan_workspace::ChanError::NotEditableText(_)) if preconditions.if_absent => {
+                    None
+                }
+                result => result?,
+            };
             if conditional && baseline.is_none() {
                 // An absent baseline would silently reduce the CAS to its
                 // timestamp, which another writer can preserve.
@@ -1927,6 +1945,59 @@ mod tests {
             "the change that keeps the token did not stage"
         );
         token
+    }
+
+    #[tokio::test]
+    async fn binary_save_rejects_text_but_create_only_reports_a_conflict() {
+        let fx = files_fixture();
+        let fs = &fx.state.standalone_files.as_ref().unwrap().fs;
+        let photo = fs.root().join("photo.png");
+        std::fs::write(&photo, [0xff, 0x00]).unwrap();
+        let token = fs.stat("photo.png").unwrap().mtime_ns.unwrap();
+        let uri = "/api/fs/photo.png";
+        for suffix in [String::new(), format!("?expected_mtime_ns={token}")] {
+            let response = raw_put(&fx, &format!("{uri}{suffix}"), "mine").await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{suffix}"
+            );
+        }
+        let existing = raw_put(&fx, &format!("{uri}?if_absent=1"), "mine").await;
+        assert_eq!(existing.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(existing).await["code"], "write_conflict");
+        assert_eq!(std::fs::read(photo).unwrap(), [0xff, 0x00]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conditional_save_preserves_a_symlink_refusal_after_stat() {
+        let fx = files_fixture();
+        let fs = &fx.state.standalone_files.as_ref().unwrap().fs;
+        let note = fs.root().join("note.md");
+        let other = fs.root().join("other.md");
+        std::fs::write(&note, "old").unwrap();
+        std::fs::write(&other, "keep").unwrap();
+        let preconditions = crate::self_writes::WritePreconditions {
+            expected_mtime_ns: Some(fs.stat("note.md").unwrap().mtime_ns.unwrap()),
+            ..Default::default()
+        };
+        super::write_hold::set_after_stat(Box::new(move || {
+            std::fs::remove_file(&note).unwrap();
+            std::os::unix::fs::symlink("other.md", &note).unwrap();
+        }));
+        let error = super::standalone_write_sync(fs, "note.md", preconditions, None, "mine")
+            .err()
+            .expect("a symlink must be refused");
+        assert!(
+            matches!(error, chan_workspace::ChanError::SpecialFile { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::error::err_from(&error).status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(std::fs::read(other).unwrap(), b"keep");
     }
 
     #[tokio::test]

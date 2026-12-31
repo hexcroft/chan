@@ -398,11 +398,20 @@ pub(crate) fn download_filename(path: &str) -> String {
             out.push(ch);
         }
     }
-    if out.trim().is_empty() {
+    if out.trim().is_empty() || out == "." || out == ".." {
         "download".to_string()
     } else {
         out
     }
+}
+
+#[test]
+fn download_names_fall_back_for_dot_components() {
+    for path in [".", "..", "folder/.", r"folder\.."] {
+        assert_eq!(download_filename(path), "download", "{path}");
+        assert_eq!(download_archive_filename(path), "download.tar", "{path}");
+    }
+    assert_eq!(download_filename(".profile"), ".profile");
 }
 
 pub(crate) fn content_disposition_attachment(path: &str) -> String {
