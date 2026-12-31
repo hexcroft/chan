@@ -50,7 +50,12 @@ pub fn run(
     let state_for_setup = Arc::clone(&state);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .manage(state)
+        .manage(state);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let app = app.on_web_content_process_terminate(|webview| {
+        crate::on_main_web_content_process_terminated(webview);
+    });
+    let app = app
         .on_page_load(|webview, payload| {
             if webview.label() == "main" {
                 #[cfg(feature = "diagnostic-log")]
@@ -462,6 +467,20 @@ mod tests {
                 "\n            crate::on_main_page_load(webview, payload.event(), payload.url());\n        })\n        "
             ),
             "the hook ends by running the page hooks for every event: {hook}"
+        );
+    }
+
+    #[test]
+    fn boot_intercepts_web_content_process_termination_on_apple() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let prod = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        assert!(
+            prod.contains(".on_web_content_process_terminate(|webview| {"),
+            "boot must install on_web_content_process_terminate so Tauri does not reload while WireGuard is suspended"
+        );
+        assert!(
+            prod.contains("crate::on_main_web_content_process_terminated(webview);"),
+            "boot must delegate WebContent process termination to crate::on_main_web_content_process_terminated"
         );
     }
 

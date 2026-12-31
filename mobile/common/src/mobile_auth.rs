@@ -264,6 +264,26 @@ enum CommittedRemoteTarget {
     DirectRemote { id: String, origin: String },
 }
 
+pub(crate) fn committed_gateway_id_for_main<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+) -> Option<String> {
+    match resolve_committed_remote_target(app, state)? {
+        CommittedRemoteTarget::Gateway { id, .. } => Some(id),
+        CommittedRemoteTarget::DirectRemote { .. } => None,
+    }
+}
+
+pub(crate) fn is_gateway_recovery_in_flight(state: &crate::AppState, gateway_id: &str) -> bool {
+    let jobs = state
+        .recovery_jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    jobs.get(gateway_id).is_some_and(|job| {
+        !job.cancel.is_cancelled() && !job.finished.load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
 fn resolve_committed_remote_target<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
@@ -1968,6 +1988,7 @@ fn spawn_recovery_job<R: tauri::Runtime>(
     };
     let app = app.clone();
     let state = Arc::clone(state);
+    let gw_id = id.clone();
     let worker = RecoveryWorker {
         id,
         job_id,
@@ -1978,8 +1999,11 @@ fn spawn_recovery_job<R: tauri::Runtime>(
         first: first_tx,
     };
     tauri::async_runtime::spawn(async move {
-        recover_gateway(app, state, worker).await;
-        finished.store(true, std::sync::atomic::Ordering::Release);
+        let recovered = recover_gateway(&app, &state, worker).await;
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        if recovered {
+            crate::reload_terminated_main_for_gateway(&app, &state, &gw_id).await;
+        }
     });
     started
 }
@@ -2216,10 +2240,10 @@ fn start_wireguard_recovery_scoped_sync<R: tauri::Runtime>(
 }
 
 async fn recover_gateway<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    state: Arc<crate::AppState>,
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
     worker: RecoveryWorker,
-) {
+) -> bool {
     let RecoveryWorker {
         id,
         job_id,
@@ -2278,7 +2302,7 @@ async fn recover_gateway<R: tauri::Runtime>(
             if is_stale() {
                 return Err("WireGuard: foreground attempt superseded".into());
             }
-            crate::wireguard::reconcile_saved(&state, &id)?;
+            crate::wireguard::reconcile_saved(state, &id)?;
             tokio::select! {
                 _ = cancel.cancelled() => return Err("WireGuard: foreground attempt superseded".into()),
                 settled = fabric.settled_gateway(&id) => settled?,
@@ -2322,10 +2346,10 @@ async fn recover_gateway<R: tauri::Runtime>(
                         status = status.as_deref().unwrap_or("unconfigured"),
                         "gateway transport after foreground attempt"
                     );
-                    crate::gateway::resync_roster_polls(&app, &state);
-                    crate::resync_rostered_devserver_polls(&state);
+                    crate::gateway::resync_roster_polls(app, state);
+                    crate::resync_rostered_devserver_polls(state);
                     state.devserver_feed.ping_now();
-                    crate::refresh_launcher(&app, &state);
+                    crate::refresh_launcher(app, state);
                     #[cfg(test)]
                     let pre_pub = state
                         .pre_publication_barriers
@@ -2337,8 +2361,8 @@ async fn recover_gateway<R: tauri::Runtime>(
                         barrier.hit().await;
                     }
                     emit_recovery_state(
-                        &app,
-                        &state,
+                        app,
+                        state,
                         RecoveryPhase::Ready,
                         RecoveryImpact::Gateway {
                             id: &id,
@@ -2353,9 +2377,11 @@ async fn recover_gateway<R: tauri::Runtime>(
                         })),
                     )
                     .await;
+                    tracing::info!(gateway = %id, "gateway foreground recovery ready");
+                    return true;
                 }
                 tracing::info!(gateway = %id, "gateway foreground recovery ready");
-                break;
+                return false;
             }
             Err(error) => {
                 tracing::warn!(gateway = %id, %error, "gateway foreground recovery retry scheduled");
@@ -2371,8 +2397,8 @@ async fn recover_gateway<R: tauri::Runtime>(
                         barrier.hit().await;
                     }
                     emit_recovery_state(
-                        &app,
-                        &state,
+                        app,
+                        state,
                         RecoveryPhase::Retrying,
                         RecoveryImpact::Gateway {
                             id: &id,
@@ -2410,6 +2436,7 @@ async fn recover_gateway<R: tauri::Runtime>(
         }
         delay = (delay * 2).min(RECOVERY_MAX_BACKOFF);
     }
+    false
 }
 
 /// The foreground generation captured after a platform start notification.
@@ -4119,6 +4146,11 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
                 active_suspend_epoch,
             )
             .await;
+            let started_gateway_ids: Vec<&str> = started_jobs
+                .iter()
+                .map(|job| job.gateway_id.as_str())
+                .collect();
+            crate::reload_terminated_main_after_resume(app, state, &started_gateway_ids).await;
             ForegroundResumeInner::Complete(started_jobs)
         }
         Err(StartRecoveryError::Failed(error)) => {
@@ -4148,6 +4180,9 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
                 }),
             )
             .await;
+            if committed_gateway_id_for_main(app, state).is_none() {
+                crate::reload_terminated_main_after_resume(app, state, &[]).await;
+            }
             ForegroundResumeInner::RecoveryFailed(error)
         }
     }

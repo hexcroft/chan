@@ -201,6 +201,20 @@ impl Default for CommittedDocumentState {
 
 const MAX_TRACKED_ANDROID_LOAD_FENCES: usize = 64;
 
+/// Deferred reload state when iOS/macOS terminates `"main"`'s WebContent
+/// process while suspended or while gateway transport recovery is still
+/// running.
+#[derive(Default)]
+pub(crate) struct WebContentTerminationState {
+    /// Committed document generation whose WebContent process died and still
+    /// owes a reload once listeners and (for gateway pages) WireGuard ingress
+    /// are ready.
+    pub(crate) pending_gen: Option<u64>,
+    /// Timestamp of the last automatic reload triggered for a terminated
+    /// WebContent process, guarding against tight crash-reload loops.
+    pub(crate) last_reload_at: Option<std::time::Instant>,
+}
+
 /// Active non-parking reload guard bound to the mounted document ticket and
 /// foreground lifecycle generation so a superseded foreground resume cannot
 /// strip reload protection from a newer editor.
@@ -534,6 +548,9 @@ pub struct AppState {
     pub(crate) next_recovery_invocation_id: AtomicU64,
     /// Last native reload target and time; another page can reload immediately.
     pub(crate) last_reload: Mutex<Option<(url::Url, std::time::Instant)>>,
+    /// Deferred reload state when iOS/macOS terminates `"main"`'s WebContent
+    /// process while suspended or mid-recovery.
+    pub(crate) web_content_termination: Mutex<WebContentTerminationState>,
     pub(crate) listener_recovery: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
     pub(crate) listener_recovery_lock: tokio::sync::Mutex<()>,
     /// Proxy and embedded restart throttles are independent.
@@ -670,6 +687,7 @@ impl AppState {
             recovery_now: Mutex::new(HashMap::new()),
             next_recovery_invocation_id: AtomicU64::new(1),
             last_reload: Mutex::new(None),
+            web_content_termination: Mutex::new(WebContentTerminationState::default()),
             listener_recovery: Mutex::new(None),
             listener_recovery_lock: tokio::sync::Mutex::new(()),
             last_listener_restart: Mutex::new((None, None)),
