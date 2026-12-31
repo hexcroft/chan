@@ -23,7 +23,7 @@
         <tr><th></th><th>Standalone terminal</th><th>Workspace window</th></tr>
       </thead>
       <tbody>
-        <tr><td>Terminals, panes, tabs and <code>cs</code></td><td>Yes</td><td>Yes</td></tr>
+        <tr><td>Terminals, VNC tabs, panes, tabs and <code>cs</code></td><td>Yes</td><td>Yes</td></tr>
         <tr><td>File browser and editor</td><td>Over the whole machine, starting at your home directory</td><td>Over the workspace</td></tr>
         <tr><td>Dashboard</td><td>Metrics and About</td><td>Metrics, Workspace, Search and About</td></tr>
         <tr><td>Search, graph and agent teams</td><td>No</td><td>Yes</td></tr>
@@ -33,7 +33,7 @@
   <details class="doc-details">
     <summary>What can a standalone terminal not do?</summary>
     <ul>
-      <li>On Windows a standalone terminal has terminals only, with no file browser or editor.</li>
+      <li>On Windows a standalone terminal has terminals, VNC tabs and Dashboard, with no file browser or editor.</li>
       <li>The file browser never deletes or moves <code>/</code> or your home directory, deletes only files and empty directories, and lists symlinks without opening, copying, moving or deleting them.</li>
       <li><code>cs search</code>, <code>cs graph</code>, <code>cs export</code>, <code>cs terminal team</code> and <code>cs session</code> handover and takeover say they need a workspace window. To open a directory as a workspace, run <code>chan serve PATH</code>.</li>
     </ul>

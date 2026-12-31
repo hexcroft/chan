@@ -18,7 +18,7 @@
 
 <section class="manual-block" id="panes">
   <h2><a class="heading-anchor" href="#panes">Panes, tabs, and sides</a></h2>
-  <p>A window holds panes, and a pane holds tabs: terminals, editors, file browsers, and other apps. Every pane has two sides, A and B, each with its own tabs. The A/B button in the pane's top bar flips between them, and the pane menu beside it opens new tabs, Hybrid Nav, and Close pane.</p>
+  <p>A window holds panes, and a pane holds tabs: terminals, editors, file browsers, VNC sessions, and other apps. Every pane has two sides, A and B, each with its own tabs. The A/B button in the pane's top bar flips between them, and the pane menu beside it opens new tabs, Hybrid Nav, and Close pane.</p>
   <p>When a tab label has keyboard focus, press <kbd>Enter</kbd> or <kbd>Space</kbd> to select it and focus its pane. Activating the label with assistive technology selects the tab; its close button is a separate control and becomes visible when reached with the keyboard, even on an inactive tab.</p>
   <p>Scripted opens leave the active tab and keyboard in place unless passed <code>--focus</code>. An open into side B of a pane whose visible side is empty shows the new tab there without focusing that pane. A pane swap keeps focus with the content that held it, including when the pane named by <code>--pane</code> was not focused.</p>
   <p>The Browser column is chan in a web browser; Same there means the desktop's key for your system.</p>
@@ -52,7 +52,7 @@
         <tr><th>Drop the tab on</th><th>What happens</th></tr>
       </thead>
       <tbody>
-        <tr><td>Another pane's tab strip, or the middle of a pane</td><td>The tab moves there.</td></tr>
+        <tr><td>Another pane's tab strip, or the middle of a pane</td><td>The tab moves there. A terminal or VNC tab keeps its live connection.</td></tr>
         <tr><td>A band along a pane's edge</td><td>The pane splits, and the tab gets the new half.</td></tr>
         <tr><td>A pane in another Chan Desktop window of the same workspace</td><td>The tab moves to that window. A terminal keeps running.</td></tr>
       </tbody>
@@ -161,7 +161,7 @@
     <summary>How do tabs, panes, the title bar and Hybrid Nav behave?</summary>
     <ul>
       <li>With a terminal focused, the split, pane, and tab keys above still reach chan. <kbd>Ctrl+/</kbd>, <kbd>Ctrl+[</kbd>, and <kbd>Ctrl+]</kbd> stay with the shell.</li>
-      <li><kbd>Ctrl+D</kbd> also closes a tab that is not a terminal, on every system. In a terminal it is the shell's end of input; on a terminal whose program has ended it closes the tab.</li>
+      <li><kbd>Ctrl+D</kbd> also closes a tab that is not a terminal or a VNC session, on every system. In a terminal it is the shell's end of input; on a terminal whose program has ended it closes the tab. In a VNC tab it goes to the remote desktop.</li>
       <li>In an empty pane, Close tab and Close window close the pane first. If the pane's other side still holds tabs, the pane flips to them and the A/B button flashes instead.</li>
       <li>On the desktop, closing the last tab of a standalone terminal window closes the window.</li>
       <li>Only a tab from the same window splits a pane at its edge; a tab from another window joins the pane as a tab.</li>
