@@ -56,9 +56,12 @@ pub(crate) async fn ensure<R: tauri::Runtime>(
     fabric: &Fabric,
     proof_epoch: u64,
 ) -> Result<(), String> {
-    let Some(platform) = state.platform.get().filter(|p| p.needs_proxy_cache()) else {
+    let Some(platform) = state.platform.get() else {
         return Ok(());
     };
+    if !platform.needs_proxy_cache() {
+        return fabric.capability();
+    }
     let current = || *state.listener_proof_epoch.lock().unwrap() == proof_epoch;
     if !current() {
         return Err("WebView proxy check superseded".into());
@@ -144,6 +147,77 @@ mod tests {
     use super::*;
     use crate::mobile_auth::{restart_listeners, suspend_mobile};
     use crate::platform::FakePlatform;
+
+    #[tokio::test]
+    async fn failed_native_install_keeps_the_launcher_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(store));
+        let fabric = Fabric::bind_for_mobile().await.unwrap();
+        fabric.set_capability(Err("installation failed".into()));
+        state.gateway_manager.fabric.set(fabric).ok().unwrap();
+        state
+            .platform
+            .set(Arc::new(FakePlatform::default()))
+            .ok()
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(state.clone());
+        assert!(restart_listeners(app.handle(), &state).await.is_err());
+        assert!(!state.listeners_proved.load(Acquire));
+    }
+
+    #[tokio::test]
+    async fn launcher_recovers_when_parking_commits_after_the_cache_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let fabric = Fabric::bind_for_mobile().await.unwrap();
+        fabric.set_capability(Ok(()));
+        fabric.cache_attempted.store(true, Release);
+        state.gateway_manager.fabric.set(fabric).ok().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        *platform.proxy_checks.lock().unwrap() =
+            Some([(false, false), (true, true), (false, true)].into());
+        state.platform.set(platform.clone()).ok().unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let main = crate::runtime_capability::tests::window_at(
+            &app,
+            "main",
+            "https://remote.example.test/notes",
+        );
+        app.manage(state.clone());
+        state.set_defer_mock_commit_for_test(true);
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert!(state.listeners_proved.load(Acquire));
+        assert!(platform
+            .proxy_checks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_empty());
+        assert_eq!(main.url().unwrap(), crate::computers_unavailable_url());
+        assert!(state.has_pending_navigation());
+        state.set_defer_mock_commit_for_test(false);
+        assert!(crate::commit_navigation(
+            app.handle(),
+            &state,
+            &crate::computers_unavailable_url(),
+            None
+        ));
+        assert!(main.url().unwrap() == crate::mobile_auth::mobile_launcher_url(&state).unwrap());
+        assert!(!state.is_computers_error_page());
+    }
 
     #[tokio::test]
     async fn failed_install_and_cache_eviction_park_until_proved() {

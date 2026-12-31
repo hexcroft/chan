@@ -748,6 +748,17 @@ pub(crate) fn commit_navigation<R: tauri::Runtime>(
             navigation::send_main_home(app, &window, state);
         }
     }
+    if res.committed
+        && committed_url.scheme() == "data"
+        && state.platform.get().is_some_and(|p| p.needs_proxy_cache())
+        && state
+            .listeners_proved
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        // Android may commit the unavailable page after the cache proof
+        // already finished. Whichever finishes last returns to the launcher.
+        mobile_auth::reopen_parked_launcher(app, state);
+    }
     res.committed
 }
 

@@ -1070,6 +1070,15 @@ impl AppState {
             .computers_error_page
     }
 
+    /// A delayed return from the native page must never replace a newer navigation.
+    pub(crate) fn parked_launcher_ticket(&self) -> Option<NavigationTicket> {
+        let nav = lock_or_recover(&self.navigation_lock);
+        (nav.committed.computers_error_page && nav.pending.is_none()).then_some(NavigationTicket {
+            page_generation: nav.committed.committed_gen,
+            navigation_epoch: nav.navigation_epoch,
+        })
+    }
+
     /// Record whether the committed page is the native Computers error page.
     pub(crate) fn set_committed_computers_error_page(&self, value: bool) {
         lock_or_recover(&self.navigation_lock)

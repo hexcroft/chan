@@ -3284,25 +3284,7 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
             fabric.set_proxy_loopback_allowed(true);
         }
     }
-    if state.is_computers_error_page() {
-        if let Some(window) = app.get_webview_window("main") {
-            if let Some(state_arc) = app.try_state::<Arc<crate::AppState>>() {
-                let state_for_ui = Arc::clone(state_arc.inner());
-                if let Err(error) = app.run_on_main_thread(move || {
-                    if !state_for_ui.is_computers_error_page() {
-                        return;
-                    }
-                    if let Err(error) = navigate_main_to_launcher(&window, &state_for_ui) {
-                        tracing::warn!(%error, "leaving Computers error page failed");
-                    }
-                }) {
-                    tracing::warn!(%error, "scheduling return from Computers error page failed");
-                }
-            } else {
-                navigate_main_to_launcher(&window, state)?;
-            }
-        }
-    }
+    reopen_parked_launcher(app, state);
 
     // Sample committed remote page and transport generations outside
     // `recovery_event_lock` so lock ordering remains acyclic.
@@ -3463,6 +3445,42 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
         }
     }
     Ok(())
+}
+
+pub(crate) fn reopen_parked_launcher<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+) {
+    let Some(ticket) = state.parked_launcher_ticket() else {
+        return;
+    };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let reopen = move |state: &crate::AppState| {
+        if !state
+            .listeners_proved
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if let Err(error) = navigate_main_to_launcher_with_claim(
+            window.app_handle(),
+            &window,
+            state,
+            crate::state::NavigationClaim::Exact(ticket),
+        ) {
+            tracing::warn!(%error, "leaving Computers error page failed");
+        }
+    };
+    if let Some(state_arc) = app.try_state::<Arc<crate::AppState>>() {
+        let state_for_ui = Arc::clone(state_arc.inner());
+        if let Err(error) = app.run_on_main_thread(move || reopen(&state_for_ui)) {
+            tracing::warn!(%error, "scheduling return from Computers error page failed");
+        }
+    } else {
+        reopen(state);
+    }
 }
 
 pub(crate) fn park_for_listener_failure<R: tauri::Runtime>(
