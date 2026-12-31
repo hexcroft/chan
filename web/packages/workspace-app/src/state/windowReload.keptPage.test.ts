@@ -327,6 +327,27 @@ describe("a reload nobody chose, on a desktop older than the host's question, wh
     });
   });
 
+  test("a failed second reservation leaves no first token to delay the window's next page", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = await writer("a", "A");
+    const { fail, leaving } = await asked(a);
+    expect(reservationKeys()).toEqual([reservationKey(a.id)]);
+    await typeText(a.page, `AA${DISK}`);
+    let refused = 0;
+    watchStorage(manager).writeFault = (key) => {
+      if (key !== reservationKey(a.id)) return undefined;
+      refused++;
+      return full();
+    };
+    fail();
+    const reloads = await leaving;
+    delete (window as W).__TAURI_INTERNALS__;
+    const reserved = reservationKeys();
+    const a2 = await pumpedPage(manager, "a2", DISK, { session: a.page.session });
+
+    expect({ refused, reloads, reserved, text: hubOf(a2).text() }).toEqual({ refused: 1, reloads: 1, reserved: [], text: `AA${DISK}` });
+  });
+
   test("reloads once when a copy keeps that edit, and the window's next page resumes it", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const a = await writer("a", "A");

@@ -473,6 +473,24 @@ async function oldPathGone(sock: FakeSceneSocket, how: "removed" | "refused"): P
 }
 
 describe("a board whose record finds its file gone from the old path", () => {
+  test("a closing lookup cannot settle a held no-file snapshot at its deadline", async () => {
+    const write = spyWrites();
+    spyReads([]);
+    const tab = installBoard();
+    const { client, lookup } = lookingUpFromSource(tab);
+    lookup.frame(echoedSnapshot(lookup, [], { mtime_ns: null }));
+    lookup.readyState = WebSocket.CLOSING;
+    await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + 100);
+    await cmdS(tab);
+    expect(write).not.toHaveBeenCalled();
+    expect(lookup.closedByClient).toBe(false);
+    lookup.closeFromServer(1006);
+    const retry = greetedFollowDial(nextDial(), A, client);
+    retry.frame(echoedSnapshot(retry, []));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(writesOf(write).map((w) => w.text)).toEqual([TYPED]);
+  });
+
   test.each([
     ["a snapshot that holds no file, then removed within the bound", "removed"],
     ["a refused attach whose read of the old path answers 404", "refused"],

@@ -559,6 +559,32 @@ describe("a window showing the same file that may be asleep", () => {
     });
   });
 
+  test.each(["teardown", "lock failure"])("a sweep releases its first grant immediately on %s while a second is pending", async (how) => {
+    plantText({ path: PATH, id: "x1", keyGen: null, text: "one\n" });
+    plantText({ path: PATH, id: "x2", keyGen: null, text: "two\n" });
+    const b = await openPage(manager, "b", { sync: true });
+    const open = gate(b, ["x2"]);
+    const loading = await startLoad(b);
+    const holders = () => [manager.holder(name("x1")), manager.holder(name("x2"))];
+    expect(holders()).toEqual(["b", "b"]);
+    if (how === "teardown") {
+      b.close();
+    } else {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      b.faults.request = "throw";
+      await b.copies.pageLockManager()!.take(name("other"), {}, { ifAvailable: true });
+      expect(b.copies.failedMidLife()).toBe(true);
+    }
+    await settle(b);
+    const beforeSecond = holders();
+    open.x2!();
+    await loading.ended;
+    await settle(b);
+
+    expect(beforeSecond).toEqual([null, "b"]);
+    expect(holders()).toEqual([null, null]);
+  });
+
   // The load asks for every copy of its path at once and acts on none before each request is answered, so one answer may wait on another across the page's sleep.
   for (const when of ["after", "before"] as const) {
     test(`whose load is granted the writer's reserved copy ${when} it is told it may sleep, its request for another copy still unanswered, gives the writer's id back at once and unread: the writer's next page resumes the copy inside the grace`, async () => {

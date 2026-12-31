@@ -43,7 +43,7 @@ async function dial(proxy) {
   return socket;
 }
 
-test("the push read is the redial's as the relay holds it, while the page's record still ends at the cut push", async (t) => {
+async function relay(t) {
   const up = await upstream();
   const proxy = await startDocHoldProxy({ targetUrl: up.url, deadlineMs: 3000 });
   const sockets = [];
@@ -53,6 +53,35 @@ test("the push read is the redial's as the relay holds it, while the page's reco
     await up.close();
   });
   const { arm, taken } = holdPush(proxy, { id: "hold-landing-push", path: DOC, connection: 2, deadlineMs: 3000 });
+  return { up, proxy, sockets, arm, taken };
+}
+
+test("a disconnect before forwarding leaves only the redial's three entries at the relay", async (t) => {
+  const { up, proxy, sockets, arm, taken } = await relay(t);
+  const cut = proxy.armFrame({ path: DOC, direction: "client->server", type: "push", connection: 1, action: "disconnect" });
+  const first = await dial(proxy);
+  sockets.push(first);
+  const closed = once(first, "close");
+  first.send(JSON.stringify(push("c1", 1)));
+  await cut.waitForHit(1, 2000);
+  await closed;
+  assert.equal(taken(), null);
+  const redial = await dial(proxy);
+  sockets.push(redial);
+  const run = push("c1", 1, 2, 3);
+  redial.send(JSON.stringify(run));
+  await arm.waitForHeld(1, 2000);
+  assert.deepEqual(up.heard, []);
+  assert.deepEqual(taken(), { connection: 2, frame: run });
+  assert.equal(redialRunFailure(taken(), "c1"), null);
+  assert.equal(arm.release(), 1);
+  for (const until = Date.now() + 2000; !up.heard.length && Date.now() < until;) await sleep(10);
+  assert.deepEqual(up.heard, [run]);
+  proxy.verifyArms();
+});
+
+test("the push read is the redial's as the relay holds it, while the page's record still ends at the cut push", async (t) => {
+  const { up, proxy, sockets, arm, taken } = await relay(t);
   // The page's record of what it sent: X's push on the first socket is in it, the redial's push not yet.
   const pageSent = [];
   const first = await dial(proxy);

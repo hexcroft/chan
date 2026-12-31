@@ -329,6 +329,9 @@ function scheduleRefresh(): void {
 
 function dropClaim(c: Claim): void {
   c.ended = true;
+  // A grant can be parked here until the rest of a sweep answers.
+  sweepGrants.get(c)?.release();
+  sweepGrants.delete(c);
   c.take?.abort();
   c.take = null;
   if (c.retry !== null) clearTimeout(c.retry);
@@ -1324,7 +1327,7 @@ function takeNow(claim: Claim): Promise<Hold | null> {
       clearTimeout(timer);
       if (!counted) {
         if (claim.take === asking) claim.take = null;
-        if (hold !== null && doubtArmed()) {
+        if (hold !== null && (claim.ended || doubtArmed())) {
           hold.release();
           resolve(null);
           return;

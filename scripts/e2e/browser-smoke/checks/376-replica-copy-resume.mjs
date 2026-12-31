@@ -94,12 +94,9 @@ const SPENT_PREFIX = "chan:recovery-spent:";
 const RESTORE = "Restore copy (may overwrite others' edits)";
 const KEEP_MINE = "Keep my edits";
 // From FileEditorTab.svelte: the wait behind another window's hold, and the
-// seven-day copy of the text a question's answer did not choose. A thawed
-// holder that finds its copy taken first says it waits on the owner of the
-// name it attaches under, then on the copy's hold: either is its wait.
-const SUSPENDED = "Another window of this browser still holds some of this tab's earlier edits";
+// seven-day copy of the text a question's answer did not choose.
 const AWAITING = "Sending this tab's edits waits until another window of this browser lets go of them";
-const isWait = (x) => x.kind === "banner" && (x.text.startsWith(SUSPENDED) || x.text.startsWith(AWAITING));
+const isWait = (x) => x.kind === "banner" && x.text.startsWith(AWAITING);
 const NOT_CHOSEN = "This is the text you did not choose";
 const WAIT_BUTTONS = ["Keep my text as a copy", "Download"];
 const NOT_CHOSEN_BUTTONS = [RESTORE, "Discard recovery copy"];
@@ -818,7 +815,7 @@ async function stealLeg(ctx, record, mode, out) {
         ((await readHubs(a.page)) ?? []).find((h) => h.awaitingOwner === fId) ?? null, () => readHubs(a.page));
       out.waitingReading = { status: waiting.status, queue: waiting.queue.map((u) => ({ client: u.client === fId ? "F" : "fresh", seq: u.seq })) };
       const shown = await until("the holder's wait shown", 10_000, async () => (await seenOn(a.page)).find(isWait), () => seenOn(a.page));
-      out.waitShown = { wait: shown.text.startsWith(SUSPENDED) ? "suspended" : "awaiting", buttons: shown.buttons };
+      out.waitShown = { wait: "awaiting", buttons: shown.buttons };
       // Every attach the holder made while the other window held F, read
       // just before that window lets go of it.
       const underSteal = attachesOf(a.wire, doc, thawAt);
@@ -840,7 +837,7 @@ async function stealLeg(ctx, record, mode, out) {
       }, () => readSpent(a.page, fId));
       out.spent = { format: spent.format, upTo: spent.upTo, queuedUpTo: upTo };
 
-      // What the holder may show: its wait, in either wording, and in the
+      // What the holder may show: its wait and in the
       // unspent case the one question an unknown outcome asks and the
       // seven-day copy of the text its answer did not choose.
       const allowed = (x) =>

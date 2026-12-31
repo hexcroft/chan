@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
-import { setFetchImpl } from "../api/transport";
+import { setFetchImpl, setGatewayCsrfTokenReader } from "../api/transport";
 import type { FileResponse, MoveResponse } from "../api/types";
 import {
   bindFakeCanvas,
@@ -110,6 +110,7 @@ afterEach(() => {
   resetSceneSyncForTests();
   removeSceneSockets();
   setFetchImpl(null);
+  setGatewayCsrfTokenReader(null);
   resetLayout([]);
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -338,7 +339,33 @@ describe("a board's claims once a Cmd+S in Source lands, with no move", () => {
   });
 });
 
-describe("a board's claims changed after a write of its text went out", () => {
+describe("a board's claims changed after a save took its text", () => {
+  test("a pick while the first write waits for CSRF hydration survives an unflushed answer for the earlier text", async () => {
+    const route = filesRoute(UNFLUSHED);
+    const tab = installBoard();
+    const { session, canvas, sock } = liveBoard(tab);
+    session.degrade();
+    pick(canvas, RED);
+    readTab(tab.id)!.content = BLUE_TEXT;
+    let hydrate!: (token: string) => void;
+    setGatewayCsrfTokenReader(() => new Promise<string>((resolve) => { hydrate = resolve; }));
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(route.puts).toEqual([]);
+    pick(canvas, GREEN);
+    hydrate("ready");
+    await saving;
+    expect(route.puts).toEqual([{ path: A, text: BLUE_TEXT }]);
+    sock.frame({ type: "update", version: 7, elements: [], appState: BLUE });
+    sock.closeFromServer(1006);
+    const next = nextDial();
+    next.open();
+    next.hello();
+    next.frame(echoedSnapshot(next, [], { appState: BLUE, version: 7 }));
+
+    expect(pushedOn(next)).toEqual([GREEN]);
+  });
+
   test.each([
     ["green, the same key", GREEN, { ...BLUE, ...GREEN }],
     ["the grid, another key", GRID, { ...BLUE, ...GRID }],
@@ -861,6 +888,34 @@ describe("the background a board shows once a write of its text that names the a
 
   /// The write's own update at version 7: the stroke it changed, and no appState, since its text named the background the authority held.
   const ownUpdate = { type: "update", version: 7, elements: [sceneElement("stroke")] };
+
+  test("the stroke's ack alone reaches the version of a no-op write and clears the retired red background", async () => {
+    const tab = installBoard();
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid: false });
+    const from = canvas.updates.length;
+    await answer();
+    expect(canvas.updates.slice(from)).toEqual([]);
+    sock.frame({ type: "push-ok", changed: true, version: 7 });
+
+    expect(canvas.updates.slice(from).map((u) => u.appState)).toEqual([WHITE]);
+    expect(pushedOn(sock)).toEqual([undefined]);
+  });
+
+  test("the ack of green hands the board the grid picked while green was on the wire", async () => {
+    const tab = installBoard();
+    const { canvas, sock, answer } = await whiteHeldOverQueuedRed(tab, { grid: false });
+    await answer();
+    sock.frame({ type: "push-ok", changed: false, version: 6 });
+    pick(canvas, GREEN);
+    sock.frame(ownUpdate);
+    pick(canvas, GRID);
+    sock.frame({ type: "retry-push", replace: "7" });
+    expect(pushedOn(sock)).toEqual([undefined, GREEN, GREEN]);
+    const from = canvas.updates.length;
+    sock.frame({ type: "push-ok", changed: true, version: 8 });
+
+    expect(canvas.updates.slice(from).map((u) => u.appState)).toEqual([{ ...GREEN, ...GRID }]);
+  });
 
   /// The stroke's push challenged and acked, the push that waited acked where `grid` (it sends the grid), and a clean flush; then a peer's stroke.
   function drainThenPeer(sock: FakeSceneSocket, grid: boolean): void {
@@ -2527,6 +2582,35 @@ describe("a board's scene frames that come behind an echoed first snapshot with 
 
   /// What the tab says of its file (`tabWord`) and whether it reads saved.
   const savedWord = (tab: FileTab) => ({ ...tabWord(tab), saved: readTab(tab.id)?.content === readTab(tab.id)?.saved });
+
+  test("a buffered update on the closing socket cannot regress a fallback write's version", async () => {
+    const route = filesRoute({ status: 200, body: { mtime: 4, mtime_ns: "4000000000", authority_version: 10 } }, true);
+    const { tab, canvas, session, next } = staleSnapshotHeld([]);
+    session.degrade();
+    readTab(tab.id)!.content = BLUE_TEXT;
+    const saving = saveTabByPerson(readTab(tab.id)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(route.puts).toEqual([{ path: A, text: BLUE_TEXT }]);
+    next.readyState = WebSocket.CLOSING;
+    route.release();
+    await saving;
+    const landed = savedWord(tab);
+    expect(landed.version).toBe(10);
+    const from = canvas.updates.length;
+    next.frame({ type: "update", version: 3, elements: [sceneElement("stale")] });
+    next.closeFromServer(1006);
+
+    expect(savedWord(tab)).toEqual(landed);
+    expect(canvas.updates.slice(from)).toEqual([]);
+  });
+
+  test("closing a socket cancels the held snapshot's timer and arms only the redial", () => {
+    const { next } = staleSnapshotHeld([]);
+    const armed = vi.getTimerCount();
+    next.closeFromServer(1006);
+    expect(vi.getTimerCount()).toBe(armed);
+    expect(nextDial()).not.toBe(next);
+  });
 
   /// After a write or a resolution's answer landed as the server closes `next`, with `armed` timers armed just before it: how many timers the landing ended, what the tab says of its file (`savedWord`) at the landing, once the no-file bound has passed with the close not yet heard and once the close is heard, the snapshots the board was handed meanwhile, the writes put since the landing, and the sockets dialed once the close is heard.
   async function pastBoundThenClosed(tab: FileTab, canvas: FakeCanvas, next: FakeSceneSocket, puts: () => number, armed: number) {

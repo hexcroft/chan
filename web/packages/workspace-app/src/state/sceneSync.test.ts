@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-// sceneSync behavior pins: the capability probe, the push pump (coalescing + ack-based saved), snapshot/update fan-in through the canvas binding seam, presence, degrade-to-classic and the save funnel. The wire shapes match the serde pins in crates/chan-server/src/routes/scene.rs.
+// sceneSync behavior pins: the capability probe, the push pump (coalescing + ack-based saved), snapshot/update fan-in through the canvas binding seam, presence, degrade-to-classic and the save funnel. The wire shapes match the serde pins in crates/chan-server/src/path_gate/session/scene.rs.
 
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 import { flushSync } from "svelte";
@@ -173,7 +173,7 @@ const DISK_SIDE_MTIME = "1500000000";
 const DISK_SIDE_NAME = "1500150015001500";
 
 /// A snapshot as chan-server sends it (`ServerFrame::Snapshot` in
-/// routes/scene.rs), which always says whether the authority holds a disk
+/// path_gate/session/scene.rs), which always says whether the authority holds a disk
 /// conflict and, while it holds one, names the disk side that conflict
 /// holds: the file's time (`conflict_disk_mtime_ns`, null for a gone file)
 /// and the side's name (`conflict_disk_side`). A test sets both undefined

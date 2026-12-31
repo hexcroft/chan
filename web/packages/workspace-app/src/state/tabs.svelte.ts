@@ -9892,12 +9892,12 @@ export type LiveSessionKind = {
   /// write says why on the tab's save line. A life the kind keeps nothing for
   /// answers false.
   holdsClassicWrite?: (tabId: string, lifetime: string, saveHere: boolean) => boolean;
-  /// A classic write of tab `tabId`'s text, of life `lifetime`, goes out now,
-  /// once per request sent. The kind answers a token of its own, opaque here,
+  /// A classic write takes tab `tabId`'s text, of life `lifetime`, now.
+  /// The kind answers a token of its own, opaque here,
   /// that the write's answer hands back to it alone (`sourceWriteTaken`), or
   /// null for a life it keeps nothing for. A drawing's fences the write with
   /// the claim revision of the life's board.
-  sourceWriteSent?: (tabId: string, lifetime: string) => unknown;
+  sourceWriteCaptured?: (tabId: string, lifetime: string) => unknown;
   /// The write `token` fenced reached the tab of its life at the address and
   /// renames it was sent over, holding the text of the load it held then: it
   /// landed (`written`), or a live session took it and could not write the
@@ -9943,7 +9943,7 @@ const bufferEndedHooks: ((tabId: string) => void)[] = [];
 const bufferReplacedHooks: ((tabId: string, lifetime: string) => void)[] = [];
 const classicWriteHolds: ((tabId: string, lifetime: string, saveHere: boolean) => boolean)[] = [];
 /// Each kind's fence of a classic write, its two members kept as one pair, so a token goes back to the kind that made it.
-const sourceWriteFences: { sent: (tabId: string, lifetime: string) => unknown; taken: (token: unknown, outcome: SourceWriteOutcome) => void }[] = [];
+const sourceWriteFences: { capture: (tabId: string, lifetime: string) => unknown; taken: (token: unknown, outcome: SourceWriteOutcome) => void }[] = [];
 const moveHandleQueries: ((tabId: string) => BoardMoveHandle | null)[] = [];
 const boardStopQueries: ((tabId: string, lifetime: string) => boolean)[] = [];
 const moveHintHooks: ((tabId: string, handle: BoardMoveHandle, evidence: "provisional" | "none", binds: boolean) => boolean)[] = [];
@@ -9967,11 +9967,11 @@ function sameBoard(a: BoardMoveHandle | null, b: BoardMoveHandle | null): boolea
 /// The tokens the kinds fence a classic write with, each beside its kind's fence.
 type SourceWriteTokens = { taken: (token: unknown, outcome: SourceWriteOutcome) => void; token: unknown }[];
 
-/// Fence a classic write of `t`'s text as its request goes out (`LiveSessionKind.sourceWriteSent`).
+/// Fence a classic write as it takes `t`'s text (`LiveSessionKind.sourceWriteCaptured`).
 function fenceSourceWrite(t: FileTab): SourceWriteTokens {
   const tokens: SourceWriteTokens = [];
   for (const fence of sourceWriteFences) {
-    const token = fence.sent(t.id, t.tabLifetimeId);
+    const token = fence.capture(t.id, t.tabLifetimeId);
     if (token !== null) tokens.push({ taken: fence.taken, token });
   }
   return tokens;
@@ -10028,7 +10028,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
   if (kind.bufferReplaced) bufferReplacedHooks.push(kind.bufferReplaced);
   if (kind.holdsClassicWrite) classicWriteHolds.push(kind.holdsClassicWrite);
-  if (kind.sourceWriteSent && kind.sourceWriteTaken) sourceWriteFences.push({ sent: kind.sourceWriteSent, taken: kind.sourceWriteTaken });
+  if (kind.sourceWriteCaptured && kind.sourceWriteTaken) sourceWriteFences.push({ capture: kind.sourceWriteCaptured, taken: kind.sourceWriteTaken });
   if (kind.moveHandle) moveHandleQueries.push(kind.moveHandle);
   if (kind.boardStopped) boardStopQueries.push(kind.boardStopped);
   if (kind.moveHinted) moveHintHooks.push(kind.moveHinted);
@@ -10420,6 +10420,9 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   }
   const path = live.path;
   const sourceContent = live.content;
+  // Hashing, CSRF hydration and a draft's retry may all yield. A pick
+  // made while they wait is absent from this body and must survive it.
+  const fenced = fenceSourceWrite(live);
   const stripOnSave = editorToolsPrefs.stripTrailingWhitespaceOnSave;
   // The write sends the stripped text, which the tab takes once the write lands: a write that fails changes nothing in the tab.
   const content = stripOnSave ? stripTrailingWhitespaceText(sourceContent) : sourceContent;
@@ -10499,8 +10502,6 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   let sent = false;
   // Why the request was last refused as it was about to go out, set by `admitted` below.
   let refusal = null as ClassicWriteRefusal;
-  // The kinds' fences of the request last sent, set by `admitted` below.
-  let fenced: SourceWriteTokens = [];
   const writeAnswered = (): void => {
     if (!out) return;
     out = false;
@@ -10527,9 +10528,6 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       if (refusal !== null) return false;
       sent = true;
       classicRequestsSent.add(live.tabLifetimeId);
-      // Fenced in the turn that sends it, once per request: a draft's retry
-      // is fenced again, and its answer is the retry's.
-      fenced = fenceSourceWrite(live);
       return true;
     };
     const r = await decidingStale(path, () => admittedWrite(admitted, () =>
