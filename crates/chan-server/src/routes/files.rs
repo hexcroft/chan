@@ -387,12 +387,12 @@ pub(crate) fn ndjson_error_bytes(error: String) -> Bytes {
 
 pub(crate) fn download_filename(path: &str) -> String {
     let raw = path
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .find(|segment| !segment.is_empty())
         .unwrap_or("download");
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch == '"' || ch == '\\' || ch == ':' || ch.is_control() {
+        if ch == '"' || ch == ':' || ch.is_control() {
             out.push('_');
         } else {
             out.push(ch);

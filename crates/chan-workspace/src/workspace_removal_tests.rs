@@ -526,7 +526,8 @@ fn drift_since_the_plan_is_a_write_conflict_with_nothing_moved() {
 
     f.write("a.md", "alpha");
     let (reservation, plan) = f.reserve_and_plan("a.md");
-    std::fs::remove_file(f.abs("a.md")).unwrap();
+    // Keep the original inode allocated so the replacement cannot reuse it.
+    std::fs::rename(f.abs("a.md"), f.abs("a-old.md")).unwrap();
     f.write("a.md", "another");
     let (renamed, _hooks) = note_renames(&f, plan.path());
     assert_drift(&f, f.ws().remove_planned(&plan, reservation).unwrap_err());
@@ -536,6 +537,7 @@ fn drift_since_the_plan_is_a_write_conflict_with_nothing_moved() {
         plan.path()
     );
     assert_eq!(std::fs::read(f.abs("a.md")).unwrap(), b"another");
+    assert_eq!(std::fs::read(f.abs("a-old.md")).unwrap(), b"alpha");
     assert!(hidden_names(f.workspace.root()).is_empty());
 }
 

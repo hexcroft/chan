@@ -120,10 +120,7 @@ impl MiniWorkspace {
         // read a raw string while the filesystem acts on the normalized one,
         // so `home/user/` or `home/./user` would slip past a guard keyed on
         // `home/user` and still resolve to it.
-        let Some(canonical) = validated.to_str() else {
-            return Err(ChanError::PathEscape);
-        };
-        Ok(canonical.to_string())
+        Ok(fs_ops::rel_path_text(&validated))
     }
 
     /// Validate a wire directory query into its canonical form: `""` and
@@ -951,6 +948,19 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let escaped = MiniWorkspace::open(&fx.root, outside.path(), 1024);
         assert!(escaped.is_err(), "a start outside the root is refused");
+    }
+
+    #[test]
+    fn wire_rel_uses_slashes_between_components() {
+        let fx = fixture();
+        assert_eq!(
+            fx.mini.wire_rel("./home//user/./note.md").unwrap(),
+            "home/user/note.md"
+        );
+        #[cfg(windows)]
+        assert_eq!(fx.mini.wire_rel(r"home\user").unwrap(), fx.mini.start_rel());
+        #[cfg(unix)]
+        assert_eq!(fx.mini.wire_rel(r"home\user").unwrap(), r"home\user");
     }
 
     #[test]

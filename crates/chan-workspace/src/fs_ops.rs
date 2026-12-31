@@ -3513,11 +3513,12 @@ pub(crate) mod xattr_removal_refusal {
 fn apply_metadata_in(file: &cap_std::fs::File, rel: &Path, preserved: Option<PreservedMeta>) {
     use std::os::unix::fs::PermissionsExt;
     let Some(p) = preserved else { return };
+    // A read-only mode would deny writes to user attributes on Linux.
+    write_xattrs_via_fd(file, rel, &p.xattrs);
     let perms = cap_std::fs::Permissions::from_std(std::fs::Permissions::from_mode(p.mode));
     if let Err(e) = file.set_permissions(perms) {
         tracing::warn!(?rel, mode = %format!("{:o}", p.mode), ?e, "apply_metadata_in: chmod failed");
     }
-    write_xattrs_via_fd(file, rel, &p.xattrs);
 }
 
 #[cfg(not(unix))]
@@ -3541,6 +3542,15 @@ fn remove_lost_xattrs_in(
     let (Some(given), Some(captured)) = (given, captured) else {
         return Ok(());
     };
+    // An ahead sync can leave the temporary read-only. Updating its
+    // attributes needs owner access until apply_metadata_in sets the mode.
+    if given.mode & 0o200 == 0 && given.xattrs != captured.xattrs {
+        use std::os::unix::fs::PermissionsExt as _;
+        let writable = cap_std::fs::Permissions::from_std(std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = file.set_permissions(writable) {
+            tracing::debug!(?e, "cannot make staged temporary writable for xattrs");
+        }
+    }
     let lost: Vec<&std::ffi::OsStr> = given
         .xattrs
         .iter()
@@ -4421,6 +4431,45 @@ mod tests {
             ("after the chmod".to_string(), "600".to_string()),
             "(text, mode) after a chmod while the body streamed"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_staged_replace_keeps_user_attributes_across_read_only_mode_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = workspace_fixture();
+        let key = "user.chan.test";
+        for (name, ahead, final_mode) in [
+            ("lock.md", 0o644, 0o444),
+            ("unlock.md", 0o444, 0o644),
+            ("relock.md", 0o444, 0o444),
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(&path, "old").unwrap();
+            let mut staged = workspace
+                .stage_atomic_stream(name, AtomicWriteKind::Text, |sink| sink.write_chunk(b"new"))
+                .unwrap();
+            let set_mode = |mode| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            xattr::set(&path, key, b"before").expect("the test filesystem takes user attributes");
+            set_mode(ahead);
+            workspace.sync_staged_replace(&mut staged).unwrap();
+
+            set_mode(0o644);
+            xattr::set(&path, key, b"after").unwrap();
+            set_mode(final_mode);
+            assert!(matches!(
+                workspace.commit_staged(staged).unwrap(),
+                Committed::Written { .. }
+            ));
+
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, final_mode, "{name}");
+            assert_eq!(xattr::get(&path, key).unwrap().unwrap(), b"after", "{name}");
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
