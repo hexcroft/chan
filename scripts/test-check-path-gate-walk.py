@@ -7930,6 +7930,11 @@ class PatternPipesPairIntoNoClosureTests(PinCase):
         walk._closure_spans(trees, next(position for position, tree in enumerate(trees) if walk._is_punct(tree, "|")), [], spans)
         return spans
 
+    def test_pattern_type_arguments_must_balance(self) -> None:
+        self.assertTrue(walk._valid_pattern(trees_of("Some::<Vec<u8>>")))
+        self.assertFalse(walk._valid_pattern(trees_of("Some::<u8>>")))
+        self.assertFalse(walk._valid_pattern(trees_of("Some::<Vec<u8>")))
+
     def test_an_or_pattern_pipe_pairs_with_no_guard_or_scrutinee_pipe(self) -> None:
         self.assertWrapperValues({
             "a placed match with a turbofish comma in the guard": [
