@@ -239,6 +239,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_content_termination_rechecks_proxy_cache_on_the_ui_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, platform) = recovery_fixture(&dir).await;
+        *platform.proxy_checks.lock().unwrap() = Some([(false, true)].into());
+        let main = crate::runtime_capability::tests::window_at(
+            &app,
+            "main",
+            "https://remote.example.test/page?lib=lib-example",
+        );
+        state.set_committed_url_for_test(Some(main.url().unwrap()));
+        state.web_content_termination.lock().unwrap().pending_gen = Some(state.committed_gen());
+        let fabric = state.gateway_manager.fabric.get().unwrap().clone();
+        *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+            // Proof can still read true while the proxy is revoking the cache.
+            fabric.cache_ready.store(false, Release);
+            job();
+            Ok(())
+        }));
+
+        crate::reload_terminated_main_after_resume(app.handle(), &state).await;
+        state.main_thread_dispatch_hook.lock().unwrap().take();
+        state.cancel_listener_recovery();
+        assert_eq!(main.url().unwrap(), crate::computers_unavailable_url());
+        assert!(state.is_computers_error_page());
+        assert_eq!(
+            crate::boot::boot_page_url(&state).unwrap(),
+            crate::computers_unavailable_url()
+        );
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert!(main.url().unwrap() == crate::mobile_auth::mobile_launcher_url(&state).unwrap());
+        assert!(!state.is_computers_error_page());
+    }
+
+    #[tokio::test]
+    async fn terminated_remote_parks_despite_reload_guard_and_reopens_on_late_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, platform) = recovery_fixture(&dir).await;
+        assert!(!platform.needs_proxy_cache());
+        let main = crate::runtime_capability::tests::window_at(
+            &app,
+            "main",
+            "https://remote.example.test/page?lib=lib-example",
+        );
+        state.set_committed_url_for_test(Some(main.url().unwrap()));
+        let ticket = state.capture_navigation_ticket();
+        let fabric = state.gateway_manager.fabric.get().unwrap();
+        assert!(state.arm_non_parking_reload(
+            ticket,
+            state.suspend_epoch.load(Acquire),
+            Some(fabric.resume_ticket())
+        ));
+        state.web_content_termination.lock().unwrap().pending_gen = Some(ticket.page_generation);
+        state.embedded().unwrap().stop_listener_for_test().await;
+        state.set_defer_mock_commit_for_test(true);
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert!(state.listeners_proved.load(Acquire));
+        assert_eq!(main.url().unwrap(), crate::computers_unavailable_url());
+        assert!(state.has_pending_navigation());
+        state.set_defer_mock_commit_for_test(false);
+        assert!(crate::commit_navigation(
+            app.handle(),
+            &state,
+            &crate::computers_unavailable_url(),
+            None
+        ));
+        assert!(main.url().unwrap() == crate::mobile_auth::mobile_launcher_url(&state).unwrap());
+        assert!(!state.is_computers_error_page());
+        assert!(!state.has_pending_web_content_termination());
+    }
+
+    #[tokio::test]
     async fn ios_late_park_commit_reopens_the_proved_launcher() {
         let dir = tempfile::tempdir().unwrap();
         let (app, state, platform) = recovery_fixture(&dir).await;

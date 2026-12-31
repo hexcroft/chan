@@ -3169,7 +3169,11 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
             .store(false, std::sync::atomic::Ordering::Release);
     }
     if proxy_unsafe || embedded_unsafe {
-        if park_on_failure && !state.is_non_parking_reload_active() {
+        // Reload protection belongs to a live editor. A terminated WebView
+        // has no page left to show while listeners are being repaired.
+        if state.has_pending_web_content_termination()
+            || (park_on_failure && !state.is_non_parking_reload_active())
+        {
             let failure = if proxy_unsafe {
                 ListenerFailure::Proxy
             } else {
@@ -3491,7 +3495,7 @@ pub(crate) fn reopen_parked_launcher<R: tauri::Runtime>(
         return;
     };
     let reopen = move |state: &crate::AppState| {
-        if !state.listeners_proved.load(SeqCst) {
+        if !state.webview_transport_ready() {
             return;
         }
         if let Err(error) = navigate_main_to_launcher_with_claim(
@@ -3534,8 +3538,11 @@ pub(crate) fn park_for_listener_failure<R: tauri::Runtime>(
     let park_on_ui = move |window: &tauri::WebviewWindow<R>, state: &crate::AppState| {
         // A queued park can outlive the failure. While the cache is missing,
         // even a concurrent reload must give way to the unavailable page.
-        if state.listeners_proved.load(SeqCst)
-            || (failure != ListenerFailure::ProxyCache && state.is_non_parking_reload_active())
+        let terminated = state.has_pending_web_content_termination();
+        if state.webview_transport_ready()
+            || (!terminated
+                && failure != ListenerFailure::ProxyCache
+                && state.is_non_parking_reload_active())
         {
             return;
         }
@@ -3543,10 +3550,7 @@ pub(crate) fn park_for_listener_failure<R: tauri::Runtime>(
             .committed_url()
             .or_else(|| window.url().ok())
             .is_some_and(|url| crate::is_remote_devserver_page(state, &url));
-        if failure != ListenerFailure::Embedded
-            || !remote_page
-            || state.has_pending_web_content_termination()
-        {
+        if failure != ListenerFailure::Embedded || !remote_page || terminated {
             crate::show_computers_unavailable_on_ui_thread(window, state);
         }
     };
@@ -4150,11 +4154,7 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
                 active_suspend_epoch,
             )
             .await;
-            let started_gateway_ids: Vec<&str> = started_jobs
-                .iter()
-                .map(|job| job.gateway_id.as_str())
-                .collect();
-            crate::reload_terminated_main_after_resume(app, state, &started_gateway_ids).await;
+            crate::reload_terminated_main_after_resume(app, state).await;
             ForegroundResumeInner::Complete(started_jobs)
         }
         Err(StartRecoveryError::Failed(error)) => {
@@ -4184,8 +4184,10 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
                 }),
             )
             .await;
-            if committed_gateway_id_for_main(app, state).is_none() {
-                crate::reload_terminated_main_after_resume(app, state, &[]).await;
+            if let Some(id) = committed_gateway_id_for_main(app, state) {
+                crate::fallback_terminated_main_to_computers(app, state, &id).await;
+            } else {
+                crate::reload_terminated_main_after_resume(app, state).await;
             }
             ForegroundResumeInner::RecoveryFailed(error)
         }
@@ -4821,6 +4823,61 @@ mod tests {
         assert_eq!(first, Ok(RecoveryCommandResult::recovered()));
         assert_eq!(second, Ok(RecoveryCommandResult::recovered()));
         assert_eq!(state.recovery_runs.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn web_content_termination_after_resume_bounds_an_already_running_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let fabric = crate::wireguard::tests::fabric().await;
+        state.gateway_manager.fabric.set(fabric).ok().unwrap();
+        state.listeners_proved.store(true, SeqCst);
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(state.clone());
+        let origin = "https://wake.example.test";
+        let main = crate::runtime_capability::tests::window_at(&app, "main", origin);
+        state.set_committed_url_for_test(Some(main.url().unwrap()));
+        let id = crate::gateway::synthesized_row_id("gw-fb", "alice", &"d".repeat(64));
+        state.set_committed_last_remote_origin(Some((origin.into(), id)));
+        let (_send, first) = watch::channel(None);
+        state.recovery_jobs.lock().unwrap().insert(
+            "gw-fb".into(),
+            RecoveryJob {
+                job_id: 1,
+                generation: 0,
+                suspend_epoch: 0,
+                target_origin: Some(origin.into()),
+                cancel: CancellationToken::new(),
+                first,
+                finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        // The resume hook has already run. No worker completion or second
+        // foreground notification will wake this page.
+        assert!(!crate::reload_terminated_main_after_resume(app.handle(), &state).await);
+        let (send, mut queued) = tokio::sync::mpsc::unbounded_channel();
+        *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+            send.send(job).map_err(|_| "UI closed".to_string())
+        }));
+        assert!(!crate::on_main_web_content_process_terminated_for_app(
+            app.handle(),
+            &state
+        ));
+        let fallback = tokio::time::timeout(Duration::from_secs(2), queued.recv())
+            .await
+            .expect("the timeout must dispatch even when the worker stalls")
+            .unwrap();
+        fallback();
+        assert!(main.url().unwrap() == mobile_launcher_url(&state).unwrap());
+        assert!(!state.has_pending_web_content_termination());
     }
 
     #[tokio::test]

@@ -751,9 +751,7 @@ pub(crate) fn commit_navigation<R: tauri::Runtime>(
     if res.committed
         && committed_url.scheme() == "data"
         && *committed_url == computers_unavailable_url()
-        && state
-            .listeners_proved
-            .load(std::sync::atomic::Ordering::SeqCst)
+        && boot::launcher_ready(state)
     {
         // The listener proof and the native page commit can finish in either
         // order. The later one must see the other before it tries to reopen.
@@ -1224,10 +1222,13 @@ pub(crate) fn on_main_web_content_process_terminated_for_app<R: tauri::Runtime>(
     let suspended = state
         .mobile_suspended
         .load(std::sync::atomic::Ordering::SeqCst);
-    let proved = state
-        .listeners_proved
-        .load(std::sync::atomic::Ordering::SeqCst);
+    let proved = state.webview_transport_ready();
     if suspended || !proved {
+        if !suspended {
+            // The last listener check may have spared a remote editor
+            // before WebKit reported that its process was gone.
+            mobile_auth::schedule_listener_recovery(app);
+        }
         tracing::warn!(
             committed_gen = dead_gen,
             suspended,
@@ -1236,15 +1237,8 @@ pub(crate) fn on_main_web_content_process_terminated_for_app<R: tauri::Runtime>(
         );
         return false;
     }
-    if let Some(gw_id) = mobile_auth::committed_gateway_id_for_main(app, state) {
-        if mobile_auth::is_gateway_recovery_in_flight(state, &gw_id) {
-            tracing::warn!(
-                committed_gen = dead_gen,
-                gateway = %gw_id,
-                "main WebContent process terminated while gateway recovery is running; deferring reload"
-            );
-            return false;
-        }
+    if defer_for_gateway_recovery(app, state, dead_gen) {
+        return false;
     }
     tracing::warn!(
         committed_gen = dead_gen,
@@ -1279,12 +1273,42 @@ pub(crate) async fn reload_terminated_main_for_gateway<R: tauri::Runtime>(
     reload_terminated_main_inner(app, state, dead_gen).await
 }
 
-/// Reload `"main"` after foreground listener proof completes unless `"main"` is
-/// waiting on an in-flight WireGuard recovery worker for its gateway.
+// The termination callback can arrive on either side of the resume hook.
+// Bind the timeout to the document and foreground run that started it.
+fn defer_for_gateway_recovery<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    dead_gen: u64,
+) -> bool {
+    let Some(id) = mobile_auth::committed_gateway_id_for_main(app, state) else {
+        return false;
+    };
+    if !mobile_auth::is_gateway_recovery_in_flight(state, &id) {
+        return false;
+    }
+    let epoch = state
+        .suspend_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let app = app.clone();
+    let state = Arc::clone(state);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(WEB_CONTENT_TERMINATION_GATEWAY_FALLBACK_TIMEOUT).await;
+        if state
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == epoch
+            && state.has_pending_web_content_termination()
+            && state.committed_gen() == dead_gen
+        {
+            navigate_terminated_main(&app, &state, dead_gen, TerminationTarget::Computers).await;
+        }
+    });
+    true
+}
+
 pub(crate) async fn reload_terminated_main_after_resume<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
-    started_gateway_ids: &[&str],
 ) -> bool {
     let pending = state
         .web_content_termination
@@ -1294,116 +1318,24 @@ pub(crate) async fn reload_terminated_main_after_resume<R: tauri::Runtime>(
     let Some(dead_gen) = pending else {
         return false;
     };
-    if let Some(gw_id) = mobile_auth::committed_gateway_id_for_main(app, state) {
-        if started_gateway_ids.contains(&gw_id.as_str())
-            && mobile_auth::is_gateway_recovery_in_flight(state, &gw_id)
-        {
-            // Bound how long the user can stare at a dead black WebView while
-            // waiting on WireGuard: if recovery does not finish quickly, fall
-            // back to the local Computers launcher.
-            let app_for_fallback = app.clone();
-            let state_for_fallback = Arc::clone(state);
-            let gw_for_fallback = gw_id;
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(WEB_CONTENT_TERMINATION_GATEWAY_FALLBACK_TIMEOUT).await;
-                let _ = fallback_terminated_main_to_computers(
-                    &app_for_fallback,
-                    &state_for_fallback,
-                    &gw_for_fallback,
-                )
-                .await;
-            });
-            return false;
-        }
+    if defer_for_gateway_recovery(app, state, dead_gen) {
+        return false;
     }
     reload_terminated_main_inner(app, state, dead_gen).await
 }
 
-/// If `"main"` still has a terminated WebContent process on `gateway_id` while
-/// gateway recovery failed or exceeded the short black-screen budget, navigate
-/// `"main"` to the local Computers launcher (or visible unavailable page) so
-/// the user is never stranded on a blank black screen.
 pub(crate) async fn fallback_terminated_main_to_computers<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
     gateway_id: &str,
 ) -> bool {
-    if state
-        .mobile_suspended
-        .load(std::sync::atomic::Ordering::SeqCst)
+    let dead_gen = state.committed_gen();
+    if !state.has_pending_web_content_termination()
+        || mobile_auth::committed_gateway_id_for_main(app, state).as_deref() != Some(gateway_id)
     {
         return false;
     }
-    let pending = state
-        .web_content_termination
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_gen;
-    let Some(dead_gen) = pending else {
-        return false;
-    };
-    if mobile_auth::committed_gateway_id_for_main(app, state).as_deref() != Some(gateway_id) {
-        return false;
-    }
-    let ticket = state.capture_navigation_ticket();
-    if ticket.page_generation != dead_gen {
-        let mut term = state
-            .web_content_termination
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if term.pending_gen == Some(dead_gen) {
-            term.pending_gen = None;
-        }
-        return false;
-    }
-    {
-        let mut term = state
-            .web_content_termination
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if term.pending_gen != Some(dead_gen) {
-            return false;
-        }
-        term.pending_gen = None;
-        term.last_reload_at = Some(std::time::Instant::now());
-    }
-    let Some(main) = app.get_webview_window("main") else {
-        return false;
-    };
-    let target = boot::boot_page_url(state).unwrap_or_else(|_| computers_unavailable_url());
-    let unavailable = target.scheme() == "data";
-    let meta = state::StagedNavigationMeta {
-        target_computers_error_page: unavailable,
-        ..Default::default()
-    };
-    tracing::warn!(
-        committed_gen = dead_gen,
-        gateway = %gateway_id,
-        unavailable,
-        "gateway recovery did not finish for terminated WebContent; falling back to Computers"
-    );
-    match navigate_main_async(
-        app,
-        &main,
-        state,
-        target,
-        state::NavigationClaim::Exact(ticket),
-        meta,
-        None,
-    )
-    .await
-    {
-        Ok(_dispatch_id) => {
-            if unavailable {
-                mobile_auth::schedule_listener_recovery(app);
-            }
-            true
-        }
-        Err(error) => {
-            tracing::warn!(%error, "falling back terminated main to Computers failed");
-            false
-        }
-    }
+    navigate_terminated_main(app, state, dead_gen, TerminationTarget::Computers).await
 }
 
 async fn reload_terminated_main_inner<R: tauri::Runtime>(
@@ -1411,15 +1343,24 @@ async fn reload_terminated_main_inner<R: tauri::Runtime>(
     state: &Arc<AppState>,
     dead_gen: u64,
 ) -> bool {
-    if state
-        .mobile_suspended
-        .load(std::sync::atomic::Ordering::SeqCst)
-        || !state
-            .listeners_proved
-            .load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if !state.webview_transport_ready() {
         return false;
     }
+    navigate_terminated_main(app, state, dead_gen, TerminationTarget::Reload).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminationTarget {
+    Reload,
+    Computers,
+}
+
+async fn navigate_terminated_main<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    dead_gen: u64,
+    destination: TerminationTarget,
+) -> bool {
     let ticket = state.capture_navigation_ticket();
     if ticket.page_generation != dead_gen {
         let mut term = state
@@ -1431,79 +1372,102 @@ async fn reload_terminated_main_inner<R: tauri::Runtime>(
         }
         return false;
     }
-    {
-        let mut term = state
-            .web_content_termination
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if term.pending_gen != Some(dead_gen) {
-            return false;
-        }
-        if term
-            .last_reload_at
-            .is_some_and(|at| at.elapsed() < WEB_CONTENT_TERMINATION_RELOAD_COOLDOWN)
-        {
-            tracing::warn!(
-                committed_gen = dead_gen,
-                "suppressing repeated WebContent termination reload within cooldown"
-            );
-            term.pending_gen = None;
-            return false;
-        }
-        term.pending_gen = None;
-        term.last_reload_at = Some(std::time::Instant::now());
-    }
     let Some(main) = app.get_webview_window("main") else {
         return false;
     };
-    let current = state.committed_url();
-    let (target, meta) = match current {
-        Some(url) if !is_loopback_launcher_page(state, &url) && url.scheme() != "data" => {
-            let meta = staged_meta_for_remote_reload(state, &url, None);
-            (url, meta)
+    let state = Arc::clone(state);
+    let navigate = move || {
+        if state
+            .mobile_suspended
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || !state.navigation_ticket_matches(ticket)
+        {
+            return false;
         }
-        _ => {
-            let Ok(home) = mobile_auth::mobile_launcher_url(state) else {
+        // A listener or cache proof can expire while this turn is queued.
+        // Keep termination pending until the UI can choose the actual target.
+        let current = state.committed_url();
+        let remote = current.filter(|url| {
+            destination == TerminationTarget::Reload
+                && url.scheme() != "data"
+                && !is_loopback_launcher_page(&state, url)
+                && state.webview_transport_ready()
+        });
+        let (target, meta) = if let Some(url) = remote {
+            let meta = staged_meta_for_remote_reload(&state, &url, None);
+            (url, meta)
+        } else if boot::launcher_ready(&state) {
+            let Ok(home) = mobile_auth::mobile_launcher_url(&state) else {
                 return false;
             };
             (home, state::StagedNavigationMeta::default())
+        } else {
+            (
+                computers_unavailable_url(),
+                state::StagedNavigationMeta {
+                    target_computers_error_page: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let unavailable = meta.target_computers_error_page;
+        {
+            let mut term = state
+                .web_content_termination
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if term.pending_gen != Some(dead_gen) {
+                return false;
+            }
+            term.pending_gen = None;
+            if destination == TerminationTarget::Reload
+                && !unavailable
+                && term
+                    .last_reload_at
+                    .is_some_and(|at| at.elapsed() < WEB_CONTENT_TERMINATION_RELOAD_COOLDOWN)
+            {
+                tracing::warn!(
+                    committed_gen = dead_gen,
+                    "suppressing repeated WebContent termination reload within cooldown"
+                );
+                return false;
+            }
+            term.last_reload_at = Some(std::time::Instant::now());
+        }
+        let app = main.app_handle();
+        match navigate_main_on_ui_thread(
+            app,
+            &main,
+            &state,
+            target,
+            state::NavigationClaim::Exact(ticket),
+            meta,
+        ) {
+            Ok(_) => {
+                if unavailable {
+                    mobile_auth::schedule_listener_recovery(app);
+                }
+                true
+            }
+            Err(error) => {
+                tracing::warn!(committed_gen = dead_gen, %error, "recovering main after WebContent termination failed");
+                if !error.contains("superseded") && state.committed_gen() == dead_gen {
+                    let mut term = state
+                        .web_content_termination
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    term.pending_gen.get_or_insert(dead_gen);
+                }
+                false
+            }
         }
     };
-    tracing::info!(
-        committed_gen = dead_gen,
-        target_scheme = target.scheme(),
-        "reloading main WebView after WebContent process termination"
-    );
-    match navigate_main_async(
-        app,
-        &main,
-        state,
-        target,
-        state::NavigationClaim::Exact(ticket),
-        meta,
-        None,
-    )
-    .await
-    {
-        Ok(_dispatch_id) => true,
-        Err(error) => {
-            tracing::warn!(
-                committed_gen = dead_gen,
-                %error,
-                "reloading main WebView after WebContent termination failed"
-            );
-            if !error.contains("superseded") && state.committed_gen() == dead_gen {
-                let mut term = state
-                    .web_content_termination
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if term.pending_gen.is_none() {
-                    term.pending_gen = Some(dead_gen);
-                }
-            }
+    dispatch_on_main_thread_cancellable(app, None, navigate)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "scheduling WebContent recovery failed");
             false
-        }
-    }
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -18146,7 +18110,7 @@ mod tests {
             Some(dead_gen)
         );
         assert!(
-            !reload_terminated_main_after_resume(app.handle(), &state, &[]).await,
+            !reload_terminated_main_after_resume(app.handle(), &state).await,
             "resume hook must stay deferred while still suspended"
         );
 
@@ -18155,7 +18119,7 @@ mod tests {
         state.listeners_proved.store(true, Ordering::SeqCst);
         state.mobile_suspended.store(false, Ordering::SeqCst);
         assert!(
-            reload_terminated_main_after_resume(app.handle(), &state, &[]).await,
+            reload_terminated_main_after_resume(app.handle(), &state).await,
             "resume hook must reload terminated main once transport is ready"
         );
         assert_eq!(
@@ -18167,7 +18131,7 @@ mod tests {
         // crashing page cannot spin in an infinite reload loop.
         state.web_content_termination.lock().unwrap().pending_gen = Some(dead_gen);
         assert!(
-            !reload_terminated_main_after_resume(app.handle(), &state, &[]).await,
+            !reload_terminated_main_after_resume(app.handle(), &state).await,
             "second reload inside cooldown must be suppressed"
         );
         assert_eq!(
@@ -18202,7 +18166,7 @@ mod tests {
         state.listeners_proved.store(true, Ordering::SeqCst);
         state.mobile_suspended.store(false, Ordering::SeqCst);
         assert!(
-            !reload_terminated_main_after_resume(app.handle(), &state, &[]).await,
+            !reload_terminated_main_after_resume(app.handle(), &state).await,
             "stale pending_gen must not reload a newer committed document"
         );
         assert_eq!(

@@ -440,15 +440,16 @@ fn record_saved_direct_origins(state: &AppState) {
     }
 }
 
-pub(crate) fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
-    if state
-        .listeners_proved
-        .load(std::sync::atomic::Ordering::Acquire)
+pub(crate) fn launcher_ready(state: &AppState) -> bool {
+    state.webview_transport_ready()
         && state.gateway_manager.fabric.get().is_some()
         && state
             .embedded()
-            .is_some_and(|server| server.listener_started())
-    {
+            .is_some_and(|server| server.listener_started() && !server.origin_unproved())
+}
+
+pub(crate) fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
+    if launcher_ready(state) {
         crate::mobile_auth::mobile_launcher_url(state)
     } else {
         state.set_committed_computers_error_page(true);

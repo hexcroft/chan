@@ -786,6 +786,13 @@ impl AppState {
             && nav.navigation_epoch == ticket.navigation_epoch
     }
 
+    /// The cache can be revoked before the listener proof is withdrawn.
+    pub(crate) fn webview_transport_ready(&self) -> bool {
+        self.listeners_proved
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && self.proxy_cache_ready_for_reload()
+    }
+
     fn proxy_cache_ready_for_reload(&self) -> bool {
         !self.platform.get().is_some_and(|p| p.needs_proxy_cache())
             || self.gateway_manager.fabric.get().is_some_and(|fabric| {
@@ -1143,7 +1150,7 @@ impl AppState {
             nav.committed.support_notify.notify_waiters();
         }
         *lock_or_recover(&self.main_transport_state) = None;
-        lock_or_recover(&self.web_content_termination).pending_gen = None;
+        *lock_or_recover(&self.web_content_termination) = WebContentTerminationState::default();
     }
 
     /// Whether a WebContent termination reload is still pending for `"main"`.
