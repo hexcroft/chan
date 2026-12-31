@@ -3659,6 +3659,12 @@ struct DocState {
     /// `dirty_since` when the version still matches, so edits landing
     /// mid-flush keep the session dirty.
     flush_epoch_version: u64,
+    /// The latest pushed edit still awaiting publication. A disk merge
+    /// keeps it even when the newest update is now attributed to the disk.
+    pending_push: Option<u64>,
+    /// Captured with the text under the state lock. The io lock keeps it
+    /// stable through publication and any retry of its outstanding intent.
+    flushing_push: bool,
     /// Consecutive flush failures. Each one fans its error, the first
     /// included: a page waiting on its save hears it at once.
     flush_failures: u32,
@@ -3813,6 +3819,16 @@ impl DocState {
     fn clear_flush_failures(&mut self) {
         self.flush_failures = 0;
         self.last_flush_error = None;
+    }
+
+    /// A disk fold may change the baseline without changing the text.
+    /// Even then a page needs a flush frame to dismiss a previous error.
+    fn clear_fold_error(&mut self) {
+        let reported = self.last_flush_error.is_some();
+        self.clear_flush_failures();
+        if reported {
+            self.fan(&flush_frame(self));
+        }
     }
 
     /// The largest text the session admits from a push or a whole-text
@@ -5438,6 +5454,9 @@ impl DocState {
     fn set_session_state(&mut self, state: SessionState) -> SessionState {
         self.recovery_pending = true;
         self.protected &= matches!(state, SessionState::Conflicted(_));
+        if matches!(state, SessionState::Clean) {
+            self.pending_push = None;
+        }
         std::mem::replace(&mut self.session_state, state)
     }
 
@@ -5540,6 +5559,8 @@ impl DocSession {
                 flushed_mtime_ns: stat.mtime_ns,
                 flushed_size: stat.mtime_ns.map(|_| stat.size),
                 flush_epoch_version: 0,
+                pending_push: None,
+                flushing_push: false,
                 flush_failures: 0,
                 last_flush_error: None,
                 disk_echo,
@@ -6034,6 +6055,8 @@ impl DocSession {
                 flushed_mtime_ns: disk_mtime_ns,
                 flushed_size: disk_mtime_ns.and(disk_size),
                 flush_epoch_version: version,
+                pending_push: None,
+                flushing_push: false,
                 flush_failures: 0,
                 last_flush_error: None,
                 disk_echo,
@@ -8176,6 +8199,11 @@ impl DocSession {
             )));
         }
         self.commit_stepped(&mut st, &mut held, text, history, entries, eviction);
+        // A classic tab supplied the replacement. Its own save must not
+        // raise an external-edit banner through the document flusher.
+        if client_id == HTTP_CLIENT && !matches!(proof, Some(WriteProof::Merged(_))) {
+            st.pending_push = None;
+        }
         Ok(DocReplaceOutcome::applied(&st))
     }
 
@@ -9409,7 +9437,7 @@ impl DocSession {
                 };
                 st.set_session_state(merged);
                 st.flush_now = st.session_state.is_dirty();
-                st.clear_flush_failures();
+                st.clear_fold_error();
             }
             None => {
                 DocSession::enter_conflict_locked(st, disk_hash, stat.mtime_ns);
@@ -10215,7 +10243,7 @@ impl DocSession {
         };
         st.write_budget.set(semantic_write_budget(Some(stat.size)));
         st.set_session_state(SessionState::Clean);
-        st.clear_flush_failures();
+        st.clear_fold_error();
     }
 
     /// The file vanished from disk, its absence corroborated. A session with
@@ -12039,6 +12067,15 @@ impl DocSession {
         })
     }
 
+    fn reserve_flush(&self, writes: &SelfWrites) -> SelfWriteReservation {
+        let pushed = self.lock_state().flushing_push;
+        if pushed {
+            writes.reserve_replica(&self.path)
+        } else {
+            writes.reserve_after_preflight(&self.path)
+        }
+    }
+
     /// First half of a flush: capture the text and token under the
     /// lock. Returns None when there is nothing to flush. Clears
     /// `flush_now` either way.
@@ -12047,6 +12084,7 @@ impl DocSession {
         st.flush_now = false;
         st.session_state.dirty_since()?;
         st.flush_epoch_version = st.image.version;
+        st.flushing_push = st.pending_push.is_some();
         // The baseline names the bytes last committed to or adopted
         // from disk, and is what makes a matching mtime verifiable.
         // It is offered only while the session vouches for it and its
@@ -12088,6 +12126,7 @@ impl DocSession {
         st.flush_now = false;
         let disk_mtime_ns = st.session_state.conflict_disk_mtime_ns()?;
         st.flush_epoch_version = st.image.version;
+        st.flushing_push = false;
         let captured = Unflushed {
             version: st.image.version,
             epoch: st.image.id.clone(),
@@ -12146,6 +12185,9 @@ impl DocSession {
         ));
         let flushed_hash = content_hash(content);
         st.disk_echo.note_written(flushed_hash);
+        if st.pending_push.is_some_and(|version| version <= epoch) {
+            st.pending_push = None;
+        }
         st.clear_flush_failures();
         st.baseline = DurableBaseline {
             content: content.to_string(),
@@ -12301,6 +12343,7 @@ impl DocSession {
         st.tail = history.tail;
         st.baseline.authority_version = 0;
         st.flush_epoch_version = 0;
+        st.pending_push = st.pending_push.map(|_| 0);
         if let SessionState::Conflicted(c) = &mut st.session_state {
             c.authority_version = 0;
         }
@@ -13186,8 +13229,12 @@ impl DocAttachHandle {
             );
             return Err(self.not_recorded(missed, Some(&workspace)));
         }
+        let changed = text.is_some();
         self.session
             .commit_stepped(&mut st, &mut held, text, history, entries, eviction);
+        if changed {
+            st.pending_push = Some(st.image.version);
+        }
         #[cfg(test)]
         self.accepted_push(st.image.version);
         let ok = serialize(&ServerFrame::PushOk {
@@ -15383,7 +15430,7 @@ impl DocRegistry {
     /// pool once the history index is inventoried: `None` where nothing has
     /// the name, and for an entry there the time of a regular file, none
     /// for a folder or another entry.
-    async fn look_at_destination(
+    pub(in crate::path_gate) async fn look_at_destination(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
@@ -18419,7 +18466,7 @@ async fn flush_session_locked(
                 return (false, io);
             }
         }
-        let self_write = self_writes.reserve_after_preflight(&session.path);
+        let self_write = session.reserve_flush(self_writes);
         let expected_mtime_ns = job.expected_mtime_ns;
         let cover = io.cover();
         #[cfg(test)]
@@ -19605,7 +19652,7 @@ async fn republish(
     let (version, overwrite) = (standing.intent.version, standing.overwrite);
     #[cfg(test)]
     session.wait_at_write_gate().await;
-    let self_write = self_writes.reserve_after_preflight(&session.path);
+    let self_write = session.reserve_flush(self_writes);
     let publication = Publication {
         carried: None,
         text: standing.bytes,
@@ -22940,6 +22987,48 @@ mod tests {
         );
     }
 
+    async fn check_disk_fold_after_failure(disk: &str, dirty: bool) {
+        let fx = fixture(&[("a.md", "alpha\nbeta\ngamma\n")]);
+        let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+        let session = handle.session();
+        session
+            .apply_replace("c1", "alpha local\nbeta\ngamma\n")
+            .unwrap();
+        drain(&mut frames);
+        session.note_flush_failure("disk full".into());
+        assert_eq!(drain(&mut frames)[0]["error"], "disk full");
+
+        fx.external_write("a.md", disk);
+        let stat = fx.workspace.stat("a.md").unwrap();
+        session
+            .merge_disk_now(&fx.workspace, disk.into(), &stat, true, true)
+            .await;
+
+        let seen = drain(&mut frames);
+        let expected = if dirty {
+            vec!["updates", "flush"]
+        } else {
+            vec!["flush"]
+        };
+        assert_eq!(types(&seen), expected, "{seen:?}");
+        let flush = seen.last().unwrap();
+        assert_eq!(flush["dirty"], dirty);
+        assert_eq!(flush["mtime_ns"], stat.mtime_ns.unwrap().to_string());
+        assert_eq!(flush["size"], stat.size);
+        assert!(flush.get("error").is_none());
+        assert_eq!(session.test_flush_failures(), (0, None));
+    }
+
+    #[tokio::test]
+    async fn disk_merge_clears_the_reported_flush_error_after_the_update() {
+        check_disk_fold_after_failure("alpha\nbeta\ngamma disk\n", true).await;
+    }
+
+    #[tokio::test]
+    async fn disk_adoption_clears_the_reported_flush_error_without_an_update() {
+        check_disk_fold_after_failure("alpha local\nbeta\ngamma\n", false).await;
+    }
+
     #[tokio::test]
     async fn nonoverlapping_external_edit_merges_flushes_and_broadcasts_once() {
         let fx = fixture(&[("a.md", "alpha\nbeta\ngamma\n")]);
@@ -25622,6 +25711,83 @@ mod tests {
         assert_eq!(frames[0]["type"], "cursor-gone");
         assert_eq!(frames[0]["id"], a_id);
         assert_eq!(hb.session().attach_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn classic_tabs_hear_a_replica_flush_but_not_their_own_save() {
+        let fx = fixture(&[("a.md", "ab")]);
+        let writes = Arc::new(SelfWrites::with_window(Duration::from_secs(60)));
+        let (events, mut page) = broadcast::channel(8);
+        let (index, mut raw) = broadcast::channel(8);
+        let scopes = Arc::new(crate::bus::ScopeRegistry::new());
+        let (id, mut scoped) = scopes.register();
+        scopes.subscribe(id, "");
+        let bridge =
+            crate::bus::make_watch_bridge(&events, &index, &writes, &scopes, fx.root.path().into());
+        let event = WatchEvent::file(WatchKind::Modified, "a.md", fx.workspace.generation());
+        let (handle, _frames) = attach(&fx, "a.md", "replica", None).await;
+        let session = handle.session();
+        handle
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([2, [0, "c"]]))],
+            )
+            .await
+            .unwrap();
+        assert!(flush_session(session, &fx.workspace, &writes).await);
+        bridge.on_event(event.clone());
+        assert_eq!(raw.try_recv().unwrap(), event);
+        let frame: Value =
+            serde_json::from_str(&page.try_recv().expect("classic watch frame")).unwrap();
+        assert_eq!(frame["type"], "watch");
+        assert_eq!(frame["event"], json!(event));
+        assert!(frame.get("source_w").is_none());
+
+        // A push can still be unwritten when the disk contributes an update.
+        handle
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c1", json!([3, [0, "x"]]))],
+            )
+            .await
+            .unwrap();
+        fx.external_write("a.md", "ABCabc");
+        let stat = fx.workspace.stat("a.md").unwrap();
+        session
+            .merge_disk_now(&fx.workspace, "ABCabc".into(), &stat, true, true)
+            .await;
+        assert!(flush_session(session, &fx.workspace, &writes).await);
+        assert_eq!(fx.workspace.read_text("a.md").unwrap(), "ABCabcx");
+        bridge.on_event(event.clone());
+        assert_eq!(raw.try_recv().unwrap(), event);
+        let merged: Value = serde_json::from_str(&page.try_recv().expect("merged push")).unwrap();
+        assert_eq!(merged["event"], json!(event));
+
+        // A classic PUT can hit the same live authority.
+        let outcome = session
+            .apply_http_replace(
+                &fx.workspace,
+                HTTP_CLIENT,
+                "abcd",
+                current_preconditions(session),
+                &Freezes::default(),
+                PUSH_RECORD_DEADLINE,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, HttpReplaceOutcome::Applied { .. }));
+        assert!(flush_session(session, &fx.workspace, &writes).await);
+        bridge.on_event(event.clone());
+        assert_eq!(raw.try_recv().unwrap(), event);
+        assert!(matches!(
+            page.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(drain(&mut scoped).is_empty());
     }
 
     #[tokio::test]

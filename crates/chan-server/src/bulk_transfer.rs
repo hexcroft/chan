@@ -520,11 +520,8 @@ impl BulkTransferTenant {
         self.stall_timeout
     }
 
-    /// A cancellation signal carrying this tenant's stall bound for work
-    /// outside lane admission: blocking-pool channel streams and async
-    /// multipart metadata reads share the lane's no-progress policy. A
-    /// [`StreamBridge`](crate::stream_bridge::StreamBridge) learns its bound
-    /// only this way, so no bridge can hold a bound of its own.
+    /// The same no-progress bound for async body accumulation and
+    /// multipart metadata reads outside lane admission.
     pub(crate) fn stall_signal(&self) -> BulkCancel {
         BulkCancel(Arc::new(AtomicU8::new(RUNNING)), self.stall_timeout)
     }
@@ -1410,6 +1407,14 @@ pub(crate) mod test_support {
         tenant: &BulkTransferTenant,
         response: axum::response::Response,
     ) {
+        let body = drain_after_release(tenant, response).await;
+        assert!(body.is_err(), "an aborted download must fail its body");
+    }
+
+    pub(crate) async fn drain_after_release(
+        tenant: &BulkTransferTenant,
+        response: axum::response::Response,
+    ) -> Result<axum::body::Bytes, axum::Error> {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         // Subscribe before reading the count so a release between the read
         // and the wait is retained. An already released job is valid too:
@@ -1427,13 +1432,12 @@ pub(crate) mod test_support {
             drop(response);
             panic!("unpolled download kept its lane slot past the stall bound");
         }
-        let body = tokio::time::timeout(
+        tokio::time::timeout(
             DOWNLOAD_HANG_GUARD,
             axum::body::to_bytes(response.into_body(), usize::MAX),
         )
         .await
-        .unwrap();
-        assert!(body.is_err(), "an aborted download must fail its body");
+        .unwrap()
     }
 
     /// A file part that supplies bytes and then leaves its body open forever.

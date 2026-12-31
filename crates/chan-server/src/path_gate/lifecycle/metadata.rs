@@ -272,7 +272,7 @@ async fn perform_metadata_import_with(
     // that clears in seconds. A reopen that fails leaves the slot empty: its
     // error returns below, and the tenant asks for its workspace again
     // ([`owe_a_reopen`]), answering that it is being reopened meanwhile.
-    let mut cell_guard = Arc::clone(&state.workspace.cell).write_owned().await;
+    let mut cell_guard = CellWriter::lock(&state.workspace).await;
     // The first root fence, as a reset's: the workspace leaves the cell as the
     // gate closes and begins a new generation, and a fence not had in time
     // answers busy before anything changed. One that finds the gate past the
@@ -285,7 +285,7 @@ async fn perform_metadata_import_with(
             Err(FenceRefused::Busy) => return Err(MetadataImportError::Busy),
             Err(FenceRefused::Stale) => return Err(MetadataImportError::StaleFirstFence),
         };
-    let Some(cell) = cell_guard.take() else {
+    let Some(cell) = cell_guard.slot.take() else {
         return Err(MetadataImportError::Busy);
     };
     // The swap's own work, its closes, its records, its restores and its
@@ -554,8 +554,8 @@ async fn ask_for_the_workspace(
     open: &Reopen,
     search_aggression: SearchAggression,
 ) -> bool {
-    let mut cell = Arc::clone(&state.workspace.cell).write_owned().await;
-    if cell.is_some() {
+    let mut cell = CellWriter::lock(&state.workspace).await;
+    if cell.slot.is_some() {
         state
             .workspace
             .reopen_owed
@@ -1487,6 +1487,22 @@ async fn reopening_fence(
 #[derive(Debug)]
 pub(super) struct LateStale;
 
+/// Fields drop in declaration order. Release the cell before notifying the
+/// recovery worker, which takes a nonblocking snapshot on its first pass.
+pub(super) struct CellWriter {
+    pub(super) slot: tokio::sync::OwnedRwLockWriteGuard<Option<WorkspaceCell>>,
+    wake: Option<crate::path_gate::moves::recovery::WakeOnDrop>,
+}
+
+impl CellWriter {
+    pub(super) async fn lock(tenant: &TenantWorkspace) -> Self {
+        Self {
+            slot: Arc::clone(&tenant.cell).write_owned().await,
+            wake: None,
+        }
+    }
+}
+
 /// Fill the cell with `workspace`, whose recovery records are loaded into the
 /// registries first, and stand in for the flushers of a tenant told to stop:
 /// every fill a route makes, its swap's end, its busy restore and the restore
@@ -1522,7 +1538,7 @@ pub(super) struct LateStale;
 /// abort it makes, so a tenant whose signal reads false has aborted nothing.
 pub(super) async fn install_workspace_cell(
     state: &AppState,
-    cell_slot: &mut Option<WorkspaceCell>,
+    writer: &mut CellWriter,
     workspace: Arc<Workspace>,
     search_aggression: SearchAggression,
     owner: u64,
@@ -1602,8 +1618,8 @@ pub(super) async fn install_workspace_cell(
         let_go_of(workspace).await;
         return Err(LateStale);
     };
-    *cell_slot = Some(cell);
-    state.workspace.recovery.open(&state.workspace);
+    *writer.slot = Some(cell);
+    writer.wake = state.workspace.recovery.prepare_open(&state.workspace);
     fence.open();
     drop(fence);
     let stopped = *state.shutdown_rx.borrow();

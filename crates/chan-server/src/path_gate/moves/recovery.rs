@@ -286,6 +286,15 @@ pub(in crate::path_gate) struct Owner {
     opened: tokio::sync::Notify,
 }
 
+/// The first recovery pass needs a readable cell and an open gate.
+pub(in crate::path_gate) struct WakeOnDrop(Arc<Owner>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.opened.notify_one();
+    }
+}
+
 impl Owner {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -314,23 +323,30 @@ impl Owner {
             .collect()
     }
 
-    /// Called under opening exclusion, after both loaders, before the
-    /// first ordinary admission. A group that cannot raise retains its
-    /// pending filter entries until the next tick.
-    pub(in crate::path_gate) fn open(&self, tenant: &TenantWorkspace) {
+    /// At startup the worker only starts once the gate is open.
+    pub(in crate::path_gate) fn open(self: &Arc<Self>, tenant: &TenantWorkspace) {
+        drop(self.prepare_open(tenant));
+    }
+
+    /// Claim under opening exclusion, after both loaders, before the
+    /// first ordinary admission. The caller releases the wake after the
+    /// cell writer. Unclaimed groups retain their pending filter entries.
+    pub(in crate::path_gate) fn prepare_open(
+        self: &Arc<Self>,
+        tenant: &TenantWorkspace,
+    ) -> Option<WakeOnDrop> {
         let mut state = self.lock();
         let generation = state.generation;
         if tenant.gate.generation() != generation {
-            return;
+            return None;
         }
         for group in &mut state.groups {
             if group.claim(tenant, generation, false).is_err() {
                 tracing::warn!("cannot acquire a pending move group");
             }
         }
-        if !state.groups.is_empty() || !state.live.is_empty() || !state.held.is_empty() {
-            self.opened.notify_one();
-        }
+        (!state.groups.is_empty() || !state.live.is_empty() || !state.held.is_empty())
+            .then(|| WakeOnDrop(self.clone()))
     }
 
     fn install(state: &mut State, generation: u64, fill: Fill) {

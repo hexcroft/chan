@@ -1523,11 +1523,21 @@ pub(super) mod index {
     pub(crate) struct Pin {
         index: Index,
         path: String,
+        refresh_owner: Option<FenceOwner>,
     }
 
     impl Drop for Pin {
         fn drop(&mut self) {
-            self.index.lock().edit(&self.path, |row| row.pins -= 1);
+            self.index.lock().edit(&self.path, |row| {
+                row.pins -= 1;
+                // A failed load returns its claim before the row can be
+                // reaped. A session can outlive that claim and its fences.
+                if self.refresh_owner.is_some_and(|owner| {
+                    self.index.fences.raised().owner(&self.path) == Some(owner)
+                }) {
+                    row.claimed = true;
+                }
+            });
         }
     }
 
@@ -1618,6 +1628,7 @@ pub(super) mod index {
             Some(Pin {
                 index: self.index.clone(),
                 path: path.to_owned(),
+                refresh_owner: None,
             })
         }
 
@@ -1632,8 +1643,10 @@ pub(super) mod index {
             if !self.recovery {
                 return None;
             }
-            let pin = self.owner_pin(path)?;
-            self.index.lock().edit(path, |row| row.claimed = false);
+            let mut pin = self.owner_pin(path)?;
+            self.index.lock().edit(path, |row| {
+                pin.refresh_owner = std::mem::take(&mut row.claimed).then_some(self.owner);
+            });
             Some(pin)
         }
 
@@ -2089,6 +2102,7 @@ pub(super) mod index {
             Some(Pin {
                 index: self.clone(),
                 path: path.to_owned(),
+                refresh_owner: None,
             })
         }
 
@@ -3237,6 +3251,52 @@ pub(super) mod index {
             assert_eq!(totals(&index), (2, 40));
             assert!(index.try_pin("right/x").is_some());
             assert!(index.try_pin("right/y").is_some());
+        }
+
+        #[tokio::test]
+        async fn recovery_refresh_keeps_the_claim_across_a_failed_pair_read() {
+            use crate::path_gate::doc_sessions::{leave_dirty_record_in, DocRegistry};
+
+            let (_config, _root, ws, _) = fixture();
+            let path = "a.md";
+            ws.write_text(path, "file").unwrap();
+            leave_dirty_record_in(&ws, path, serde_json::json!([4, [0, "!"]])).await;
+            let docs = DocRegistry::new();
+            let index = &docs.histories;
+            let pending = Coverage::Pending("move".into());
+            assert!(index
+                .fences
+                .filter
+                .replace(0, vec![(path.into(), pending)], None));
+            index.inventory(&ws).unwrap();
+            let claim = index.claim_recovery(&[path.into()], "move").unwrap();
+            claim.open_recovery(0, "move").unwrap();
+            let charge = totals(index);
+
+            // Fail the loader's strict read, after read-only epoch selection.
+            let root = ws.editor_sessions().unwrap().root().to_owned();
+            let record = recovery::recovery_path(RecoveryKind::Document, path).unwrap();
+            let fault = stages::observe(move |at, rel, stage| {
+                if at == root && rel == record && stage == Stage::ReadLook {
+                    return Err(std::io::Error::other("record briefly unavailable"));
+                }
+                Ok(())
+            });
+            assert!(docs.refresh_recovered(&ws, path, &claim).is_err());
+            drop(fault);
+            assert_eq!(index.pin_count(path), 0);
+            assert!(index.lock().rows[path].claimed);
+            assert_eq!(index.selected_epoch(path), Ok(None));
+            assert_eq!(totals(index), charge);
+            assert!(index.try_pin(path).is_none());
+
+            let session = docs.refresh_recovered(&ws, path, &claim).unwrap().unwrap();
+            assert_eq!(session.http_read_view().content, "file!");
+            drop(claim);
+            assert_eq!(index.selected_epoch(path), Ok(Some(session.epoch())));
+            assert_eq!(index.pin_count(path), 1);
+            drop(session);
+            assert!(index.try_pin(path).is_some());
         }
 
         #[test]

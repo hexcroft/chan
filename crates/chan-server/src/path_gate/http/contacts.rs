@@ -808,9 +808,8 @@ impl Batch {
     }
 
     /// Prove `path` free for the note about to be created there, under
-    /// `lease` ([`crate::path_gate::doc_sessions::DocRegistry::prepare_destination`]).
-    /// The proof evicts or retires what holds a free name, which nothing
-    /// takes back, and reads the documents' close alone: a close of either
+    /// `lease` ([`TenantWorkspace::prepare_destination`]).
+    /// Settling a document or drawing cannot be undone, so a close of either
     /// registry's editors, or the tenant's stop, is looked at before it
     /// ([`editors_closing`]) and refuses with nothing touched. A close the
     /// proof itself finds refuses too, with what it did before standing. A
@@ -824,7 +823,6 @@ impl Batch {
         match self
             .state
             .workspace
-            .docs
             .prepare_destination(path, &self.workspace, lease)
             .await
         {
@@ -833,8 +831,11 @@ impl Batch {
                 crate::path_gate::doc_sessions::DocRegistry::removal_unsettled().to_string(),
             )),
             Ok(Destination::Frozen) => Err(Unready::Refused(write_frozen().await)),
-            Err(ChanError::PathAlreadyExists(_)) => Err(Unready::Taken),
-            Err(error) => Err(Unready::Refused(error.to_string())),
+            Err(Refused::Failed(ChanError::PathAlreadyExists(_))) => Err(Unready::Taken),
+            Err(Refused::Failed(error)) => Err(Unready::Refused(error.to_string())),
+            Err(refused) => Err(Unready::Refused(
+                reason_of(super::files::destination_refusal(refused)).await,
+            )),
         }
     }
 
@@ -2123,6 +2124,22 @@ mod tests {
             "(the answer with overwrite, whether each file holds its note, each note's self-write \
              note, the answer without overwrite, the bytes kept)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_contact_refuses_a_dirty_drawing_at_a_free_name() {
+        let (_cfg, root, state, _workspace) = app();
+        let path = note("Contacts", 1);
+        let canvas = crate::path_gate::http::files::dirty_drawing_at_free_name(&state, &path).await;
+        let answer = import(&state, "", "Contacts", &names(1..=1), false).await;
+        let reason = "io error: document removal is unsettled";
+        assert_eq!(answer, listed(vec![], vec![], vec![], failed([1], reason)));
+        assert_eq!(
+            canvas.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+        assert!(!root.path().join(&path).exists());
+        assert_eq!(state.self_writes.origin(&path), SelfWriteOrigin::Unnoted);
     }
 
     // ---- a close of the editors ---------------------------------------------

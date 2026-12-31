@@ -56,7 +56,8 @@ pub(crate) fn send_indexing_activity(tx: &broadcast::Sender<String>, file: Optio
 ///     subscribers. A create, removal or rename noted by a window
 ///     carries that window as `source_w`. A windowless note suppresses
 ///     its echo; a named note suppresses other kinds. Unnoted events
-///     are forwarded without `source_w`.
+///     are forwarded without `source_w`. Replica flushes reach classic
+///     editors on the global watch feed alone.
 ///   - `index_tx`: raw `WatchEvent` for the background indexer.
 ///     Self-write suppression DOES NOT apply here: in-app saves
 ///     must reindex, otherwise search drifts every time the user
@@ -90,7 +91,7 @@ struct WatchBroadcast {
 }
 
 impl WatchCallback for WatchBroadcast {
-    fn on_event(&self, event: WatchEvent) {
+    fn on_event(&self, mut event: WatchEvent) {
         // Indexer always sees the event. Send-error means there are
         // no subscribers (the indexer has not subscribed yet, or has
         // shut down). Tokio drops the event in that case; a receiver
@@ -98,7 +99,7 @@ impl WatchCallback for WatchBroadcast {
         let _ = self.index_tx.send(event.clone());
         let origin = event_self_write_origin(&event, &self.self_writes);
         let source_w = match &origin {
-            SelfWriteOrigin::Unnoted => None,
+            SelfWriteOrigin::Unnoted | SelfWriteOrigin::Replica => None,
             SelfWriteOrigin::Windowless => return,
             SelfWriteOrigin::Window(window)
                 if matches!(
@@ -115,12 +116,24 @@ impl WatchCallback for WatchBroadcast {
         // they do not touch mtime, so neither the doc-session
         // reconciler (mtime-token echo) nor the external-change banner
         // ever surfaces them, and the locked lamp would go stale.
-        let writable = event
+        let metadata = event
             .to
             .as_deref()
             .or(event.path.as_deref())
-            .and_then(|rel| std::fs::symlink_metadata(self.root.join(rel)).ok())
-            .map(|m| !m.permissions().readonly());
+            .and_then(|rel| std::fs::symlink_metadata(self.root.join(rel)).ok());
+        // FSEvents can report an atomic replacement as a rename with no
+        // destination. Classic tabs check for removal on that shape, but
+        // need the external-edit banner when the file is already present.
+        if origin == SelfWriteOrigin::Replica
+            && event.kind == WatchKind::Renamed
+            && event.to.is_none()
+            && !event.is_dir
+            && metadata.as_ref().is_some_and(|m| m.is_file())
+        {
+            event.kind = WatchKind::Modified;
+            event.cookie = None;
+        }
+        let writable = metadata.map(|m| !m.permissions().readonly());
         // Legacy global frame for the editor's open-document
         // external-edit toast (kept alongside the scoped `fs`
         // frame). Fans out to every /ws socket regardless of scope.
@@ -138,7 +151,9 @@ impl WatchCallback for WatchBroadcast {
         // from this single recursive feed by first-degree directory
         // match, and deliver them only to the sockets subscribed to
         // the matching scope. No extra OS watchers are attached.
-        self.scopes.emit_fs_attributed(&event, source_w);
+        if origin != SelfWriteOrigin::Replica {
+            self.scopes.emit_fs_attributed(&event, source_w);
+        }
     }
 }
 
@@ -150,6 +165,9 @@ fn event_self_write_origin(event: &WatchEvent, sw: &SelfWrites) -> SelfWriteOrig
         (_, Some(SelfWriteOrigin::Window(window))) => SelfWriteOrigin::Window(window),
         (Some(SelfWriteOrigin::Windowless), _) | (_, Some(SelfWriteOrigin::Windowless)) => {
             SelfWriteOrigin::Windowless
+        }
+        (Some(SelfWriteOrigin::Replica), _) | (_, Some(SelfWriteOrigin::Replica)) => {
+            SelfWriteOrigin::Replica
         }
         _ => SelfWriteOrigin::Unnoted,
     }
@@ -802,6 +820,32 @@ mod tests {
             try_recv(&mut scoped).is_none(),
             "an attributed rewrite was forwarded"
         );
+    }
+
+    #[test]
+    fn a_replica_rename_with_one_path_reports_the_file_still_there() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "edited").unwrap();
+        let (tx, mut page) = broadcast::channel(8);
+        let (index, mut raw) = broadcast::channel(8);
+        let writes = Arc::new(SelfWrites::with_window(std::time::Duration::from_secs(60)));
+        let _reservation = writes.reserve_replica("a.md");
+        let scopes = Arc::new(ScopeRegistry::new());
+        let bridge = make_watch_bridge(&tx, &index, &writes, &scopes, root.path().into());
+        let generation = chan_workspace::WorkspaceGeneration::default();
+        let single = WatchEvent::rename(Some("a.md".into()), None, false, Some(4), generation);
+        let modified = WatchEvent::file(WatchKind::Modified, "a.md", generation);
+        bridge.on_event(single.clone());
+        assert_eq!(raw.try_recv().unwrap(), single);
+        assert_eq!(recv_json(&mut page)["event"], serde_json::json!(modified));
+
+        let paired = renamed("a.md", "b.md");
+        bridge.on_event(paired.clone());
+        assert_eq!(recv_json(&mut page)["event"], serde_json::json!(paired));
+        std::fs::remove_file(file).unwrap();
+        bridge.on_event(single.clone());
+        assert_eq!(recv_json(&mut page)["event"], serde_json::json!(single));
     }
 
     #[test]

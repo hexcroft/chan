@@ -166,7 +166,7 @@ pub async fn api_report_file(
         Err(error) => return err_state(&error),
     };
     if query_flag(&p.stream) {
-        return stream_report_file_response(state.bulk_transfer.stall_signal(), view, p.path).await;
+        return stream_report_file_response(&state.bulk_transfer, view, p.path).await;
     }
     blocking_response("report file", move || {
         let report = match view.file_report(&p.path) {
@@ -187,18 +187,21 @@ pub async fn api_report_file(
 }
 
 async fn stream_report_file_response(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     view: WorkspaceReadView,
     path: String,
 ) -> Response {
-    let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
+    let mut bridge = match crate::stream_bridge::StreamBridge::spawn(lane, move |frames| {
         let result = stream_report_file_sync(&view, &path, |bytes| {
             frames.send(ReportFileStreamMessage::Data(bytes))
         });
         if let Err(e) = result {
             frames.send(ReportFileStreamMessage::Error(e));
         }
-    });
+    }) {
+        Ok(bridge) => bridge,
+        Err(full) => return full.into_response(),
+    };
 
     let first = match bridge.first().await {
         Some(ReportFileStreamMessage::Data(bytes)) => bytes,
@@ -399,10 +402,9 @@ mod tests {
     }
 
     /// The report stream is three frames at most, so it fits the channel
-    /// and an unread client never parks its producer. The pin is that it
-    /// keeps freeing its pool thread and completes under the shared bridge.
+    /// and an unread client never parks its producer.
     #[test]
-    fn unread_report_stream_frees_its_pool_thread_and_completes() {
+    fn unread_report_stream_releases_its_slot_and_completes() {
         let (_cfg, _root, workspace, view) = open_workspace();
         workspace.write_text("CHANGELOG.md", "# Changes\n").unwrap();
         let mut frames = 0;
@@ -417,10 +419,9 @@ mod tests {
         );
         let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
-        let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
-            "report stream",
-            || stream_report_file_response(bulk.stall_signal(), view, "CHANGELOG.md".into()),
-        )
+        let body = crate::stream_bridge::test_support::drain_after_release(&bulk, || {
+            stream_report_file_response(&bulk, view, "CHANGELOG.md".into())
+        })
         .expect("a stream that fits the channel completes without a stall");
         let lines: Vec<Bytes> = body
             .split(|byte| *byte == b'\n')

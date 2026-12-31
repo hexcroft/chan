@@ -413,7 +413,6 @@ impl TenantWorkspace {
                 };
                 match state
                     .workspace
-                    .docs
                     .prepare_destination(&rel, &workspace, &paths.lease)
                     .await
                 {
@@ -424,12 +423,8 @@ impl TenantWorkspace {
                         );
                     }
                     Ok(Destination::Frozen) => return editors_frozen_response("attachment"),
-                    Err(error) => {
-                        if retry(&error) {
-                            continue;
-                        }
-                        return err_from(&error);
-                    }
+                    Err(crate::path_gate::Refused::Failed(error)) if retry(&error) => continue,
+                    Err(refused) => return super::files::destination_refusal(refused),
                 }
                 let reservation = state.self_writes.reserve_from(&rel, window.window());
                 let result = run_blocking("attachment write", {
@@ -781,6 +776,24 @@ mod tests {
         assert!(!state.self_writes.should_suppress("their/a/b/note.md"));
         assert_eq!(state.workspace.gate.test_keys_in_use(), 0);
         assert!(state.workspace.gate.fences().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_attachment_refuses_a_dirty_drawing_at_a_free_name() {
+        let (_cfg, root, state) = attachment_state();
+        let path = "top/board.excalidraw";
+        let canvas = crate::path_gate::http::files::dirty_drawing_at_free_name(&state, path).await;
+        let (status, _, body) = post_attachment(&state, "top", "board.excalidraw", b"mine").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            canvas.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("top")).unwrap().count(),
+            0
+        );
+        assert!(!state.self_writes.should_suppress(path));
     }
 
     #[tokio::test]

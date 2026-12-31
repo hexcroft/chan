@@ -389,7 +389,7 @@ fn standalone_read_sync(
 /// `?stream=1` answers NDJSON frames, and everything else streams raw
 /// bytes with the active-content protections.
 pub(crate) async fn standalone_read_file(
-    signal: BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     files: Arc<StandaloneFilesState>,
     path: String,
     stream: bool,
@@ -400,7 +400,7 @@ pub(crate) async fn standalone_read_file(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     if stream {
-        return standalone_stream_read_response(signal, files.fs.clone(), path).await;
+        return standalone_stream_read_response(lane, files.fs.clone(), path).await;
     }
     let fs = files.fs.clone();
     let read_path = path.clone();
@@ -435,7 +435,7 @@ pub(crate) async fn standalone_read_file(
             })
             .await;
             match plan {
-                Ok(Ok(body)) => body.into_response(signal, &path, false),
+                Ok(Ok(body)) => body.into_response(lane, &path, false),
                 Ok(Err(e)) => standalone_err(&e),
                 Err(failed) => failed.into_response(),
             }
@@ -502,18 +502,21 @@ where
 }
 
 async fn standalone_stream_read_response(
-    signal: BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     fs: Arc<MiniWorkspace>,
     path: String,
 ) -> Response {
-    let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
+    let mut bridge = match crate::stream_bridge::StreamBridge::spawn(lane, move |frames| {
         let result = standalone_stream_read_sync(&fs, &path, |bytes| {
             frames.send(FileStreamMessage::Data(bytes))
         });
         if let Err(e) = result {
             frames.send(FileStreamMessage::Error(e));
         }
-    });
+    }) {
+        Ok(bridge) => bridge,
+        Err(full) => return full.into_response(),
+    };
 
     // A failure before the first frame becomes a plain HTTP error; a later
     // failure rides the stream as an `error` frame so a truncated logical
@@ -2251,13 +2254,11 @@ mod tests {
         .unwrap();
     }
 
-    /// A client that stops reading a text stream must not park the pool
-    /// thread its producer runs on for as long as it holds the connection.
     /// The file is sixteen chunks, so the producer outruns the channel and
     /// waits on the reader; with the response unpolled that wait is the
     /// stall the transfer bound exists for.
     #[test]
-    fn unread_standalone_text_stream_frees_its_pool_thread() {
+    fn unread_standalone_text_stream_releases_its_slot() {
         let root = TempDir::new().unwrap();
         std::fs::create_dir_all(root.path().join("home/user")).unwrap();
         std::fs::write(
@@ -2285,16 +2286,9 @@ mod tests {
         );
         let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
-        let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
-            "standalone text stream",
-            || {
-                super::standalone_stream_read_response(
-                    bulk.stall_signal(),
-                    fs,
-                    "home/user/big.md".into(),
-                )
-            },
-        );
+        let body = crate::stream_bridge::test_support::drain_after_release(&bulk, || {
+            super::standalone_stream_read_response(&bulk, fs, "home/user/big.md".into())
+        });
         assert!(
             body.is_err(),
             "an abandoned stream must fail its body rather than end short"

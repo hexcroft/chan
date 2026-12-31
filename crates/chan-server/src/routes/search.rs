@@ -368,9 +368,12 @@ pub async fn api_indexing_state(
     let status = view.index_status();
     let readiness = view.readiness();
     if stream {
-        let mut bridge = StreamBridge::spawn(state.bulk_transfer.stall_signal(), move |frames| {
+        let mut bridge = match StreamBridge::spawn(&state.bulk_transfer, move |frames| {
             scan.stream(status, readiness, since.as_deref(), frames)
-        });
+        }) {
+            Ok(bridge) => bridge,
+            Err(full) => return full.into_response(),
+        };
         let Some(first) = bridge.first().await else {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,

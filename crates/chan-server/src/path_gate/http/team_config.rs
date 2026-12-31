@@ -878,11 +878,11 @@ impl FileWrites<'_> {
     }
 
     /// Prove `rel`'s name free for a file about to be put there
-    /// ([`crate::path_gate::doc_sessions::DocRegistry::prepare_destination`]), and
+    /// ([`TenantWorkspace::prepare_destination`]), and
     /// answer what the proof said: `PathAlreadyExists` where a file has the
     /// name, with nothing else done. Under the proof a live session whose
-    /// file is gone is turned removed and evicted, or conflicted where it
-    /// holds unsaved text, a removed session is evicted, and a history
+    /// file is gone is turned removed, or conflicted where it holds
+    /// unsaved work. A removed document session is evicted, and a history
     /// whose file is gone is retired, none of which a refusal after it
     /// takes back. So a close of the editors under way is looked at before
     /// it and is the refusal, with no session or history touched. The proof
@@ -898,9 +898,7 @@ impl FileWrites<'_> {
     async fn prove_free(&self, rel: &str) -> Result<chan_workspace::Result<()>, FileRefusal> {
         #[cfg(test)]
         write_step::run(self.workspace.root(), rel, write_step::At::Prepare).await;
-        // The proof reads only the documents' close, so this look is what
-        // sees a close of the drawings or the tenant's stop before any
-        // session or history is changed.
+        // Check both registries before the first can change anything.
         if editors_closing(self.state) {
             return Err(FileRefusal::answer(editors_frozen_response("write")));
         }
@@ -909,7 +907,6 @@ impl FileWrites<'_> {
         match self
             .state
             .workspace
-            .docs
             .prepare_destination(rel, self.workspace, self.lease)
             .await
         {
@@ -918,7 +915,10 @@ impl FileWrites<'_> {
                 crate::path_gate::doc_sessions::DocRegistry::removal_unsettled(),
             )),
             Ok(Destination::Frozen) => Err(FileRefusal::answer(editors_frozen_response("write"))),
-            Err(error) => Ok(Err(error)),
+            Err(crate::path_gate::Refused::Failed(error)) => Ok(Err(error)),
+            Err(refused) => Err(FileRefusal::answer(super::files::destination_refusal(
+                refused,
+            ))),
         }
     }
 
@@ -4460,9 +4460,25 @@ sleep 3"
         );
     }
 
+    #[tokio::test]
+    async fn a_team_config_refuses_a_dirty_drawing_at_a_free_name() {
+        let (_cfg, root, state, _workspace) = team_app();
+        let path = "t/config.toml";
+        let canvas = crate::path_gate::http::files::dirty_drawing_at_free_name(&state, path).await;
+        let body = keeping(write_body("t", &sample_config()), true, false);
+        let (status, _, answer) = write_answer(&state, "", body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+        assert_eq!(
+            canvas.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+        assert_eq!(entries_in(&root.path().join("t")), names(&[]));
+        assert!(!state.self_writes.should_suppress(path));
+    }
+
     /// A close of the drawings' editors alone that begins ahead of the
     /// proof that the name of a kept `config.toml` that is gone is free is
-    /// seen before that proof, which reads only the documents' close: the
+    /// seen before that proof and before any document is settled: the
     /// live session at that name is neither turned removed nor evicted, no
     /// file is made, and the folders this write made go.
     #[tokio::test]
@@ -4562,8 +4578,8 @@ sleep 3"
 
     /// A close of the drawings' editors alone that begins once a replaced
     /// `config.toml`'s removed session was found unsettled, ahead of the
-    /// proof that its name is free, is seen before that proof, which reads
-    /// only the documents' close: the session is not evicted, no file is
+    /// proof that its name is free, is seen before that proof. The session
+    /// is not evicted, no file is
     /// made, and the folders this write made go.
     #[tokio::test]
     async fn a_drawings_close_begun_ahead_of_the_proof_of_a_free_name_leaves_a_removed_session() {

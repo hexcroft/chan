@@ -722,6 +722,63 @@ async fn dropping_the_request_on_either_side_of_the_first_rename_leaves_the_batc
 }
 
 #[tokio::test]
+async fn recovery_wakes_with_an_open_gate_and_a_readable_cell_after_refill() {
+    use crate::path_gate::{moves::recovery, TenantWorkspace};
+    use chan_workspace::sidecar_store::stages::Stage;
+    use std::future::Future;
+    use std::sync::Mutex;
+    use std::task::{Context, Wake, Waker};
+
+    // Observe readiness at notification, before the reset can run another
+    // instruction. Polling recovery after the reset would hide a lost wake.
+    struct Check {
+        tenant: TenantWorkspace,
+        ready: Mutex<Option<(bool, bool)>>,
+    }
+    impl Wake for Check {
+        fn wake(self: Arc<Self>) {
+            let open = self.tenant.gate.test_open();
+            let readable = self.tenant.snapshot().is_ok();
+            self.ready.lock().unwrap().get_or_insert((open, readable));
+        }
+    }
+
+    let (_cfg, _root, state) = divert_app();
+    let tenant = &state.workspace;
+    let ws = tenant.test_workspace().unwrap();
+    let _volume = move_hooks::volume(ws.root());
+    let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+    let (status, reply) = http(&state, "POST", "/api/move", MOVE).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let check = Arc::new(Check {
+        tenant: tenant.clone(),
+        ready: Mutex::new(None),
+    });
+    let waker = Waker::from(check.clone());
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let mut worker = std::pin::pin!(recovery::run(tenant.clone(), stopped));
+    assert!(worker
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+
+    // Keep the workspace so reset must refill its cell. Replay cannot
+    // prove this move yet, so the refill owes an immediate recovery pass.
+    let store = ws.editor_sessions().unwrap().root();
+    let _missed = move_hooks::fail_at(store, "moves", Point::Store(Stage::ProveDirSync), 1);
+    let (status, reply) = http(
+        &state,
+        "POST",
+        "/api/storage/reset",
+        r#"{"mode":"workspace"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(tenant.gate.fences().covers("a.md"));
+    assert_eq!(*check.ready.lock().unwrap(), Some((true, true)));
+}
+
+#[tokio::test]
 async fn a_pending_redirect_chain_releases_only_its_reproved_prefixes() {
     use crate::path_gate::{session, top_level, Op};
     use chan_workspace::sidecar_store::stages::Stage;

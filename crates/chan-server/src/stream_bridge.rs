@@ -1,19 +1,12 @@
-//! Blocking producers bridged onto response bodies under the transfer stall
-//! bound.
-//!
-//! [`crate::bulk_transfer`] owns the bound and pins its own production half
-//! free of the ambient blocking pool, since bulk work must never expand into
-//! the threads interactive work needs. The bridges here are that interactive
-//! work: editor-size text reads, raw byte reads, report rows and graph views,
-//! each a handful of frames, run on the blocking pool on purpose. What they
-//! borrow from the lane is only its no-progress policy, through a signal a
-//! tenant mints.
+//! Stream responses on the tenant's transfer lane. Reader backpressure
+//! occupies a slot up to the stall bound, leaving Tokio's blocking pool
+//! available for unrelated filesystem jobs.
 
 use axum::body::{Body, Bytes};
 use futures::{stream, Stream, StreamExt};
 use tokio::sync::mpsc;
 
-use crate::bulk_transfer::BulkCancel;
+use crate::bulk_transfer::{BulkCancel, BulkFull, BulkJob, BulkOutcome, BulkTransferTenant};
 
 /// Frames a bridge producer may queue ahead of its reader. Small on purpose:
 /// the channel is backpressure, not a buffer. The stall bound counts from the
@@ -25,17 +18,10 @@ pub(crate) const BRIDGE_CAPACITY: usize = 8;
 /// A blocking producer bridged onto a response body through a bounded
 /// channel, with the transfer stall bound on every send.
 ///
-/// Editor-size text reads, raw byte reads, report rows and graph views run on
-/// the blocking pool rather than the lane: each is a handful of frames, and
-/// admitting them would spend transfer slots on the interactive work the lane
-/// exists to protect. What they share with a bulk send is the failure: a
-/// client that stops reading fills the channel, and an unbounded send then
-/// parks the pool thread for as long as the connection stays open. A send
-/// here gives up after the bound, the producer returns, and the body ends as
-/// an error rather than as a stream that looks complete.
+/// Dropping the body cancels the job, even while it is queued.
 pub(crate) struct StreamBridge<T> {
     rx: mpsc::Receiver<T>,
-    signal: BulkCancel,
+    job: BulkJob<()>,
 }
 
 /// The producer's end of a [`StreamBridge`].
@@ -60,18 +46,19 @@ impl<T> BridgeSender<T> {
 }
 
 impl<T: Send + 'static> StreamBridge<T> {
-    /// Start `produce` on the blocking pool under the bound `signal` carries.
+    /// Admit the producer before committing a response status.
     pub(crate) fn spawn(
-        signal: BulkCancel,
+        lane: &BulkTransferTenant,
         produce: impl FnOnce(&BridgeSender<T>) + Send + 'static,
-    ) -> Self {
+    ) -> Result<Self, BulkFull> {
         let (tx, rx) = mpsc::channel(BRIDGE_CAPACITY);
-        let sender = BridgeSender {
-            tx,
-            signal: signal.clone(),
-        };
-        tokio::task::spawn_blocking(move || produce(&sender));
-        Self { rx, signal }
+        let job = lane.submit(move |signal| {
+            produce(&BridgeSender {
+                tx,
+                signal: signal.clone(),
+            });
+        })?;
+        Ok(Self { rx, job })
     }
 
     /// The first frame, which decides the response status. `None` when the
@@ -108,24 +95,26 @@ impl<T: Send + 'static> StreamBridge<T> {
     /// the unfold alone panics. A layer over the body may ask once more
     /// after the end, as the graph route's compression does.
     fn frames(self) -> impl Stream<Item = Result<T, std::io::Error>> + Send {
-        let Self { rx, signal } = self;
-        stream::unfold((rx, signal, false), |(mut rx, signal, ended)| async move {
-            if ended {
-                return None;
-            }
-            match rx.recv().await {
-                Some(frame) => Some((Ok(frame), (rx, signal, false))),
-                None if signal.is_cancelled() => Some((
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "stream stalled without channel progress",
-                    )),
-                    (rx, signal, true),
-                )),
-                None => None,
-            }
-        })
-        .fuse()
+        let Self { rx, job } = self;
+        let frames = stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|frame| (Ok(frame), rx))
+        });
+        // Only the job knows whether EOF means success. Its slot is
+        // released independently of the reader polling for this outcome.
+        let end = stream::once(job.outcome()).filter_map(|outcome| async move {
+            let error = match outcome {
+                BulkOutcome::Done(()) => return None,
+                BulkOutcome::Stalled => std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stream stalled without channel progress",
+                ),
+                BulkOutcome::Cancelled | BulkOutcome::ClientCancelled => {
+                    std::io::Error::other("stream producer cancelled")
+                }
+            };
+            Some(Err(error))
+        });
+        frames.chain(end).fuse()
     }
 }
 
@@ -143,85 +132,61 @@ pub(crate) mod test_support {
     use std::future::Future;
     use std::time::Duration;
 
-    /// How long a probe waits for the pool's only thread to come back. The
-    /// response is held unread through the wait, so a producer parked on it
-    /// keeps the thread until the stream's stall bound stops it (the test
-    /// sets a short one) or, past that, until the response is dropped: the
-    /// probe runs at the stall bound or never. This only decides how soon a
-    /// producer that never gives the thread back reports; it is far below
-    /// the default stall bound, so a producer that ignored the test's bound
-    /// still reads red, and far above the cost of a correct run on a loaded
-    /// host.
-    const HANG_GUARD: Duration = Duration::from_secs(60);
+    #[tokio::test]
+    async fn a_full_lane_refuses_a_response_before_starting_its_producer() {
+        let (_lane, tenant) = crate::bulk_transfer::test_support::isolated_tenant();
+        let (_releases, _held) = crate::bulk_transfer::test_support::saturate_admission(&tenant);
+        let result = super::StreamBridge::<()>::spawn(&tenant, |_| panic!("producer ran"));
+        assert!(matches!(result, Err(crate::bulk_transfer::BulkFull)));
+    }
 
-    /// Hold a streaming response unpolled on a runtime whose blocking pool
-    /// is one thread, and prove that thread comes back while the response
-    /// stays unread. The response's producer owns the pool's only thread, so
-    /// a probe queued behind it can run only once the producer has returned:
-    /// the measurement is a task that runs or does not, not a stopwatch.
-    /// Returns what draining the body then produced, for the caller to say
-    /// whether an abandoned stream must end as an error.
-    ///
-    /// The first half pins the fixture. Without it, a probe that ran while
-    /// the producer was parked would prove nothing, since it would also run
-    /// against a pool with a spare thread.
-    pub(crate) fn assert_unread_stream_frees_its_pool_thread<F, Fut>(
-        name: &str,
+    #[test]
+    fn an_unread_response_leaves_the_blocking_pool_free() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_lane, tenant) = crate::bulk_transfer::test_support::isolated_tenant();
+            let (filled, waiting) = tokio::sync::oneshot::channel();
+            let bridge = super::StreamBridge::spawn(&tenant, move |frames| {
+                for _ in 0..super::BRIDGE_CAPACITY {
+                    assert!(frames.send(()));
+                }
+                filled.send(()).unwrap();
+                assert!(!frames.send(()));
+            })
+            .unwrap();
+            waiting.await.unwrap();
+            let ping =
+                tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| ()))
+                    .await;
+            drop(bridge);
+            assert!(
+                matches!(ping, Ok(Ok(()))),
+                "reader held the only blocking thread"
+            );
+        });
+    }
+
+    /// Hold the response unread until its private lane is free. Short
+    /// responses fit in the channel, longer ones must reach the stall bound
+    /// and report the failure when drained.
+    pub(crate) fn drain_after_release<F, Fut>(
+        lane: &crate::bulk_transfer::BulkTransferTenant,
         respond: F,
     ) -> Result<axum::body::Bytes, axum::Error>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = axum::response::Response>,
     {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(1)
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("runtime");
-        runtime.block_on(async {
-            let (release, park) = std::sync::mpsc::channel::<()>();
-            tokio::task::spawn_blocking(move || {
-                let _ = park.recv();
-            });
-            let (probe_tx, mut probe_rx) = tokio::sync::mpsc::channel::<()>(1);
-            tokio::task::spawn_blocking(move || {
-                let _ = probe_tx.blocking_send(());
-            });
-            assert!(
-                tokio::time::timeout(Duration::from_millis(200), probe_rx.recv())
-                    .await
-                    .is_err(),
-                "{name}: the blocking pool must be one thread, or the measurement proves nothing"
-            );
-            drop(release);
-            assert!(
-                tokio::time::timeout(HANG_GUARD, probe_rx.recv())
-                    .await
-                    .is_ok(),
-                "{name}: freeing the pool thread must let the queued task run"
-            );
-
-            let response = respond().await;
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            let (ran_tx, mut ran_rx) = tokio::sync::mpsc::channel::<()>(1);
-            tokio::task::spawn_blocking(move || {
-                let _ = ran_tx.blocking_send(());
-            });
-            let freed = tokio::time::timeout(HANG_GUARD, ran_rx.recv()).await;
-            if freed.is_err() {
-                // Closing the channel unparks an unbounded producer before
-                // the runtime joins its thread.
-                drop(response);
-                let _ = tokio::time::timeout(HANG_GUARD, ran_rx.recv()).await;
-                panic!("{name}: the parked producer kept its pool thread past the stall bound");
-            }
-            tokio::time::timeout(
-                HANG_GUARD,
-                axum::body::to_bytes(response.into_body(), usize::MAX),
-            )
-            .await
-            .expect("draining the abandoned body must not wait on the producer")
-        })
+            .unwrap()
+            .block_on(async {
+                crate::bulk_transfer::test_support::drain_after_release(lane, respond().await).await
+            })
     }
 }

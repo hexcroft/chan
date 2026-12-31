@@ -111,6 +111,7 @@ where
 /// A blocking task that did not return: its closure panicked, or the runtime
 /// cancelled it before it ran. It answers as a JSON 500 carrying the
 /// route's label.
+#[derive(Debug)]
 pub(crate) struct BlockingTaskFailed {
     pub(crate) label: &'static str,
     pub(crate) error: JoinError,

@@ -9,7 +9,8 @@
 //! Each chan-server write notes its path here; WatchBroadcast checks
 //! the newest live note before forwarding. A create, removal or rename
 //! that names its writer's window reaches the other windows with that
-//! source, while windowless notes and other event kinds are suppressed.
+//! source. A document flush of pushed edits reaches classic tabs on
+//! the global watch feed. Other self-write echoes are suppressed.
 //! Entries expire after 1500 ms, empirically enough for the watcher burst
 //! after an atomic rename on macOS FSEvents and Linux inotify.
 //!
@@ -45,7 +46,7 @@ pub struct SelfWrites {
 struct SelfWriteEntry {
     id: u64,
     path: String,
-    source_w: Option<String>,
+    origin: SelfWriteOrigin,
     noted_at: Instant,
 }
 
@@ -54,6 +55,7 @@ struct SelfWriteEntry {
 pub(crate) enum SelfWriteOrigin {
     Unnoted,
     Windowless,
+    Replica,
     Window(String),
 }
 
@@ -422,6 +424,12 @@ impl SelfWrites {
         self.reserve(rel)
     }
 
+    /// A replica already has its edits. Classic tabs only learn of the
+    /// publication through the global watch feed.
+    pub(crate) fn reserve_replica(&self, rel: &str) -> SelfWriteReservation {
+        self.reserve_at(rel, SelfWriteOrigin::Replica, Instant::now())
+    }
+
     /// Reserve a suppression window for a write the caller is about to make,
     /// to be [`cancel`](Self::cancel)led if the write does not happen.
     pub(crate) fn reserve(&self, rel: &str) -> SelfWriteReservation {
@@ -438,13 +446,21 @@ impl SelfWrites {
         source_w: Option<&str>,
         now: Instant,
     ) -> SelfWriteReservation {
+        let origin = match source_w {
+            Some(window) => SelfWriteOrigin::Window(window.to_owned()),
+            None => SelfWriteOrigin::Windowless,
+        };
+        self.reserve_at(rel, origin, now)
+    }
+
+    fn reserve_at(&self, rel: &str, origin: SelfWriteOrigin, now: Instant) -> SelfWriteReservation {
         let mut q = self.inner.lock().expect("self-writes queue poisoned");
         evict_expired(&mut q, now, self.window);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         q.push_back(SelfWriteEntry {
             id,
             path: rel.to_string(),
-            source_w: source_w.map(str::to_string),
+            origin,
             noted_at: now,
         });
         SelfWriteReservation { id }
@@ -480,10 +496,7 @@ impl SelfWrites {
         evict_expired(&mut q, now, self.window);
         match q.iter().rev().find(|entry| entry.path == rel) {
             None => SelfWriteOrigin::Unnoted,
-            Some(entry) => match &entry.source_w {
-                None => SelfWriteOrigin::Windowless,
-                Some(window) => SelfWriteOrigin::Window(window.clone()),
-            },
+            Some(entry) => entry.origin.clone(),
         }
     }
 }
