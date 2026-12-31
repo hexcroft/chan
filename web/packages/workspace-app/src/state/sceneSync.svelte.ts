@@ -195,7 +195,7 @@ function sceneWsUrl(path: string, optIn: BoardOptIn | undefined): string {
 }
 
 // ---- wire frames (pinned contract; serde tag = "type") --------------------
-// Shapes match the serde pins in crates/chan-server/src/routes/scene.rs.
+// Shapes match the serde pins in crates/chan-server/src/path_gate/session/scene.rs.
 
 export type WireElement = Record<string, unknown>;
 export type WireAppState = Record<string, unknown>;
@@ -467,8 +467,8 @@ function resolutionOutAt(path: string, out: boolean): void {
 /// has no other copy to come back from. Each claim keeps the revision of its
 /// last change (`claimRevs`), counted by `claimRev` whether or not a session
 /// holds it, which is how a write of the tab's text from Source tells the
-/// claims it covers from those changed after it went out
-/// (`sourceWriteSent`, `retireClaims`). A life of the tab's own never takes
+/// claims it covers from those changed after it took the text
+/// (`sourceWriteCaptured`, `retireClaims`). A life of the tab's own never takes
 /// another life's record, whatever tab id it carries: a reopen takes the
 /// closed tab's id back as a new life. The record goes when its life ends,
 /// at the tab's close or when a new life takes its id
@@ -551,9 +551,8 @@ type ClaimRevisions = {
   readonly files: Map<string, number>;
 };
 
-/// What a write of a board tab's text from Source is fenced with as it goes
-/// out (`sourceWriteSent`): the life it was sent for and the life's claim
-/// revision then, the bound on the claims its landing covers.
+/// The board's life and claim revision when the write took its text
+/// (`sourceWriteCaptured`). Its answer covers claims through that revision.
 type SourceWriteFence = { readonly lifetime: string; readonly rev: number };
 
 /// The claims `ids`, of kind `kind`, of `record`'s life joined the life's
@@ -1218,14 +1217,12 @@ export class SceneSession {
   /// The scene version at whose frame the board is owed the scene's
   /// appState: a retirement ended a masked key while the appState held was
   /// older than the version the retirement is judged by, and left the hand
-  /// to the frame of that version (`reconcileRetiredOverlay`). The first of
-  /// these hands the board the scene's appState and clears it: an update at
-  /// or past it while no appState of this window's is on the wire, whether
-  /// or not the update names one (`onUpdate`); the ack at or past it of a
-  /// push of this window's that carried an appState, its hand following the
-  /// queue's turn; a snapshot while none is on the wire, whose replay lays
-  /// the scene's appState (`onSnapshot`); a later retirement that hands at
-  /// once from an appState held at or past it. It is cleared with no hand
+  /// to the frame of that version (`reconcileRetiredOverlay`). An update
+  /// at or past it with no local appState on the wire, an ack at or past
+  /// it (after the queue runs), a snapshot with no local appState on the
+  /// wire or a retirement with a current appState clears the debt. A
+  /// bound board that has adopted the scene receives its appState then.
+  /// A later binding gets it on replay. It is cleared with no hand
   /// at a dial and at a socket's close (`dial`, `onSocketClosed`), save the
   /// close that ends a released session's wait for its push's answer, and
   /// where the appState claim ends (`endAppStateClaim`): at a resolution
@@ -1828,6 +1825,9 @@ export class SceneSession {
     // read the frames over the write's word (`onSocketClosed`): the wait ends
     // now, and the next socket's snapshot hands the board what they changed.
     if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) {
+      // A buffered frame on the retiring socket could overwrite the
+      // write's version too. Keep its close callback to drive the redial.
+      if (this.ws && this.ws.readyState >= WebSocket.CLOSING) this.ws.onmessage = null;
       this.endNoFileWait();
       return;
     }
@@ -1974,7 +1974,7 @@ export class SceneSession {
   /// claim holds keeps the claim's value, the newer. Such a key rejoins at
   /// the revision it joined the push at: it was not picked again, so a
   /// write of the tab's text sent since still covers it, and only a pick
-  /// after that write went out earns a later one. A key with no revision
+  /// after that write took its text earns a later one. A key with no revision
   /// kept in the push is stamped now. The claim is a new object even when
   /// nothing rejoins: the ack of a push on the wire ends the claim by
   /// identity, which only a push that carries this claim may do.
@@ -2596,7 +2596,7 @@ export class SceneSession {
   /// A write of the tab's text landed, or a session took it and could not
   /// write the file, while this session stayed registered for the life (a
   /// degraded one whose classic write it was): the claims it holds that
-  /// changed at or before the write went out (`bound`) retire, as the
+  /// changed at or before the write took its text (`bound`) retire, as the
   /// record's do (`retireClaims`), so the snapshot this session takes next
   /// has none of them laid over it or offered. A claim changed since stays.
   /// A value a push still queued carries from at or before then goes from
@@ -3271,6 +3271,7 @@ export class SceneSession {
     // The frames held on the socket that closed are never taken over its
     // snapshot (`takeHeldFramesWord`).
     this.takeHeldFramesWord();
+    this.endNoFileWait();
     this.clearAttachTimer();
     this.shadowAppStateVersion = null;
     this.maskedAppStateKeys.clear();
@@ -3444,7 +3445,7 @@ export class SceneSession {
         // The authority holds the appState its push sent, and the ack is its
         // answer for the claim that appState carried. A claim that a key
         // joined since is another and stands.
-        const paysOwed = this.unacked?.appState != null && this.owedAppStateVersion !== null && f.version >= this.owedAppStateVersion;
+        const paysOwed = this.owedAppStateVersion !== null && f.version >= this.owedAppStateVersion;
         if (this.unacked?.appState != null) {
           this.shadowAppState = this.unacked.appState;
           this.shadowAppStateVersion = f.version;
@@ -3456,17 +3457,10 @@ export class SceneSession {
         }
         this.unacked = null;
         this.pumpQueue();
-        // A hand owed to a frame at or before the ack's version is made here.
-        // That frame came while this push was on the wire and handed the
-        // board nothing (`onUpdate`), and the push need not send what the
-        // board shows: one composed over the authority's appState sends the
-        // authority's value for a key the board was handed at this window's
-        // and a retirement ended. The hand is made after the queue's turn, so
-        // it is the scene's appState as it stands then (`sceneAppState`),
-        // whether the push that waited went out or is held for a resolution's
-        // request: the acked appState, or the one the push that went out
-        // composed over it, with the claims of a push still held and of this
-        // window laid over it.
+        // A no-op write can name the version of an elements-only push
+        // with no update to follow. Socket order makes the held appState
+        // current at its ack. Read the scene after the queue runs so a
+        // pick made while the push was out stays on the board.
         if (paysOwed) {
           // The board takes it in place of its own (`noteOffer`).
           this.offeredAppState = null;
@@ -4681,7 +4675,7 @@ class RecordFollow {
       const socket = this.ws;
       this.noFileTimer = setTimeout(() => {
         this.noFileTimer = null;
-        if (this.ws !== socket || this.noFileSnapshot !== f) return;
+        if (this.ws !== socket || socket?.readyState !== WebSocket.OPEN || this.noFileSnapshot !== f) return;
         if (followIsCurrent(record)) this.onSnapshot(f);
         else this.leave();
       }, SCENE_FLUSH_TIMEOUT_MS);
@@ -5054,16 +5048,16 @@ registerLiveSessionKind({
     if (record !== undefined) retireClaims(record, Infinity);
   },
   // Every write of a board tab's text from Source is fenced with its life's
-  // claim revision as it goes out, a life with no record excepted: nothing
+  // claim revision as it takes the text, a life with no record excepted: nothing
   // of it is claimed. A record is never made here.
-  sourceWriteSent(tabId: string, lifetime: string): SourceWriteFence | null {
+  sourceWriteCaptured(tabId: string, lifetime: string): SourceWriteFence | null {
     const record = boardRecords.get(lifetime);
     return record === undefined || record.tabId !== tabId ? null : { lifetime, rev: record.claimRev };
   },
   // The write landed, or a session took it and could not write the file
   // (`_outcome`), for the tab, the life, the load, the address and the
   // renames it was sent over: the text the authority holds now represents or
-  // supersedes every claim at or below the revision captured at the send,
+  // supersedes every claim at or below the revision captured with the text,
   // which the record retires before a session of the life is taken again,
   // and so does a session of the life still registered for the tab, which
   // holds claims of its own. The record's revision now is never asked: a

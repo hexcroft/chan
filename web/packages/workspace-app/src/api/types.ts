@@ -1268,7 +1268,7 @@ export type SemanticModelRegistry = {
 };
 
 /// Workspace reset modes, in increasing destructiveness. See
-/// `crates/chan-server/src/routes/storage.rs` for the per-mode contract.
+/// `crates/chan-server/src/path_gate/lifecycle/storage.rs` for the per-mode contract.
 export type ResetMode = "workspace" | "everything";
 
 export type ResetResponse = {
