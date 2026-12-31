@@ -1701,7 +1701,7 @@ mod tests {
     #[test]
     fn bootstrap_derives_kimi_and_documents_its_submit_encoding() {
         let mut config = sample_config();
-        config.members[1].command = "/home/fiorix/.kimi-code/bin/kimi".into();
+        config.members[1].command = "/home/user/.kimi-code/bin/kimi".into();
         let bootstrap = generate_bootstrap_md("new-team-1", &config, None);
         assert_eq!(member_agent(&config.members[1]), Some("kimi"));
         assert!(bootstrap.contains("kimi"), "kimi member in roster");
@@ -1714,7 +1714,7 @@ mod tests {
     #[test]
     fn bootstrap_derives_agy_and_documents_its_submit_encoding() {
         let mut config = sample_config();
-        config.members[1].command = "/home/fiorix/.local/bin/agy".into();
+        config.members[1].command = "/home/user/.local/bin/agy".into();
         let bootstrap = generate_bootstrap_md("new-team-1", &config, None);
         assert_eq!(member_agent(&config.members[1]), Some("agy"));
         assert!(bootstrap.contains("agy"), "agy member in roster");

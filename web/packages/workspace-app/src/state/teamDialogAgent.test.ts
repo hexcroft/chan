@@ -18,9 +18,9 @@ describe("agentForCommand (loose derivation)", () => {
     expect(agentForCommand("my-claude.sh --flag")).toBe("claude");
     expect(agentForCommand("env FOO=1 gemini chat")).toBe("gemini");
     expect(agentForCommand("/usr/local/bin/opencode-ai")).toBe("opencode");
-    expect(agentForCommand("/home/fiorix/.kimi-code/bin/kimi")).toBe("kimi");
+    expect(agentForCommand("/home/user/.kimi-code/bin/kimi")).toBe("kimi");
     expect(agentForCommand("kimi --yolo")).toBe("kimi");
-    expect(agentForCommand("/home/fiorix/.local/bin/agy")).toBe("agy");
+    expect(agentForCommand("/home/user/.local/bin/agy")).toBe("agy");
     expect(agentForCommand("agy --continue")).toBe("agy");
   });
 

@@ -932,12 +932,12 @@ mod tests {
         assert_eq!(d("env FOO=1 gemini chat"), Some(SubmitAgent::Gemini));
         assert_eq!(d("/usr/local/bin/opencode-ai"), Some(SubmitAgent::OpenCode));
         assert_eq!(
-            d("/home/fiorix/.kimi-code/bin/kimi").map(SubmitAgent::name),
+            d("/home/user/.kimi-code/bin/kimi").map(SubmitAgent::name),
             Some("kimi")
         );
         assert_eq!(d("kimi --yolo").map(SubmitAgent::name), Some("kimi"));
         assert_eq!(
-            d("/home/fiorix/.local/bin/agy").map(SubmitAgent::name),
+            d("/home/user/.local/bin/agy").map(SubmitAgent::name),
             Some("agy")
         );
         assert_eq!(d("agy --continue").map(SubmitAgent::name), Some("agy"));

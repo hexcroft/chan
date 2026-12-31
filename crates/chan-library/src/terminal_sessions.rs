@@ -10502,7 +10502,7 @@ mod tests {
             "s-kimi",
             Some("@@Kimi"),
             None,
-            Some("/home/fiorix/.kimi-code/bin/kimi"),
+            Some("/home/user/.kimi-code/bin/kimi"),
             &[],
         );
         register_session(&registry, &kimi);
@@ -10538,7 +10538,7 @@ mod tests {
             "s-agy",
             Some("@@Agy"),
             None,
-            Some("/home/fiorix/.local/bin/agy"),
+            Some("/home/user/.local/bin/agy"),
             &[],
         );
         register_session(&registry, &agy);
