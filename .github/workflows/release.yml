@@ -697,8 +697,8 @@ jobs:
     name: macOS validation
     needs: context
     runs-on: macos-latest
-    # About three times the slowest green run (31 min); a hang ends here, not at the 360-minute default.
-    timeout-minutes: 90
+    # Cold-cache builds and full tests take about 100-110 min on macos-latest. Cap hangs at 180 min, below the 360-minute default.
+    timeout-minutes: 180
     env:
       RUSTFLAGS: -D warnings
     steps:
