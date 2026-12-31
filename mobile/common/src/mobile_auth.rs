@@ -4404,22 +4404,22 @@ mod tests {
 
         // Queue both proofs in FIFO order while the ticket is still current.
         let owner = state.listener_recovery_lock.lock().await;
-        let queue_resume = || async {
+        let queue_resume = || {
             let handle = app.handle().clone();
-            let task =
-                tokio::spawn(
-                    async move { complete_mobile_foreground_resume(&handle, ticket).await },
-                );
+            tokio::spawn(async move { complete_mobile_foreground_resume(&handle, ticket).await })
+        };
+        let wait_for_probe = || async {
             tokio::time::timeout(
                 Duration::from_secs(2),
                 state.listener_probe_started.notified(),
             )
             .await
             .expect("resume reached listener lock");
-            task
         };
-        let first = queue_resume().await;
-        let second = queue_resume().await;
+        let first = queue_resume();
+        wait_for_probe().await;
+        let second = queue_resume();
+        wait_for_probe().await;
         drop(owner);
         assert_eq!(first.await.unwrap().unwrap(), ResumeOutcome::Complete);
         assert_eq!(second.await.unwrap().unwrap(), ResumeOutcome::Superseded);
