@@ -26,9 +26,8 @@
 //! competing FS-timing load is gone.
 //!
 //! `std::fs::File::lock` (stable since Rust 1.89; toolchain pinned at
-//! 1.95) keeps this zero-dependency. The lock auto-releases when the
-//! returned guard drops at end of the test body, or, as a backstop, when
-//! the test process exits.
+//! 1.95) keeps this zero-dependency. Unlock explicitly because a child
+//! forked by a concurrent test can hold the descriptor until exec.
 //!
 //! chan-server cannot reach this module's items without a cross-crate
 //! test-support feature, so its two test modules each open the same
@@ -45,18 +44,43 @@ use std::fs::{File, OpenOptions};
 /// chan-server indexer + terminal test modules.
 pub const GATE_FILE: &str = "chan-fs-timing-test.gate";
 
-/// Acquire the cross-process FS-timing gate. Blocks until no other
-/// FS-timing test (in any crate's test binary) holds it. Hold the
-/// returned `File` for the duration of the test body; dropping it
-/// releases the gate.
-pub fn fs_timing_gate() -> File {
+pub(crate) struct FsTimingGate(File);
+
+impl Drop for FsTimingGate {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Hold this guard for the duration of the FS-timing test.
+pub(crate) fn fs_timing_gate() -> FsTimingGate {
     let path = std::env::temp_dir().join(GATE_FILE);
+    acquire(&path)
+}
+
+fn acquire(path: &std::path::Path) -> FsTimingGate {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&path)
+        .open(path)
         .expect("open FS-timing test gate file");
     file.lock().expect("acquire FS-timing test gate");
-    file
+    FsTimingGate(file)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_duplicate_descriptor_does_not_hold_the_gate_after_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(GATE_FILE);
+    let gate = acquire(&path);
+    let _inherited = gate.0.try_clone().unwrap();
+    let other = OpenOptions::new().write(true).open(&path).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(gate);
+    other.try_lock().expect("the gate must release before exec");
 }

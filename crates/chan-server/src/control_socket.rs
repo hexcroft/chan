@@ -9139,10 +9139,8 @@ mod tests {
         // keeps the test independent of how promptly the machine schedules its
         // two threads.
         //
-        // `Option::take` drops the File -- and so releases the flock --
-        // on the FIRST failed attempt and never again, so the sequence is
-        // fixed on any host: attempt 1 fails, holder vanishes, a later
-        // attempt inside the same budget succeeds.
+        // Release on the first failed attempt even if another test has
+        // forked a child that still holds the same file description.
         //
         // This still fails when a takeover does NOT absorb a holder that
         // vanishes inside the budget: drop the retry loop and the hook
@@ -9150,7 +9148,9 @@ mod tests {
         // AddrInUse.
         let mut holder = Some(holder);
         let _hook = on_lock_attempt_failed(Box::new(move || {
-            holder.take();
+            if let Some(file) = holder.take() {
+                file.unlock().expect("release the transient holder");
+            }
         }));
 
         let cell = TestCell::empty();

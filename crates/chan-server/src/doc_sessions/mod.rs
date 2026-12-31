@@ -25767,7 +25767,17 @@ mod tests {
         let merged: Value = serde_json::from_str(&page.try_recv().expect("merged push")).unwrap();
         assert_eq!(merged["event"], json!(event));
 
-        // A classic PUT can hit the same live authority.
+        // The classic PUT supersedes an edit still in the debounce window.
+        handle
+            .push(
+                Ok(&fx.workspace),
+                session.http_write_view().authority_version,
+                None,
+                vec![update("c1", json!([7, [0, "y"]]))],
+            )
+            .await
+            .unwrap();
+        assert!(session.lock_state().pending_push.is_some());
         let outcome = session
             .apply_http_replace(
                 &fx.workspace,
@@ -25781,6 +25791,11 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, HttpReplaceOutcome::Applied { .. }));
         assert!(flush_session(session, &fx.workspace, &writes).await);
+        assert_eq!(fx.workspace.read_text("a.md").unwrap(), "abcd");
+        assert_eq!(
+            writes.origin("a.md"),
+            crate::self_writes::SelfWriteOrigin::Windowless
+        );
         bridge.on_event(event.clone());
         assert_eq!(raw.try_recv().unwrap(), event);
         assert!(matches!(
@@ -42038,10 +42053,33 @@ mod tests {
         async fn an_owed_removal_waits_for_corroborated_absence_before_retiring() {
             let fx = fixture(&[(PATH, "hello!")]);
             let (_handle, session) = owed(&fx).await;
+            // A tick skips an occupied io lock. Let the loader finish
+            // releasing it before driving the first look.
+            drop(bounded(session.io_lock.lock()).await);
             let (watching, events) = watch_syncs_and_removals(&fx, false);
             std::fs::remove_file(fx.root.path().join(PATH)).unwrap();
             bounded(session.persist_pending_recovery(&fx.workspace)).await;
+            // Hold the observation inside its grace period even if the
+            // executor is descheduled for longer than CORROBORATE_AFTER.
+            *session
+                .lock_state()
+                .session_state
+                .removal_observation_mut()
+                .expect("the first look recorded absence") = Instant::now() + GATE_BOUND;
+            let tick = || async {
+                // A tick that lost its nonblocking path admission did
+                // not check the file. Only retry that case.
+                loop {
+                    fx.registry.reconcile_pending(&fx.workspace).await;
+                    if !session.lock_state().fold_owed {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            bounded(tick()).await;
             drop(watching);
+            assert!(!session.is_removed());
             assert!(events.lock().unwrap().is_empty());
             assert_eq!(pair_on_disk(&fx, PATH), left_pair());
             assert_eq!(owes_a_look(&session), (true, true));
@@ -42051,7 +42089,7 @@ mod tests {
                 .removal_observation()
                 .is_some());
             backdate_pending_removal(&session);
-            bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+            bounded(tick()).await;
             assert!(session.is_removed());
             assert_eq!(pair_on_disk(&fx, PATH), (None, false));
             assert_eq!(owes_a_look(&session), (false, false));
