@@ -26,6 +26,8 @@ const LOCAL_PAGE: &str = "tauri://localhost/";
 const IPV6_ORIGIN: &str = "http://[::1]:7011";
 const IPV6_PAGE: &str = "http://[::1]:7011/notes/index.html?w=1";
 
+// boot::MOBILE_KEY_BRIDGE_JS prefixes this shared script with mobile mode.
+const MOBILE_KEY_BRIDGE_JS: &str = include_str!("../../../desktop/src-tauri/src/key_bridge.js");
 const WORKSPACE_APP_DESKTOP_TS: &str =
     include_str!("../../../web/packages/workspace-app/src/api/desktop.ts");
 const WORKSPACE_APP_EXTERNAL_LINKS_TS: &str =
@@ -134,6 +136,24 @@ pub fn assert_spa_vocabulary(capability_json: &str, handler_source: &str) {
         .into_iter()
         .collect();
     vocabulary.extend(direct_invoke_commands(WORKSPACE_APP_EXTERNAL_LINKS_TS));
+    // invokeIpc forwards only the command admitted by its mobile guard.
+    // Reload dispatches to the SPA and never reaches the native handler.
+    let (guard, invoke) = MOBILE_KEY_BRIDGE_JS
+        .split_once("tauri.core.invoke(cmd, args)")
+        .expect("shared key bridge forwards its filtered command");
+    let (before, allowed) = guard
+        .rsplit_once("if (cmd !== '")
+        .expect("mobile command guard");
+    assert!(before.contains("if (MOBILE) {"));
+    let (command, _) = allowed
+        .split_once("') return;")
+        .expect("mobile guard denies other commands");
+    assert_eq!(command, "toggle_launcher_panel");
+    assert!(!invoke.contains("tauri.core.invoke(cmd, args)"));
+    vocabulary.insert(command.to_owned());
+    vocabulary.extend(direct_invoke_commands(
+        &MOBILE_KEY_BRIDGE_JS.replace('\'', "\""),
+    ));
     for expected in ["mobile_back_to_computers", "download_file_native"] {
         assert!(vocabulary.contains(expected), "SPA parser lost {expected}");
     }
