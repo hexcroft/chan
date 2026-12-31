@@ -3985,9 +3985,10 @@ pub(crate) fn discharge_draining_to_exiting(
 }
 
 #[cfg(target_os = "macos")]
-static MACOS_TERMINATE_HANDLER: std::sync::OnceLock<
-    Arc<dyn Fn(&tauri::AppHandle) -> usize + Send + Sync>,
-> = std::sync::OnceLock::new();
+type MacTerminateHandler = dyn Fn(&tauri::AppHandle) -> usize + Send + Sync;
+
+#[cfg(target_os = "macos")]
+static MACOS_TERMINATE_HANDLER: OnceLock<Arc<MacTerminateHandler>> = OnceLock::new();
 
 /// Register the desktop callback invoked by `macos_terminate.rs` when AppKit
 /// sends `applicationShouldTerminate:`.

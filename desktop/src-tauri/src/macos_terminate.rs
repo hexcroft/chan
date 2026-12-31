@@ -60,7 +60,7 @@ pub(crate) fn macos_dispatch_main_async<F: FnOnce() + Send + 'static>(f: F) {
         let task: Box<Box<dyn FnOnce() + Send>> =
             unsafe { Box::from_raw(context as *mut Box<dyn FnOnce() + Send>) };
         let inner: Box<dyn FnOnce() + Send> = *task;
-        if catch_unwind(AssertUnwindSafe(move || inner())).is_err() {
+        if catch_unwind(AssertUnwindSafe(inner)).is_err() {
             tracing::error!("panic caught inside macOS main-queue dispatch");
         }
     }
