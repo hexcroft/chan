@@ -4,9 +4,13 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { privacy } from "@chan/web-shared/privacy";
 import { setSocketFactory } from "../api/transport";
+import * as desktop from "../api/desktop";
+import { markClientDetached } from "../api/clientSession";
+import { promptState, setCoverBlocking } from "../state/store.svelte";
 import { setVncRfbLoaderForTests, type VncRfbInstance, type VncRfbOptions } from "../vnc/loader";
 import { XK_Alt_L, XK_Control_L, XK_Escape } from "../vnc/keys";
-import { serializeLayout, type VncTab as VncTabState } from "../state/tabs.svelte";
+import { commandById } from "../state/commands";
+import { activePane, activeTabInPane, serializeLayout, type VncTab as VncTabState } from "../state/tabs.svelte";
 import { resetLayout } from "../__tests__/tabs";
 import VncTab from "./VncTab.svelte";
 
@@ -110,7 +114,7 @@ class FakeRfb extends EventTarget implements VncRfbInstance {
   }
 
   sendKey(keysym: number, code?: string | null, down?: boolean): void {
-    this.sentKeys.push({ keysym, code, down });
+    if (!this.viewOnly) this.sentKeys.push({ keysym, code, down });
   }
 
   clipboardPasteFrom(text: string): void {
@@ -139,6 +143,8 @@ afterEach(async () => {
   FakeRfb.instances = [];
   sockets = [];
   privacy.enabled = false;
+  promptState.open = false;
+  setCoverBlocking("screensaver", false);
   setSocketFactory(null);
   setVncRfbLoaderForTests(null);
   vi.restoreAllMocks();
@@ -171,7 +177,7 @@ async function mountVnc(tab: VncTabState, opts: { active?: boolean; focused?: bo
   const component = mount(VncTab, {
     target,
     props: {
-      tab,
+      tab: activeTabInPane(activePane()) as VncTabState,
       paneId: "pane-1",
       side: "a",
       active: opts.active ?? true,
@@ -186,6 +192,15 @@ async function mountVnc(tab: VncTabState, opts: { active?: boolean; focused?: bo
 }
 
 describe("VncTab", () => {
+  test("opens a bare absolute socket path from New VNC", () => {
+    resetLayout([], { id: "pane-1" });
+    commandById("app.vnc.open")!.run("/tmp/qemu.sock");
+    expect(activeTabInPane(activePane())).toMatchObject({
+      kind: "vnc",
+      target: { kind: "unix", path: "/tmp/qemu.sock" },
+    });
+  });
+
   test("connects over /api/vnc/ws, shows key bar by default, and handles sticky modifiers + blur release", async () => {
     const tab = makeVncTab();
     const el = await mountVnc(tab);
@@ -330,11 +345,85 @@ describe("VncTab", () => {
     }
   });
 
+  test("a bare socket close disconnects and privacy hides remote names and reasons", async () => {
+    const el = await mountVnc(makeVncTab());
+    const rfb = FakeRfb.instances[0]!;
+    rfb.emitConnect();
+    rfb.dispatchEvent(new CustomEvent("desktopname", { detail: { name: "private-desktop" } }));
+    flushSync();
+    const panel = el.querySelector(".vnc-tab")!;
+    expect(panel.getAttribute("aria-label")).toContain("private-desktop");
+    privacy.enabled = true;
+    flushSync();
+    expect(panel.getAttribute("aria-label")).toBe("VNC");
+    sockets[0]!.emitClose(4002, "private-address");
+    await tick();
+    flushSync();
+    expect(panel.getAttribute("data-vnc-status")).toBe("disconnected");
+    expect(el.textContent).not.toContain("private-address");
+    privacy.enabled = false;
+    flushSync();
+    expect(el.textContent).toContain("private-address");
+  });
+
+  test.each([true, false])("bounds remote clipboard writes in UTF-8 bytes, viewOnly=%s", async (viewOnly) => {
+    const write = vi.spyOn(desktop, "writeClipboardText").mockResolvedValue(undefined);
+    await mountVnc(makeVncTab({ viewOnly }));
+    const rfb = FakeRfb.instances[0]!;
+    rfb.emitConnect();
+    const copy = (text: string) => rfb.dispatchEvent(new CustomEvent("clipboard", { detail: { text } }));
+    const limit = "é".repeat(512 * 1024);
+    copy(limit + "a");
+    expect(write).not.toHaveBeenCalled();
+    copy(limit);
+    expect(write).toHaveBeenCalledTimes(viewOnly ? 0 : 1);
+  });
+
+  test.each(["modal", "cover", "view only"])("releases the guest modifier on %s", async (owner) => {
+    const el = await mountVnc(makeVncTab());
+    const rfb = FakeRfb.instances[0]!;
+    rfb.emitConnect();
+    flushSync();
+    el.querySelector<HTMLButtonElement>('[data-vnc-modifier="ctrl"]')!.click();
+    if (owner === "modal") promptState.open = true;
+    else if (owner === "cover") setCoverBlocking("screensaver", true);
+    else (activeTabInPane(activePane()) as VncTabState).viewOnly = true;
+    flushSync();
+    expect(rfb.sentKeys.map((key) => key.down)).toEqual([true, false]);
+  });
+
+  test("soft keyboard sends the exact keysym without a QEMU scancode override", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)");
+    const el = await mountVnc(makeVncTab());
+    const rfb = FakeRfb.instances[0]!;
+    rfb.emitConnect();
+    flushSync();
+    const input = el.querySelector<HTMLTextAreaElement>(".vnc-mobile-input")!;
+    const text = "Q:?_+!@#$%^&*()";
+    input.value = text;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(rfb.sentKeys).toEqual([...text].flatMap(ch =>
+      [true, false].map(down => ({ keysym: ch.charCodeAt(0), code: null, down })),
+    ));
+  });
+
   test("masks host and port in privacy mode", async () => {
     privacy.enabled = true;
     const tab = makeVncTab({ target: { kind: "tcp", host: "secret-vm.internal", port: 5909 } });
     const el = await mountVnc(tab);
     expect(el.textContent).not.toContain("secret-vm.internal");
     expect(el.textContent).toContain("Connecting to VNC");
+  });
+
+  test("detaching the client tears down noVNC even without an onclose callback", async () => {
+    const el = await mountVnc(makeVncTab());
+    const rfb = FakeRfb.instances[0]!;
+    rfb.emitConnect();
+    flushSync();
+    markClientDetached();
+    flushSync();
+    expect(rfb.disconnected).toBe(true);
+    expect(el.textContent).toContain("Session detached");
+    expect(el.querySelector(".vnc-tab")?.getAttribute("data-vnc-status")).toBe("disconnected");
   });
 });

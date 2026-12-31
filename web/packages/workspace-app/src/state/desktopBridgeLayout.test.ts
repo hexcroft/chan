@@ -121,6 +121,35 @@ function pressKeyBridge(init: KeyInit, platform: boolean | string): BridgeOutcom
 
 const CMD = { metaKey: true };
 
+describe.each(["desktop", "mobile"])("%s VNC focus on Apple keyboards", (mode) => {
+  afterEach(() => { document.body.replaceChildren(); });
+
+  test.each([
+    ["f", "KeyF", "app.find.open"],
+    ["g", "KeyG", "app.find.next"],
+    ["[", "BracketLeft", "app.pane.prev"],
+    ["]", "BracketRight", "app.pane.next"],
+    ["/", "Slash", "app.pane.splitRight"],
+  ])("releases Ctrl+%s only to an active VNC tab and retains Command", (key, code, command) => {
+    const root = document.createElement("div");
+    root.className = "vnc-tab active";
+    const canvas = document.createElement("canvas");
+    canvas.tabIndex = 0;
+    root.append(canvas);
+    document.body.append(root);
+    canvas.focus();
+    expect(document.activeElement).toBe(canvas);
+    const script = mode === "mobile" ? extractMobileKeyBridgeScript() : KEY_BRIDGE;
+    const press = (metaKey: boolean) => runBridgeOnHost(
+      { key, code, metaKey, ctrlKey: !metaKey }, mode === "mobile" ? IPAD_MOBILE_UA : MAC_UA, { script },
+    );
+    expect(press(false)).toMatchObject({ commands: [], prevented: false });
+    expect(press(true)).toMatchObject({ commands: [command], prevented: true });
+    root.classList.remove("active");
+    expect(press(false)).toMatchObject({ commands: [command], prevented: true });
+  });
+});
+
 describe.each([
   ["macOS", MAC_UA, true],
   ["Linux", LINUX_UA, false],

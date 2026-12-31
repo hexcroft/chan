@@ -4,7 +4,6 @@ import {
   VNC_BAR_KEYS,
   VNC_FUNCTION_KEYS,
   VNC_MODIFIERS,
-  vncCodeForAsciiChar,
   vncKeysymForChar,
   XK_BackSpace,
   XK_Return,
@@ -22,16 +21,6 @@ describe("VNC keysym helpers", () => {
     expect(vncKeysymForChar("é")).toBe(0xe9);
     expect(vncKeysymForChar("€")).toBe(0x01000000 | 0x20ac);
     expect(vncKeysymForChar("")).toBeNull();
-  });
-
-  test("maps ASCII printable characters to DOM KeyboardEvent codes", () => {
-    expect(vncCodeForAsciiChar("a")).toBe("KeyA");
-    expect(vncCodeForAsciiChar("Q")).toBe("KeyQ");
-    expect(vncCodeForAsciiChar("7")).toBe("Digit7");
-    expect(vncCodeForAsciiChar(" ")).toBe("Space");
-    expect(vncCodeForAsciiChar("/")).toBe("Slash");
-    expect(vncCodeForAsciiChar("?")).toBe("Slash");
-    expect(vncCodeForAsciiChar("é")).toBeNull();
   });
 
   test("identifies modifier key codes and covers F1-F12 plus core modifiers", () => {

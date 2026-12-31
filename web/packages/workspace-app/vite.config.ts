@@ -13,7 +13,7 @@
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { createReadStream } from "node:fs";
 import { cp } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { createRequire, findPackageJSON } from "node:module";
 import { dirname, join, normalize, posix, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizePath, type Plugin } from "vite";
@@ -115,7 +115,11 @@ function novncLicense(): Plugin {
     name: "novnc-license",
     async writeBundle(options) {
       if (!options.dir) return;
-      const src = join(dirname(require.resolve("@novnc/novnc")), "../LICENSE.txt");
+      // noVNC exports only its entry point, so the package.json subpath
+      // cannot be reached through require.resolve.
+      const manifest = findPackageJSON("@novnc/novnc", import.meta.url);
+      if (!manifest) throw new Error("Cannot locate @novnc/novnc/package.json");
+      const src = join(dirname(manifest), "LICENSE.txt");
       await cp(src, join(options.dir, "static/licenses/novnc-MPL-2.0.txt"));
     },
   };

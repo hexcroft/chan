@@ -59,7 +59,9 @@ function vncScaleOptions(ctx: CommandContext): CommandOption[] {
 async function promptAndOpenVnc(initial?: string): Promise<void> {
   const raw = initial?.trim() || (await uiPrompt("VNC address (vnc://127.0.0.1:5900 or vnc+unix:///path)"))?.trim();
   if (!raw) return;
-  const candidate = raw.includes("://") ? raw : `vnc://${raw}`;
+  const candidate = raw.startsWith("/")
+    ? "vnc+unix://" + raw
+    : raw.includes("://") ? raw : `vnc://${raw}`;
   const parsed = parseVncUri(candidate);
   if (!parsed.ok) {
     ui.status = `VNC open failed: ${parsed.error}`;

@@ -330,6 +330,15 @@ describe('content changes', () => {
     expect(renderer.render, 'that frame paints').toHaveBeenCalledWith(expect.anything(), false, expect.any(Number), expect.any(Number));
   });
 
+  test.each(['vnc://127.0.0.1:5900', 'vnc://[::1]', 'vnc://[::1]:5901', 'vnc+unix:///tmp/qemu.sock', 'vnc://vm', 'vnc://a'])('detects %s inside punctuation', async (target) => {
+    const { term } = await terminal();
+    const links = new LinkDetector(term);
+    links.registerProvider(new UrlRegexProvider(term));
+    term.write('[' + target + '].');
+    expect((await links.getLinkAt(1, 0))?.target).toBe(target);
+    expect(await links.getLinkAt(target.length + 1, 0)).toBeUndefined();
+  });
+
   test('a change listener queries links from the parsed content rather than the previous cache', async () => {
     const { term } = await terminal();
     const links = new LinkDetector(term);

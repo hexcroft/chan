@@ -14,7 +14,9 @@ export const VNC_UNIX_URI_PREFIX = "vnc+unix://";
 export const DEFAULT_VNC_PORT = 5900;
 
 const MAX_HOST_LEN = 255;
-const MAX_UNIX_PATH_LEN = 4096;
+// The server checks its native sun_path limit. Linux permits up to 107
+// bytes and macOS and FreeBSD may reject shorter paths.
+const MAX_UNIX_PATH_LEN = 107;
 
 export type VncTarget =
   | { kind: "tcp"; host: string; port: number }
@@ -66,13 +68,18 @@ export function validateVncTcpHost(host: string): string | null {
   if (host.includes(":")) {
     return isValidIpv6Literal(host) ? null : `invalid IPv6 VNC host "${host}"`;
   }
-  if (!/^[A-Za-z0-9._-]+$/.test(host)) return `invalid VNC host "${host}"`;
+  const name = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (name.split(".").some((label) =>
+    !/^[A-Za-z0-9_-]+$/.test(label) || !/[A-Za-z0-9]/.test(label) ||
+    label.startsWith("-") || label.endsWith("-")
+  )) return "invalid VNC host";
   return null;
 }
 
 export function validateVncUnixPath(path: string): string | null {
   if (!path) return "Unix socket VNC path is required";
-  if (path.length > MAX_UNIX_PATH_LEN) return `Unix socket VNC path exceeds ${MAX_UNIX_PATH_LEN} bytes`;
+  if (path.split("/").includes("..") || path.endsWith("/.")) return "Invalid Unix socket VNC path";
+  if (new TextEncoder().encode(path).length > MAX_UNIX_PATH_LEN) return `Unix socket VNC path exceeds ${MAX_UNIX_PATH_LEN} bytes`;
   if (!path.startsWith("/")) return "Unix socket VNC path must be absolute (start with /)";
   if (path === "/" || path.endsWith("/")) {
     return "Unix socket VNC path must name a socket file, not a directory";
@@ -197,7 +204,7 @@ export function validateVncTarget(raw: unknown): VncTarget | null {
     return { kind: "tcp", host, port };
   }
   if (candidate.kind === "unix") {
-    const path = typeof candidate.path === "string" ? candidate.path.trim() : "";
+    const path = typeof candidate.path === "string" ? candidate.path : "";
     if (validateVncUnixPath(path) !== null) return null;
     return { kind: "unix", path };
   }

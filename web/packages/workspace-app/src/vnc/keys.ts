@@ -134,61 +134,6 @@ export function vncKeysymForChar(ch: string): number | null {
   return null;
 }
 
-/// Best-effort DOM `KeyboardEvent.code` for a printable ASCII character so
-/// QEMU Extended Key Event receives an XT scancode alongside the keysym when
-/// typing from a mobile soft keyboard.
-export function vncCodeForAsciiChar(ch: string): string | null {
-  if (ch.length !== 1) return null;
-  const code = ch.charCodeAt(0);
-  if (code >= 0x61 && code <= 0x7a) return `Key${ch.toUpperCase()}`;
-  if (code >= 0x41 && code <= 0x5a) return `Key${ch}`;
-  if (code >= 0x30 && code <= 0x39) return `Digit${ch}`;
-  switch (ch) {
-    case " ":
-      return "Space";
-    case "\n":
-    case "\r":
-      return "Enter";
-    case "\t":
-      return "Tab";
-    case "-":
-    case "_":
-      return "Minus";
-    case "=":
-    case "+":
-      return "Equal";
-    case "[":
-    case "{":
-      return "BracketLeft";
-    case "]":
-    case "}":
-      return "BracketRight";
-    case "\\":
-    case "|":
-      return "Backslash";
-    case ";":
-    case ":":
-      return "Semicolon";
-    case "'":
-    case '"':
-      return "Quote";
-    case "`":
-    case "~":
-      return "Backquote";
-    case ",":
-    case "<":
-      return "Comma";
-    case ".":
-    case ">":
-      return "Period";
-    case "/":
-    case "?":
-      return "Slash";
-    default:
-      return null;
-  }
-}
-
 /// Whether a DOM `KeyboardEvent.code` is a modifier key itself (pressing a
 /// modifier alone must not consume a latched one-shot modifier on the bar).
 export function isModifierKeyCode(code: string): boolean {

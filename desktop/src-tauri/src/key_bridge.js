@@ -87,8 +87,7 @@
     const root = el.closest('.terminal-tab');
     return root !== null && root.classList.contains('active');
   }
-  // True while the keyboard belongs to an active VNC tab, so Ctrl+F / Ctrl+G
-  // pass through to the remote guest instead of triggering page find.
+  // A focused guest owns the same Ctrl bytes as a focused shell.
   function vncHasFocus() {
     const el = document.activeElement;
     if (!el || typeof el.closest !== 'function') return false;
@@ -310,7 +309,7 @@
         // form is claimed and Ctrl+[ belongs to whatever has focus.
         case 'BracketLeft':
           if (!MAC) return;
-          if (!e.metaKey && terminalHasFocus()) return;
+          if (!e.metaKey && (terminalHasFocus() || vncHasFocus())) return;
           fire(e, 'app.pane.prev');
           return;
         // Next pane. Ctrl+] is the Group Separator (0x1D) to a focused
@@ -318,7 +317,7 @@
         // Alt+], as for the previous pane.
         case 'BracketRight':
           if (!MAC) return;
-          if (!e.metaKey && terminalHasFocus()) return;
+          if (!e.metaKey && (terminalHasFocus() || vncHasFocus())) return;
           fire(e, 'app.pane.next');
           return;
         // Cmd+/ split right. Split
@@ -333,7 +332,7 @@
         // neither form is claimed here.
         case 'Slash':
           if (!MAC) return;
-          if (!e.metaKey && terminalHasFocus()) return;
+          if (!e.metaKey && (terminalHasFocus() || vncHasFocus())) return;
           fire(e, 'app.pane.splitRight');
           return;
       }

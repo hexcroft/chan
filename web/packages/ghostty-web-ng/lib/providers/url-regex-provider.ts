@@ -19,7 +19,7 @@ import type { ILink, ILinkProvider } from '../types';
  * Supported protocols:
  * - https://, http://
  * - mailto:
- * - ftp://, ssh://, git://
+ * - ftp://, ssh://, git://, vnc://, vnc+unix://
  * - tel:, magnet:
  * - gemini://, gopher://, news:
  */
@@ -29,16 +29,17 @@ export class UrlRegexProvider implements ILinkProvider {
   /**
    * URL regex pattern
    * Matches common protocols followed by valid URL characters
-   * Excludes file paths (no ./ or ../ or bare /)
+   * Excludes file paths (no ./ or ../ or bare /). Only consume square
+   * brackets in balanced IPv6 literals, leaving prose delimiters alone.
    */
   static readonly #URL_REGEX =
-    /(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)[\w\-.~:\/?#@!$&*+,;=%]+/gi;
+    /(https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|vnc(?:\+unix)?:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)(?:\[[\da-f:.]+\]|[\w\-.~:\/?#@!$&*+,;=%])+/gi;
 
   /**
    * Characters to strip from end of URLs
    * Common punctuation that's unlikely to be part of the URL
    */
-  static readonly #TRAILING_PUNCTUATION = /[.,;!?)\]]+$/;
+  static readonly #TRAILING_PUNCTUATION = /[.,;!?]+$/;
 
   constructor(terminal: ITerminalForUrlProvider) {
     this.#terminal = terminal;
@@ -77,7 +78,7 @@ export class UrlRegexProvider implements ILinkProvider {
       }
 
       // Skip if URL is too short (e.g., just "http://")
-      if (url.length > 8) {
+      if (url.length > match[1]!.length) {
         links.push({
           range: {
             start: { x: startX, y },

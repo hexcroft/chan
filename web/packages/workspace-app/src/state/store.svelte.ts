@@ -1,5 +1,5 @@
 import { reportEvent } from "./codeReport.svelte";
-import { validateVncTarget, vncTargetLabel, type VncTarget } from "../vnc/target";
+import { validateVncTarget, type VncTarget } from "../vnc/target";
 import { indexingCache } from "./indexingStatus.svelte";
 import { clientSession, identifyClient, endClientIdentification, syncClientIdentifications } from "./clientSession.svelte";
 // Global app state, written with Svelte 5 runes ($state).
@@ -2518,7 +2518,7 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
     });
     setTransientStatus(
       opened
-        ? `opened VNC ${vncTargetLabel(target)}`
+        ? "opened VNC tab"
         : "cannot open VNC tab in a tmux pane",
     );
     return;

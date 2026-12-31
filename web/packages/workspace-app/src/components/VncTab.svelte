@@ -20,7 +20,7 @@
   import Settings2 from "@lucide/svelte/icons/settings-2";
   import X from "@lucide/svelte/icons/x";
   import { sessionWindowId } from "../api/client";
-  import { clientDetached } from "../api/clientSession";
+  import { clientDetached, onClientDetached } from "../api/clientSession";
   import { isTauriDesktop, readClipboardText, writeClipboardText } from "../api/desktop";
   import { createSocket } from "../api/transport";
   import { commandTitle } from "../state/commands";
@@ -61,7 +61,6 @@
     VNC_BAR_KEYS,
     VNC_MODIFIER_BY_ID,
     VNC_MODIFIERS,
-    vncCodeForAsciiChar,
     vncKeysymForChar,
     XK_BackSpace,
     XK_Escape,
@@ -113,6 +112,8 @@
     shift: "off",
   });
 
+  const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+
   // Tracks the exact modifiers for which a key-down has been sent on the live
   // RFB instance so every down is paired with an up on release, blur, or close.
   const heldModifiers = new Set<VncModifierId>();
@@ -144,7 +145,7 @@
       modifiers[spec.id] = "off";
       if (heldModifiers.has(spec.id)) {
         heldModifiers.delete(spec.id);
-        if (sendUp && status === "connected" && rfb && !tab.viewOnly) {
+        if (sendUp && status === "connected" && rfb && !rfb.viewOnly) {
           rfb.sendKey(spec.keysym, spec.code, false);
         }
       }
@@ -243,7 +244,9 @@
     for (const ch of text) {
       const keysym = vncKeysymForChar(ch);
       if (keysym === null) continue;
-      sendKeyPress(keysym, vncCodeForAsciiChar(ch));
+      // A soft keyboard supplies text, not physical keys. An XT scancode
+      // would override the shifted keysym on QEMU.
+      sendKeyPress(keysym, null);
     }
   }
 
@@ -370,6 +373,8 @@
 
     let socket: WebSocket;
     try {
+      // Use binary frames without requesting a subprotocol. The gateway
+      // completes the browser upgrade before negotiating upstream.
       socket = createSocket(vncWsUrl(tab.target, sessionWindowId()));
     } catch (err) {
       disconnectReason = (err as Error)?.message ?? "Could not open VNC WebSocket";
@@ -384,6 +389,13 @@
 
     socket.addEventListener("close", (ev) => {
       closeDetail = { code: ev.code, reason: ev.reason };
+      // Give noVNC's onclose a chance to emit disconnect first. The
+      // transport can clear property handlers while detaching a session.
+      queueMicrotask(() => {
+        if (destroyed || activeSocket !== socket || attempt !== connectAttempt) return;
+        teardownConnection(ev.code === 4001 ? "Session detached" :
+          ev.reason || securityFailureReason || "Disconnected");
+      });
     });
 
     let instance: VncRfbInstance;
@@ -466,9 +478,11 @@
     instance.addEventListener("clipboard", (ev) => {
       if (destroyed || attempt !== connectAttempt) return;
       const detail = (ev as CustomEvent<{ text?: string }>).detail;
-      if (typeof detail?.text === "string" && detail.text.length > 0 && active && focused) {
-        void writeClipboardText(detail.text).catch(() => {});
-      }
+      if (tab.viewOnly || !active || !focused || status !== "connected") return;
+      const text = detail?.text;
+      if (typeof text !== "string" || !text || text.length > MAX_CLIPBOARD_BYTES) return;
+      if (new TextEncoder().encode(text).length > MAX_CLIPBOARD_BYTES) return;
+      void writeClipboardText(text).catch(() => {});
     });
   }
 
@@ -557,10 +571,11 @@
       if (rfb) {
         rfb.scaleViewport = scaleFit;
         rfb.clipViewport = false;
+        // noVNC stops accepting key-up events as soon as viewOnly is set.
+        if (viewOnly) releaseAllModifiers(true);
         rfb.viewOnly = viewOnly;
       }
       if (viewOnly) {
-        releaseAllModifiers(true);
         if (softKeyboardOpen) {
           mobileInputEl?.blur();
           softKeyboardOpen = false;
@@ -570,7 +585,7 @@
   });
 
   $effect(() => {
-    if (!active || !focused) {
+    if (!active || !focused || appInputBlocked() || modalDialogOpen()) {
       untrack(() => releaseAllModifiers(true));
       return;
     }
@@ -605,8 +620,10 @@
     });
     window.addEventListener("blur", onWindowBlur);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    const unsubscribe = onClientDetached(() => teardownConnection("Session detached"));
     void connect();
     return () => {
+      unsubscribe();
       destroyed = true;
       window.removeEventListener("blur", onWindowBlur);
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -627,7 +644,7 @@
   data-vnc-tab-id={tab.id}
   data-vnc-status={status}
   role="tabpanel"
-  aria-label={desktopName ? `${displayTarget} (${desktopName})` : displayTarget}
+  aria-label={desktopName ? privateText(`${displayTarget} (${desktopName})`, "VNC") : displayTarget}
   aria-hidden={!active}
 >
   <HamburgerMenu
@@ -853,7 +870,7 @@
           <div class="vnc-card-icon" aria-hidden="true">
             <Monitor size={24} strokeWidth={1.6} />
           </div>
-          <div class="vnc-card-title">{disconnectReason || "Disconnected"}</div>
+          <div class="vnc-card-title">{privateText(disconnectReason || "Disconnected", "Disconnected")}</div>
           <div class="vnc-card-subtitle">{displayTarget}</div>
           <div class="vnc-card-actions">
             <button type="button" class="vnc-btn primary" onclick={doReconnect}>Reconnect</button>
