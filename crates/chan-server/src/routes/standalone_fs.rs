@@ -728,6 +728,37 @@ enum StandaloneWrite {
     Unchanged(FileStat),
 }
 
+/// A conditional save needs the whole file for its byte comparison. Check
+/// the opened handle before buffering and stop if the file grows. A stopped
+/// or failed stream cannot supply a prefix as the baseline.
+fn standalone_write_baseline(fs: &MiniWorkspace, path: &str) -> Option<(String, FileStat)> {
+    let mut baseline = None;
+    let mut done = false;
+    fs.read_text_with_stat_chunked(path, chan_workspace::TEXT_READ_CHUNK_SIZE, |event| {
+        match event {
+            TextReadEvent::Meta(stat) => {
+                if stat.size > chan_workspace::workspace::RECOVERY_RECORD_LIMIT {
+                    return false;
+                }
+                baseline = Some((String::with_capacity(stat.size as usize), stat.clone()));
+            }
+            TextReadEvent::Chunk(chunk) => {
+                let Some((text, stat)) = &mut baseline else {
+                    return false;
+                };
+                if (text.len() + chunk.len()) as u64 > stat.size {
+                    return false;
+                }
+                text.push_str(chunk);
+            }
+            TextReadEvent::Done => done = true,
+        }
+        true
+    })
+    .ok()?;
+    baseline.filter(|(text, stat)| done && text.len() as u64 == stat.size)
+}
+
 fn standalone_write_sync(
     fs: &MiniWorkspace,
     path: &str,
@@ -751,7 +782,13 @@ fn standalone_write_sync(
     // below re-verifies.
     let read = match writable.stat.as_ref() {
         Some(stat) if conditional || stat.size == content.len() as u64 => {
-            fs.read_text_with_stat(path).ok()
+            let baseline = standalone_write_baseline(fs, path);
+            if conditional && baseline.is_none() {
+                // An absent baseline would silently reduce the CAS to its
+                // timestamp, which another writer can preserve.
+                return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });
+            }
+            baseline
         }
         _ => None,
     };
@@ -1890,6 +1927,28 @@ mod tests {
             "the change that keeps the token did not stage"
         );
         token
+    }
+
+    #[tokio::test]
+    async fn oversized_markdown_blocks_a_conditional_save_even_with_a_matching_token() {
+        let fx = files_fixture();
+        let fs = &fx.state.standalone_files.as_ref().unwrap().fs;
+        let file = fs.root().join("note.md");
+        let size = chan_workspace::workspace::RECOVERY_RECORD_LIMIT + 1;
+        std::fs::File::create(&file).unwrap().set_len(size).unwrap();
+        let token = fs.stat("note.md").unwrap().mtime_ns.unwrap();
+        let before = chan_workspace::read_counts::whole_reads(&file);
+
+        let response = raw_put(
+            &fx,
+            &format!("/api/fs/note.md?expected_mtime_ns={token}"),
+            "mine",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(response).await["code"], "write_conflict");
+        assert_eq!(chan_workspace::read_counts::whole_reads(&file), before);
+        assert_eq!(fs.stat("note.md").unwrap().size, size);
     }
 
     /// A write's token is the file's mtime and nothing of its bytes, so a
