@@ -118,7 +118,7 @@ mod native {
 
     use block2::RcBlock;
     use objc2::ffi::class_addMethod;
-    use objc2::rc::Retained;
+    use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
     use objc2::{class, msg_send, sel};
     use objc2_foundation::{MainThreadMarker, NSString};
@@ -232,6 +232,12 @@ mod native {
         if MENU_FILTER_INSTALLED.swap(true, Ordering::SeqCst) {
             return;
         }
+        let filter_menu = |builder: *mut AnyObject| {
+            // SAFETY: UIKit supplies the menu builder for this main-thread call.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                strip_conflicting_menus(builder);
+            }));
+        };
         // SAFETY: runs once on UIKit's main thread after `tao` registers
         // `AppDelegate` and starts `UIApplicationMain`.
         unsafe {
@@ -270,16 +276,15 @@ mod native {
                 AnyClass::get(c"UIMainMenuSystem"),
                 AnyClass::get(c"UIMainMenuSystemConfiguration"),
             ) {
-                let shared: *mut AnyObject = msg_send![main_menu_cls, sharedSystem];
-                let config_alloc: *mut AnyObject = msg_send![config_cls, alloc];
-                let config_ptr: *mut AnyObject = if config_alloc.is_null() {
-                    std::ptr::null_mut()
+                let shared: Option<Retained<AnyObject>> = msg_send![main_menu_cls, sharedSystem];
+                let allocated: Allocated<AnyObject> = msg_send![config_cls, alloc];
+                let config: Option<Retained<AnyObject>> = if Allocated::as_ptr(&allocated).is_null()
+                {
+                    None
                 } else {
-                    msg_send![config_alloc, init]
+                    msg_send![allocated, init]
                 };
-                if !shared.is_null() && !config_ptr.is_null() {
-                    let config: Retained<AnyObject> = Retained::from_raw(config_ptr)
-                        .expect("non-null UIMainMenuSystemConfiguration");
+                if let (Some(shared), Some(config)) = (shared, config) {
                     let _: () =
                         msg_send![&*config, setNewScenePreference: UI_MENU_ELEMENT_GROUP_REMOVED];
                     let _: () =
@@ -295,13 +300,9 @@ mod native {
                     let _: () =
                         msg_send![&*config, setInspectorPreference: UI_MENU_ELEMENT_GROUP_REMOVED];
                     let _: () = msg_send![&*config, setTextFormattingPreference: UI_MENU_ELEMENT_GROUP_REMOVED];
-                    let handler = RcBlock::new(|builder: *mut AnyObject| {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            strip_conflicting_menus(builder);
-                        }));
-                    });
+                    let handler = RcBlock::new(filter_menu);
                     let _: () = msg_send![
-                        shared,
+                        &*shared,
                         setBuildConfiguration: &*config,
                         buildHandler: &*handler
                     ];
@@ -358,9 +359,14 @@ mod native {
 
     extern "C-unwind" fn vc_key_commands(this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            let own = priority_key_commands_array();
             let super_cmds: *mut AnyObject =
                 msg_send![super(this, class!(UIViewController)), keyCommands];
+            // UIKit prioritizes advertised commands before it calls our handler.
+            let presented: *mut AnyObject = msg_send![this, presentedViewController];
+            if !presented.is_null() {
+                return super_cmds;
+            }
+            let own = priority_key_commands_array();
             if super_cmds.is_null() {
                 own
             } else {
@@ -436,29 +442,24 @@ mod native {
                     extern "C-unwind" fn(&AnyObject, Sel) -> Bool,
                     Imp,
                 >(vc_can_become_first_responder);
-                let _ = class_addMethod(
-                    vc_cls,
-                    sel!(canBecomeFirstResponder),
-                    can_become_imp,
-                    c"B@:".as_ptr(),
-                );
-
                 let key_cmds_imp: Imp = std::mem::transmute::<
                     extern "C-unwind" fn(&AnyObject, Sel) -> *mut AnyObject,
                     Imp,
                 >(vc_key_commands);
-                let _ = class_addMethod(vc_cls, sel!(keyCommands), key_cmds_imp, c"@@:".as_ptr());
-
                 let handle_imp: Imp = std::mem::transmute::<
                     extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject),
                     Imp,
                 >(vc_handle_priority_key_command);
-                let _ = class_addMethod(
-                    vc_cls,
-                    sel!(chanHandlePriorityKeyCommand:),
-                    handle_imp,
-                    c"v@:@".as_ptr(),
-                );
+                for (selector, implementation, types) in [
+                    (sel!(canBecomeFirstResponder), can_become_imp, c"B@:"),
+                    (sel!(chanHandlePriorityKeyCommand:), handle_imp, c"v@:@"),
+                    (sel!(keyCommands), key_cmds_imp, c"@@:"),
+                ] {
+                    if !class_addMethod(vc_cls, selector, implementation, types.as_ptr()).as_bool()
+                    {
+                        tracing::warn!(%selector, "adding iOS priority key command method failed");
+                    }
+                }
 
                 KEY_COMMANDS_INSTALLED.store(true, Ordering::SeqCst);
             }

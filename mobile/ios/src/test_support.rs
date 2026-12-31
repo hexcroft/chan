@@ -5,12 +5,6 @@ use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
 use tauri::webview::InvokeRequest;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-const EXACT_ORIGIN: &str = "https://alice--0a1b2c3d4e5f.p1.proxy.chan.app";
-const GATEWAY_PAGE: &str =
-    "https://alice--0a1b2c3d4e5f.p1.proxy.chan.app/api/notes-1a2b3c/index.html";
-const SIBLING_PAGE: &str = "https://bob--1a2b3c4d5e6f.p1.proxy.chan.app/";
-const LOOPBACK_PAGE: &str = "http://127.0.0.1:8471/";
-
 #[tauri::command]
 fn mobile_back_to_computers() -> &'static str {
     "stub-back"

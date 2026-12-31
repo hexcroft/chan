@@ -561,6 +561,10 @@ pub struct AppState {
     /// Lifecycle generation for suspend/resume fencing: even in foreground,
     /// odd while suspended.
     pub(crate) suspend_epoch: AtomicU64,
+    /// The foreground notification already handling this suspended generation.
+    pub(crate) foreground_resume_epoch: Mutex<Option<u64>>,
+    /// Foreground epoch and number of sweeps still registering gateway jobs.
+    pub(crate) gateway_registration: Mutex<Option<(u64, usize)>>,
     pub(crate) mobile_suspended: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) listener_probe_started: tokio::sync::Notify,
@@ -694,6 +698,8 @@ impl AppState {
             listeners_proved: std::sync::atomic::AtomicBool::new(false),
             listener_proof_epoch: Mutex::new(0),
             suspend_epoch: AtomicU64::new(0),
+            foreground_resume_epoch: Mutex::new(None),
+            gateway_registration: Mutex::new(None),
             mobile_suspended: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             listener_probe_started: tokio::sync::Notify::new(),
@@ -1115,13 +1121,6 @@ impl AppState {
         })
     }
 
-    /// Record whether the committed page is the native Computers error page.
-    pub(crate) fn set_committed_computers_error_page(&self, value: bool) {
-        lock_or_recover(&self.navigation_lock)
-            .committed
-            .computers_error_page = value;
-    }
-
     /// Initialize `"main"`'s committed document state at boot right after
     /// building the WebView.
     pub(crate) fn init_boot_committed_document(&self, url: url::Url, computers_error_page: bool) {
@@ -1130,27 +1129,40 @@ impl AppState {
         nav.committed.computers_error_page = computers_error_page;
     }
 
-    /// Reset `"main"`'s navigation, transport, and termination state after
-    /// rebuilding the WebView for a newly connected iOS scene.
-    pub(crate) fn reset_for_rebuilt_main(&self, url: url::Url, computers_error_page: bool) {
-        {
+    /// Retire the old document on both destruction and direct scene replacement.
+    /// A scene can reconnect without a matching destruction callback.
+    pub(crate) fn reset_main_document(&self, url: Option<url::Url>, computers_error_page: bool) {
+        let (notify, departure) = {
             let mut nav = lock_or_recover(&self.navigation_lock);
-            nav.pending = None;
+            let departure = nav.pending.take().and_then(|p| p.departure_tx);
+            #[cfg(any(target_os = "ios", target_os = "android", test))]
+            {
+                nav.stopping_dispatch = None;
+            }
             nav.deferred_retirement = None;
             nav.non_parking_reload = None;
             nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
             nav.native_incarnation = nav.native_incarnation.saturating_add(1);
             nav.committed.committed_gen = nav.committed.committed_gen.saturating_add(1);
-            nav.committed.url = Some(url);
+            nav.committed.url = url;
             nav.committed.selected_wireguard = None;
             nav.committed.last_remote_origin = None;
             nav.committed.computers_error_page = computers_error_page;
             nav.committed.document_support = crate::close_preflight::DocumentSupport::Unregistered;
             nav.committed.launcher_listening = false;
-            nav.committed.support_notify.notify_waiters();
+            self.close_preflight.retire_active();
+            *lock_or_recover(&self.web_content_termination) = WebContentTerminationState::default();
+            (Arc::clone(&nav.committed.support_notify), departure)
+        };
+        if let Some(tx) = departure {
+            let _ = tx.send(false);
         }
-        *lock_or_recover(&self.main_transport_state) = None;
-        *lock_or_recover(&self.web_content_termination) = WebContentTerminationState::default();
+        notify.notify_waiters();
+        {
+            let _events = lock_or_recover(&self.recovery_event_lock);
+            *lock_or_recover(&self.main_transport_state) = None;
+        }
+        crate::close_preflight::reset_back_request_if_stale(self, None);
     }
 
     /// Whether a WebContent termination reload is still pending for `"main"`.

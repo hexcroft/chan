@@ -9,7 +9,7 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{
     class, define_class, extern_methods, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker,
 };
-use objc2_foundation::{NSError, NSNotification, NSNotificationCenter, NSString, NSURL};
+use objc2_foundation::{ns_string, NSError, NSNotification, NSNotificationCenter, NSString, NSURL};
 use tokio::sync::watch;
 
 use chan_mobile::GatewayAttempt;
@@ -358,28 +358,18 @@ define_class!(
 
         #[unsafe(method(mobileAppWillEnterForeground:))]
         fn will_enter_foreground(&self, _notification: &NSNotification) {
-            let app = self.ivars().0.clone();
-            let ticket = match chan_mobile::foreground_resume_ticket(&app) {
-                Ok(ticket) => ticket,
-                Err(error) => {
-                    tracing::warn!(%error, "capturing foreground resume failed");
-                    return;
-                }
-            };
-            tauri::async_runtime::spawn(async move {
-                let _ = chan_mobile::complete_mobile_foreground_resume(&app, ticket).await;
-            });
+            chan_mobile::resume_if_suspended(&self.ivars().0);
         }
 
         #[unsafe(method(mobileAppDidBecomeActive:))]
         fn did_become_active(&self, _notification: &NSNotification) {
-            let app = self.ivars().0.clone();
-            // Belt-and-suspenders: if iOS discarded the scene while asleep and
-            // `"main"` is still absent on activation, recreate it now, and ensure
-            // foreground resume runs if the app is still marked suspended.
-            chan_mobile::ensure_main_window_for_scene(&app);
-            chan_mobile::resume_if_suspended(&app);
-            probe_main_webview_liveness(&app);
+            let app = &self.ivars().0;
+            let rebuilt = chan_mobile::ensure_main_window_for_scene(app);
+            chan_mobile::resume_if_suspended(app);
+            // A new WKWebView can have a nil URL before its first load starts.
+            if !rebuilt {
+                probe_main_webview_liveness(app);
+            }
         }
     }
 );
@@ -390,17 +380,16 @@ define_class!(
 fn probe_main_webview_liveness(app: &tauri::AppHandle) {
     use tauri::Manager;
 
-    if !chan_mobile::main_has_committed_document_without_pending_nav(app) {
+    let Some(expected_gen) = chan_mobile::main_web_content_probe_generation(app) else {
         return;
-    }
+    };
     let Some(main) = app.get_webview_window("main") else {
         return;
     };
     let app_for_probe = app.clone();
-    let _ = main.with_webview(move |wv| {
-        // SAFETY: `with_webview` runs on UIKit's main thread with a live
-        // `WKWebView`. `URL` and `NSError` are null-checked before reading.
-        unsafe {
+    if let Err(error) = main.with_webview(move |wv| {
+        // SAFETY: `with_webview` lends a live WKWebView on UIKit's main thread.
+        let wk = unsafe {
             let wk = wv.inner().cast::<AnyObject>();
             if wk.is_null() {
                 return;
@@ -413,38 +402,38 @@ fn probe_main_webview_liveness(app: &tauri::AppHandle) {
             let url_ptr: *mut AnyObject = msg_send![wk, URL];
             if url_ptr.is_null() {
                 tracing::warn!("iOS foreground probe found WKWebView with nil URL");
-                chan_mobile::report_main_web_content_terminated(&app_for_probe);
+                chan_mobile::report_main_web_content_terminated(&app_for_probe, expected_gen);
                 return;
             }
-            let script = NSString::from_str("1");
-            let app_for_cb = app_for_probe.clone();
-            let handler = block2::RcBlock::new(move |_res: *mut AnyObject, err: *mut AnyObject| {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if err.is_null() {
-                        return;
-                    }
-                    let err_obj = &*err;
-                    let code: isize = msg_send![err_obj, code];
-                    let domain_ptr: *mut NSString = msg_send![err_obj, domain];
-                    let domain = if domain_ptr.is_null() {
-                        String::new()
-                    } else {
-                        (&*domain_ptr).to_string()
-                    };
-                    // `WKErrorWebContentProcessTerminated = 2`,
-                    // `WKErrorWebViewInvalidated = 3` in `<WebKit/WKError.h>`.
-                    if domain == "WKErrorDomain" && (code == 2 || code == 3) {
-                        tracing::warn!(
-                            code,
-                            "iOS foreground JS liveness probe detected terminated WebContent"
-                        );
-                        chan_mobile::report_main_web_content_terminated(&app_for_cb);
-                    }
-                }));
-            });
-            let _: () = msg_send![wk, evaluateJavaScript: &*script, completionHandler: &*handler];
+            wk
+        };
+        let handler = RcBlock::new(move |_res: *mut AnyObject, err: *mut NSError| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: WebKit lends the optional error for this callback.
+                let Some(error) = (unsafe { err.as_ref() }) else {
+                    return;
+                };
+                let code = error.code();
+                // WKErrorWebContentProcessTerminated or WKErrorWebViewInvalidated.
+                if matches!(code, 2 | 3)
+                    && error.domain().isEqualToString(ns_string!("WKErrorDomain"))
+                {
+                    tracing::warn!(
+                        code,
+                        "iOS foreground JS liveness probe detected terminated WebContent"
+                    );
+                    chan_mobile::report_main_web_content_terminated(&app_for_probe, expected_gen);
+                }
+            }));
+        });
+        // SAFETY: WebKit copies the completion block for asynchronous use.
+        unsafe {
+            let _: () =
+                msg_send![wk, evaluateJavaScript: ns_string!("1"), completionHandler: &*handler];
         }
-    });
+    }) {
+        tracing::warn!(%error, "scheduling iOS foreground liveness probe failed");
+    }
 }
 
 impl MobileLifecycleObserver {
@@ -460,8 +449,8 @@ static MOBILE_LIFECYCLE_REGISTER: Mutex<()> = Mutex::new(());
 static MOBILE_LIFECYCLE: OnceLock<Retained<MobileLifecycleObserver>> = OnceLock::new();
 
 /// Observe background and foreground transitions once per process,
-/// registered by the iOS adapter during shared boot. Any thread may register;
-/// the callbacks only flip the poll flag and spawn resync ticks.
+/// registered by the iOS adapter during shared boot. Foreground and activation
+/// notifications can both request resume for the same suspension.
 pub(crate) fn ensure_mobile_lifecycle_observer(app: &tauri::AppHandle) {
     let _register = MOBILE_LIFECYCLE_REGISTER.lock().unwrap();
     if MOBILE_LIFECYCLE.get().is_some() {

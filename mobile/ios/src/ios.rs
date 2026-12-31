@@ -60,7 +60,7 @@ fn presentation_accepted(
 #[cfg(target_os = "ios")]
 mod native {
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use block2::RcBlock;
@@ -69,7 +69,7 @@ mod native {
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
     use objc2::{class, define_class, extern_methods, msg_send, sel};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSArray, NSString};
 
     use super::{
         host_can_present_back_confirm, presentation_accepted, HostPresentationState, SettleOnDrop,
@@ -81,11 +81,6 @@ mod native {
     /// The app handle for the back gesture: set once in setup, read when
     /// the swipe ends for the life of the process.
     static BACK_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
-
-    /// Address of the `UIWindow` that already carries our recognizer, preventing
-    /// duplicate attachment on the same window while still attaching to a newly
-    /// created `UIWindow` after an iOS scene disconnect/reconnect.
-    static ATTACHED_UI_WINDOW: AtomicUsize = AtomicUsize::new(0);
 
     static BACK_GESTURE_TARGET: OnceLock<Retained<BackGestureTarget>> = OnceLock::new();
     static BACK_GESTURE_DELEGATE: OnceLock<Retained<BackGestureDelegate>> = OnceLock::new();
@@ -352,6 +347,12 @@ mod native {
     pub(crate) fn dismiss_back_confirm(app: &tauri::AppHandle, request_id: u64) {
         LAST_DISMISSED_BACK_CONFIRM.fetch_max(request_id, Ordering::AcqRel);
         let Some(window) = app.get_webview_window("main") else {
+            // Scene teardown can remove the host before we release our alert.
+            if let Err(error) =
+                app.run_on_main_thread(move || clear_active_back_confirm_if(request_id))
+            {
+                tracing::warn!(%error, "scheduling detached iOS back alert release failed");
+            }
             return;
         };
         let app_for_ui = app.clone();
@@ -468,8 +469,8 @@ mod native {
     }
 
     /// Attach the left-edge swipe recognizer to `"main"`'s owning `UIWindow`.
-    /// Must run on the main thread inside `with_webview` so `[wk_webview window]`
-    /// is valid and `ATTACHED_UI_WINDOW` matches the live window pointer.
+    /// Inspect the live recognizers on the main thread because UIKit may reuse a
+    /// disconnected scene's window address.
     fn install_back_gesture_on_webview(wk_webview_ptr: *mut std::ffi::c_void) {
         if wk_webview_ptr.is_null() {
             tracing::warn!("iOS back gesture received a null WKWebView pointer");
@@ -485,12 +486,18 @@ mod native {
                 tracing::debug!("iOS back gesture deferred until main WKWebView has a UIWindow");
                 return;
             }
-            let window_addr = ui_window as usize;
-            if ATTACHED_UI_WINDOW.load(Ordering::SeqCst) == window_addr {
-                return;
+            let delegate = BACK_GESTURE_DELEGATE.get_or_init(BackGestureDelegate::new);
+            let recognizers: Option<Retained<NSArray<AnyObject>>> =
+                msg_send![&*ui_window, gestureRecognizers];
+            if let Some(recognizers) = recognizers {
+                for recognizer in recognizers {
+                    let existing: *mut AnyObject = msg_send![&*recognizer, delegate];
+                    if std::ptr::eq(existing, Retained::as_ptr(delegate).cast()) {
+                        return;
+                    }
+                }
             }
             let target = BACK_GESTURE_TARGET.get_or_init(BackGestureTarget::new);
-            let delegate = BACK_GESTURE_DELEGATE.get_or_init(BackGestureDelegate::new);
             let allocated: Allocated<AnyObject> =
                 msg_send![class!(UIScreenEdgePanGestureRecognizer), alloc];
             if Allocated::as_ptr(&allocated).is_null() {
@@ -510,7 +517,6 @@ mod native {
             let _: () = msg_send![&*swipe, setEdges: 2usize];
             let _: () = msg_send![&*swipe, setDelegate: &**delegate];
             let _: () = msg_send![&*ui_window, addGestureRecognizer: &*swipe];
-            ATTACHED_UI_WINDOW.store(window_addr, Ordering::SeqCst);
             tracing::info!("iOS back gesture installed on main UIWindow");
         }
     }

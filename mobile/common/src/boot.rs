@@ -452,7 +452,6 @@ pub(crate) fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
     if launcher_ready(state) {
         crate::mobile_auth::mobile_launcher_url(state)
     } else {
-        state.set_committed_computers_error_page(true);
         Ok(crate::computers_unavailable_url())
     }
 }
@@ -840,7 +839,8 @@ mod tests {
         state.embedded.set(embedded).ok().unwrap();
 
         assert_eq!(boot_page_url(&state).unwrap().scheme(), "data");
-        assert!(state.is_computers_error_page());
+        // Choosing a URL cannot commit it on a WebView that might fail to build.
+        assert!(!state.is_computers_error_page());
         state
             .listeners_proved
             .store(true, std::sync::atomic::Ordering::Release);
