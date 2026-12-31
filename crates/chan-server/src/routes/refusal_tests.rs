@@ -79,17 +79,46 @@ async fn empty_report_path_refusal_is_json() {
     .await;
 }
 
+/// Stop the lane with the stream queued behind occupied workers.
+/// This closes its channel before any metadata can reach the handler.
+async fn cancelled_stream(uri: &str) -> Response {
+    use crate::bulk_transfer::{test_support, ACTIVE_CAPACITY};
+    use std::time::Duration;
+
+    let (_cfg, _root, mut state) = served_state();
+    let (lane, tenant) = test_support::isolated_tenant();
+    Arc::get_mut(&mut state).unwrap().bulk_transfer = tenant.clone();
+    let _held: Vec<_> = (0..ACTIVE_CAPACITY)
+        .map(|_| {
+            tenant
+                .submit(|cancel| {
+                    let (_tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+                    let _ = cancel.recv(&mut rx);
+                })
+                .unwrap()
+        })
+        .collect();
+    let mut changed = test_support::lane_changes(&tenant);
+    let queued = async {
+        while test_support::lane_counts(&tenant) != (ACTIVE_CAPACITY, 1) {
+            changed.changed().await.unwrap();
+        }
+        drop(lane);
+    };
+    let response = crate::router(state).oneshot(Request::get(uri).body(Body::empty()).unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (answer, ()) = tokio::join!(response, queued);
+        answer.unwrap()
+    })
+    .await
+    .expect("the queued stream must end on lane shutdown")
+}
+
 macro_rules! metadata_refusal {
     ($name:ident, $uri:literal, $message:literal) => {
         #[tokio::test]
         async fn $name() {
-            let (_cfg, _root, state) = served_state();
-            let response = with_blocking_tasks_cancelled(
-                crate::router(state)
-                    .oneshot(Request::get($uri).body(Body::empty()).unwrap()),
-            )
-            .await
-            .unwrap();
+            let response = cancelled_stream($uri).await;
             assert_refusal(
                 response,
                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -332,9 +332,10 @@ mod tests {
         readiness: WorkspaceReadiness,
     ) -> Vec<Bytes> {
         let mut bridge = StreamBridge::spawn(
-            crate::bulk_transfer::test_support::uncancelled(),
+            &crate::state::test_support::make_test_bulk_transfer_tenant(),
             move |frames| scan.stream(status, readiness, None, frames),
-        );
+        )
+        .unwrap();
         let mut frames = Vec::new();
         while let Some(frame) = bridge.first().await {
             frames.push(frame);

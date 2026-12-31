@@ -54,9 +54,9 @@ use crate::route_authority::Branch;
 use crate::routes::files::{
     accumulate_text_body, admit_upload_job, basename, consume_transfer_body,
     content_disposition_archive, content_disposition_attachment, download_filename,
-    feed_body_until_consumed, feed_request_body, incomplete_body, is_active_content_path, join_rel,
-    ndjson_bytes, ndjson_error_bytes, normalize_dir_query, parent_dir, parse_optional_mtime_ns,
-    query_flag, render_upload, session_path, stalled_body, upload_feed, upload_incomplete,
+    feed_request_body, incomplete_body, is_active_content_path, join_rel, ndjson_bytes,
+    ndjson_error_bytes, normalize_dir_query, parent_dir, parse_optional_mtime_ns, query_flag,
+    render_upload, session_path, stalled_body, upload_feed, upload_incomplete,
     upload_leaf_filename, upload_write_conflict, window_from_query,
     with_upload_destination_checked, workspace_post_tag_refusal, write_precondition_response,
     write_refusal, CreateBody, FileIdentity, FileResponse, FileRoot, FileStreamEvent,
@@ -601,7 +601,7 @@ fn planned_workspace_download_response(
 #[cfg(test)]
 fn stream_binary_download(path: &str, plan: BinaryPlan) -> Response {
     BinaryBody::from(plan).into_response(
-        crate::bulk_transfer::test_support::uncancelled(),
+        &crate::state::test_support::make_test_bulk_transfer_tenant(),
         path,
         true,
     )
@@ -615,7 +615,7 @@ fn stream_binary_download_with_completion(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     (
         BinaryBody::from(BinaryPlan::Full(reader)).test_into_response(
-            crate::bulk_transfer::test_support::uncancelled(),
+            &crate::state::test_support::make_test_bulk_transfer_tenant(),
             path,
             true,
             Some(done_tx),
@@ -627,7 +627,7 @@ fn stream_binary_download_with_completion(
 /// The bytes of the draft file at `path` as a response, read under `pin` in
 /// `workspace`, the workspace the pin was taken in.
 async fn draft_binary_stream_response(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     workspace: Arc<chan_workspace::Workspace>,
     pin: DraftPin,
     path: String,
@@ -640,7 +640,7 @@ async fn draft_binary_stream_response(
     })
     .await;
     match result {
-        Ok(Ok(body)) => body.into_response(signal, &path, attachment),
+        Ok(Ok(body)) => body.into_response(lane, &path, attachment),
         Ok(Err(error)) => err_from(&error),
         Err(failed) => failed.into_response(),
     }
@@ -652,7 +652,7 @@ async fn draft_binary_stream_response(
 /// shrinkage into a body error, so a successful transfer always matches its
 /// declared framing.
 async fn binary_stream_response(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     range_header: Option<String>,
@@ -668,7 +668,7 @@ async fn binary_stream_response(
         Ok(Err(e)) => return err_from(&e),
         Err(failed) => return failed.into_response(),
     };
-    BinaryBody::from(plan).into_response(signal, &path, attachment)
+    BinaryBody::from(plan).into_response(lane, &path, attachment)
 }
 
 #[cfg(test)]
@@ -678,7 +678,7 @@ async fn media_stream_response(
     range_header: Option<String>,
 ) -> Response {
     binary_stream_response(
-        crate::bulk_transfer::test_support::uncancelled(),
+        &crate::state::test_support::make_test_bulk_transfer_tenant(),
         workspace,
         path,
         range_header,
@@ -883,13 +883,7 @@ impl TenantWorkspace {
                 Ok(Err(error)) => return err_from(&error),
                 Err(failed) => return failed.into_response(),
             };
-            return stream_read_file_response(
-                state.bulk_transfer.stall_signal(),
-                workspace,
-                path,
-                disk,
-            )
-            .await;
+            return stream_read_file_response(&state.bulk_transfer, workspace, path, disk).await;
         }
         disk_read_response(state, workspace, path, range_header, Some(held)).await
     }
@@ -957,7 +951,7 @@ async fn disk_read_response(
         .into_response(),
         Ok(Ok(ReadFileResult::Binary)) => {
             binary_stream_response(
-                state.bulk_transfer.stall_signal(),
+                &state.bulk_transfer,
                 workspace,
                 path,
                 range_header,
@@ -1094,7 +1088,7 @@ impl TenantWorkspace {
             .map(str::to_string);
         if query_flag(&query.download) {
             return draft_binary_stream_response(
-                state.bulk_transfer.stall_signal(),
+                &state.bulk_transfer,
                 workspace,
                 pin,
                 path,
@@ -1104,13 +1098,7 @@ impl TenantWorkspace {
             .await;
         }
         if query_flag(&query.stream) {
-            return stream_read_draft_response(
-                state.bulk_transfer.stall_signal(),
-                workspace,
-                pin,
-                path,
-            )
-            .await;
+            return stream_read_draft_response(&state.bulk_transfer, workspace, pin, path).await;
         }
         let read_path = path.clone();
         let read_workspace = Arc::clone(&workspace);
@@ -1139,7 +1127,7 @@ impl TenantWorkspace {
             }
             Ok(Ok((ReadFileResult::Binary, pin))) => {
                 draft_binary_stream_response(
-                    state.bulk_transfer.stall_signal(),
+                    &state.bulk_transfer,
                     workspace,
                     pin,
                     path,
@@ -1161,19 +1149,22 @@ impl TenantWorkspace {
 /// The text of the draft file at `path` as a response of NDJSON frames,
 /// read under `pin` in `workspace`, the workspace the pin was taken in.
 async fn stream_read_draft_response(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     workspace: Arc<chan_workspace::Workspace>,
     pin: DraftPin,
     path: String,
 ) -> Response {
-    let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
+    let mut bridge = match crate::stream_bridge::StreamBridge::spawn(lane, move |frames| {
         let result = stream_draft_text(&workspace, &pin, &path, |bytes| {
             frames.send(FileStreamMessage::Data(bytes))
         });
         if let Err(error) = result {
             frames.send(FileStreamMessage::Error(error));
         }
-    });
+    }) {
+        Ok(bridge) => bridge,
+        Err(full) => return full.into_response(),
+    };
     let first = match bridge.first().await {
         Some(FileStreamMessage::Data(bytes)) => bytes,
         Some(FileStreamMessage::Error(error)) => return err_from(&error),
@@ -2008,12 +1999,12 @@ struct SessionFileResponse {
 }
 
 async fn stream_read_file_response(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     disk: DiskText,
 ) -> Response {
-    let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
+    let mut bridge = match crate::stream_bridge::StreamBridge::spawn(lane, move |frames| {
         let result = stream_read_file_sync(&workspace, &path, disk, |bytes| {
             #[cfg(test)]
             write_tests::before_stream_send(workspace.root(), &path);
@@ -2022,7 +2013,10 @@ async fn stream_read_file_response(
         if let Err(e) = result {
             frames.send(FileStreamMessage::Error(e));
         }
-    });
+    }) {
+        Ok(bridge) => bridge,
+        Err(full) => return full.into_response(),
+    };
 
     let first = match bridge.first().await {
         Some(FileStreamMessage::Data(bytes)) => bytes,
@@ -5728,7 +5722,7 @@ impl TenantWorkspace {
     /// Write the request's body as the whole text of the file of a draft
     /// the request names, under one pin of the draft, by the name that is
     /// the path's first component and the lifetime id bound to the admit,
-    /// judged by the conditions bound to it. One job on the blocking pool
+    /// judged by the conditions bound to it. One job on the transfer lane
     /// stages the body beside the file as it arrives, judges it against the
     /// file, publishes it over the file and announces the write to the
     /// tenant's pages. A file that already holds the body is left as it is,
@@ -5788,10 +5782,13 @@ impl TenantWorkspace {
         let write_path = path.clone();
         let events_tx = state.events_tx.clone();
         let source_w = window_from_query(source_w.as_deref()).map(str::to_string);
-        let cancel = state.bulk_transfer.stall_signal();
-        // The job judges the gate itself, where it is about to publish.
+        use crate::bulk_transfer::BulkOutcome;
+        // The client's pace must not occupy a blocking-pool thread.
+        // A stalled job loses its return value, so keep its byte count here.
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let progress = Arc::clone(&received);
         let tenant = self.clone();
-        let consumer = tokio::task::spawn_blocking(move || {
+        let consumer = state.bulk_transfer.submit(move |cancel| {
             #[cfg(test)]
             let _measured = judged_reads::measure(workspace.root(), &write_path);
             let files = workspace.draft_files()?;
@@ -5820,7 +5817,8 @@ impl TenantWorkspace {
             };
             let mut early = judge_now()?;
             let feed = |sink: &mut dyn chan_workspace::AtomicWriteSink| {
-                consume_transfer_body(&mut rx, &cancel, &write_path, |chunk| {
+                consume_transfer_body(&mut rx, cancel, &write_path, |chunk| {
+                    progress.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(judgment) = early.take() {
                         early = judgment.advance(chunk, holds, judge_now)?;
                     }
@@ -5854,6 +5852,7 @@ impl TenantWorkspace {
                         "the gate no longer admits the write".into(),
                     ));
                 }
+                cancel.begin_finalization()?;
                 Ok(())
             };
             // A write judged create-only found no file at its look, and takes the
@@ -5884,10 +5883,22 @@ impl TenantWorkspace {
             let _ = events_tx.send(draft_event("modified", source, None, source_w.as_deref()));
             Ok::<_, chan_workspace::ChanError>(Ok(stat))
         });
-        let stat = match feed_body_until_consumed(body, tx, consumer).await {
-            Ok(Ok(Ok(stat))) => stat,
-            Ok(Ok(Err(refused))) => return refused.into_response(),
-            Ok(Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns })) => {
+        let job = match consumer {
+            Ok(job) => job,
+            Err(full) => return full.into_response(),
+        };
+        let outcome = job.outcome();
+        tokio::pin!(outcome);
+        let result = tokio::select! {
+            result = &mut outcome => result,
+            () = feed_request_body(body, tx) => outcome.await,
+        };
+        let stat = match result {
+            BulkOutcome::Done(Ok(Ok(stat))) => stat,
+            BulkOutcome::Done(Ok(Err(refused))) => return refused.into_response(),
+            BulkOutcome::Done(Err(chan_workspace::ChanError::WriteConflict {
+                current_mtime_ns,
+            })) => {
                 return write_precondition_response(
                     StatusCode::CONFLICT,
                     current_mtime_ns,
@@ -5895,8 +5906,17 @@ impl TenantWorkspace {
                     false,
                 );
             }
-            Ok(Err(error)) => return err_from(&error),
-            Err(error) => return err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+            BulkOutcome::Done(Err(error)) => return err_from(&error),
+            BulkOutcome::Stalled => {
+                return err_from(&stalled_body(
+                    &path,
+                    received.load(std::sync::atomic::Ordering::Relaxed),
+                    state.bulk_transfer.stall_timeout(),
+                ))
+            }
+            BulkOutcome::Cancelled | BulkOutcome::ClientCancelled => {
+                return crate::bulk_transfer::BulkFull.into_response()
+            }
         };
         Json(WriteResponse {
             mtime: stat.mtime,
@@ -8521,7 +8541,9 @@ enum ParkedCommit {
 /// path a live drawing session holds that takes whole-scene writes, looked
 /// for in `drawings` under the admission, goes through that drawing's
 /// session ([`DrawingUploadFinalizer`]). Any other upload admitted to the
-/// disk commits on the blocking pool ([`DiskUploadCommit`]). Nothing waits
+/// disk commits on the blocking pool ([`DiskUploadCommit`]), a create at
+/// a live drawing's path first settling the drawing on the runtime under
+/// the same lease, after the claim. Nothing waits
 /// for a lane worker under the publication's lease, and no session lock,
 /// record slot, io lock or registry lock is taken on a lane worker.
 ///
@@ -8660,6 +8682,8 @@ async fn commit_parked_upload(
     let task = DiskUploadCommit {
         path_lock,
         claimed,
+        drawing: (!replaces && drawings.get(&key).is_some_and(|s| s.diverts_http_write()))
+            .then_some((drawings, key)),
         documents,
         commit,
         _tracking: (tracking.admission.take(), tracking.registration.take()),
@@ -8685,6 +8709,7 @@ async fn commit_parked_upload(
 struct DiskUploadCommit {
     path_lock: crate::path_gate::doc_sessions::DiskWriter,
     claimed: crate::bulk_transfer::ClaimedBulkJob<ParkedUpload>,
+    drawing: Option<(Arc<crate::path_gate::scene_sessions::SceneRegistry>, String)>,
     documents: Arc<crate::path_gate::doc_sessions::DocRegistry>,
     commit: WorkspaceUploadCommit,
     _tracking: (
@@ -8711,9 +8736,44 @@ impl DiskUploadCommit {
             _tracking,
             commit,
             documents,
+            drawing,
             mut claimed,
             path_lock,
         } = self;
+        if let Some((drawings, path)) = drawing {
+            use crate::path_gate::doc_sessions::Destination;
+            use crate::path_gate::Refused;
+
+            // The disk admission settled any document history. A create
+            // may settle a drawing only where the file is still absent.
+            // Keep the body in the claimed job through every refusal.
+            let conflict = || upload_write_conflict(commit.named(&path), None);
+            if !commit.serves_disk(&documents) {
+                return conflict();
+            }
+            match documents
+                .look_at_destination(&path, &commit.workspace)
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return commit.refusal(
+                        &path,
+                        &chan_workspace::ChanError::PathAlreadyExists(path.clone()),
+                    )
+                }
+                Err(error) => return commit.refusal(&path, &error),
+            }
+            match drawings
+                .prepare_destination(&path, &commit.workspace, path_lock.lease())
+                .await
+            {
+                Ok(Destination::Ready) => {}
+                Ok(Destination::Occupied | Destination::Frozen) => return conflict(),
+                Err(Refused::Failed(error)) => return commit.refusal(&path, &error),
+                Err(refused) => return destination_refusal(refused),
+            }
+        }
         let Some(staged) = claimed.take_staged() else {
             return upload_incomplete();
         };
@@ -8768,7 +8828,7 @@ impl DiskUploadCommit {
 ///
 /// Lock order: the job's lane slot, held since it was admitted; then the
 /// path's lock; then the leaves, the `self_writes` queue's mutex and the
-/// export job's state through its permit. The upload takes that one path
+/// export job's state through its permit. This commit takes that one path
 /// lock and no registry mutex, session state mutex or `io_lock`, and it
 /// awaited the path lock on the runtime, never on a lane or pool thread.
 fn commit_disk_upload(
@@ -8781,12 +8841,8 @@ fn commit_disk_upload(
     upload_commit_hold::run(commit.workspace.root(), &staged.rel);
     // A raw rename would bypass a document's history, and nothing is
     // published while the tenant's editors close.
-    let refused = documents.freezes().held()
-        || (path_lock.create_only && staged.judgment.is_some())
-        || !matches!(
-            WorkspaceUploadCommit::asked(commit.tenant.as_ref(), &commit.workspace),
-            Tenancy::Serves
-        );
+    let refused =
+        (path_lock.create_only && staged.judgment.is_some()) || !commit.serves_disk(documents);
     if refused {
         drop(path_lock);
         let conflict = chan_workspace::ChanError::WriteConflict {
@@ -9507,6 +9563,15 @@ impl WorkspaceUploadCommit {
             Ok(_) => Tenancy::Stale,
             Err(error) => Tenancy::Unavailable(error),
         }
+    }
+
+    /// Whether an upload may settle a drawing for a create or commit on disk.
+    fn serves_disk(&self, documents: &crate::path_gate::doc_sessions::DocRegistry) -> bool {
+        !documents.freezes().held()
+            && matches!(
+                Self::asked(self.tenant.as_ref(), &self.workspace),
+                Tenancy::Serves
+            )
     }
 
     /// The answer to a replace of `rel` that may not go through a session
@@ -12436,7 +12501,12 @@ mod write_tests {
         let (response, completed) =
             stream_binary_download_with_completion("disconnect.bin", reader);
 
-        drop(response);
+        // Wait for the producer to own the reader. Dropping a queued
+        // response can discard the closure without running it at all.
+        let mut body = response.into_body().into_data_stream();
+        let first = futures::StreamExt::next(&mut body).await.unwrap().unwrap();
+        assert!(!first.is_empty());
+        drop(body);
 
         tokio::time::timeout(std::time::Duration::from_secs(2), completed)
             .await
@@ -12966,7 +13036,7 @@ mod write_tests {
     /// reading. Sixteen chunks outrun the channel; with the response
     /// unpolled the producer must give up within the stall bound.
     #[test]
-    fn unread_workspace_text_stream_frees_its_pool_thread() {
+    fn unread_workspace_text_stream_releases_its_slot() {
         let (_cfg, root, workspace) = admitted_download_workspace();
         std::fs::write(
             root.path().join("big.md"),
@@ -12987,10 +13057,9 @@ mod write_tests {
         let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
         let disk = read_disk_text(&workspace, "big.md", None).unwrap();
-        let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
-            "workspace text stream",
-            || stream_read_file_response(bulk.stall_signal(), workspace, "big.md".into(), disk),
-        );
+        let body = crate::stream_bridge::test_support::drain_after_release(&bulk, || {
+            stream_read_file_response(&bulk, workspace, "big.md".into(), disk)
+        });
         assert!(
             body.is_err(),
             "an abandoned stream must fail its body rather than end short"
@@ -13001,7 +13070,7 @@ mod write_tests {
     /// has the same shape again: a blocking reader, an eight-slot channel,
     /// a client that may stop reading. Sixteen chunks outrun the channel.
     #[test]
-    fn unread_raw_byte_stream_frees_its_pool_thread() {
+    fn unread_raw_byte_stream_releases_its_slot() {
         let (_cfg, root, workspace) = admitted_download_workspace();
         std::fs::write(
             root.path().join("big.bin"),
@@ -13019,12 +13088,9 @@ mod write_tests {
         let plan = binary_plan_sync(&workspace, "big.bin", None).unwrap();
         let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
-        let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
-            "raw byte stream",
-            || async {
-                BinaryBody::from(plan).into_response(bulk.stall_signal(), "big.bin", false)
-            },
-        );
+        let body = crate::stream_bridge::test_support::drain_after_release(&bulk, || async {
+            BinaryBody::from(plan).into_response(&bulk, "big.bin", false)
+        });
         assert!(
             body.is_err(),
             "an abandoned stream must fail its body rather than end short"
@@ -16706,12 +16772,51 @@ async fn prepare_destinations(
     }
 }
 
-/// Prepare `path`, at or under the destination of a create, a move or a
-/// copy, for what lands there, under `lease`, the mutation's: the document
-/// registry's preparation
-/// ([`DocRegistry::prepare_destination`](crate::path_gate::doc_sessions::DocRegistry::prepare_destination)),
-/// and then, only where that found the path ready, the drawing registry's
-/// ([`SceneRegistry::prepare_destination`](crate::path_gate::scene_sessions::SceneRegistry::prepare_destination)).
+impl TenantWorkspace {
+    /// Prove the name free under the publication's lease. Once the document
+    /// registry has verified absence and settled its history, a drawing also
+    /// has to yield the name. A clean one becomes removed so a push cannot
+    /// take it back between this check and publication.
+    pub(in crate::path_gate) async fn prepare_destination(
+        &self,
+        path: &str,
+        workspace: &Arc<chan_workspace::Workspace>,
+        lease: &crate::path_gate::Lease,
+    ) -> Result<
+        crate::path_gate::doc_sessions::Destination,
+        crate::path_gate::Refused<chan_workspace::ChanError>,
+    > {
+        use crate::path_gate::doc_sessions::Destination;
+        use crate::path_gate::Refused;
+        match self
+            .docs
+            .prepare_destination(path, workspace, lease)
+            .await
+            .map_err(Refused::Failed)?
+        {
+            Destination::Ready => {
+                self.scenes
+                    .prepare_destination(path, workspace, lease)
+                    .await
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+pub(in crate::path_gate) fn destination_refusal(
+    refused: crate::path_gate::Refused<chan_workspace::ChanError>,
+) -> Response {
+    use crate::path_gate::Refused;
+    match refused {
+        Refused::Busy => crate::error::path_busy_response(),
+        Refused::Held(intent) => crate::error::move_unverified(&intent),
+        Refused::Failed(error) => err_from(&error),
+    }
+}
+
+/// Prepare the destination of a create, a move or a copy
+/// ([`TenantWorkspace::prepare_destination`]).
 /// Answers whether a live session of either kind holds the path with text
 /// its file lacks
 /// ([`Destination::Occupied`](crate::path_gate::doc_sessions::Destination::Occupied)),
@@ -16731,27 +16836,13 @@ async fn prepare_destination(
     use crate::path_gate::doc_sessions::Destination;
     match state
         .workspace
-        .docs
-        .prepare_destination(path, workspace, lease)
-        .await
-    {
-        Ok(Destination::Ready) => {}
-        Ok(Destination::Occupied) => return Ok(true),
-        Ok(Destination::Frozen) => return Err(editors_frozen_response(what)),
-        Err(error) => return Err(err_from(&error)),
-    }
-    match state
-        .workspace
-        .scenes
         .prepare_destination(path, workspace, lease)
         .await
     {
         Ok(Destination::Ready) => Ok(false),
         Ok(Destination::Occupied) => Ok(true),
         Ok(Destination::Frozen) => Err(editors_frozen_response(what)),
-        Err(crate::path_gate::Refused::Busy) => Err(crate::error::path_busy_response()),
-        Err(crate::path_gate::Refused::Held(intent)) => Err(crate::error::move_unverified(&intent)),
-        Err(crate::path_gate::Refused::Failed(error)) => Err(err_from(&error)),
+        Err(refused) => Err(destination_refusal(refused)),
     }
 }
 
@@ -28114,7 +28205,7 @@ mod raw_body_tests {
             let _ = release_rx.recv();
             42
         });
-        let request = feed_body_until_consumed(Body::empty(), tx, consumer);
+        let request = crate::routes::files::feed_body_until_consumed(Body::empty(), tx, consumer);
         tokio::pin!(request);
         let observed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::select! {
@@ -28156,6 +28247,23 @@ fn expected_move(from: &str, to: &str) -> serde_json::Value {
         "to": {"root": "workspace", "path": to},
         "intent_id": null,
     })
+}
+
+/// A live drawing at a now free name. The scene socket accepts a drawing's
+/// contents independently of the file's extension.
+#[cfg(test)]
+pub(in crate::path_gate) async fn dirty_drawing_at_free_name(
+    state: &Arc<AppState>,
+    path: &str,
+) -> crate::path_gate::scene_sessions::SceneAttachHandle {
+    let (canvas, _frames) = text_safety_tests::drawn_canvas(state, path).await;
+    state
+        .workspace
+        .test_workspace()
+        .unwrap()
+        .remove(path)
+        .unwrap();
+    canvas
 }
 
 /// Text safety of the files route beside live document sessions: a classic
@@ -34680,7 +34788,7 @@ mod text_safety_tests {
     /// A canvas on the drawing `path`, its file written [`BOARD`] first, that
     /// pushed the element `previous`, which the session confirmed and has
     /// not written yet: the canvas and its frames.
-    async fn drawn_canvas(
+    pub(super) async fn drawn_canvas(
         state: &Arc<AppState>,
         path: &str,
     ) -> (
@@ -47547,6 +47655,65 @@ mod text_safety_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_full_lane_refuses_a_draft_before_reading_its_body() {
+        let (_lane, tenant) = crate::bulk_transfer::test_support::isolated_tenant();
+        let (_cfg, _root, state) =
+            super::doc_divert_tests::divert_app_with_tenant(tenant.clone(), None);
+        let workspace = state.workspace.test_workspace().unwrap();
+        let id = workspace.create_draft("d", "draft.md", "seed").unwrap();
+        let uri = format!("/api/fs/d/new.md?root=draft&draft_id={id}&if_absent=1");
+        let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&tenant);
+        let (body, polls) = noting_body(&state, &[], &["new"]);
+        let (status, retry, _) = put_body(&state, &uri, body).await;
+        drop(held);
+        drop(releases);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry.as_deref(), Some("1"));
+        assert!(polls.lock().unwrap().is_empty());
+        assert!(!workspace.drafts_dir().join("d/new.md").exists());
+    }
+
+    #[test]
+    fn a_stalled_draft_write_leaves_the_blocking_pool_free() {
+        one_thread_pool().block_on(async {
+            let (_lane, tenant) = crate::bulk_transfer::test_support::isolated_tenant();
+            let (_cfg, _root, state) =
+                super::doc_divert_tests::divert_app_with_tenant(tenant.clone(), None);
+            let workspace = state.workspace.test_workspace().unwrap();
+            let id = workspace.create_draft("d", "draft.md", "seed").unwrap();
+            let uri = format!("/api/fs/d/new.md?root=draft&draft_id={id}&if_absent=1");
+            let (tx, put, asked) = put_counted(&state, uri, "new".into());
+            until("the draft waiting for the rest of the body", || {
+                asked.load(std::sync::atomic::Ordering::SeqCst) > 1
+            })
+            .await;
+            let ping = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await;
+            let counts = crate::bulk_transfer::test_support::lane_counts(&tenant);
+            assert!(!put.is_finished());
+            drop(tx);
+            assert_eq!(put_answered(put).await, StatusCode::OK);
+            assert!(
+                matches!(ping, Ok(Ok(()))),
+                "draft held the only blocking thread"
+            );
+            assert_eq!(counts, (1, 0));
+            assert_eq!(
+                workspace
+                    .draft_files()
+                    .unwrap()
+                    .read_text_with_stat("d/new.md", &id)
+                    .unwrap()
+                    .0,
+                "new"
+            );
+        });
+    }
+
     /// A classic write a live document takes, its body stalled, holds no
     /// thread of the blocking pool while the body is read: on a pool of one
     /// thread a job of the pool and a cold attach of a drawing each finish
@@ -51391,7 +51558,7 @@ mod text_safety_tests {
             (
                 (
                     [Some("helloY".to_owned()), None],
-                    [SelfWriteOrigin::Windowless, SelfWriteOrigin::Unnoted],
+                    [SelfWriteOrigin::Replica, SelfWriteOrigin::Unnoted],
                     None,
                     "Err(Moving)".to_owned(),
                     (0, true, false),
@@ -51751,7 +51918,7 @@ mod text_safety_tests {
                     "Ok(())".to_owned(),
                     false,
                     false,
-                    [SelfWriteOrigin::Windowless, SelfWriteOrigin::Unnoted],
+                    [SelfWriteOrigin::Replica, SelfWriteOrigin::Unnoted],
                     (true, 1, 1),
                 ),
                 "with a lease of the test's own: (the answer, its wait, the attempts, a.md, the \
@@ -52867,9 +53034,9 @@ mod text_safety_tests {
                 [
                     window.clone(),
                     window,
-                    SelfWriteOrigin::Windowless,
+                    SelfWriteOrigin::Replica,
                     SelfWriteOrigin::Unnoted,
-                    SelfWriteOrigin::Windowless,
+                    SelfWriteOrigin::Replica,
                     SelfWriteOrigin::Unnoted,
                 ],
                 (0, true, true),
@@ -53055,7 +53222,7 @@ mod text_safety_tests {
                 at_source,
                 at_destination,
                 (false, false, "Ok(())".to_owned()),
-                (SelfWriteOrigin::Windowless, SelfWriteOrigin::Unnoted),
+                (SelfWriteOrigin::Replica, SelfWriteOrigin::Unnoted),
                 None,
                 (0, true, true),
                 false,
@@ -53909,7 +54076,7 @@ mod text_safety_tests {
                     nothing_moved("a.md", "shelf/a.md"),
                     Some(std::path::PathBuf::from("keep.md")),
                     false,
-                    SelfWriteOrigin::Windowless,
+                    SelfWriteOrigin::Replica,
                     SelfWriteOrigin::Unnoted,
                     None,
                     (0, true, true),
@@ -63974,6 +64141,7 @@ mod workspace_upload_ordering_tests {
                 super::DiskUploadCommit {
                     path_lock,
                     claimed,
+                    drawing: None,
                     documents,
                     commit,
                     _tracking: (None, None),
@@ -65092,12 +65260,34 @@ mod workspace_upload_ordering_tests {
         );
     }
 
-    /// An upload no live drawing takes publishes on the disk, as it did
-    /// before drawings were looked for, its bytes as they came: a replace of
-    /// a drawing no session holds, a create whose name a live drawing holds
-    /// (its file gone, which the session has not seen), and a replace of a
-    /// drawing whose session is in the removed state; the session takes
-    /// nothing in either case.
+    #[tokio::test]
+    async fn a_create_upload_refuses_a_dirty_drawing_at_a_free_name() {
+        let fx = Fixture::new();
+        let path = "board.excalidraw";
+        let canvas = super::dirty_drawing_at_free_name(&fx.state, path).await;
+        let mut upload = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: path,
+            },
+            HeaderMap::new(),
+        );
+        upload.finish_text(scene_body(json!([])));
+        let (status, body) = upload.answer().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "write_conflict");
+        assert!(!fx.path(path).exists());
+        assert_eq!(
+            drawn(&canvas.session().http_read_view().content),
+            ids(&["previous"])
+        );
+        assert_clean(&fx, &[""], path, Some(false)).await;
+    }
+
+    /// A disk upload publishes its bytes as they came. A create must also
+    /// retire a clean drawing whose file disappeared so it cannot push
+    /// edits into the new file.
     #[tokio::test]
     async fn a_replace_upload_no_live_drawing_takes_publishes_on_the_disk() {
         let fx = Fixture::new();
@@ -65133,6 +65323,7 @@ mod workspace_upload_ordering_tests {
         create.finish_text(upload.clone());
         let (status, body) = create.answer().await;
         assert_clean(&fx, &[""], "created.excalidraw", Some(true)).await;
+        assert!(!created.session().diverts_http_write());
         let after = created.session().http_read_view();
         rows.push((
             "a create",

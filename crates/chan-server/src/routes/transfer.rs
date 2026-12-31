@@ -815,7 +815,7 @@ pub async fn api_terminal_read_file(
     match row.resolve(read).await {
         TerminalReadArms::Standalone(files) => {
             crate::routes::standalone_fs::standalone_read_file(
-                state.bulk_transfer.stall_signal(),
+                &state.bulk_transfer,
                 files,
                 path,
                 query_flag(&query.stream),

@@ -15430,7 +15430,7 @@ impl DocRegistry {
     /// pool once the history index is inventoried: `None` where nothing has
     /// the name, and for an entry there the time of a regular file, none
     /// for a folder or another entry.
-    async fn look_at_destination(
+    pub(in crate::path_gate) async fn look_at_destination(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,

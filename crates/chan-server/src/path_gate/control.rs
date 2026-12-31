@@ -673,6 +673,7 @@ async fn create_for_open(
     expected: u64,
 ) -> Result<OpenTarget, OpenError> {
     use crate::path_gate::doc_sessions::Destination;
+    use crate::path_gate::Refused;
     use chan_workspace::ChanError;
 
     let admitted =
@@ -694,12 +695,16 @@ async fn create_for_open(
     }
     match state
         .workspace
-        .docs
         .prepare_destination(&rel, &workspace, &paths.lease)
         .await
     {
-        Err(ChanError::PathAlreadyExists(_)) => {}
-        Err(error) => return Err(OpenError::create(&rel, error)),
+        Err(Refused::Failed(ChanError::PathAlreadyExists(_))) => {}
+        Err(Refused::Failed(error)) => return Err(OpenError::create(&rel, error)),
+        Err(refused) => {
+            return Err(
+                OpenError::admission(super::http::files::destination_refusal(refused)).await,
+            )
+        }
         Ok(Destination::Occupied) => {
             return Err(OpenError::create(
                 &rel,
@@ -1806,6 +1811,28 @@ env = { CHAN_AGENT = "codex" }
             OpenArms::Workspace(admit) => admit,
             _ => panic!("a path in the workspace takes the Workspace arm"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_open_refuses_a_dirty_drawing_at_a_free_name() {
+        let (_cfg, root, state) = open_state();
+        let ctx = context(&state);
+        let _window = state.session_registry.join(WINDOW, true, None).guard;
+        let mut events = state.events_tx.subscribe();
+        let path = "board.excalidraw";
+        let canvas = crate::path_gate::http::files::dirty_drawing_at_free_name(&state, path).await;
+        let response = test_request(open_of(root.path().join(path)), &ctx).await;
+        assert_eq!(
+            told(response),
+            "error: create board.excalidraw: io error: document removal is unsettled"
+        );
+        assert_eq!(
+            canvas.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+        assert!(!root.path().join(path).exists());
+        assert!(!state.self_writes.should_suppress(path));
+        assert!(window_commands(&mut events).is_empty());
     }
 
     /// `cs open` of a file that is missing reaches the local body on one

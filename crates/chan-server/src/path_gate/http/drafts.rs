@@ -850,8 +850,8 @@ fn merge_stem_changed(workspace: &chan_workspace::Workspace, plan: &PromotionPla
 }
 
 /// What a promotion looks at and prepares under its admission, in order,
-/// the first refusal ending it: a close of the editors under way, which no
-/// preparation reads (a drawing freeze, a stopping tenant); one look on the
+/// the first refusal ending it: a close of the editors under way before
+/// any session can be changed, then one look on the
 /// blocking pool under a share of the lease, at the requested name in the
 /// folder modes, which must be free, and at the folders above it, which
 /// must all be there and still be folders, the provisional folders marked
@@ -937,7 +937,6 @@ async fn look_and_prepare(
         }
         match state
             .workspace
-            .docs
             .prepare_destination(key, workspace, &paths.lease)
             .await
         {
@@ -947,9 +946,10 @@ async fn look_and_prepare(
                 return Err(preparation_refusal(workspace, plan, &paths.lease, error).await);
             }
             Ok(Destination::Frozen) => return Err(editors_frozen_response(PROMOTION)),
-            Err(error) => {
+            Err(Refused::Failed(error)) => {
                 return Err(preparation_refusal(workspace, plan, &paths.lease, error).await)
             }
+            Err(refused) => return Err(super::files::destination_refusal(refused)),
         }
     }
     Ok(plan)
@@ -4102,7 +4102,26 @@ mod tests {
         );
     }
 
-    /// A drawing freeze, which no preparation reads, refuses a promotion
+    #[tokio::test]
+    async fn a_promotion_refuses_a_dirty_drawing_at_a_free_name() {
+        let fx = Promo::new();
+        let path = "saved.md";
+        let canvas =
+            crate::path_gate::http::files::dirty_drawing_at_free_name(&fx.state, path).await;
+        let source = fx.draft(false);
+        let (status, _, body) = answered(fx.promote(&source, path, None)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            canvas.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+        assert!(fx.pinnable(&source));
+        assert!(!fx.path(path).exists());
+        assert!(!fx.state.self_writes.should_suppress(path));
+        assert_eq!(fx.clean(), (0, true));
+    }
+
+    /// A drawing freeze refuses a promotion
     /// before its preparation: the live document session at its target,
     /// whose file is gone, is not removed and its history stays stored.
     #[tokio::test]

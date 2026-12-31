@@ -81,14 +81,14 @@ impl BinaryBody {
     /// The response to a read of `path`: the whole file, the range asked
     /// for or a 416 naming the file's size, typed by the path's extension,
     /// with the headers that keep an attachment or active content from
-    /// rendering in place. `signal` bounds a stalled reader.
+    /// rendering in place. The transfer lane bounds a stalled reader.
     pub(crate) fn into_response(
         self,
-        signal: crate::bulk_transfer::BulkCancel,
+        lane: &crate::bulk_transfer::BulkTransferTenant,
         path: &str,
         attachment: bool,
     ) -> Response {
-        stream_binary_plan_with_pin(signal, path, self.plan, attachment, None, self.pin)
+        stream_binary_plan_with_pin(lane, path, self.plan, attachment, None, self.pin)
     }
 
     /// [`BinaryBody::into_response`], with `completion` sent once the
@@ -96,12 +96,12 @@ impl BinaryBody {
     #[cfg(test)]
     pub(in crate::path_gate) fn test_into_response(
         self,
-        signal: crate::bulk_transfer::BulkCancel,
+        lane: &crate::bulk_transfer::BulkTransferTenant,
         path: &str,
         attachment: bool,
         completion: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Response {
-        stream_binary_plan_with_pin(signal, path, self.plan, attachment, completion, self.pin)
+        stream_binary_plan_with_pin(lane, path, self.plan, attachment, completion, self.pin)
     }
 }
 
@@ -140,7 +140,7 @@ pub(in crate::path_gate) fn binary_plan_sync(
 }
 
 fn stream_binary_plan_with_pin(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     path: &str,
     plan: BinaryPlan,
     attachment: bool,
@@ -151,8 +151,10 @@ fn stream_binary_plan_with_pin(
         BinaryPlan::Full(reader) => {
             let len = reader.slice().1;
             let etag = strong_file_etag(reader.stat());
-            let mut response =
-                Response::new(bounded_reader_body(signal, reader, completion, pin.take()));
+            let mut response = match bounded_reader_body(lane, reader, completion, pin.take()) {
+                Ok(body) => Response::new(body),
+                Err(full) => return full.into_response(),
+            };
             response.headers_mut().insert(
                 header::CONTENT_LENGTH,
                 len.to_string()
@@ -168,8 +170,10 @@ fn stream_binary_plan_with_pin(
             let total = reader.stat().size;
             let etag = strong_file_etag(reader.stat());
             let (start, len) = reader.slice();
-            let mut response =
-                Response::new(bounded_reader_body(signal, reader, completion, pin.take()));
+            let mut response = match bounded_reader_body(lane, reader, completion, pin.take()) {
+                Ok(body) => Response::new(body),
+                Err(full) => return full.into_response(),
+            };
             *response.status_mut() = StatusCode::PARTIAL_CONTENT;
             response.headers_mut().insert(
                 header::CONTENT_RANGE,
@@ -243,16 +247,16 @@ pub(in crate::path_gate) fn strong_file_etag(stat: &FileStat) -> String {
 }
 
 /// Bridge a synchronous bounded reader onto a response body. The blocking
-/// task reads chunks on its own pool thread under the stall bound; dropping
+/// producer reads chunks on the transfer lane under the stall bound; dropping
 /// the response closes the channel so the next send stops the bridge and
 /// releases the reader's file handle.
 fn bounded_reader_body(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     mut reader: BoundedFileReader,
     completion: Option<tokio::sync::oneshot::Sender<()>>,
     pin: Option<DraftPin>,
-) -> Body {
-    crate::stream_bridge::StreamBridge::spawn(signal, move |chunks| {
+) -> Result<Body, crate::bulk_transfer::BulkFull> {
+    crate::stream_bridge::StreamBridge::spawn(lane, move |chunks| {
         let _pin = pin;
         for next in reader.by_ref() {
             let message = next
@@ -269,5 +273,5 @@ fn bounded_reader_body(
             let _ = completion.send(());
         }
     })
-    .into_raw_body()
+    .map(crate::stream_bridge::StreamBridge::into_raw_body)
 }

@@ -1757,7 +1757,7 @@ pub async fn api_graph(
     }
     if stream {
         return stream_graph_response(
-            state.bulk_transfer.stall_signal(),
+            &state.bulk_transfer,
             state.workspace.clone(),
             view,
             params,
@@ -1989,7 +1989,7 @@ where
 }
 
 async fn stream_graph_response(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     tenant: TenantWorkspace,
     view: WorkspaceReadView,
     p: GraphParams,
@@ -1998,7 +1998,7 @@ async fn stream_graph_response(
 ) -> Response {
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = CancelScan(Arc::clone(&cancel));
-    let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
+    let mut bridge = match crate::stream_bridge::StreamBridge::spawn(lane, move |frames| {
         let result = stream_graph_sync(available, &tenant, &view, p, &cancel, |bytes| {
             frames.send(GraphStreamMessage::Data(bytes))
         });
@@ -2008,7 +2008,10 @@ async fn stream_graph_response(
                 frames.send(GraphStreamMessage::Error(e));
             }
         }
-    });
+    }) {
+        Ok(bridge) => bridge,
+        Err(full) => return full.into_response(),
+    };
 
     let first = match bridge.first().await {
         Some(GraphStreamMessage::Data(bytes)) => bytes,
@@ -2573,7 +2576,7 @@ pub async fn api_backlinks(
         return Json(Vec::<ApiBacklinkEdge>::new()).into_response();
     }
     if stream {
-        return stream_backlinks_response(state.bulk_transfer.stall_signal(), view, path).await;
+        return stream_backlinks_response(&state.bulk_transfer, view, path).await;
     }
     blocking_response("backlinks", move || api_backlinks_sync(&view, path)).await
 }
@@ -2680,11 +2683,11 @@ where
 }
 
 async fn stream_backlinks_response(
-    signal: crate::bulk_transfer::BulkCancel,
+    lane: &crate::bulk_transfer::BulkTransferTenant,
     view: WorkspaceReadView,
     path: String,
 ) -> Response {
-    let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
+    let mut bridge = match crate::stream_bridge::StreamBridge::spawn(lane, move |frames| {
         let result = stream_backlinks_sync(&view, &path, |bytes| {
             frames.send(BacklinksStreamMessage::Data(bytes))
         });
@@ -2694,7 +2697,10 @@ async fn stream_backlinks_response(
                 frames.send(BacklinksStreamMessage::Error(e));
             }
         }
-    });
+    }) {
+        Ok(bridge) => bridge,
+        Err(full) => return full.into_response(),
+    };
 
     let first = match bridge.first().await {
         Some(BacklinksStreamMessage::Data(bytes)) => bytes,
@@ -3344,7 +3350,7 @@ mod tests {
     /// graph holds more than a thousand nodes outruns the channel; with the
     /// response unpolled the producer must give up within the stall bound.
     #[test]
-    fn unread_graph_stream_frees_its_pool_thread() {
+    fn unread_graph_stream_releases_its_slot() {
         let (_cfg, root, workspace, read) = open_workspace();
         let tags: Vec<String> = (0..1200).map(|i| format!("#t{i}")).collect();
         put(
@@ -3377,19 +3383,9 @@ mod tests {
         );
         let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
-        let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
-            "graph stream",
-            || {
-                stream_graph_response(
-                    bulk.stall_signal(),
-                    read.tenant,
-                    read.view,
-                    params(),
-                    false,
-                    false,
-                )
-            },
-        );
+        let body = crate::stream_bridge::test_support::drain_after_release(&bulk, || {
+            stream_graph_response(&bulk, read.tenant, read.view, params(), false, false)
+        });
         assert!(
             body.is_err(),
             "an abandoned stream must fail its body rather than end short"
@@ -3399,7 +3395,7 @@ mod tests {
     /// The backlinks stream sends one frame per linking note, so a dozen
     /// notes pointing at one target outrun the channel.
     #[test]
-    fn unread_backlinks_stream_frees_its_pool_thread() {
+    fn unread_backlinks_stream_releases_its_slot() {
         let (_cfg, root, workspace, read) = open_workspace();
         put(root.path(), "notes/target.md", b"# Target\n");
         workspace.index_file("notes/target.md").unwrap();
@@ -3420,10 +3416,9 @@ mod tests {
         );
         let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
-        let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
-            "backlinks stream",
-            || stream_backlinks_response(bulk.stall_signal(), read.view, "notes/target.md".into()),
-        );
+        let body = crate::stream_bridge::test_support::drain_after_release(&bulk, || {
+            stream_backlinks_response(&bulk, read.view, "notes/target.md".into())
+        });
         assert!(
             body.is_err(),
             "an abandoned stream must fail its body rather than end short"
