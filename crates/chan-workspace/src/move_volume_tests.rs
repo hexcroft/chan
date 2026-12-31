@@ -600,6 +600,45 @@ fn mixed_subvol_masks_or_changed_mount_ids_give_no_stable_witness() {
 }
 
 #[test]
+fn a_mac_volume_can_share_a_domain_without_supporting_move_records() {
+    for (fs_type, local, volume_uuid) in [
+        ("hfs", true, None),
+        ("hfs", true, Some(UUID)),
+        ("smbfs", false, None),
+        ("apfs", false, None),
+    ] {
+        let mut root = mac(fs_type, local);
+        uuid(volume_uuid)(&mut root);
+        let mut child = entry(&root, 1);
+        assert!(same_domain(&root, &child), "{root:?}");
+        assert_eq!(
+            classify_walks(&root, std::slice::from_ref(&child), &[]),
+            Classified::Fallback,
+            "{root:?}"
+        );
+        device(16_777_235)(&mut child);
+        assert!(!same_domain(&root, &child), "{root:?}");
+        assert_eq!(
+            classify_walks(&root, &[child], &[]),
+            Classified::CrossDevice,
+            "{root:?}"
+        );
+    }
+
+    let hfs = mac("hfs", true);
+    assert!(!same_domain(&hfs, &mac("apfs", true)));
+    assert!(!same_domain(&hfs, &mac("hfs", false)));
+    let unnamed = mac("", true);
+    assert!(!same_domain(&unnamed, &unnamed));
+    let mut child = entry(&hfs, 1);
+    uuid(Some([0x22; 16]))(&mut child);
+    assert!(!same_domain(&hfs, &child));
+    uuid(None)(&mut child);
+    assert!(!same_domain(&hfs, &child));
+    assert!(!same_domain(&child, &hfs));
+}
+
+#[test]
 fn an_apfs_entry_may_omit_the_volume_uuid_but_cannot_contradict_the_root() {
     let root = mac("apfs", true);
     let mut child = entry(&root, 1);
@@ -608,6 +647,7 @@ fn an_apfs_entry_may_omit_the_volume_uuid_but_cannot_contradict_the_root() {
     uuid(None)(&mut child);
     assert!(same_domain(&root, &child));
     assert!(!same_domain(&child, &root));
+    assert!(!same_domain(&child, &child));
 }
 
 #[test]

@@ -219,9 +219,11 @@ pub(crate) fn read_domain(handle: &impl Opened) -> io::Result<RawDomain> {
 
 /// Whether `other` lies in the domain of `root`. Linux requires the same
 /// device, filesystem type, mount id, nonzero filesystem id and subvolume
-/// id (or none on either side). Local APFS requires the same device and
-/// a root volume UUID that any other UUID must match. Windows requires
-/// one filesystem name, volume GUID and serial number.
+/// id (or none on either side). macOS requires the same device, locality
+/// and nonempty filesystem type. On local APFS the root must have a volume
+/// UUID and any UUID the other handle answers must match it. Elsewhere on
+/// macOS the UUIDs must match or both be absent. Windows requires one
+/// filesystem name, volume GUID and serial number.
 pub(crate) fn same_domain(root: &RawDomain, other: &RawDomain) -> bool {
     match (root, other) {
         (
@@ -266,13 +268,16 @@ pub(crate) fn same_domain(root: &RawDomain, other: &RawDomain) -> bool {
                 ..
             },
         ) => {
+            let uuid_matches = if fs_type == "apfs" && *local {
+                volume_uuid.is_some() && other_uuid.is_none_or(|uuid| Some(uuid) == *volume_uuid)
+            } else {
+                volume_uuid == other_uuid
+            };
             dev == other_dev
-                && *local
-                && *other_local
-                && fs_type == "apfs"
-                && other_type == "apfs"
-                && volume_uuid.is_some()
-                && other_uuid.is_none_or(|uuid| Some(uuid) == *volume_uuid)
+                && *local == *other_local
+                && !fs_type.is_empty()
+                && fs_type == other_type
+                && uuid_matches
         }
         (
             RawDomain::Windows {
