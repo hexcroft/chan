@@ -3273,13 +3273,17 @@ async fn stream_window_feed<R: tauri::Runtime>(
                     // desktop sees no remote `/ws`; the feed bit is its only signal).
                     // The library_id is constant per devserver; an empty snapshot
                     // carries none, but then there are no windows to guard either.
-                    if let Some(library_id) = windows.first().map(|r| r.library_id.clone()) {
+                    if let Some(library_id) = windows.first().map(|r| &r.library_id) {
+                        // Gateway connections can start with no library id or windows.
+                        state
+                            .devserver_feed
+                            .seed_library_id(id.to_string(), library_id.clone());
                         let active: Vec<String> = windows
                             .iter()
                             .filter(|r| r.active_transfer)
                             .map(native_label)
                             .collect();
-                        state.refresh_devserver_active_transfers(&library_id, &active);
+                        state.refresh_devserver_active_transfers(library_id, &active);
                     }
                     pending_hides.unpersisted
                 });
@@ -8211,6 +8215,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn window_feed_keeps_library_owner_after_last_window_disappears() {
+        let mut feed = StreamedFeed::start().await;
+        let record = rec();
+        feed.frame(&[]).await;
+        assert!(feed
+            .state
+            .devserver_feed
+            .library_id_of(StreamedFeed::ID)
+            .is_none());
+        feed.frame(std::slice::from_ref(&record)).await;
+        feed.frame(&[]).await;
+        assert_eq!(
+            feed.state
+                .devserver_feed
+                .devserver_ids_for_library(&record.library_id),
+            [StreamedFeed::ID]
+        );
+
+        feed.replace();
+        let mut late = record.clone();
+        late.library_id = "lib-late".into();
+        feed.frame(&[late]).await;
+        assert_eq!(
+            feed.state.devserver_feed.library_id_of(StreamedFeed::ID),
+            Some(record.library_id)
+        );
     }
 
     /// A frame that settles an unanswered hide takes it out of the file a

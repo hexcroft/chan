@@ -90,6 +90,13 @@ CHAN_SERVER_WINDOWS_TESTS := \
 	mcp_bridge::hosted_tests::tenant_bridge_waits_for_the_recovery_load \
 	mcp_bridge::hosted_tests::hosted_bridge_reads_the_live_head \
 	mcp_bridge::hosted_tests::hosted_inside_character_offsets_answer_as_standalone \
+	path_gate::doc_sessions::tests::vouched_bytes::a_write_in_the_same_tick_is_not_replaced_by_a_session_built_from_the_file \
+	path_gate::doc_sessions::tests::vouched_bytes::a_write_in_the_same_tick_is_not_replaced_by_a_session_loaded_over_its_baseline \
+	path_gate::doc_sessions::tests::vouched_bytes::a_crlf_files_write_in_the_same_tick_is_replaced_by_the_time_alone \
+	path_gate::doc_sessions::tests::vouched_bytes::the_first_flush_over_an_untouched_file_writes \
+	path_gate::doc_sessions::tests::vouched_bytes::an_emptying_in_the_same_tick_is_written_over_within_a_bounded_number_of_passes \
+	path_gate::doc_sessions::tests::vouched_bytes::a_change_of_line_ends_in_the_same_tick_is_written_over_at_the_next_flush \
+	path_gate::doc_sessions::tests::vouched_bytes::a_read_of_the_untouched_file_keeps_the_vouch \
 	path_gate::http::files::text_safety_tests::a_moved_source_keeps_its_identity_across_its_rename
 
 # The chan-workspace tests that drive native rename races, file identity

@@ -5428,7 +5428,7 @@ def _valid_pattern(trees: list) -> bool:
             and (previous is None or (isinstance(previous, Token) and previous.kind == PUNCT and previous.text in _PATTERN_PUNCT))
         ):
             end = _angle_end(trees, index)
-            if sum(_ANGLE_DELTA.get(piece.text, 0) for piece in trees[index:end] if isinstance(piece, Token) and piece.kind == PUNCT) > 0:
+            if sum(_ANGLE_DELTA.get(piece.text, 0) for piece in trees[index:end] if isinstance(piece, Token) and piece.kind == PUNCT) != 0:
                 return False
             index, after_path = end, True
             continue

@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use chan_workspace::{ChanError, DiskSide, FileStat, Workspace};
+
 use crate::disk_echo::content_hash;
 
 /// What a conflict holds, hashed, as the disk side of a file gone from its
@@ -36,44 +38,91 @@ pub(crate) struct DiskFound {
     pub(crate) text: Option<String>,
 }
 
-/// Look at the file at `path` as a session's reconcile takes it in, for an
-/// overwrite to judge ([`ChosenOver::finds`]): its time, and the hash its
-/// conflict would hold of it, its text hashed by `text_hash` (a document
-/// session folds the line ends first). `None` where the disk cannot be
-/// looked at. The stat and the read run on the blocking pool.
+/// A drawing's disk side. A file past the recovery bound has a stable
+/// conflict marker even though none of its bytes were read.
+pub(super) enum DrawingDisk {
+    Read(String, FileStat),
+    Gone(ChanError),
+    Unknown(ChanError),
+    Unreadable {
+        stat: FileStat,
+        hash: u64,
+        error: ChanError,
+    },
+}
+
+/// Seed, reconcile, reload and overwrite must name the same disk side.
+/// The look takes the size and time from the handle it reads. Blocking.
+pub(super) fn drawing_disk(workspace: &Workspace, path: &str) -> DrawingDisk {
+    match workspace.classify_side(path) {
+        DiskSide::Absent(error) => DrawingDisk::Gone(error),
+        DiskSide::NoLook(error) | DiskSide::Refused { error, stat: None } => {
+            DrawingDisk::Unknown(error)
+        }
+        DiskSide::Refused {
+            error,
+            stat: Some(stat),
+        }
+        | DiskSide::Inaccessible { error, stat } => DrawingDisk::Unreadable {
+            hash: unreadable_disk_hash(&stat, &error),
+            stat,
+            error,
+        },
+        ref side @ DiskSide::Past(ref past) => {
+            let stat = past.stat();
+            let words = side.words().expect("a file past the bound has a marker");
+            DrawingDisk::Unreadable {
+                stat: stat.clone(),
+                hash: unreadable_disk_hash(stat, words),
+                error: ChanError::Io(format!("{path} holds {} bytes, {words}", stat.size)),
+            }
+        }
+        DiskSide::Within(read) => {
+            let file = read.looked();
+            let stat = file.stat().clone();
+            if let Some(error) = read.words() {
+                return DrawingDisk::Unreadable {
+                    hash: unreadable_disk_hash(&stat, error),
+                    stat,
+                    error: match error {
+                        ChanError::NotEditableText(_) => ChanError::NotEditableText(path.into()),
+                        ChanError::Io(message) => ChanError::Io(message.clone()),
+                        error => ChanError::Io(error.to_string()),
+                    },
+                };
+            }
+            let text = std::str::from_utf8(file.bytes()).expect("a text side is UTF-8");
+            DrawingDisk::Read(text.to_owned(), stat)
+        }
+    }
+}
+
+/// The time and hash an overwrite compares with its conflict, or `None`
+/// if the disk could not be looked at.
 pub(crate) async fn look_at_disk(
-    workspace: &std::sync::Arc<chan_workspace::Workspace>,
+    workspace: &std::sync::Arc<Workspace>,
     path: &str,
     text_hash: fn(&str) -> u64,
 ) -> Option<DiskFound> {
     let (workspace, path) = (std::sync::Arc::clone(workspace), path.to_string());
     tokio::task::spawn_blocking(move || {
-        let stat = match workspace.stat(&path) {
-            Ok(stat) => stat,
-            // `try_exists`, as the reconciler reads absence: an error is not
-            // a gone file.
-            Err(_) => {
-                return match workspace.try_exists(&path) {
-                    Ok(false) => Some(DiskFound {
-                        mtime_ns: None,
-                        hash: content_hash(REMOVED_DISK_MARKER),
-                        text: None,
-                    }),
-                    _ => None,
-                };
-            }
-        };
-        Some(match workspace.read_text_with_stat(&path) {
-            Ok((text, read)) => DiskFound {
-                mtime_ns: read.mtime_ns,
+        Some(match drawing_disk(&workspace, &path) {
+            DrawingDisk::Read(text, stat) => DiskFound {
+                mtime_ns: stat.mtime_ns,
                 hash: text_hash(&text),
                 text: Some(text),
             },
-            Err(error) => DiskFound {
+            DrawingDisk::Unreadable { stat, hash, .. } => DiskFound {
                 mtime_ns: stat.mtime_ns,
-                hash: unreadable_disk_hash(&stat, &error),
+                hash,
                 text: None,
             },
+            DrawingDisk::Gone(_) => DiskFound {
+                mtime_ns: None,
+                hash: content_hash(REMOVED_DISK_MARKER),
+                text: None,
+            },
+            DrawingDisk::Unknown(_) => return None,
         })
     })
     .await

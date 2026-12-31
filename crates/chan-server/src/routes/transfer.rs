@@ -2161,6 +2161,24 @@ mod tests {
     }
 
     #[test]
+    fn download_headers_use_only_the_last_path_component() {
+        for path in [
+            "/home/user/page.html",
+            r"C:\Users\chan\page.html",
+            r"\\server\share/dir\page.html",
+        ] {
+            assert_eq!(
+                content_disposition_attachment(path),
+                r#"attachment; filename="page.html""#
+            );
+            assert_eq!(
+                content_disposition_archive(path),
+                r#"attachment; filename="page.html.tar""#
+            );
+        }
+    }
+
+    #[test]
     fn terminal_single_file_download_plan_never_owns_a_whole_file_vec() {
         let source = include_str!("transfer.rs");
         let owned_file_pattern = concat!("File { bytes: ", "Vec<u8>, name: String }");
@@ -2942,9 +2960,7 @@ mod tests {
     /// carries no sandbox CSP, because the archive arm always declares
     /// `application/x-tar` whatever its root is named. The root here is named
     /// with an active-content extension, so the absent CSP is the archive arm's
-    /// doing and not the predicate's. The name is asserted as a suffix because
-    /// `download_filename` splits on `/` only, so a Windows absolute path keeps
-    /// its separators as `_`.
+    /// doing and not the predicate's.
     #[tokio::test]
     async fn a_terminal_directory_download_streams_a_valid_tar_on_the_fly() {
         let root = tempfile::tempdir().unwrap();
@@ -2968,11 +2984,7 @@ mod tests {
             .get(header::CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        assert!(
-            disposition.starts_with("attachment; filename=\"")
-                && disposition.ends_with("tree.html.tar\""),
-            "a directory download is an attachment: {disposition:?}"
-        );
+        assert_eq!(disposition, r#"attachment; filename="tree.html.tar""#);
         assert_eq!(
             headers
                 .get("x-content-type-options")

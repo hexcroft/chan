@@ -120,10 +120,7 @@ impl MiniWorkspace {
         // read a raw string while the filesystem acts on the normalized one,
         // so `home/user/` or `home/./user` would slip past a guard keyed on
         // `home/user` and still resolve to it.
-        let Some(canonical) = validated.to_str() else {
-            return Err(ChanError::PathEscape);
-        };
-        Ok(canonical.to_string())
+        Ok(fs_ops::rel_path_text(&validated))
     }
 
     /// Validate a wire directory query into its canonical form: `""` and
@@ -537,8 +534,8 @@ impl MiniWorkspace {
     /// wire form when it sits under the root and is valid UTF-8.
     pub fn wire_path_from_absolute(&self, path: &Path) -> Option<String> {
         let rel = path.strip_prefix(self.fs.canonical_root()).ok()?;
-        let rel = rel.to_str()?;
-        Some(rel.trim_matches('/').to_string())
+        rel.to_str()?;
+        Some(fs_ops::rel_path_text(rel).trim_matches('/').to_string())
     }
 
     /// Cross-device move fallback; see [`Self::move_plain`]. The source is
@@ -951,6 +948,36 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let escaped = MiniWorkspace::open(&fx.root, outside.path(), 1024);
         assert!(escaped.is_err(), "a start outside the root is refused");
+    }
+
+    #[test]
+    fn wire_rel_uses_slashes_between_components() {
+        let fx = fixture();
+        assert_eq!(
+            fx.mini.wire_rel("./home//user/./note.md").unwrap(),
+            "home/user/note.md"
+        );
+        #[cfg(windows)]
+        assert_eq!(fx.mini.wire_rel(r"home\user").unwrap(), fx.mini.start_rel());
+        #[cfg(unix)]
+        assert_eq!(fx.mini.wire_rel(r"home\user").unwrap(), r"home\user");
+    }
+
+    #[test]
+    fn wire_path_from_absolute_uses_slashes_between_components() {
+        let fx = fixture();
+        let root = fx.mini.fs.canonical_root();
+        let drafts = root.join("home").join("user").join("Drafts");
+        assert_eq!(
+            fx.mini.wire_path_from_absolute(&drafts).as_deref(),
+            Some("home/user/Drafts")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let invalid = drafts.join(std::ffi::OsStr::from_bytes(b"\xff"));
+            assert_eq!(fx.mini.wire_path_from_absolute(&invalid), None);
+        }
     }
 
     #[test]
@@ -1426,17 +1453,23 @@ mod tests {
                 if path.is_dir() {
                     pending.push(path);
                 } else {
-                    let rel = path
-                        .strip_prefix(dir)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned();
+                    let rel = fs_ops::rel_path_text(path.strip_prefix(dir).unwrap());
                     out.push((rel, stdfs::read(&path).unwrap()));
                 }
             }
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn files_below_uses_slashes_between_components() {
+        let fx = fixture();
+        stdfs::write(fx.root.join("home/user/note.md"), "text").unwrap();
+        assert_eq!(
+            files_below(&fx.root),
+            [("home/user/note.md".to_string(), b"text".to_vec())]
+        );
     }
 
     #[test]

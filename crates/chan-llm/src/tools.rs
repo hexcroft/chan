@@ -1381,34 +1381,17 @@ mod tests {
         assert_eq!(draft["virtual"], false);
         assert_eq!(draft["exists"], false);
         assert_eq!(draft["is_dir"], false);
-        assert_eq!(
-            draft["physical_path"].as_str().unwrap(),
-            root.path()
-                .canonicalize()
-                .unwrap()
-                .join(draft_dir_rel)
-                .to_string_lossy()
-                .into_owned()
-        );
-        assert_ne!(
-            draft["physical_path"].as_str().unwrap(),
-            ctx.workspace
-                .drafts_dir()
-                .join("untitled-1")
-                .to_string_lossy()
-        );
+        let user_root = chan_workspace::paths::canonicalize_normalized(root.path());
+        let physical = std::path::Path::new(draft["physical_path"].as_str().unwrap());
+        assert_eq!(physical, user_root.join(draft_dir_rel));
+        assert_ne!(physical, ctx.workspace.drafts_dir().join("untitled-1"));
 
         let workspace_path =
             execute("resolve_path", &serde_json::json!({"path": "notes"}), &ctx).unwrap();
         assert_eq!(workspace_path["virtual"], false);
         assert_eq!(
-            workspace_path["physical_path"].as_str().unwrap(),
-            root.path()
-                .canonicalize()
-                .unwrap()
-                .join("notes")
-                .to_string_lossy()
-                .into_owned()
+            std::path::Path::new(workspace_path["physical_path"].as_str().unwrap()),
+            user_root.join("notes")
         );
     }
 

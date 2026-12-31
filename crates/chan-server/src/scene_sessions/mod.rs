@@ -81,8 +81,8 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::path_gate::collab_sessions::FlushWrite;
 use crate::path_gate::collab_sessions::{
-    keep_notices, look_at_disk, unreadable_disk_hash, ClosedSessions, DurableBaseline, FreezeHold,
-    Freezes, HttpReadView, HttpWriteView, KeptNotice, MergeOutcome, RecoveryNotice,
+    drawing_disk, keep_notices, look_at_disk, ClosedSessions, DrawingDisk, DurableBaseline,
+    FreezeHold, Freezes, HttpReadView, HttpWriteView, KeptNotice, MergeOutcome, RecoveryNotice,
     SessionConflict, SessionState, REMOVED_DISK_MARKER, UNREADABLE_DISK_MARKER,
 };
 pub(crate) use crate::path_gate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
@@ -455,27 +455,29 @@ fn scene_seed_read(
     let regular = matches!(classified, WorkspacePath::Regular(_));
     let (disk, unreadable_disk) = match classified {
         WorkspacePath::Missing => (None, None),
-        WorkspacePath::Regular(stat) | WorkspacePath::Directory(stat) => {
-            match ws.read_text_with_stat(path) {
-                Ok(read) => (Some(read), None),
-                Err(error)
-                    if repair
-                        && regular
-                        && matches!(
-                            error,
-                            ChanError::Io(_)
-                                | ChanError::NotFound(_)
-                                | ChanError::WorkspaceRootMissing(_)
-                                | ChanError::RootUnavailable { .. }
-                        ) =>
-                {
-                    return Err(error)
+        WorkspacePath::Regular(_) | WorkspacePath::Directory(_) => {
+            match drawing_disk(ws, path) {
+                DrawingDisk::Read(text, stat) => (Some((text, stat)), None),
+                DrawingDisk::Gone(error) | DrawingDisk::Unknown(error) => return Err(error),
+                DrawingDisk::Unreadable { stat, hash, error } => {
+                    // A file past the bound is a known conflict side. A failed
+                    // read during repair leaves the record for another attempt.
+                    if recovery.is_none()
+                        || (repair
+                            && regular
+                            && stat.size <= chan_workspace::workspace::RECOVERY_RECORD_LIMIT
+                            && matches!(
+                                error,
+                                ChanError::Io(_)
+                                    | ChanError::NotFound(_)
+                                    | ChanError::WorkspaceRootMissing(_)
+                                    | ChanError::RootUnavailable { .. }
+                            ))
+                    {
+                        return Err(error);
+                    }
+                    (None, Some((hash, stat.mtime_ns)))
                 }
-                Err(error) if recovery.is_some() => (
-                    None,
-                    Some((unreadable_disk_hash(&stat, &error), stat.mtime_ns)),
-                ),
-                Err(error) => return Err(error),
             }
         }
         WorkspacePath::Special(kind) if recovery.is_some() => {
@@ -1953,14 +1955,10 @@ impl SceneSession {
         let io = self.lock_io(cover).await;
         let ws = Arc::clone(workspace);
         let path = self.path.clone();
-        let disk = tokio::task::spawn_blocking(move || match ws.read_text_with_stat(&path) {
-            Ok((text, stat)) => ReloadDisk::Read(text, stat),
-            // `try_exists`, not `exists`: an unreachable mount is not a gone
-            // file, and its session is not removed.
-            Err(_) => match ws.try_exists(&path) {
-                Ok(false) => ReloadDisk::Gone,
-                _ => ReloadDisk::Unusable,
-            },
+        let disk = tokio::task::spawn_blocking(move || match drawing_disk(&ws, &path) {
+            DrawingDisk::Read(text, stat) => ReloadDisk::Read(text, stat),
+            DrawingDisk::Gone(_) => ReloadDisk::Gone,
+            DrawingDisk::Unknown(_) | DrawingDisk::Unreadable { .. } => ReloadDisk::Unusable,
         })
         .await
         .unwrap_or(ReloadDisk::Unusable);
@@ -4785,28 +4783,22 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
     }
     session.lock_state().fold_owed = false;
     let ws = Arc::clone(workspace);
-    let stat_path = session.path.clone();
-    let stat = match tokio::task::spawn_blocking(move || ws.stat(&stat_path)).await {
-        Ok(Ok(stat)) => stat,
-        Ok(Err(_)) => {
-            let ws = Arc::clone(workspace);
-            let probe_path = session.path.clone();
-            // `try_exists`, not `exists`: `exists` collapses every errno into
-            // false, so a stalled network mount answering ENOTCONN would read
-            // as "the user deleted this file" and mark the session removed.
-            // An unreachable root is unknown, and unknown holds.
-            let exists =
-                tokio::task::spawn_blocking(move || ws.try_exists(&probe_path).unwrap_or(true))
-                    .await
-                    .unwrap_or(true);
+    let path = session.path.clone();
+    let disk = match tokio::task::spawn_blocking(move || drawing_disk(&ws, &path)).await {
+        Ok(disk) => disk,
+        Err(_) => return,
+    };
+    let (disk_text, disk_stat) = match disk {
+        DrawingDisk::Unknown(_) => {
             let mut st = session.lock_state();
-            if exists {
-                if st.session_state.removal_observation().is_some() {
-                    st.session_state.clear_observation();
-                }
-                st.session_state.clear_conflict_observation();
-                return;
+            if st.session_state.removal_observation().is_some() {
+                st.session_state.clear_observation();
             }
+            st.session_state.clear_conflict_observation();
+            return;
+        }
+        DrawingDisk::Gone(_) => {
+            let mut st = session.lock_state();
             // Absence must corroborate; parity with doc_sessions.
             if matches!(st.session_state, SessionState::Conflicted(_)) {
                 // A conflicted session corroborates absence through its own
@@ -4839,51 +4831,31 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
             }
             return;
         }
-        Err(_) => return,
+        DrawingDisk::Unreadable { stat, hash, error } => {
+            let mut st = session.lock_state();
+            if matches!(st.session_state, SessionState::Conflicted(_)) {
+                reconcile_conflicted_locked(&mut st, &stat, hash);
+                return;
+            }
+            if matches!(st.session_state, SessionState::Removed) {
+                return;
+            }
+            tracing::warn!(
+                %error,
+                path = %session.path,
+                "scene session reconcile read failed; entering conflict"
+            );
+            SceneSession::enter_conflict_locked(&mut st, hash, stat.mtime_ns);
+            return;
+        }
+        DrawingDisk::Read(text, stat) => (text, stat),
     };
+    let hash = content_hash(&disk_text);
     {
         let mut st = session.lock_state();
         if st.session_state.removal_observation().is_some() {
             st.session_state.clear_observation();
         }
-    }
-    let ws = Arc::clone(workspace);
-    let read_path = session.path.clone();
-    let (disk_text, disk_stat) =
-        match tokio::task::spawn_blocking(move || ws.read_text_with_stat(&read_path)).await {
-            Ok(Ok(read)) => read,
-            Ok(Err(e)) => {
-                let mut st = session.lock_state();
-                // A file it cannot read as text is a disk side too, as a
-                // document session takes it: named by the marker of its
-                // size, time and failure, and taken in once it holds steady.
-                if matches!(st.session_state, SessionState::Conflicted(_)) {
-                    let hash = unreadable_disk_hash(&stat, &e);
-                    reconcile_conflicted_locked(&mut st, &stat, hash);
-                    return;
-                }
-                // A removed session let its scene go with its file; parity
-                // with doc_sessions.
-                if matches!(st.session_state, SessionState::Removed) {
-                    return;
-                }
-                tracing::warn!(
-                    error = %e,
-                    path = %session.path,
-                    "scene session reconcile read failed; entering conflict"
-                );
-                SceneSession::enter_conflict_locked(
-                    &mut st,
-                    unreadable_disk_hash(&stat, &e),
-                    stat.mtime_ns,
-                );
-                return;
-            }
-            Err(_) => return,
-        };
-    let hash = content_hash(&disk_text);
-    {
-        let mut st = session.lock_state();
         // A conflicted session always reads, ahead of the echo guard below:
         // its token predates the conflict, and the disk side it holds must
         // track the file.
@@ -4898,8 +4870,8 @@ async fn reconcile_session_locked(session: &Arc<SceneSession>, workspace: &Arc<W
         // carries an external edit under the token we wrote, and
         // reading that as our own echo is how a hand edit gets
         // swallowed. Checking costs the read this path already makes.
-        if stat.mtime_ns.is_some()
-            && stat.mtime_ns == st.flushed_mtime_ns
+        if disk_stat.mtime_ns.is_some()
+            && disk_stat.mtime_ns == st.flushed_mtime_ns
             && st.session_state.content_observation().is_none()
             && st.baseline.verbatim
             && disk_text == st.baseline.content
@@ -6237,6 +6209,51 @@ mod tests {
         }
         restarted.flush_pass(&fx.workspace, &fx.self_writes).await;
         assert!(!fx.root.path().join("b.excalidraw").exists());
+    }
+
+    #[tokio::test]
+    async fn oversized_drawing_is_unreadable_across_session_reads() {
+        use chan_workspace::read_counts::{side_bytes, whole_reads};
+
+        let path = "b.excalidraw";
+        let fx = fixture(&[(path, &body(json!([])))]);
+        let (handle, _frames) = attach(&fx, path, "w1").await;
+        let session = handle.session();
+        let file = fx.workspace.root().join(path);
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(chan_workspace::workspace::RECOVERY_RECORD_LIMIT + 1)
+            .unwrap();
+        let reads = || (whole_reads(&file), side_bytes(&file));
+        let before = reads();
+        let stat = fx.workspace.stat(path).unwrap();
+
+        assert!(scene_seed_read(&fx.workspace, path, None, false).is_err());
+        reconcile_session(session, &fx.workspace).await;
+        let (record, marker) = {
+            let st = session.lock_state();
+            let SessionState::Conflicted(conflict) = &st.session_state else {
+                panic!("an oversized drawing must conflict");
+            };
+            assert_eq!(conflict.disk_mtime_ns, stat.mtime_ns);
+            (session.record_for(&st).unwrap(), conflict.disk_version)
+        };
+        let (disk, unreadable, _) =
+            scene_seed_read(&fx.workspace, path, Some(record), true).unwrap();
+        assert!(disk.is_none());
+        assert_eq!(unreadable, Some((marker, stat.mtime_ns)));
+
+        let reload = session
+            .reload_conflict(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+            .await;
+        assert_eq!(reload, Resolution::Failed);
+        assert!(session.http_read_view().disk_conflicted);
+        let found = look_at_disk(&fx.workspace, path, content_hash)
+            .await
+            .unwrap();
+        assert!(found.text.is_none());
+        assert_eq!((found.hash, found.mtime_ns), (marker, stat.mtime_ns));
+        assert_eq!(reads(), before);
     }
 
     #[tokio::test]

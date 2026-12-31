@@ -1107,35 +1107,42 @@ mod tests {
     }
 
     async fn error_after_sending(bytes: usize) -> Value {
-        use futures::{SinkExt, StreamExt};
-        let (_cfg, _root, client, server) = attached_client().await;
-        let (mut sink, mut stream) = client.split();
-        // Send from its own task, as a page does, so the refusal can be read
-        // while the upload is still in flight. The send itself may fail when
-        // the server stops reading mid-message; the frame is the verdict.
-        // Not JSON, so a message the socket reads in full is a malformed
-        // frame and one it refuses at the transport is the size error.
-        let upload = tokio::spawn(async move {
-            let _ = sink
+        use futures::SinkExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Data, OpCode},
+            FrameHeader,
+        };
+
+        let (_cfg, _root, mut client, server) = attached_client().await;
+        if bytes > SCENE_WS_MESSAGE_LIMIT {
+            // The size refusal is decided from the header alone. Sending
+            // the payload leaves unread bytes at close, so Winsock can
+            // reset the connection before the refusal reaches the reader.
+            let header = FrameHeader {
+                opcode: OpCode::Data(Data::Text),
+                mask: Some([1, 2, 3, 4]),
+                ..Default::default()
+            };
+            let mut wire = Vec::new();
+            header.format(bytes as u64, &mut wire).unwrap();
+            client.get_mut().write_all(&wire).await.unwrap();
+        } else {
+            // At the limit the server must consume the entire text frame
+            // before refusing its malformed JSON.
+            client
                 .send(tokio_tungstenite::tungstenite::Message::text(
                     "x".repeat(bytes),
                 ))
-                .await;
-        });
-        let frame = loop {
-            let message = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
                 .await
-                .expect("a frame within the deadline")
-                .expect("an error frame before the socket ends");
-            let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = message else {
-                panic!("expected an error frame, got {message:?}");
-            };
-            let frame: Value = serde_json::from_str(&text).expect("server frames are JSON");
+                .unwrap();
+        }
+        let frame = loop {
+            let frame = next_frame(&mut client).await;
             if frame["type"] == "error" {
                 break frame;
             }
         };
-        upload.abort();
         server.abort();
         frame
     }

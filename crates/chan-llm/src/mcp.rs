@@ -2317,19 +2317,10 @@ parameter errors retain -32602. Standalone servers refuse \
         assert_eq!(body["virtual"], false);
         assert_eq!(body["exists"], false);
         assert_eq!(body["is_dir"], false);
-        assert_eq!(
-            body["physical_path"].as_str().unwrap(),
-            root.path()
-                .canonicalize()
-                .unwrap()
-                .join(draft_dir_rel)
-                .to_string_lossy()
-                .into_owned()
-        );
-        assert_ne!(
-            body["physical_path"].as_str().unwrap(),
-            workspace.drafts_dir().join("untitled-1").to_string_lossy()
-        );
+        let user_root = chan_workspace::paths::canonicalize_normalized(root.path());
+        let physical = std::path::Path::new(body["physical_path"].as_str().unwrap());
+        assert_eq!(physical, user_root.join(draft_dir_rel));
+        assert_ne!(physical, workspace.drafts_dir().join("untitled-1"));
 
         workspace.write_text("visible.md", "# user file\n").unwrap();
         let out = server

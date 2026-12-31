@@ -387,22 +387,31 @@ pub(crate) fn ndjson_error_bytes(error: String) -> Bytes {
 
 pub(crate) fn download_filename(path: &str) -> String {
     let raw = path
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .find(|segment| !segment.is_empty())
         .unwrap_or("download");
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch == '"' || ch == '\\' || ch == ':' || ch.is_control() {
+        if ch == '"' || ch == ':' || ch.is_control() {
             out.push('_');
         } else {
             out.push(ch);
         }
     }
-    if out.trim().is_empty() {
+    if out.trim().is_empty() || out == "." || out == ".." {
         "download".to_string()
     } else {
         out
     }
+}
+
+#[test]
+fn download_names_fall_back_for_dot_components() {
+    for path in [".", "..", "folder/.", r"folder\.."] {
+        assert_eq!(download_filename(path), "download", "{path}");
+        assert_eq!(download_archive_filename(path), "download.tar", "{path}");
+    }
+    assert_eq!(download_filename(".profile"), ".profile");
 }
 
 pub(crate) fn content_disposition_attachment(path: &str) -> String {
