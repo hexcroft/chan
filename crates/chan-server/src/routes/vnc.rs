@@ -5,6 +5,8 @@
 //! Runs inside `chan-server` so local, SSH-tunneled, and gateway-tunneled
 //! windows need no external websockify process.
 
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -175,37 +177,75 @@ async fn vnc_ws_bridge(
 async fn dial_unix(path: String) -> std::io::Result<tokio::net::UnixStream> {
     // Filesystem lookups can block on a network mount. Resolve the parent
     // before comparing it with the directories used by local IPC.
-    let path =
-        tokio::task::spawn_blocking(move || checked_socket_path(std::path::Path::new(&path)))
-            .await
-            .map_err(std::io::Error::other)??;
+    let path = tokio::task::spawn_blocking(move || checked_socket_path(Path::new(&path)))
+        .await
+        .map_err(std::io::Error::other)?
+        .inspect_err(|err| tracing::debug!(kind = ?err.kind(), "VNC socket validation failed"))?;
     tokio::net::UnixStream::connect(path).await
 }
 
 #[cfg(unix)]
-fn checked_socket_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+fn checked_socket_path(path: &Path) -> std::io::Result<PathBuf> {
+    checked_socket_path_in(
+        path,
+        crate::mcp_bridge::runtime_dir().as_deref(),
+        &std::env::temp_dir(),
+        Path::new("/tmp"),
+    )
+}
+
+#[cfg(unix)]
+fn checked_socket_path_in(
+    path: &Path,
+    runtime: Option<&Path>,
+    temp: &Path,
+    system_tmp: &Path,
+) -> std::io::Result<PathBuf> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    use std::path::Path;
+
+    fn existing_dir(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+        match dir.canonicalize() {
+            Ok(dir) => Ok(Some(dir)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 
     let denied = || std::io::Error::from(ErrorKind::PermissionDenied);
     let parent = path.parent().ok_or_else(denied)?.canonicalize()?;
-    let uid = rustix::process::getuid().as_raw();
-    let temp = std::env::temp_dir();
-    let reserved = [
-        chan_shell::control_socket_fallback_dir_at(Path::new("/tmp")),
-        temp.join(format!("chan-desktop-{uid}")),
-        temp.join(format!("chan-devserver-{uid}")),
-    ];
-    for dir in crate::mcp_bridge::runtime_dir().into_iter().chain(reserved) {
-        match dir.canonicalize() {
-            Ok(dir) if parent.starts_with(&dir) => return Err(denied()),
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+    let name = path.file_name().ok_or_else(denied)?;
+    // QEMU and libvirt share the runtime directory with chan. Only chan's
+    // own endpoint names and devserver subtree are reserved here.
+    if let Some(rt) = runtime.map(existing_dir).transpose()?.flatten() {
+        if let Ok(relative) = parent.strip_prefix(rt) {
+            let direct = relative.as_os_str().is_empty();
+            let bytes = name.as_encoded_bytes();
+            if relative.starts_with("chan-devserver")
+                || (direct
+                    && (bytes.starts_with(b"chan-control-")
+                        || bytes.starts_with(b"chan-mcp-")
+                        || bytes.starts_with(b"chan-desktop.")))
+            {
+                return Err(denied());
+            }
         }
     }
-    let target = parent.join(path.file_name().ok_or_else(denied)?);
+    // A sibling process may have a different TMPDIR. Control and MCP
+    // always fall back to /tmp, whereas the handoffs use temp_dir().
+    let uid = rustix::process::getuid().as_raw();
+    for dir in [
+        chan_shell::control_socket_fallback_dir_at(system_tmp),
+        temp.join(format!("chan-desktop-{uid}")),
+        temp.join(format!("chan-devserver-{uid}")),
+        system_tmp.join(format!("chan-desktop-{uid}")),
+        system_tmp.join(format!("chan-devserver-{uid}")),
+    ] {
+        if existing_dir(&dir)?.is_some_and(|dir| parent.starts_with(dir)) {
+            return Err(denied());
+        }
+    }
+    let target = parent.join(name);
     let meta = target.symlink_metadata()?;
     // Do not follow a final symlink or accept an alias of a protected socket.
     if !meta.file_type().is_socket() || meta.nlink() != 1 {
@@ -280,8 +320,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let setup = async {
-        let mut stream = timeout(VNC_CONNECT_TIMEOUT, connect).await.ok()?.ok()?;
-        let banner = greeting(&mut stream).await?;
+        let mut stream = match timeout(VNC_CONNECT_TIMEOUT, connect).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                tracing::debug!(kind = ?err.kind(), "VNC dial failed");
+                return None;
+            }
+            Err(_) => {
+                tracing::debug!("VNC dial timed out");
+                return None;
+            }
+        };
+        let Some(banner) = greeting(&mut stream).await else {
+            tracing::debug!("VNC greeting missing or invalid");
+            return None;
+        };
         Some((stream, banner))
     };
     tokio::pin!(setup);
@@ -648,12 +701,72 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unix_socket_allows_vm_sockets_but_reserves_chan_endpoints() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("run");
+        let temp = root.path().join("custom");
+        let system_tmp = root.path().join("tmp");
+        let check = |path: &Path| checked_socket_path_in(path, Some(&runtime), &temp, &system_tmp);
+        let bind = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            UnixListener::bind(path).unwrap()
+        };
+        for rel in [
+            "qemu.sock",
+            "libvirt/vm.sock",
+            "chan-devserver-vm/qemu.sock",
+        ] {
+            let path = runtime.join(rel);
+            let _listener = bind(&path);
+            assert_eq!(check(&path).unwrap(), path.canonicalize().unwrap());
+        }
+        for rel in [
+            "chan-control-123.sock",
+            "chan-mcp-123.sock",
+            "chan-desktop.sock",
+            "chan-devserver/abc.sock",
+            "chan-devserver/nested/abc.sock",
+        ] {
+            let path = runtime.join(rel);
+            let _listener = bind(&path);
+            assert_eq!(
+                check(&path).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{rel}"
+            );
+        }
+        let alias = root.path().join("alias");
+        symlink(runtime.join("chan-devserver"), &alias).unwrap();
+        assert_eq!(
+            check(&alias.join("abc.sock")).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let uid = rustix::process::getuid().as_raw();
+        for dir in [
+            chan_shell::control_socket_fallback_dir_at(&system_tmp),
+            system_tmp.join(format!("chan-desktop-{uid}")),
+            system_tmp.join(format!("chan-devserver-{uid}")),
+            temp.join(format!("chan-desktop-{uid}")),
+            temp.join(format!("chan-devserver-{uid}")),
+        ] {
+            let path = dir.join("any.sock");
+            let _listener = bind(&path);
+            let err = checked_socket_path_in(&path, None, &temp, &system_tmp).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unix_socket_checks_resolved_parent_file_type_and_exact_bytes() {
         use std::os::unix::fs::symlink;
         use std::os::unix::net::UnixListener;
 
         let public = tempfile::tempdir().unwrap();
-        let private = tempfile::tempdir_in(crate::mcp_bridge::unix_socket_dir()).unwrap();
         let path = public.path().join("vm.sock ");
         let _listener = UnixListener::bind(&path).unwrap();
         let query = VncWsQuery {
@@ -670,15 +783,13 @@ mod tests {
         );
         let regular = tempfile::NamedTempFile::new_in(public.path()).unwrap();
         assert!(checked_socket_path(regular.path()).is_err());
-        let internal = private.path().join("endpoint");
-        let _ipc = UnixListener::bind(&internal).unwrap();
-        assert!(checked_socket_path(&internal).is_err());
-        let alias = public.path().join("alias");
-        symlink(private.path(), &alias).unwrap();
-        assert!(checked_socket_path(&alias.join("endpoint")).is_err());
         let link = public.path().join("link");
-        symlink(&internal, &link).unwrap();
+        symlink(&path, &link).unwrap();
         assert!(checked_socket_path(&link).is_err());
+        let alias = public.path().join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(checked_socket_path(&alias).is_err());
+        assert!(checked_socket_path(&path).is_err());
     }
 
     #[tokio::test]

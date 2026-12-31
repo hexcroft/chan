@@ -466,7 +466,10 @@ CAVEATS:
   display-number shorthand). Embedded credentials (`user:pass@`) are
   refused; the tab prompts inline when the server requires auth. Each
   open creates a new individual VNC tab. `vnc+unix://` requires a Unix
-  server host; relative Unix paths resolve against the caller's cwd.
+  server host. Relative Unix paths resolve against the caller's cwd.
+  Use the socket itself. The bridge refuses symlinks to sockets, hard
+  links, non-sockets and chan's control, MCP, desktop and devserver
+  sockets.
 
   A file whose bytes are not text does not open in the editor: the
   File Browser opens on its directory with the file selected.

@@ -1220,6 +1220,21 @@ pub enum TeamAction {
     },
 }
 
+fn open_vnc_target(uri: &str) -> Result<crate::VncTarget> {
+    parse_vnc_uri_resolving_unix(uri, |rel| {
+        // Normalization would otherwise turn a directory into a socket name.
+        if matches!(rel.rsplit('/').next(), Some("" | "." | "..")) {
+            return Err("Unix socket VNC path must name a socket file, not a directory".into());
+        }
+        let abs = absolutize(PathBuf::from(rel)).map_err(|e| e.to_string())?;
+        chan_workspace::paths::lexical_normalize(&abs)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Unix socket VNC path must be valid UTF-8".to_owned())
+    })
+    .map_err(anyhow::Error::msg)
+}
+
 /// Dispatch a `cs <action>`; the embedding CLI supplies its offline manual
 /// renderer because chan-shell cannot depend on the CLI that embeds it.
 pub async fn dispatch(
@@ -1250,13 +1265,7 @@ pub async fn dispatch(
                 return Ok(());
             }
             if let Some(uri) = path.as_deref().filter(|p| is_vnc_uri(p)) {
-                let target = parse_vnc_uri_resolving_unix(uri, |rel| {
-                    let abs = absolutize(PathBuf::from(rel)).map_err(|e| e.to_string())?;
-                    abs.into_os_string()
-                        .into_string()
-                        .map_err(|_| "Unix socket VNC path must be valid UTF-8".to_owned())
-                })
-                .map_err(anyhow::Error::msg)?;
+                let target = open_vnc_target(uri)?;
                 let message = send_control_request(
                     &env.control_socket,
                     ControlRequest::OpenVnc {
@@ -3192,6 +3201,29 @@ fn render_terminal_list_markdown(raw: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_vnc_normalizes_only_relative_unix_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        let expected = cwd.parent().unwrap().join("vm.sock");
+        for uri in [
+            "vnc+unix://../vm.sock",
+            "vnc+unix://./missing/../../vm.sock",
+        ] {
+            assert_eq!(
+                open_vnc_target(uri).unwrap().display_label(),
+                expected.to_str().unwrap()
+            );
+        }
+        for uri in [
+            "vnc+unix:///tmp/../vm.sock",
+            "vnc+unix://dir/",
+            "vnc+unix://dir/.",
+        ] {
+            assert!(open_vnc_target(uri).is_err(), "{uri}");
+        }
+    }
 
     #[test]
     fn creators_and_openers_accept_focus_flag() {

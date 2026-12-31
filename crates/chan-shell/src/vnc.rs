@@ -369,8 +369,8 @@ mod tests {
 
     #[test]
     fn unix_path_checks_encoded_bytes() {
-        assert!(validate_vnc_unix_path(&format!("/{}", "é".repeat(51))).is_ok());
-        assert!(validate_vnc_unix_path(&format!("/{}", "é".repeat(54))).is_err());
+        assert!(validate_vnc_unix_path(&format!("/{}", "\u{00e9}".repeat(51))).is_ok());
+        assert!(validate_vnc_unix_path(&format!("/{}", "\u{00e9}".repeat(54))).is_err());
     }
 
     #[test]
