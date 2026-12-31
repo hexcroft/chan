@@ -27,7 +27,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [fusemode]: done/the-appimages-environment-fixes-are-unread-in-fuse-mode.md
 [conpty]: done/a-ghostty-terminal-on-a-windows-pty-pulls-history-into-the-screen-when-it-grows-taller.md
 [pillcover]: done/the-index-status-pill-covers-a-terminal-notices-dismiss-button.md
-[winclaimread]: v0.140.0/the-windows-claims-two-account-and-compatibility-readings.md
+[winclaimread]: done/the-windows-claims-two-account-and-compatibility-readings.md
 [tlswin]: done/the-tls-rows-windows-trust-readings.md
 [termredproofs]: done/the-terminal-regression-browser-checks-red-proofs.md
 [exitedtry]: done/the-rich-prompt-says-to-try-again-over-a-terminal-that-has-exited.md
@@ -64,46 +64,46 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [phonetunnelgw]: done/cs-tunnel-through-a-gateway-on-the-phones.md
 [phonetransfer]: done/cs-upload-and-cs-download-on-the-phone-apps.md
 [phonerefreshcall]: done/the-phone-apps-do-not-call-the-tunnel-refresh-after-a-wake.md
-[phonehardening]: v0.140.0/the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds.md
+[phonehardening]: done/the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds.md
 [portalwebview]: done/the-portals-older-android-webview-cannot-run-workspace-pages.md
 [tauriinit]: done/android-runs-taurus-init-scripts-twice-on-the-loopback-launcher.md
 [winhandoffsid]: done/the-windows-handoffs-account-check-reads-the-pipes-pid.md
 [docepoch]: done/a-document-version-does-not-identify-which-server-incarnation-issued-it.md
 [degradedsave]: done/an-ordinary-save-while-live-saving-is-degraded-can-double-an-edit.md
-[renameversions]: v0.140.0/a-renamed-files-editor-compares-versions-of-two-different-documents.md
+[renameversions]: done/a-renamed-files-editor-compares-versions-of-two-different-documents.md
 [crosswinrecovery]: done/a-clean-tab-in-another-window-can-clear-or-offer-a-live-recovery-copy.md
 [windirtyid]: done/the-windows-desktops-build-id-says-dirty-in-every-release.md
 [winwherewindows]: done/starting-the-windows-desktop-opens-console-windows-for-where.md
 [sleepdiscard]: done/a-discarded-library-window-can-reconnect-and-save-before-learning-it-was-discarded.md
 [nativeclose]: done/native-closes-of-the-last-visible-window-do-not-ask-the-last-window-question.md
-[pageready]: v0.140.0/the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress.md
+[pageready]: done/the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress.md
 [desktoptokenmove]: done/the-desktop-keeps-a-devservers-token-when-its-address-moves-to-another-origin.md
 [phonenavfilter]: done/a-remote-page-can-navigate-the-phone-webview-to-any-address.md
 [directtoken]: done/the-phones-direct-devserver-token-sits-in-the-config-file-in-clear.md
-[tsoverlap]: v0.140.0/a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic.md
+[tsoverlap]: done/a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic.md
 [desktopfollow]: done/the-desktop-lacks-the-phones-capability-string-check-and-its-forwarded-events-can-be-parked.md
 [mobiletimeouts]: done/mobile-tests-that-wait-on-a-tauri-listener-with-a-timeout-can-flake-under-load.md
 [testsockets]: done/in-process-test-servers-bind-their-sockets-in-the-developers-real-socket-directory.md
 [unwrittenpath]: done/the-server-treats-a-path-that-holds-unwritten-authority-text-as-free.md
-[durableack]: v0.140.0/a-live-push-is-acknowledged-before-its-text-is-durable.md
+[durableack]: done/a-live-push-is-acknowledged-before-its-text-is-durable.md
 [savepaths]: done/a-tab-whose-live-session-fails-can-be-left-unsavable-or-shown-saved-before-its-text-is-written.md
 [remountresume]: done/a-remounted-editor-can-push-old-text-over-a-peers-edit-and-a-dead-socket-keeps-edits-unsent.md
 [classicorder]: done/a-classic-save-whose-answer-was-lost-can-land-after-the-pages-later-requests.md
 [drawepoch]: v0.141.0/a-drawings-version-does-not-identify-which-session-issued-it.md
-[filesafety]: v0.140.0/a-draft-promotion-or-an-upload-can-replace-a-file-that-appeared-after-its-check.md
-[lineage]: v0.140.0/a-documents-version-and-id-end-with-its-server-object.md
-[settlement]: v0.140.0/a-lost-answer-to-a-live-push-is-settled-by-inference.md
-[replica]: v0.140.0/a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md
-[recoverycopy]: v0.140.0/two-unsaved-tabs-of-one-file-share-one-recovery-copy-and-a-failed-copy-says-so-only-on-the-console.md
-[latesave]: v0.140.0/a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit.md
-[closeask]: v0.140.0/a-native-hide-close-or-quit-does-not-ask-a-page-about-unconfirmed-edits.md
-[pathgate]: v0.140.0/a-link-rewrite-or-an-mcp-write-goes-around-a-live-session-and-a-conflict-answer-drops-the-other-side.md
+[filesafety]: done/a-draft-promotion-or-an-upload-can-replace-a-file-that-appeared-after-its-check.md
+[lineage]: done/a-documents-version-and-id-end-with-its-server-object.md
+[settlement]: done/a-lost-answer-to-a-live-push-is-settled-by-inference.md
+[replica]: done/a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md
+[recoverycopy]: done/two-unsaved-tabs-of-one-file-share-one-recovery-copy-and-a-failed-copy-says-so-only-on-the-console.md
+[latesave]: done/a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit.md
+[closeask]: done/a-native-hide-close-or-quit-does-not-ask-a-page-about-unconfirmed-edits.md
+[pathgate]: done/a-link-rewrite-or-an-mcp-write-goes-around-a-live-session-and-a-conflict-answer-drops-the-other-side.md
 [oidc]: done/the-gateway-signs-people-in-only-through-github-google-and-gitlab.md
 [signedin]: done/the-desktops-first-connect-sign-in-leaves-the-browser-on-the-profile-page-with-a-notice.md
-[drawlate]: v0.140.0/a-boards-push-applied-after-the-source-write-can-replace-its-text-or-bring-back-an-element-it-deleted.md
+[drawlate]: done/a-boards-push-applied-after-the-source-write-can-replace-its-text-or-bring-back-an-element-it-deleted.md
 [tokenrevoke]: done/revoking-one-access-token-drops-every-tunnel-and-browser-session-of-its-owner.md
 [shellwin]: done/chan-shells-tests-leave-a-helper-unused-on-windows-and-no-windows-lint-covers-the-crate.md
-[accountrevoke]: v0.140.0/revoking-a-desktops-or-phones-sign-in-token-drops-every-tunnel-and-session-of-its-owner.md
+[accountrevoke]: done/revoking-a-desktops-or-phones-sign-in-token-drops-every-tunnel-and-session-of-its-owner.md
 [wgmacwait]: done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md
 [clipin]: done/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md
 [iostauri]: done/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md
@@ -111,31 +111,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [appimgcheck]: done/the-shipped-appimages-are-built-without-the-desktop-entries-check.md
 [plugpin]: done/the-appimage-bundling-downloads-linuxdeploy-plugin-appimage-from-a-floating-release.md
 [aurkill]: done/the-aur-desktop-recipes-build-is-killed-on-githubs-runners.md
-[ipadkeys]: v0.140.0/ipad-hardware-keyboard-shortcuts-do-not-work.md
-
-### v0.140.0
-
-Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its small rows, its cheap cleanups, the token revoke and the changes for releasing from the repository's new home, and moved every other row here ("everything else moves to v0.140"), each with its state unchanged: program resume through OSC 7577 ([resume7577]); the text-safety rows of the harmonised editing design ([filesafety], [renameversions], [durableack], [lineage], [settlement], [replica], [recoverycopy], [latesave], [closeask], [pathgate]) and the two drawing rows, one of them parked ([drawepoch], [drawlate]); the Windows claim's readings ([winclaimread]); and five phone rows: the release-build hardening's seventh item and device readings ([phonehardening]), readiness scoped to a page's own ingress ([pageready]), a navigation filter for the phone WebView ([phonenavfilter]), the direct devserver token's storage ([directtoken]) and a gateway routing inside Tailscale's range ([tsoverlap]). The two cases the owner waived for v0.138.0, an acknowledged push lost by a crash within one record tick and a late board push over text typed in Source, stay open until [durableack] and [drawlate] close them. The same day the owner added here, not started, the revoke of a desktop's or phone's sign-in token ending only the sessions that token opened, where today it drops every tunnel and session of its owner, split from the v0.139.0 token revoke to keep that version lean ([accountrevoke]). On 2026-12-13 the owner moved two of the phone rows back to v0.139.0, where they shipped: the navigation filter ([phonenavfilter]) and the direct token's storage ([directtoken]). On 2026-12-15 the owner added hardware keyboard shortcuts in the native iPad app ([ipadkeys]) and prioritized the first pass to land [ipadkeys], all ten harmonised text-safety rows, [pageready], and [drawlate] on local `main`. On 2026-12-16 the owner moved [resume7577] and [drawepoch] to v0.141.0 so v0.140.0 finishes with [tsoverlap], [accountrevoke], [phonehardening] item 7, and [winclaimread] ahead of `0.140.0-rc0`.
-
-| Item | State | Next |
-| --- | --- | --- |
-| [iPad hardware keyboard shortcuts][ipadkeys] | built | owner |
-| [creates and uploads that replace][filesafety] | built | landed |
-| [rename compares two versions][renameversions] | built | landed |
-| [a push acked before it is durable][durableack] | built | landed |
-| [version and id end with the object][lineage] | built | landed |
-| [lost answers settled by inference][settlement] | built | landed |
-| [edits live in an editor mount][replica] | built | landed |
-| [one recovery copy per file][recoverycopy] | built | landed |
-| [a late classic save doubles][latesave] | built | landed |
-| [closes do not ask the page][closeask] | built | landed |
-| [writers around a live session][pathgate] | built | landed |
-| [a late board push over Source text][drawlate] | built | landed |
-| [the Windows claim readings][winclaimread] | read | landed |
-| [phone release-build hardening][phonehardening] | built | owner |
-| [page-scoped tunnel ready][pageready] | built | landed |
-| [Tailscale range overlap][tsoverlap] | built | landed |
-| [a sign-in token revoke cuts the owner][accountrevoke] | built | landed |
+[ipadkeys]: done/ipad-hardware-keyboard-shortcuts-do-not-work.md
 
 ### v0.141.0
 
@@ -147,6 +123,28 @@ Opened on 2026-12-31 per the owner's 2026-12-16 scope decision moving program re
 | [drawings on the envelope][drawepoch] | parked | after documents |
 
 ## Completed
+
+### v0.140.0
+
+Shipped 2026-12-31; see [release-v0.140.0](../release/release-v0.140.0.md). A no-rc release cut straight to GA on the owner's decision after a six-seat team delivered all seventeen accepted rows, an eighteen-merge post-v0.139.0 cleanup wave, three extra reliability polish batches, and the iPad/iPhone UIKit menu reclamation, `Cmd+P` Computers, and WebContent wake/scene-reconnect fixes (`12710180e`), while moving program resume through OSC 7577 ([resume7577]) and drawings on the envelope ([drawepoch]) to `v0.141.0`. All seventeen v0.140.0 rows closed as shipped and moved to [`done/`](done/): native iPad hardware keyboard shortcuts, all ten harmonised text-editing reliability rows (no-replace file creation, synced per-document journals, persisted document lineages, `POST /api/doc/sync` receipt settlement, headless per-tab replicas, per-replica Web Locks recovery copies, no whole-text saves beside live sessions, native hide/close/quit preflight, tenant-wide `PathGate` with hosted MCP/link-rewrite serialization and non-destructive conflict drafts, and crash-consistent rename/move transactions with rename-following editors), drawing late-push fencing, Windows claim two-account/compatibility/uninstall readings, phone release-build loopback proxy hardening (item 7), page-scoped tunnel readiness, gateway Tailscale `100.64.0.0/10` overlap warnings, and gateway sign-in token-scoped revocation (SQLx migration 21).
+
+- [a-boards-push-applied-after-the-source-write-can-replace-its-text-or-bring-back-an-element-it-deleted](done/a-boards-push-applied-after-the-source-write-can-replace-its-text-or-bring-back-an-element-it-deleted.md) - A board's push applied after the Source write can replace its text or bring back an element it deleted (shipped: monotonic replace counter with `retry-push` / `replace-seen` handshake for opted-in boards and `scene-replaced` / `1008` for legacy sockets, closing the second v0.138.0 waiver).
+- [a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit](done/a-classic-save-that-lands-after-a-tabs-first-attach-doubles-its-edit.md) - A classic save that lands after a tab's first attach doubles its edit (shipped: whole-text `PUT` eliminated on replica save paths, legacy `docSync.svelte.ts` and `linesHeld.ts` retired, verified in Vitest and real-browser Chrome E2E).
+- [a-documents-version-and-id-end-with-its-server-object](done/a-documents-version-and-id-end-with-its-server-object.md) - A document's version and id end with its server object (shipped: persistent 128-bit lineage id, version, checkpoint, bounded receipts, and tail under `lineage/` across reap, restart, and `SIGKILL` on Linux and Windows 11 NTFS).
+- [a-draft-promotion-or-an-upload-can-replace-a-file-that-appeared-after-its-check](done/a-draft-promotion-or-an-upload-can-replace-a-file-that-appeared-after-its-check.md) - A draft promotion or an upload can replace a file that appeared after its check (shipped: full no-replace fallback chain behind native rename flags, rooted promotions, no-follow traversal, and path-locked identity-checked text uploads; real `sshfs` mount check remains external).
+- [a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic](done/a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic.md) - A gateway that routes inside 100.64.0.0/10 captures a tailnet devserver's traffic (shipped: `configure.sh` non-fatal stderr warning on `100.64.0.0/10` overlap with isolation tests and updated gateway/mobile docs).
+- [a-link-rewrite-or-an-mcp-write-goes-around-a-live-session-and-a-conflict-answer-drops-the-other-side](done/a-link-rewrite-or-an-mcp-write-goes-around-a-live-session-and-a-conflict-answer-drops-the-other-side.md) - A link rewrite or an MCP write goes around a live session, and a conflict answer drops the other side (shipped: tenant-wide `PathGate` enforced by walk and visibility-probe checks, hosted MCP and split link rewrites routed through live sessions, and non-destructive `recovered-<file>` conflict drafts; verified on Linux and Windows 11 NTFS).
+- [a-live-push-is-acknowledged-before-its-text-is-durable](done/a-live-push-is-acknowledged-before-its-text-is-durable.md) - A live push is acknowledged before its text is durable (shipped: synced per-document `v1/` journal before ack, checkpoint intents, and 2 s unrecorded-push refusal, closing the first v0.138.0 waiver; verified on Linux btrfs, Windows 11 NTFS, and macOS APFS `F_FULLFSYNC` measurement).
+- [a-lost-answer-to-a-live-push-is-settled-by-inference](done/a-lost-answer-to-a-live-push-is-settled-by-inference.md) - A lost answer to a live push is settled by inference (shipped: client-named attach with sequence-numbered updates, `POST /api/doc/sync`, `hello.caps: ["durable-ack", "lineage"]`, and whole-text HTTP saves routed through `DocSession`; verified on Linux and Windows 11 NTFS).
+- [a-native-hide-close-or-quit-does-not-ask-a-page-about-unconfirmed-edits](done/a-native-hide-close-or-quit-does-not-ask-a-page-about-unconfirmed-edits.md) - A native hide, close or quit does not ask a page about unconfirmed edits (shipped: bounded drain/copy-proof preflight across desktop close/hide/quit, launcher teardown, `cs window hide`/`rm`, and phone Computers/reload; verified on Linux, Windows 11, and Android JVM, with macOS desktop and physical iOS readings in the owner checklist).
+- [a-renamed-files-editor-compares-versions-of-two-different-documents](done/a-renamed-files-editor-compares-versions-of-two-different-documents.md) - A renamed file's editor compares versions of two different documents (shipped: crash-consistent workspace move transactions with `SIGKILL` startup replay, server session carry with 7-day redirects, and rename-following web editors; verified on Linux btrfs, WSL2 ext4, Windows 11 NTFS + `CHAN_CASEFOLD_TEST_DIR`, and Chrome 156 E2E, with macOS APFS casefold check in the owner checklist).
+- [a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text](done/a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md) - A tab's unconfirmed edits live in an editor mount and are rebuilt from text (shipped: headless per-tab replicas mirrored by Source/Wysiwyg/Hybrid Nav with composition preservation, 4 s redial, HTTP sync fallback, and reset-choice UI; verified in Vitest, Android WebView, and Chrome 156 E2E).
+- [ipad-hardware-keyboard-shortcuts-do-not-work](done/ipad-hardware-keyboard-shortcuts-do-not-work.md) - Hardware keyboard shortcuts do not work in the iPad app (shipped: mobile key bridge injection, iPadOS UIKit menu reclamation and priority `UIKeyCommand` forwarding with modal suppression, iPad `Cmd+P` / Android `Ctrl+Shift+P` Computers routing, and iOS WebContent wake/scene-reconnect fixes; verified on iPad Air M2 and iPhone 16 Pro, with final `Cmd+P`/modal/wake re-verification in the owner checklist).
+- [revoking-a-desktops-or-phones-sign-in-token-drops-every-tunnel-and-session-of-its-owner](done/revoking-a-desktops-or-phones-sign-in-token-drops-every-tunnel-and-session-of-its-owner.md) - Revoking a desktop's or phone's sign-in token drops every tunnel and session of its owner (shipped: optional `token_id` claim, `SessionRevocation::Token`, SQLx migration 21, and durable `profile` settlement; verified on PostgreSQL 18.6 and `gateway-packaging-isolation-test`).
+- [the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds](done/the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds.md) - The phone apps keep debug surfaces and wide permissions in release builds (shipped: item 7 authenticated loopback WireGuard HTTP/CONNECT proxy across `chan-wireguard` and `mobile/{common,ios,android}`; verified on Android API 35 release emulator for items 6 and 7 with paired `userdebug` control for item 1, with physical iPhone release readings and stock `user`-build Android socket check in the owner checklist).
+- [the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress](done/the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress.md) - The phone's tunnel refresh reports ready for the whole gateway, not for the page's own ingress (shipped: ingress-scoped WireGuard recovery workers, preserved `partial_deadline`, and `recovery_event_lock` fencing).
+- [the-windows-claims-two-account-and-compatibility-readings](done/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read and closed: all R2m two-account/v0.130.0 compatibility arms and all three R2u uninstall shapes verified on the Windows 11 26H2 VM with both accounts restored).
+- [two-unsaved-tabs-of-one-file-share-one-recovery-copy-and-a-failed-copy-says-so-only-on-the-console](done/two-unsaved-tabs-of-one-file-share-one-recovery-copy-and-a-failed-copy-says-so-only-on-the-console.md) - Two unsaved tabs of one file share one recovery copy, and a failed copy says so only on the console (shipped: per-replica format-2 recovery copies with Web Locks claiming, wake/bfcache revalidation, quota-safe pruning, and visible failure notices; verified across WebKitGTK, WebView2, Android WebView, and macOS WKWebView).
 
 ### v0.139.0
 
@@ -170,7 +168,7 @@ Shipped 2026-12-09; see [release-v0.138.0](../release/release-v0.138.0.md). A no
 - [a-clean-tab-in-another-window-can-clear-or-offer-a-live-recovery-copy](done/a-clean-tab-in-another-window-can-clear-or-offer-a-live-recovery-copy.md) - A clean tab in another window can clear or offer a live recovery copy (shipped: landed on `main` before the candidate; read in a guest's Chrome, not on WebKitGTK or the phones).
 - [a-discarded-library-window-can-reconnect-and-save-before-learning-it-was-discarded](done/a-discarded-library-window-can-reconnect-and-save-before-learning-it-was-discarded.md) - A discarded library window can reconnect and save before learning it was discarded (shipped in its bounded form: the page learns its discard at reconnect; a phone's real suspension not read).
 - [a-document-version-does-not-identify-which-server-incarnation-issued-it](done/a-document-version-does-not-identify-which-server-incarnation-issued-it.md) - A document version does not identify which server incarnation issued it (shipped: each document session names itself and a resume continues only that session).
-- [a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic](v0.140.0/a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic.md) - A gateway that routes inside 100.64.0.0/10 captures a tailnet devserver's traffic (not started; moved to v0.139.0 at the GA).
+- [a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic](done/a-gateway-that-routes-inside-100-64-0-0-10-captures-a-tailnet-devservers-traffic.md) - A gateway that routes inside 100.64.0.0/10 captures a tailnet devserver's traffic (not started; moved to v0.139.0 at the GA).
 - [a-page-on-the-phone-apps-cannot-be-refreshed](done/a-page-on-the-phone-apps-cannot-be-refreshed.md) - A page on the phone apps cannot be refreshed (shipped: Reload window in the pane menu and the tmux badge's menu; read by mounted tests and a WebKit smoke, not in a simulator or on a device).
 - [a-remote-page-can-navigate-the-phone-webview-to-any-address](done/a-remote-page-can-navigate-the-phone-webview-to-any-address.md) - A remote page can navigate the phone WebView to any address (not started; moved to v0.139.0 at the GA).
 - [a-remounted-editor-can-push-old-text-over-a-peers-edit-and-a-dead-socket-keeps-edits-unsent](done/a-remounted-editor-can-push-old-text-over-a-peers-edit-and-a-dead-socket-keeps-edits-unsent.md) - A remounted editor can push old text over a peer's edit, and a dead socket keeps edits unsent (shipped in part: whole-line outside changes and remounts that never push older text; open cases in v0.139.0 items).
@@ -189,12 +187,12 @@ Shipped 2026-12-09; see [release-v0.138.0](../release/release-v0.138.0.md). A no
 - [the-desktops-first-connect-sign-in-leaves-the-browser-on-the-profile-page-with-a-notice](done/the-desktops-first-connect-sign-in-leaves-the-browser-on-the-profile-page-with-a-notice.md) - The desktop's first-connect sign-in leaves the browser on the profile page with a notice (shipped: the desktop's first sign-in ends on a page to close; no real desktop landing read).
 - [the-gateway-signs-people-in-only-through-github-google-and-gitlab](done/the-gateway-signs-people-in-only-through-github-google-and-gitlab.md) - The gateway signs people in only through GitHub, Google and GitLab (shipped: one generic OpenID Connect issuer beside GitHub, Google and GitLab; no real issuer read).
 - [the-phone-apps-do-not-call-the-tunnel-refresh-after-a-wake](done/the-phone-apps-do-not-call-the-tunnel-refresh-after-a-wake.md) - The phone apps do not call the tunnel refresh after a wake (shipped, unmeasured: each ingress refreshed and answered after a wake; not measured on a device).
-- [the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds](v0.140.0/the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds.md) - The phone apps keep debug surfaces and wide permissions in release builds (part built: items 1 to 6 shipped; moved to v0.139.0 at the GA with its seventh item and device readings).
+- [the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds](done/the-phone-apps-keep-debug-surfaces-and-wide-permissions-in-release-builds.md) - The phone apps keep debug surfaces and wide permissions in release builds (part built: items 1 to 6 shipped; moved to v0.139.0 at the GA with its seventh item and device readings).
 - [the-phones-direct-devserver-token-sits-in-the-config-file-in-clear](done/the-phones-direct-devserver-token-sits-in-the-config-file-in-clear.md) - The phone's direct devserver token sits in the config file in clear (not started; moved to v0.139.0 at the GA).
-- [the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress](v0.140.0/the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress.md) - The phone's tunnel refresh reports ready for the whole gateway, not for the page's own ingress (not started; moved to v0.139.0 at the GA).
+- [the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress](done/the-phones-tunnel-refresh-reports-ready-for-the-whole-gateway-not-for-the-pages-own-ingress.md) - The phone's tunnel refresh reports ready for the whole gateway, not for the page's own ingress (not started; moved to v0.139.0 at the GA).
 - [the-portals-older-android-webview-cannot-run-workspace-pages](done/the-portals-older-android-webview-cannot-run-workspace-pages.md) - The Portal's older Android WebView cannot run workspace pages (shipped: a stated engine floor with one screen, iOS 17.4 and macOS 14.4; not read on the Portal).
 - [the-server-treats-a-path-that-holds-unwritten-authority-text-as-free](done/the-server-treats-a-path-that-holds-unwritten-authority-text-as-free.md) - The server treats a path that holds unwritten authority text as free (shipped: recovery records load first, and a move writes its live sessions or refuses).
-- [the-windows-claims-two-account-and-compatibility-readings](v0.140.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part, no further in v0.138.0; moved to v0.139.0 at the GA).
+- [the-windows-claims-two-account-and-compatibility-readings](done/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part, no further in v0.138.0; moved to v0.139.0 at the GA).
 - [the-windows-desktops-build-id-says-dirty-in-every-release](done/the-windows-desktops-build-id-says-dirty-in-every-release.md) - The Windows desktop's build id says dirty in every release (shipped: staging under `target/` and an installed build-id check in both Windows packaging workflows).
 - [the-windows-handoffs-account-check-reads-the-pipes-pid](done/the-windows-handoffs-account-check-reads-the-pipes-pid.md) - The Windows handoff's account check reads the pipe's PID (shipped: the owner read from the connected pipe; read natively and installed on the Windows test VM).
 
@@ -203,7 +201,7 @@ Shipped 2026-12-09; see [release-v0.138.0](../release/release-v0.138.0.md). A no
 Shipped 2026-12-02; see [release-v0.137.0](../release/release-v0.137.0.md). A no-rc release by the owner's word ("Straight to GA"), built by two teams from 2026-11-30 to 2026-12-02 over the owner's baseline `f0dba0b10`, which sits on the v0.136.0 release commit `943464231`. Team B built the restart, terminal-write, `cs` focus and WireGuard test rows on `v0137/b-int`, with its live-document and last-window fixes, reviewed them and delivered each merge to team A over the round's message bus. Team A built the packaging rows, read the three tauri-cli rows the owner's baseline built, ported the AppImage environment fix, read the FUSE and Windows rows, and built Chan for Android with the mobile core it shares with iOS; it merged everything `--no-ff` into its integration branch `v0137/a-int` with its own reviews and gates. Under thirteen rows. Ten shipped and are in [`done/`](done/): the restart's keyboard modes and lossy restore, the terminal's write scaffolding, `cs` keeping the caller's focus, the WireGuard resolution tests, the Makefile's tauri-cli version check, the iOS targets' pinned tauri-cli, the contract over the pin's copies, the shipped AppImages' entries check, the pinned AppImage plugin and the AUR desktop recipe. The AppImage's FUSE reading was read and closed apart from its updater arms and is in [`done/`](done/) too. Two moved to v0.138.0: the Windows claim's readings, read in part, under the owner's plan B, and program resume through OSC 7577, not started. Shipped without a row: Chan for Android, the phone apps' recovery after sleep and their disconnect screen, iOS trust of a certificate authority installed on the device, the Windows second start bringing the running window forward, the AppImage children's environment revived from its unmerged v0.132.0 branch (owner D5), team B's live-document, last-window and WireGuard gateway fixes, and the owner's baseline changes to touch taps in Files, a window's last pane and the iOS link health.
 
 - [a-cs-command-run-from-a-terminal-takes-the-focus-from-it](done/a-cs-command-run-from-a-terminal-takes-the-focus-from-it.md) - A cs command run from a terminal takes the focus from it (shipped: `cs` creators and openers keep the caller's focus unless `--focus`; read on WebKitGTK and Linux X11, the Wayland, macOS and Windows window-manager readings not recorded).
-- [a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577](v0.140.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md) - A program in a chan terminal cannot register how to resume itself (OSC 7577) (not started; moved to v0.138.0 by the owner on 2026-12-02).
+- [a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577](v0.141.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md) - A program in a chan terminal cannot register how to resume itself (OSC 7577) (not started; moved to v0.138.0 by the owner on 2026-12-02).
 - [a-terminal-across-a-restart-keeps-a-dead-programs-keyboard-protocol-and-a-lossy-restore-draws-its-ring-over-the-kept-screen](done/a-terminal-across-a-restart-keeps-a-dead-programs-keyboard-protocol-and-a-lossy-restore-draws-its-ring-over-the-kept-screen.md) - A terminal across a restart keeps a dead program's keyboard protocol, and a lossy restore draws its ring over the kept screen (shipped; read on a real systemd fd-store restore at the base and the tip).
 - [a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release](done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md) - A WireGuard resolution test times out on the macOS runner at a tagged release (shipped: bounded by driver progress; read under load in guests and on the macOS runner).
 - [nothing-holds-the-tauri-cli-pins-copies-equal-or-to-the-locked-tauri-runtime](done/nothing-holds-the-tauri-cli-pins-copies-equal-or-to-the-locked-tauri-runtime.md) - Nothing holds the tauri-cli pin's copies equal or to the locked tauri runtime (shipped: the build-matrix contract holds the pin's copies and the locked runtime in lockstep).
@@ -214,7 +212,7 @@ Shipped 2026-12-02; see [release-v0.137.0](../release/release-v0.137.0.md). A no
 - [the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version](done/the-desktop-makefile-runs-any-installed-tauri-cli-without-checking-its-version.md) - The desktop Makefile runs any installed tauri-cli without checking its version (shipped in the owner's baseline; read in a Linux guest and on the Windows test VM).
 - [the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri](done/the-ios-targets-and-the-xcode-build-phase-run-an-unpinned-cargo-tauri.md) - The iOS targets and the Xcode build phase run an unpinned cargo tauri (shipped in the owner's baseline; read on the owner's Mac).
 - [the-shipped-appimages-are-built-without-the-desktop-entries-check](done/the-shipped-appimages-are-built-without-the-desktop-entries-check.md) - The shipped AppImages are built without the desktop entries check (shipped; a planted fault read red at the check before signing in a dry run).
-- [the-windows-claims-two-account-and-compatibility-readings](v0.140.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part; moved to v0.138.0 under the owner's plan B, the new build's handoff proved).
+- [the-windows-claims-two-account-and-compatibility-readings](done/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part; moved to v0.138.0 under the owner's plan B, the new build's handoff proved).
 
 ### v0.136.0
 
@@ -235,7 +233,7 @@ Shipped 2026-11-29; see [release-v0.136.0](../release/release-v0.136.0.md). A no
 - [the-retired-terminal-ghostty-key-is-accepted-with-a-warning](done/the-retired-terminal-ghostty-key-is-accepted-with-a-warning.md) - The retired terminal.ghostty key is accepted with a warning (shipped: refused at the API and the CLI, tolerated in the file).
 - [the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch](done/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md) - The server's screen and mode tracker misses a reset and control bytes inside a switch (shipped; read by library and server tests and a replay in a guest, no browser engine read).
 - [the-tls-rows-windows-trust-readings](done/the-tls-rows-windows-trust-readings.md) - The TLS rows' Windows trust readings (read and closed on the Windows test VM; the macOS lines stay postponed).
-- [the-windows-claims-two-account-and-compatibility-readings](v0.140.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part; moved to v0.137.0 at the GA, its build stage waiting for a kit fix).
+- [the-windows-claims-two-account-and-compatibility-readings](done/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part; moved to v0.137.0 at the GA, its build stage waiting for a kit fix).
 
 ### v0.135.0
 
@@ -273,7 +271,7 @@ Shipped 2026-11-27; see [release-v0.135.0](../release/release-v0.135.0.md). A no
 - [the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch](done/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md) - The server's screen and mode tracker misses a reset and control bytes inside a switch (accepted on 2026-11-27; moved to v0.136.0 at the GA; built 2026-11-28).
 - [the-terminal-regression-browser-checks-red-proofs](done/the-terminal-regression-browser-checks-red-proofs.md) - The terminal regression browser checks' red proofs (closed by the owner on 2026-11-26; the browser red proofs were not read, and it did not ship).
 - [the-tls-rows-windows-trust-readings](done/the-tls-rows-windows-trust-readings.md) - The TLS rows' Windows trust readings (moved to v0.136.0 at the GA, its kit ready).
-- [the-windows-claims-two-account-and-compatibility-readings](v0.140.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part on 2026-11-28; the build stage waits for a kit fix).
+- [the-windows-claims-two-account-and-compatibility-readings](done/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (read in part on 2026-11-28; the build stage waits for a kit fix).
 - [the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last](done/the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last.md) - The Workspace details command clears the selection of the file browser focused last, not the tab that shows the details (closed by the owner at the GA on 2026-11-27; built on `v0132/detailsclear` and never merged, it did not ship).
 
 ### v0.134.0
@@ -302,7 +300,7 @@ Shipped 2026-11-24; see [release-v0.134.0](../release/release-v0.134.0.md). A no
 - [the-rich-prompt-says-to-try-again-over-a-terminal-that-has-exited](done/the-rich-prompt-says-to-try-again-over-a-terminal-that-has-exited.md) - The Rich Prompt says to try again over a terminal that has exited (moved to v0.135.0 on 2026-11-23, built and not merged).
 - [the-terminal-regression-browser-checks-red-proofs](done/the-terminal-regression-browser-checks-red-proofs.md) - The terminal regression browser checks' red proofs (moved to v0.135.0 on 2026-11-23, its kit drafted).
 - [the-tls-rows-windows-trust-readings](done/the-tls-rows-windows-trust-readings.md) - The TLS rows' Windows trust readings (moved to v0.135.0 on 2026-11-23, its kit ready).
-- [the-windows-claims-two-account-and-compatibility-readings](v0.140.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (moved to v0.135.0 on 2026-11-23, its kit ready).
+- [the-windows-claims-two-account-and-compatibility-readings](done/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (moved to v0.135.0 on 2026-11-23, its kit ready).
 - [the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last](done/the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last.md) - The Workspace details command clears the selection of the file browser focused last, not the tab that shows the details (moved to v0.135.0 on 2026-11-23, built and not merged).
 
 ### v0.133.0
@@ -338,7 +336,7 @@ Shipped 2026-11-22; see [release-v0.133.0](../release/release-v0.133.0.md). A no
 - [the-screen-lock-lets-keys-focus-and-viewers-through-to-the-window-under-it](done/the-screen-lock-lets-keys-focus-and-viewers-through-to-the-window-under-it.md) - The screen lock lets keys, focus and viewers through to the window under it (shipped; its WKWebView walk open for the owner).
 - [the-terminal-regression-browser-checks-red-proofs](done/the-terminal-regression-browser-checks-red-proofs.md) - The terminal regression browser checks' red proofs (moved to v0.134.0 on 2026-11-20, its kit drafted).
 - [the-tls-rows-windows-trust-readings](done/the-tls-rows-windows-trust-readings.md) - The TLS rows' Windows trust readings (moved to v0.134.0 on 2026-11-20, its kit ready).
-- [the-windows-claims-two-account-and-compatibility-readings](v0.140.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (moved to v0.134.0 on 2026-11-20, its kit ready).
+- [the-windows-claims-two-account-and-compatibility-readings](done/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (moved to v0.134.0 on 2026-11-20, its kit ready).
 - [the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last](done/the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last.md) - The Workspace details command clears the selection of the file browser focused last, not the tab that shows the details (moved to v0.134.0 on 2026-11-20, built and not merged).
 
 ### v0.132.0
@@ -369,7 +367,7 @@ Shipped 2026-11-19; see [release-v0.132.0](../release/release-v0.132.0.md). A no
 - [the-rich-prompt-takes-the-keyboard-from-a-survey-a-dialog-an-overlay-or-the-launcher](done/the-rich-prompt-takes-the-keyboard-from-a-survey-a-dialog-an-overlay-or-the-launcher.md) - The Rich Prompt takes the keyboard from a survey, a dialog, an overlay or the launcher.
 - [the-terminal-regression-browser-checks-red-proofs](done/the-terminal-regression-browser-checks-red-proofs.md) - The terminal regression browser checks' red proofs (moved to v0.133.0 at the cut on 2026-11-19, not run).
 - [the-tls-rows-windows-trust-readings](done/the-tls-rows-windows-trust-readings.md) - The TLS rows' Windows trust readings (moved to v0.133.0 at the cut on 2026-11-19, not read).
-- [the-windows-claims-two-account-and-compatibility-readings](v0.140.0/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (moved to v0.133.0 at the cut on 2026-11-19, not read).
+- [the-windows-claims-two-account-and-compatibility-readings](done/the-windows-claims-two-account-and-compatibility-readings.md) - The Windows claim's two-account and compatibility readings (moved to v0.133.0 at the cut on 2026-11-19, not read).
 - [the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last](done/the-workspace-details-command-clears-the-selection-of-the-file-browser-focused-last.md) - The Workspace details command clears the selection of the file browser focused last, not the tab that shows the details (moved to v0.133.0 at the cut on 2026-11-19, built and not merged).
 - [writers-that-publish-through-tempfile-persist-cannot-replace-an-open-file-on-windows](done/writers-that-publish-through-tempfile-persist-cannot-replace-an-open-file-on-windows.md) - Writers that publish through tempfile's persist cannot replace an open file on Windows.
 
