@@ -3876,25 +3876,29 @@ fn only_a_stored_case_change_is_planned_case_only() {
     #[cfg(unix)]
     {
         let f = fixture();
-        std::fs::hard_link(f.disk().join(FILE), f.disk().join("notes/A.md")).unwrap();
-        assert_unrecorded(
-            &f,
-            "notes/A.md",
-            MoveArm::Stable,
-            "a hard link to the source",
-        );
+        if !folds(&f) {
+            std::fs::hard_link(f.disk().join(FILE), f.disk().join("notes/A.md")).unwrap();
+            assert_unrecorded(
+                &f,
+                "notes/A.md",
+                MoveArm::Stable,
+                "a hard link to the source",
+            );
+        }
     }
     // The source's folder spelled in another case, the name unchanged.
     #[cfg(unix)]
     {
         let f = fixture();
-        std::os::unix::fs::symlink("notes", f.disk().join("Notes")).unwrap();
-        assert_unrecorded(
-            &f,
-            "Notes/a.md",
-            MoveArm::Fallback,
-            "the folder in another case",
-        );
+        if !folds(&f) {
+            std::os::unix::fs::symlink("notes", f.disk().join("Notes")).unwrap();
+            assert_unrecorded(
+                &f,
+                "Notes/a.md",
+                MoveArm::Fallback,
+                "the folder in another case",
+            );
+        }
     }
     // The same path.
     let f = fixture();
