@@ -21,8 +21,6 @@ pub const DEFAULT_VNC_PORT: u16 = 5900;
 
 /// Maximum host length permitted in a TCP VNC target.
 const MAX_HOST_LEN: usize = 255;
-/// Maximum socket path length permitted in a Unix VNC target.
-const MAX_UNIX_PATH_LEN: usize = 4096;
 
 /// Validated VNC destination carried on the control wire, window commands,
 /// and `/api/vnc/ws` bridge requests.
@@ -152,6 +150,15 @@ pub fn validate_vnc_tcp_host(host: &str) -> Result<(), String> {
     if host
         .bytes()
         .any(|b| !matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_'))
+        || host
+            .strip_suffix('.')
+            .unwrap_or(host)
+            .split('.')
+            .any(|label| {
+                label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label.bytes().any(|b| b.is_ascii_alphanumeric())
+            })
     {
         return Err(format!("invalid VNC host {host:?}"));
     }
@@ -163,10 +170,10 @@ pub fn validate_vnc_unix_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err("Unix socket VNC path is required".into());
     }
-    if path.len() > MAX_UNIX_PATH_LEN {
-        return Err(format!(
-            "Unix socket VNC path exceeds {MAX_UNIX_PATH_LEN} bytes"
-        ));
+    if path.split('/').any(|part| part == "..") || path.ends_with("/.") {
+        return Err(
+            "Unix socket VNC path must not traverse parent directories or end in /.".into(),
+        );
     }
     if !path.starts_with('/') {
         return Err("Unix socket VNC path must be absolute (start with /)".into());
@@ -176,6 +183,15 @@ pub fn validate_vnc_unix_path(path: &str) -> Result<(), String> {
     }
     if path.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
         return Err("Unix socket VNC path contains invalid control characters".into());
+    }
+    // Use the native sockaddr_un limit including its terminating byte. A
+    // non-Unix client can still describe a target for a Linux server.
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(path)
+        .map_err(|_| "Unix socket VNC path exceeds the system limit".to_owned())?;
+    #[cfg(not(unix))]
+    if path.len() > 107 {
+        return Err("Unix socket VNC path exceeds 107 bytes".into());
     }
     Ok(())
 }
@@ -326,6 +342,14 @@ mod tests {
     fn refuses_credentials_port_zero_and_malformed_uris() {
         for bad in [
             "vnc://",
+            "vnc://.",
+            "vnc://..",
+            "vnc://-",
+            "vnc://_",
+            "vnc://x..y",
+            "vnc://-bad.host",
+            "vnc://bad-.host",
+            "vnc+unix:///tmp/../sock",
             "vnc://user:secret@127.0.0.1:5900",
             "vnc://:secret@127.0.0.1:5900",
             "vnc://127.0.0.1:0",
@@ -341,6 +365,12 @@ mod tests {
         ] {
             assert!(parse_vnc_uri(bad).is_err(), "expected refusal for {bad:?}");
         }
+    }
+
+    #[test]
+    fn unix_path_checks_encoded_bytes() {
+        assert!(validate_vnc_unix_path(&format!("/{}", "é".repeat(51))).is_ok());
+        assert!(validate_vnc_unix_path(&format!("/{}", "é".repeat(54))).is_err());
     }
 
     #[test]

@@ -1239,6 +1239,15 @@ mod tests {
     fn reading_requests(root: &Path) -> Vec<(&'static str, ControlRequest)> {
         vec![
             (
+                "open of a VNC tab",
+                ControlRequest::OpenVnc {
+                    window_id: WINDOW.into(),
+                    target: chan_shell::parse_vnc_uri("vnc://localhost").unwrap(),
+                    focus: false,
+                    destination: None,
+                },
+            ),
+            (
                 "open of a graph link",
                 ControlRequest::OpenGraphLink {
                     window_id: WINDOW.into(),

@@ -15,10 +15,12 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chan_shell::{validate_vnc_unix_path, VncTarget, DEFAULT_VNC_PORT};
+use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{watch, OwnedSemaphorePermit};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
 
 use crate::error::err;
 use crate::extract::Query;
@@ -41,9 +43,6 @@ const RFB_READ_BUF_BYTES: usize = 64 * 1024;
 /// Application close code indicating the upstream VNC dial failed or timed out.
 const CLOSE_CODE_DIAL_FAILED: u16 = 4002;
 
-/// RFC 6455 limits WebSocket close reason payloads to 123 UTF-8 bytes.
-const MAX_CLOSE_REASON_BYTES: usize = 120;
-
 #[derive(Debug, Default, Deserialize)]
 pub struct VncWsQuery {
     host: Option<String>,
@@ -60,8 +59,7 @@ fn parse_query_target(query: &VncWsQuery) -> Result<VncTarget, (StatusCode, Stri
             "specify either host/port or unix, not both".into(),
         )),
         (Some(path), None, None) => {
-            let trimmed = path.trim();
-            validate_vnc_unix_path(trimmed).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+            validate_vnc_unix_path(path).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
             #[cfg(not(unix))]
             {
                 Err((
@@ -71,9 +69,7 @@ fn parse_query_target(query: &VncWsQuery) -> Result<VncTarget, (StatusCode, Stri
             }
             #[cfg(unix)]
             {
-                Ok(VncTarget::Unix {
-                    path: trimmed.to_owned(),
-                })
+                Ok(VncTarget::Unix { path: path.clone() })
             }
         }
         (None, Some(host), port) => {
@@ -142,264 +138,243 @@ async fn vnc_ws_bridge(
     state
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
-    let mut shutdown_rx = state.shutdown_rx.clone();
-    if *shutdown_rx.borrow() {
-        send_close(&mut socket, 1001, "server shutting down").await;
-        return;
-    }
-
-    match target {
-        VncTarget::Tcp { host, port } => {
-            let label = VncTarget::Tcp {
-                host: host.clone(),
-                port,
-            }
-            .display_label();
-            let stream = match dial_tcp(&mut socket, &mut shutdown_rx, &host, port, &label).await {
-                Some(stream) => stream,
-                None => return,
-            };
-            pump_stream(socket, stream, &state, &mut shutdown_rx).await;
-        }
-        #[cfg(unix)]
-        VncTarget::Unix { path } => {
-            let stream = match dial_unix(&mut socket, &mut shutdown_rx, &path).await {
-                Some(stream) => stream,
-                None => return,
-            };
-            pump_stream(socket, stream, &state, &mut shutdown_rx).await;
-        }
-        #[cfg(not(unix))]
-        VncTarget::Unix { .. } => {
-            send_close(
-                &mut socket,
-                CLOSE_CODE_DIAL_FAILED,
-                "Unix domain socket VNC targets are only supported on Unix hosts",
-            )
-            .await;
-        }
-    }
-}
-
-async fn dial_tcp(
-    socket: &mut WebSocket,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    host: &str,
-    port: u16,
-    label: &str,
-) -> Option<TcpStream> {
-    let connect = tokio::time::timeout(VNC_CONNECT_TIMEOUT, TcpStream::connect((host, port)));
-    tokio::pin!(connect);
-    let stream = loop {
-        tokio::select! {
-            biased;
-            res = &mut connect => {
-                match res {
-                    Ok(Ok(stream)) => {
+    let mut shutdown = state.shutdown_rx.clone();
+    // Keep the tenant's stop signal outside every await, including the
+    // greeting, blocked writes and the closing handshake. Neither half of
+    // the pump outlives this future on a session detach.
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stop| *stop) => {}
+        _ = async {
+            let end = match target {
+                VncTarget::Tcp { host, port } => {
+                    bridge(&mut socket, &state, async {
+                        let stream = TcpStream::connect((host.as_str(), port)).await?;
                         let _ = stream.set_nodelay(true);
-                        break stream;
-                    }
-                    Ok(Err(error)) => {
-                        send_close(
-                            socket,
-                            CLOSE_CODE_DIAL_FAILED,
-                            &format!("failed to connect to {label}: {error}"),
-                        )
-                        .await;
-                        return None;
-                    }
-                    Err(_) => {
-                        send_close(
-                            socket,
-                            CLOSE_CODE_DIAL_FAILED,
-                            &format!("timed out connecting to {label}"),
-                        )
-                        .await;
-                        return None;
-                    }
+                        Ok(stream)
+                    }).await
                 }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    send_close(socket, 1001, "server shutting down").await;
-                    return None;
-                }
-            }
-            incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Close(_))) => {
-                        crate::routes::flush_client_close(socket).await;
-                        return None;
-                    }
-                    None | Some(Err(_)) => return None,
-                    Some(Ok(_)) => {}
-                }
-            }
-        }
-    };
-    Some(stream)
-}
-
-#[cfg(unix)]
-async fn dial_unix(
-    socket: &mut WebSocket,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    path: &str,
-) -> Option<tokio::net::UnixStream> {
-    let connect = tokio::time::timeout(VNC_CONNECT_TIMEOUT, tokio::net::UnixStream::connect(path));
-    tokio::pin!(connect);
-    let stream = loop {
-        tokio::select! {
-            biased;
-            res = &mut connect => {
-                match res {
-                    Ok(Ok(stream)) => break stream,
-                    Ok(Err(error)) => {
-                        send_close(
-                            socket,
-                            CLOSE_CODE_DIAL_FAILED,
-                            &format!("failed to connect to {path}: {error}"),
-                        )
-                        .await;
-                        return None;
-                    }
-                    Err(_) => {
-                        send_close(
-                            socket,
-                            CLOSE_CODE_DIAL_FAILED,
-                            &format!("timed out connecting to {path}"),
-                        )
-                        .await;
-                        return None;
-                    }
-                }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    send_close(socket, 1001, "server shutting down").await;
-                    return None;
-                }
-            }
-            incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Close(_))) => {
-                        crate::routes::flush_client_close(socket).await;
-                        return None;
-                    }
-                    None | Some(Err(_)) => return None,
-                    Some(Ok(_)) => {}
-                }
-            }
-        }
-    };
-    Some(stream)
-}
-
-async fn pump_stream<S>(
-    mut socket: WebSocket,
-    stream: S,
-    state: &AppState,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut buf = vec![0u8; RFB_READ_BUF_BYTES];
-
-    loop {
-        tokio::select! {
-            read = reader.read(&mut buf) => {
-                match read {
-                    Ok(0) => {
-                        send_close(&mut socket, 1000, "remote VNC server closed connection").await;
-                        break;
-                    }
-                    Ok(n) => {
-                        state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
-                        if socket
-                            .send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        send_close(&mut socket, 1011, &format!("VNC read error: {error}")).await;
-                        break;
-                    }
-                }
-            }
-            incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Binary(data))) => {
-                        state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
-                        if writer.write_all(&data).await.is_err() {
-                            send_close(&mut socket, 1011, "VNC write error").await;
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Text(_))) => {
-                        send_close(&mut socket, 1003, "expected binary RFB frame").await;
-                        break;
-                    }
-                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {
-                        state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
-                    }
-                    Some(Ok(Message::Close(_))) => {
-                        crate::routes::flush_client_close(&mut socket).await;
-                        break;
-                    }
-                    None | Some(Err(_)) => break,
-                }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    send_close(&mut socket, 1001, "server shutting down").await;
-                    break;
-                }
-            }
-        }
+                #[cfg(unix)]
+                VncTarget::Unix { path } => bridge(&mut socket, &state, dial_unix(path)).await,
+                #[cfg(not(unix))]
+                VncTarget::Unix { .. } => End::DialFailed,
+            };
+            end.finish(&mut socket).await;
+        } => return,
     }
-    let _ = writer.shutdown().await;
-}
-
-async fn send_close(socket: &mut WebSocket, code: u16, reason: &str) {
-    let reason = truncate_close_reason(reason);
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: reason.into(),
-        })))
-        .await;
-    // Complete the RFC 6455 closing handshake (bounded) so dropping the
-    // socket never races ahead of the peer reading our Close frame.
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(Ok(msg)) = socket.recv().await {
-            if matches!(msg, Message::Close(_)) {
-                break;
-            }
-        }
-    })
+    // A sleeping browser may never drain the send buffer. Give a live
+    // one a chance to receive Going Away without waiting for a reply.
+    let _ = timeout(
+        Duration::from_millis(200),
+        socket.send(close(1001, "server shutting down")),
+    )
     .await;
 }
 
-fn truncate_close_reason(reason: &str) -> &str {
-    if reason.len() <= MAX_CLOSE_REASON_BYTES {
-        return reason;
+#[cfg(unix)]
+async fn dial_unix(path: String) -> std::io::Result<tokio::net::UnixStream> {
+    // Filesystem lookups can block on a network mount. Resolve the parent
+    // before comparing it with the directories used by local IPC.
+    let path =
+        tokio::task::spawn_blocking(move || checked_socket_path(std::path::Path::new(&path)))
+            .await
+            .map_err(std::io::Error::other)??;
+    tokio::net::UnixStream::connect(path).await
+}
+
+#[cfg(unix)]
+fn checked_socket_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::Path;
+
+    let denied = || std::io::Error::from(ErrorKind::PermissionDenied);
+    let parent = path.parent().ok_or_else(denied)?.canonicalize()?;
+    let uid = rustix::process::getuid().as_raw();
+    let temp = std::env::temp_dir();
+    let reserved = [
+        chan_shell::control_socket_fallback_dir_at(Path::new("/tmp")),
+        temp.join(format!("chan-desktop-{uid}")),
+        temp.join(format!("chan-devserver-{uid}")),
+    ];
+    for dir in crate::mcp_bridge::runtime_dir().into_iter().chain(reserved) {
+        match dir.canonicalize() {
+            Ok(dir) if parent.starts_with(&dir) => return Err(denied()),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
-    let mut end = MAX_CLOSE_REASON_BYTES;
-    while end > 0 && !reason.is_char_boundary(end) {
-        end -= 1;
+    let target = parent.join(path.file_name().ok_or_else(denied)?);
+    let meta = target.symlink_metadata()?;
+    // Do not follow a final symlink or accept an alias of a protected socket.
+    if !meta.file_type().is_socket() || meta.nlink() != 1 {
+        return Err(denied());
     }
-    &reason[..end]
+    Ok(target)
+}
+
+const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+const CLIENT_IDLE: Duration = Duration::from_secs(65);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum End {
+    DialFailed,
+    Close(u16, &'static str),
+    PeerClose,
+    Gone,
+}
+
+fn close(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
+impl End {
+    async fn finish(self, socket: &mut WebSocket) {
+        let message = match self {
+            Self::Close(code, reason) => close(code, reason),
+            Self::DialFailed => close(CLOSE_CODE_DIAL_FAILED, "failed to connect to VNC server"),
+            Self::PeerClose => return crate::routes::flush_client_close(socket).await,
+            Self::Gone => return,
+        };
+        let _ = timeout(CLOSE_TIMEOUT, async {
+            if socket.send(message).await.is_ok() {
+                while let Some(Ok(msg)) = socket.recv().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+    }
+}
+
+// RFB starts with a server ProtocolVersion. Never send client bytes to a
+// service that did not speak first, even if it accepted the connection.
+async fn greeting(stream: &mut (impl AsyncRead + Unpin)) -> Option<[u8; 12]> {
+    let mut bytes = [0; 12];
+    timeout(GREETING_TIMEOUT, stream.read_exact(&mut bytes))
+        .await
+        .ok()?
+        .ok()?;
+    (bytes.starts_with(b"RFB ")
+        && bytes[4..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'.'
+        && bytes[8..11].iter().all(u8::is_ascii_digit)
+        && bytes[11] == b'\n')
+        .then_some(bytes)
+}
+
+async fn bridge<S>(
+    socket: &mut WebSocket,
+    state: &AppState,
+    connect: impl std::future::Future<Output = std::io::Result<S>>,
+) -> End
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let setup = async {
+        let mut stream = timeout(VNC_CONNECT_TIMEOUT, connect).await.ok()?.ok()?;
+        let banner = greeting(&mut stream).await?;
+        Some((stream, banner))
+    };
+    tokio::pin!(setup);
+    let (stream, banner) = loop {
+        tokio::select! {
+            biased;
+            result = &mut setup => match result {
+                Some(pair) => break pair,
+                None => return End::DialFailed,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Text(_))) => return End::Close(1003, "expected binary RFB frame"),
+                Some(Ok(Message::Close(_))) => return End::PeerClose,
+                None | Some(Err(_)) => return End::Gone,
+                Some(Ok(_)) => {}
+            }
+        }
+    };
+    pump_stream(socket, stream, banner, state).await
+}
+
+async fn pump_stream<S>(
+    socket: &mut WebSocket,
+    stream: S,
+    banner: [u8; 12],
+    state: &AppState,
+) -> End
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut sink, mut source) = socket.split();
+    let output = async {
+        let mut ping = tokio::time::interval(PING_INTERVAL);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ping.tick().await;
+        let mut buf = vec![0; RFB_READ_BUF_BYTES];
+        let mut message = Message::Binary(Bytes::copy_from_slice(&banner));
+        loop {
+            if !matches!(timeout(WRITE_TIMEOUT, sink.send(message)).await, Ok(Ok(()))) {
+                return End::Gone;
+            }
+            message = tokio::select! {
+                biased;
+                _ = ping.tick() => Message::Ping(Bytes::new()),
+                read = reader.read(&mut buf) => match read {
+                    Ok(0) => return End::Close(1000, "remote VNC server closed connection"),
+                    Ok(n) => {
+                        state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
+                        Message::Binary(Bytes::copy_from_slice(&buf[..n]))
+                    }
+                    Err(_) => return End::Close(1011, "VNC read error"),
+                }
+            };
+        }
+    };
+    let input = async {
+        loop {
+            match timeout(CLIENT_IDLE, source.next()).await {
+                Ok(Some(Ok(Message::Binary(data)))) => {
+                    state
+                        .last_activity
+                        .store(now_unix_secs(), Ordering::Relaxed);
+                    if !matches!(
+                        timeout(WRITE_TIMEOUT, writer.write_all(&data)).await,
+                        Ok(Ok(()))
+                    ) {
+                        return End::Close(1011, "VNC write error");
+                    }
+                }
+                Ok(Some(Ok(Message::Text(_)))) => {
+                    return End::Close(1003, "expected binary RFB frame")
+                }
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                Ok(Some(Ok(Message::Close(_)))) => return End::PeerClose,
+                Ok(None | Some(Err(_))) => return End::Gone,
+                Err(_) => return End::Close(1001, "VNC client timed out"),
+            }
+        }
+    };
+    let end = tokio::select! {
+        end = output => end,
+        end = input => end,
+    };
+    let _ = timeout(CLOSE_TIMEOUT, writer.shutdown()).await;
+    end
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
+    use tokio::sync::watch;
     use tokio_tungstenite::tungstenite::{Error as WsError, Message as ClientMessage};
 
     async fn spawn_vnc_server(
@@ -556,6 +531,308 @@ mod tests {
         }
         drop(held);
         server.abort();
+    }
+
+    type Client = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+    struct Bridge {
+        state: Arc<AppState>,
+        stop: watch::Sender<bool>,
+        client: Client,
+        upstream: TcpStream,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Bridge {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl Bridge {
+        async fn open() -> Self {
+            let mut state = crate::state::test_support::make_test_state(false);
+            let (stop, shutdown) = watch::channel(false);
+            Arc::get_mut(&mut state).unwrap().shutdown_rx = shutdown;
+            let (addr, server) = spawn_vnc_server(Arc::clone(&state)).await;
+            let listener = tokio::net::TcpSocket::new_v4().unwrap();
+            listener.set_recv_buffer_size(4096).unwrap();
+            listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let listener = listener.listen(1).unwrap();
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            let url = format!("ws://{addr}/api/vnc/ws?host=127.0.0.1&port={port}&w=win-1&h=holder");
+            let (client, _) =
+                tokio_tungstenite::client_async(url, socket.connect(addr).await.unwrap())
+                    .await
+                    .unwrap();
+            let (upstream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            Self {
+                state,
+                stop,
+                client,
+                upstream,
+                server,
+            }
+        }
+
+        async fn greet(&mut self) {
+            let greeting = b"RFB 003.008\n";
+            self.upstream.write_all(greeting).await.unwrap();
+            assert_eq!(
+                self.client.next().await.unwrap().unwrap(),
+                ClientMessage::Binary(Bytes::from_static(greeting))
+            );
+        }
+
+        async fn expect_close(&mut self, code: u16) {
+            let msg = tokio::time::timeout(Duration::from_secs(1), self.client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let ClientMessage::Close(Some(frame)) = msg else {
+                panic!("expected close, got {msg:?}")
+            };
+            assert_eq!(u16::from(frame.code), code);
+            assert!(!frame.reason.contains("127.0.0.1"));
+        }
+
+        async fn terminate(&self, detach: bool) {
+            let permits = &self.state.vnc_permits;
+            assert_eq!(
+                permits.available_permits(),
+                MAX_VNC_CONNECTIONS_PER_TENANT - 1
+            );
+            if detach {
+                let sessions = &self.state.client_sessions.registry;
+                let id = sessions
+                    .list()
+                    .into_iter()
+                    .find(|s| s.holder == "holder")
+                    .unwrap()
+                    .id;
+                sessions.detach(&id).unwrap();
+            } else {
+                self.stop.send(true).unwrap();
+            }
+            let _all = tokio::time::timeout(
+                Duration::from_secs(1),
+                permits.acquire_many(MAX_VNC_CONNECTIONS_PER_TENANT as u32),
+            )
+            .await
+            .expect("stalled bridge retained its permit")
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn greeting_requires_two_decimal_triplets_and_a_newline_within_five_seconds() {
+        for bad in [
+            b"RFB 0a3.008\n",
+            b"RFB 003.00A\n",
+            b"RFB 003.008 ",
+            b"ABC 003.008\n",
+        ] {
+            assert!(greeting(&mut &bad[..]).await.is_none());
+        }
+        let (mut client, _peer) = tokio::io::duplex(12);
+        let start = tokio::time::Instant::now();
+        assert!(greeting(&mut client).await.is_none());
+        assert!((Duration::from_secs(5)..Duration::from_millis(5010)).contains(&start.elapsed()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_checks_resolved_parent_file_type_and_exact_bytes() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let public = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir_in(crate::mcp_bridge::unix_socket_dir()).unwrap();
+        let path = public.path().join("vm.sock ");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let query = VncWsQuery {
+            unix: Some(path.to_str().unwrap().into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_query_target(&query).unwrap().display_label(),
+            path.to_str().unwrap()
+        );
+        assert_eq!(
+            checked_socket_path(&path).unwrap(),
+            path.canonicalize().unwrap()
+        );
+        let regular = tempfile::NamedTempFile::new_in(public.path()).unwrap();
+        assert!(checked_socket_path(regular.path()).is_err());
+        let internal = private.path().join("endpoint");
+        let _ipc = UnixListener::bind(&internal).unwrap();
+        assert!(checked_socket_path(&internal).is_err());
+        let alias = public.path().join("alias");
+        symlink(private.path(), &alias).unwrap();
+        assert!(checked_socket_path(&alias.join("endpoint")).is_err());
+        let link = public.path().join("link");
+        symlink(&internal, &link).unwrap();
+        assert!(checked_socket_path(&link).is_err());
+    }
+
+    #[tokio::test]
+    async fn ping_keeps_a_quiet_client_alive_and_silence_releases_its_slot() {
+        let mut b = Bridge::open().await;
+        b.greet().await;
+        for _ in 0..4 {
+            tokio::time::pause();
+            tokio::time::advance(PING_INTERVAL).await;
+            tokio::time::resume();
+            let msg = timeout(Duration::from_secs(1), b.client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(msg, ClientMessage::Ping(_)));
+            // Wait for the server to consume the automatic Pong before
+            // advancing the virtual clock. A local flush alone cannot prove it.
+            b.client
+                .send(ClientMessage::Ping(Bytes::from_static(b"seen")))
+                .await
+                .unwrap();
+            let reply = timeout(Duration::from_secs(1), b.client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply, ClientMessage::Pong(Bytes::from_static(b"seen")));
+        }
+        tokio::time::pause();
+        tokio::time::advance(CLIENT_IDLE + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(1), async {
+            while let Some(Ok(msg)) = b.client.next().await {
+                match msg {
+                    ClientMessage::Ping(_) => continue,
+                    ClientMessage::Close(Some(frame)) => {
+                        assert_eq!(u16::from(frame.code), 1001);
+                        return;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            panic!("missing idle close");
+        })
+        .await
+        .unwrap();
+        b.client.flush().await.unwrap();
+        let _all = timeout(
+            Duration::from_secs(1),
+            b.state
+                .vnc_permits
+                .acquire_many(MAX_VNC_CONNECTIONS_PER_TENANT as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_server_greeting_without_forwarding_client_data() {
+        let mut b = Bridge::open().await;
+        b.client
+            .send(ClientMessage::Binary(Bytes::from_static(b"early")))
+            .await
+            .unwrap();
+        b.upstream.write_all(b"RFB 003x008\n").await.unwrap();
+        b.expect_close(CLOSE_CODE_DIAL_FAILED).await;
+        let mut buf = [0; 8];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), b.upstream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_text_while_waiting_for_server_greeting() {
+        let mut b = Bridge::open().await;
+        b.client
+            .send(ClientMessage::Text("text".into()))
+            .await
+            .unwrap();
+        b.expect_close(1003).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_detach_interrupt_a_stalled_upstream_writer() {
+        for detach in [false, true] {
+            let mut b = Bridge::open().await;
+            b.greet().await;
+            // Stop reading upstream. A frame larger than both socket buffers
+            // keeps write_all pending. The opposite direction must still run.
+            b.client
+                .send(ClientMessage::Binary(vec![0; 12 * 1024 * 1024].into()))
+                .await
+                .unwrap();
+            let mut byte = [0];
+            assert_eq!(
+                timeout(Duration::from_secs(5), b.upstream.peek(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                1
+            );
+            b.upstream.write_all(b"ok").await.unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(1), b.client.next())
+                .await
+                .expect("framebuffer blocked by input")
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg, ClientMessage::Binary(Bytes::from_static(b"ok")));
+            b.terminate(detach).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_detach_interrupt_a_stalled_ws_reader() {
+        for detach in [false, true] {
+            let mut b = Bridge::open().await;
+            b.greet().await;
+            // The client stops reading. Fill the pipeline until even the
+            // upstream producer sees backpressure, then prove input is live.
+            let frame = vec![1; 64 * 1024];
+            b.upstream.write_all(&frame).await.unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(5), b.client.get_ref().peek(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                1
+            );
+            let flood = async {
+                for _ in 0..1024 {
+                    b.upstream.write_all(&frame).await.unwrap();
+                }
+            };
+            assert!(tokio::time::timeout(Duration::from_millis(200), flood)
+                .await
+                .is_err());
+            b.client
+                .send(ClientMessage::Binary(Bytes::from_static(b"x")))
+                .await
+                .unwrap();
+            let mut input = [0];
+            tokio::time::timeout(Duration::from_secs(1), b.upstream.read_exact(&mut input))
+                .await
+                .expect("input blocked by framebuffer")
+                .unwrap();
+            assert_eq!(input, *b"x");
+            b.terminate(detach).await;
+        }
     }
 
     #[tokio::test]

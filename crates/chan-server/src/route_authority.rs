@@ -215,7 +215,9 @@ pub(crate) enum ExternalKind {
     Standalone,
     /// The filesystem outside any workspace's authority.
     Filesystem,
-    /// A VNC client WebSocket bridge to a TCP or Unix RFB endpoint.
+    /// The same NonOwner callers can already run a shell via the PTY.
+    /// The bridge excludes local chan sockets and requires the server's
+    /// RFB greeting before sending any client data.
     Vnc,
 }
 

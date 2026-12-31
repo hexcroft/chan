@@ -821,6 +821,8 @@ async fn creator_focus_flags_reach_the_control_socket() {
         (&["pane", "split", "right", "--focus"][..], true),
         (&["open", "notes.md"][..], false),
         (&["open", "notes.md", "--focus"][..], true),
+        (&["open", "vnc://localhost"][..], false),
+        (&["open", "vnc://localhost", "--focus"][..], true),
         (&["open", "chan://graph"][..], false),
         (&["open", "chan://graph", "--focus"][..], true),
         (&["graph"][..], false),
@@ -860,6 +862,7 @@ async fn creator_focus_flags_reach_the_control_socket() {
             ControlRequest::OpenTermNew { focus, .. }
             | ControlRequest::WindowNew { focus }
             | ControlRequest::OpenPath { focus, .. }
+            | ControlRequest::OpenVnc { focus, .. }
             | ControlRequest::OpenGraphLink { focus, .. }
             | ControlRequest::OpenGraph { focus, .. }
             | ControlRequest::OpenDashboard { focus, .. }
