@@ -32,8 +32,8 @@ use crate::state::AppState;
 use super::metadata::{
     close_workspace_sessions, drained, held_past_release, install_workspace_cell, let_go_of,
     let_the_cell_go, lock_still_held, on_the_pool, owe_a_reopen, owe_the_workspace,
-    reopen_released, workspace_search_aggression, EditorFreeze, Keep, LateStale, Release, Reopen,
-    WorkspaceCellInstallError,
+    reopen_released, workspace_search_aggression, CellWriter, EditorFreeze, Keep, LateStale,
+    Release, Reopen, WorkspaceCellInstallError,
 };
 
 /// Body of `POST /api/storage/reset`. Two modes mirror the chan-
@@ -313,7 +313,7 @@ async fn perform_reset_with(
     // poisoned config lock is a server fault, but it must not also remove the
     // workspace cell.
     let search_aggression = workspace_search_aggression(state)?;
-    let mut cell_guard = Arc::clone(&state.workspace.cell).write_owned().await;
+    let mut cell_guard = CellWriter::lock(&state.workspace).await;
     // The first root fence: with the tree exclusive, no admission of this
     // generation holds anything, and the workspace leaves the cell as the
     // gate closes to ordinary work and begins a new generation. The tree is
@@ -324,7 +324,7 @@ async fn perform_reset_with(
     else {
         return Err(ResetError::Busy);
     };
-    let Some(cell) = cell_guard.take() else {
+    let Some(cell) = cell_guard.slot.take() else {
         return Err(ResetError::Busy);
     };
     // The swap's own work, its closes, its records, its restores and its
@@ -416,7 +416,7 @@ async fn perform_reset_with(
         }
         // The reopen kept the text of a refused path whose file is gone as a
         // draft: the refusal says where it is now.
-        let drafts = kept_drafts(state, cell_guard.as_ref(), &unwritten.paths).await;
+        let drafts = kept_drafts(state, cell_guard.slot.as_ref(), &unwritten.paths).await;
         return Err(ResetError::Unwritten(unwritten, drafts));
     }
     // Drop our reference, then wait for the workspace's last owner to let it
@@ -498,7 +498,7 @@ async fn perform_reset_with(
         // answer: a reset that was done answers success over the workspace
         // it reopened.
         (Err(error), _) if releasing && lock_still_held(&error) => Err(ResetError::Busy),
-        (Err(error), _) => Err(refused_at_wipe(state, cell_guard.as_ref(), error).await),
+        (Err(error), _) => Err(refused_at_wipe(state, cell_guard.slot.as_ref(), error).await),
         (Ok(_), Some(error)) => Err(ResetError::Core(error)),
         (Ok(report), None) => Ok(report),
     }
@@ -4936,8 +4936,8 @@ mod tests {
                 || {
                     let state = state.clone();
                     tokio::spawn(crate::path_gate::top_level(async move {
-                        let mut cell = Arc::clone(&state.workspace.cell).write_owned().await;
-                        let workspace = cell.take().expect("a filled cell").workspace;
+                        let mut cell = CellWriter::lock(&state.workspace).await;
+                        let workspace = cell.slot.take().expect("a filled cell").workspace;
                         let aggression = workspace_search_aggression(&state).unwrap();
                         let owner = state.workspace.gate.test_generation();
                         install_workspace_cell(&state, &mut cell, workspace, aggression, owner)
@@ -5099,8 +5099,8 @@ mod tests {
         let filling = tokio::spawn(top_level({
             let state = state.clone();
             async move {
-                let mut cell = Arc::clone(&state.workspace.cell).write_owned().await;
-                let workspace = cell.take().expect("a filled cell").workspace;
+                let mut cell = CellWriter::lock(&state.workspace).await;
+                let workspace = cell.slot.take().expect("a filled cell").workspace;
                 let aggression = workspace_search_aggression(&state).unwrap();
                 let owner = state.workspace.gate.test_generation();
                 install_workspace_cell(&state, &mut cell, workspace, aggression, owner)

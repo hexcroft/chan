@@ -6979,9 +6979,8 @@ impl WorkspaceHost {
     /// symlinked or non-normalized caller path still matches the
     /// canonical root the runtime stored at mount time. Lock
     /// poisoning, a drained workspace cell and a cell that a storage reset
-    /// or a metadata import holds all read as "not live" (mirrors
-    /// `AppState::try_workspace`), without waiting for the cell; the caller
-    /// then falls back to a transient open against the registry.
+    /// or a metadata import holds all read as "not live". The caller can
+    /// fall back to a transient open without waiting for the cell.
     pub fn live_workspace(&self, root: &Path) -> Option<Arc<Workspace>> {
         self.live_workspace_by_key(&canonical_key(root))
     }

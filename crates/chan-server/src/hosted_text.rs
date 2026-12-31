@@ -9,11 +9,10 @@
 //! tenant's state for that call alone, takes the workspace and the gate's
 //! generation in one snapshot of the cell without waiting for it, and holds
 //! that workspace weak until it first uses it, so no reset's or import's
-//! drain waits for a call that is parked. A gate closed to the call answers
-//! it busy right after that snapshot, before anything of the workspace is
-//! looked at; one that closes later refuses the call's first admission. Every
-//! admission of the call is made in that generation, and the gate refuses one
-//! once a reset or an import began another. A wait before the call issues
+//! drain waits for a call that is parked. After the snapshot, a closed gate
+//! or a change of generation answers busy before the call looks at the
+//! workspace. Each admission checks the same generation again.
+//! A wait before the call issues
 //! anything ends by [`HOSTED_ISSUE_WAIT`] from the call's start, answering
 //! busy with nothing issued, wherever ending it leaves nothing done; the few
 //! a cut could leave half done run on and are named where they wait (on the
