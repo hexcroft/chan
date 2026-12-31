@@ -36,7 +36,6 @@ async fn missing_and_wrong_credentials_never_reach_the_destination() {
             })
             .await
             .unwrap();
-            eprintln!("{method} expected={expected} destination accepted={dialed}");
             if dialed {
                 failures += 1;
                 continue;
@@ -223,6 +222,66 @@ async fn only_origin_credentials_cross_http_and_upgrade_hops() {
         assert!(!head.contains("proxy-auth"));
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn chunked_hops_keep_origin_authorization_but_forward_no_trailers() {
+    const HEAD: &str = "Transfer-Encoding: chunked\r\n\
+                        Trailer: Proxy-Authorization, Proxy-Authenticate, Connection, X-Hop, Authorization, X-End\r\n";
+    const BODY: &str = "1\r\nx\r\n0\r\n\
+                        Proxy-Authorization: proxy\r\nProxy-Authenticate: challenge\r\n\
+                        Connection: X-Hop\r\nX-Hop: local\r\nAuthorization: trailer\r\nX-End: end\r\n\r\n";
+
+    async fn read_message(stream: &mut TcpStream) -> String {
+        let mut message = Vec::new();
+        for _ in 0..2 {
+            loop {
+                assert!(message.len() < 4096);
+                message.push(stream.read_u8().await.unwrap());
+                if message.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+        String::from_utf8(message).unwrap().to_ascii_lowercase()
+    }
+
+    fn check(message: &str, authorization: &str) {
+        let (head, body) = message.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("transfer-encoding: chunked"));
+        let mut origin = head
+            .lines()
+            .filter_map(|line| line.strip_prefix("authorization: "));
+        assert_eq!(origin.next(), Some(authorization));
+        assert!(origin.next().is_none());
+        assert!(!head.contains("proxy-auth") && !head.contains("trailer:"));
+        assert!(!head.contains("x-hop:") && !head.contains("x-end:"));
+        // Without a Trailer declaration hyper emits just the final empty chunk.
+        assert!(body == "1\r\nx\r\n0\r\n\r\n");
+    }
+
+    let (proxy, client) = ConnectProxy::bind_authenticated(vec![], "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = sink.local_addr().unwrap();
+    timeout(Duration::from_secs(5), async {
+        let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let request = format!(
+            "POST http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n\
+             Proxy-Authorization: {}\r\nAuthorization: request\r\n\
+             Connection: TE\r\nTE: trailers\r\n{HEAD}\r\n{BODY}",
+            client.authorization()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let (mut origin, _) = sink.accept().await.unwrap();
+        check(&read_message(&mut origin).await, "request");
+        let response = format!("HTTP/1.1 200 OK\r\nAuthorization: response\r\n{HEAD}\r\n{BODY}");
+        origin.write_all(response.as_bytes()).await.unwrap();
+        check(&read_message(&mut stream).await, "response");
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

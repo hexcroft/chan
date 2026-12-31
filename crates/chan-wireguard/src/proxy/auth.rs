@@ -80,6 +80,7 @@ impl ProxyClient {
         *slot = Some(Attempt {
             url: url.clone(),
             phase: if prime { Phase::Armed } else { Phase::Checking },
+            released: false,
             started: Instant::now(),
         });
         Ok(WebViewProof {
@@ -109,6 +110,7 @@ enum Phase {
 struct Attempt {
     url: String,
     phase: Phase,
+    released: bool,
     started: Instant,
 }
 
@@ -128,6 +130,12 @@ pub struct WebViewProof {
     url: String,
 }
 
+impl fmt::Debug for WebViewProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebViewProof").finish_non_exhaustive()
+    }
+}
+
 impl WebViewProof {
     /// Absolute URL to load only in the isolated native WebView.
     pub fn url(&self) -> &str {
@@ -139,10 +147,18 @@ impl WebViewProof {
         self.in_phase(Phase::Challenged)
     }
 
-    /// Release the password only to the native callback for this primer.
+    /// Release the password once to the native callback for this primer.
     pub fn challenge_password(&self, url: &str) -> Option<&str> {
-        (bool::from(self.url.as_bytes().ct_eq(url.as_bytes())) && self.challenged())
-            .then(|| self.client.password())
+        if !bool::from(self.url.as_bytes().ct_eq(url.as_bytes())) {
+            return None;
+        }
+        let mut slot = self.client.auth.slot.lock();
+        let attempt = slot.as_mut()?;
+        if !attempt.matches(&self.url) || attempt.phase != Phase::Challenged || attempt.released {
+            return None;
+        }
+        attempt.released = true;
+        Some(self.client.password())
     }
 
     /// The proxy accepted the expected authenticated GET.
@@ -210,8 +226,8 @@ impl Authentication {
             .iter();
         let field = fields.next();
         if field.is_none() {
-            self.failures.fetch_add(1, Ordering::Relaxed);
             if !self.proof_request(request, local, false) {
+                self.failures.fetch_add(1, Ordering::Relaxed);
                 self.missed.notify_one();
             }
             return Some(reply(StatusCode::PROXY_AUTHENTICATION_REQUIRED));
@@ -321,6 +337,31 @@ mod tests {
     use hyper::body::Bytes;
     use hyper::HeaderMap;
 
+    #[test]
+    fn primer_releases_its_password_once_and_does_not_count_as_a_miss() {
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        let client = ProxyClient::new(addr, Arc::new(Authentication::new().unwrap()));
+        let proof = client.begin_webview_proof(true).unwrap();
+        let url = proof.url();
+        let debug = format!("{proof:?}");
+        assert!(!debug.contains(url.rsplit('/').next().unwrap()));
+        assert!(!debug.contains(client.password()) && !debug.contains(client.authorization()));
+        let request = Request::get(url)
+            .header(header::HOST, "localhost:8080")
+            .body(())
+            .unwrap();
+        assert!(proof.challenge_password(url).is_none());
+        assert_eq!(
+            client.auth.admit(&request, addr).unwrap().status(),
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        );
+        assert!(proof.challenge_password("http://localhost:8080/").is_none());
+        assert!(proof.challenge_password(url) == Some(client.password()));
+        assert!(proof.challenge_password(url).is_none());
+        assert!(proof.challenged());
+        assert_eq!(client.auth.failures.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn trailer_frames_keep_end_to_end_fields_only() {
         let mut headers = HeaderMap::new();
@@ -333,10 +374,15 @@ mod tests {
             HeaderValue::from_static("challenge"),
         );
         headers.insert(header::AUTHORIZATION, HeaderValue::from_static("origin"));
+        headers.insert(header::CONNECTION, HeaderValue::from_static("X-Hop"));
+        headers.insert("x-hop", HeaderValue::from_static("local"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert("x-end", HeaderValue::from_static("value"));
         let body = Empty::<Bytes>::new().with_trailers(std::future::ready(Some(Ok(headers))));
         let result = FilterTrailers(body).collect().await.unwrap();
         let trailers = result.trailers().unwrap();
-        assert_eq!(trailers.len(), 1);
+        assert_eq!(trailers.len(), 2);
         assert_eq!(trailers[header::AUTHORIZATION], "origin");
+        assert_eq!(trailers["x-end"], "value");
     }
 }
