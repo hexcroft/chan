@@ -6,7 +6,7 @@
 <section class="manual-block" id="can-do">
   <h2><a class="heading-anchor" href="#can-do">What you can do</a></h2>
   <ul class="can-do">
-    <li>Open files, terminals and panes from a script.</li>
+    <li>Open files, terminals, VNC tabs and panes from a script.</li>
     <li>Type into other terminals by name or group, and read their output.</li>
     <li>Show a program's progress, or that it needs you, on its tab.</li>
     <li>Read terminals and panes as Markdown or JSON.</li>
@@ -23,7 +23,7 @@
         <tr><th>Command</th><th>What it does</th><th>More</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>cs open [PATH]</code></td><td>Opens a text file in the editor, a directory in the file browser (the current one by default), any other file selected in the file browser, or a <code>chan://graph</code> link. A background reopen leaves an open file's caret in place; background media opens a Files tab with the item selected and no fullscreen viewer. <code>--focus</code> opens the media viewer.</td><td><a href="/manual/editor/#open-edit">Editor</a></td></tr>
+        <tr><td><code>cs open [PATH]</code></td><td>Opens a text file in the editor, a directory in the file browser (the current one by default), any other file selected in the file browser, a <code>chan://graph</code> link, or a <code>vnc://</code> / <code>vnc+unix://</code> target in a new VNC tab. A background reopen leaves an open file's caret in place; background media opens a Files tab with the item selected and no fullscreen viewer. <code>--focus</code> opens the media viewer.</td><td><a href="/manual/editor/#open-edit">Editor</a>, <a href="/manual/vnc/">VNC</a></td></tr>
         <tr><td><code>cs graph [PATH]</code></td><td>Opens the workspace graph, focused on a path.</td><td><a href="/manual/graph/#open-graph">Graph</a></td></tr>
         <tr><td><code>cs dashboard</code></td><td>Opens a Dashboard tab.</td><td><a href="/manual/dashboard/#dashboard">Dashboard</a></td></tr>
         <tr><td><code>cs search QUERY</code></td><td>Searches, browses and traverses the workspace.</td><td><a href="/manual/search/#terminal-search">Search</a></td></tr>
@@ -50,7 +50,7 @@
         <tr><th>Needs</th><th>Commands</th></tr>
       </thead>
       <tbody>
-        <tr><td>Any chan terminal</td><td><code>terminal</code> (but <code>team</code>), <code>pane</code>, <code>dashboard</code>, <code>copy</code>, <code>paste</code>, <code>upload</code>, <code>download</code>, <code>window list</code> and <code>rm</code>, <code>session list</code>, <code>info</code>, <code>self</code> and <code>detach</code></td></tr>
+        <tr><td>Any chan terminal</td><td><code>terminal</code> (but <code>team</code>), <code>pane</code>, <code>dashboard</code>, <code>open</code> of a <code>vnc://</code> or <code>vnc+unix://</code> target, <code>copy</code>, <code>paste</code>, <code>upload</code>, <code>download</code>, <code>window list</code> and <code>rm</code>, <code>session list</code>, <code>info</code>, <code>self</code> and <code>detach</code></td></tr>
         <tr><td>A workspace, or a standalone terminal whose machine serves files</td><td><code>open</code> of a path, <code>terminal new PATH</code></td></tr>
         <tr><td>A workspace</td><td><code>graph</code>, <code>search</code>, <code>export</code>, <code>terminal team</code>, <code>session handover</code> and <code>takeover</code>, <code>open</code> of a <code>chan://graph</code> link</td></tr>
         <tr><td>The desktop's local terminal or workspace, except a <code>chan-term</code> window started with a command, <code>--hold</code>, <code>--app-id</code> or <code>--title</code></td><td><code>window new</code>, <code>open</code> and <code>hide</code></td></tr>

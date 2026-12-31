@@ -49,6 +49,7 @@
     </table>
   </div>
   <p>It needs a devserver terminal shown in Chan Desktop or the Chan phone app: a browser cannot listen on your machine, and a terminal of the local machine refuses. The phone app forwards only while it is in the foreground, and listens on 127.0.0.1 only; <code>cs tunnel --help</code> lists its other limits. Through a gateway, only the devserver owner's Chan Desktop or phone app can open one.</p>
+  <p>For a VNC server or QEMU Unix socket on the devserver, <code>cs open vnc://127.0.0.1:5900</code> opens it directly in a <a href="/manual/vnc/">VNC tab</a> without forwarding a port or running a separate VNC viewer, in a browser as well as Chan Desktop and the phone app.</p>
 </section>
 
 <section class="manual-block" id="transfers">
