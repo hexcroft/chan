@@ -1343,7 +1343,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                                 expected_identity,
                             );
                             drop(reservation.take());
-                            drop(kept);
+                            release_kept_barrier_and_wake_watchers(state, label, kept);
                             drop(window_claim.take());
                             return Ok(Answer::Closed);
                         }
@@ -1362,7 +1362,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                                 "scheduling post-remote-close settlement failed"
                             );
                             drop(reservation.take());
-                            drop(kept);
+                            release_kept_barrier_and_wake_watchers(state, label, kept);
                             drop(window_claim.take());
                             return Ok(Answer::Closed);
                         }
@@ -1393,6 +1393,9 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                         expected_identity,
                     );
                     tracing::warn!(window = %label, %error, "the owning close left but its outcome is unknown");
+                    drop(reservation.take());
+                    release_kept_barrier_and_wake_watchers(state, label, kept);
+                    drop(window_claim.take());
                     return Ok(Answer::Indeterminate);
                 }
             }
@@ -1621,6 +1624,19 @@ fn record_kept_inert_surface_if_needed(
         state
             .close_preflight
             .record_kept_inert_surface(label, native_incarnation, started_gen);
+    }
+}
+
+fn release_kept_barrier_and_wake_watchers(state: &AppState, label: &str, kept: Option<KeptCopies>) {
+    let Some(kept) = kept else {
+        return;
+    };
+    // The feed can lose the record before the DELETE reply. A watcher that
+    // yielded to the barrier needs another pass, even after a change of owner.
+    drop(kept);
+    if let Some((library_id, _)) = label.split_once("::") {
+        let owners = state.devserver_feed.devserver_ids_for_library(library_id);
+        crate::wake_watcher_views_for_devservers(state, &owners);
     }
 }
 

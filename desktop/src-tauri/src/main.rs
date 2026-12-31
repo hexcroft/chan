@@ -34731,6 +34731,152 @@ mod tests {
                 }
             }
 
+            #[derive(Clone, Copy)]
+            enum RemoteCloseRace {
+                Replaced,
+                Ambiguous,
+                SettlementError,
+            }
+
+            async fn check_watcher_teardown(race: RemoteCloseRace) {
+                let label = "lib-retry::w-1";
+                let library = "lib-retry";
+                let owner = "ds-owner";
+                for kept in [false, true] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = remote_window_state(dir.path(), owner, library);
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    driver.add_registered_window(label, "Original", "doc");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 9);
+                    if matches!(race, RemoteCloseRace::SettlementError) {
+                        // Admission and commit succeed, then settlement fails to run.
+                        driver.fail_on_main_at(3);
+                    }
+
+                    let view = Arc::new(window_watcher::WatcherViewState::default());
+                    let unrelated = Arc::new(window_watcher::WatcherViewState::default());
+                    state
+                        .devserver_watcher_views
+                        .lock()
+                        .unwrap()
+                        .insert("ds-other".into(), Arc::clone(&unrelated));
+                    let weak = Arc::downgrade(&state);
+                    view.set_on_wake_for_tests(move || {
+                        let state = weak.upgrade().unwrap();
+                        assert!(!state.close_preflight.graceful_close_pending(label));
+                    });
+
+                    let current = Arc::clone(&view);
+                    if !matches!(race, RemoteCloseRace::Replaced) {
+                        state
+                            .devserver_watcher_views
+                            .lock()
+                            .unwrap()
+                            .insert(owner.into(), Arc::clone(&view));
+                    }
+                    let remote = Arc::clone(&state);
+                    driver.set_remote_close_hook(move |_, _, _| {
+                        // The feed loses its last record before the DELETE reply.
+                        let id = if matches!(race, RemoteCloseRace::Replaced) {
+                            remote.devserver_feed.forget(owner);
+                            remote.devserver_feed.register_windows(
+                                "ds-successor".into(),
+                                Arc::new(Mutex::new(Default::default())),
+                            );
+                            remote
+                                .devserver_watcher_views
+                                .lock()
+                                .unwrap()
+                                .insert("ds-successor".into(), Arc::clone(&current));
+                            "ds-successor"
+                        } else {
+                            let (_, snapshot, _) = remote
+                                .devserver_feed
+                                .record_and_snapshot_for_native_label(label)
+                                .unwrap();
+                            snapshot.lock().unwrap().windows.clear();
+                            owner
+                        };
+                        remote
+                            .devserver_feed
+                            .seed_library_id(id.into(), library.into());
+                        assert_eq!(remote.close_preflight.graceful_close_pending(label), kept);
+                        if kept {
+                            assert!(!window_watcher_wiring::destroy_watched_window_with(
+                                &remote.close_preflight,
+                                label,
+                                || -> Result<(), ()> { panic!("premature close") },
+                                || panic!("premature destroy"),
+                            ));
+                        }
+                        match race {
+                            RemoteCloseRace::Ambiguous => {
+                                RemoteClose::Ambiguous("lost reply".into())
+                            }
+                            _ => RemoteClose::Committed,
+                        }
+                    });
+
+                    let proof = if kept {
+                        keep_proof("doc", 9)
+                    } else {
+                        clean_proof("doc", 9)
+                    };
+                    let answer = crate::native_close::answer_on(
+                        &driver,
+                        &state,
+                        label,
+                        close_answer(&decision, "occ", 9, Some(proof)),
+                    )
+                    .await;
+                    let expected = match race {
+                        RemoteCloseRace::Ambiguous => Answer::Indeterminate,
+                        _ => Answer::Closed,
+                    };
+                    assert_eq!(answer, Ok(expected));
+                    assert_eq!(
+                        state
+                            .close_preflight
+                            .registry
+                            .snapshot_window(label)
+                            .unwrap()
+                            .support,
+                        close_preflight::DocumentSupport::SettledInert
+                    );
+                    assert!(window_watcher_wiring::destroy_watched_window_with(
+                        &state.close_preflight,
+                        label,
+                        || {
+                            assert!(kept, "clean surface requested graceful close");
+                            Ok::<(), ()>(())
+                        },
+                        || {
+                            assert!(!kept, "kept surface destroyed without flushing");
+                            true
+                        },
+                    ));
+                    assert_eq!(state.close_preflight.take_unprevented_close(label), kept);
+                    assert!(!unrelated.has_reconcile_request());
+                    assert_eq!(view.has_reconcile_request(), kept, "watcher retry");
+                }
+            }
+
+            #[tokio::test]
+            async fn remote_close_replaced_retries_watcher_teardown() {
+                check_watcher_teardown(RemoteCloseRace::Replaced).await;
+            }
+
+            #[tokio::test]
+            async fn remote_close_ambiguous_retries_watcher_teardown() {
+                check_watcher_teardown(RemoteCloseRace::Ambiguous).await;
+            }
+
+            #[tokio::test]
+            async fn remote_close_settlement_error_retries_watcher_teardown() {
+                check_watcher_teardown(RemoteCloseRace::SettlementError).await;
+            }
+
             #[tokio::test]
             async fn remote_close_replaced_allows_later_host_close_and_quit_without_reasking_page()
             {
