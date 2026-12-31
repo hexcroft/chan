@@ -1123,6 +1123,35 @@ impl AppState {
         nav.committed.computers_error_page = computers_error_page;
     }
 
+    /// Reset `"main"`'s navigation, transport, and termination state after
+    /// rebuilding the WebView for a newly connected iOS scene.
+    pub(crate) fn reset_for_rebuilt_main(&self, url: url::Url, computers_error_page: bool) {
+        {
+            let mut nav = lock_or_recover(&self.navigation_lock);
+            nav.pending = None;
+            nav.deferred_retirement = None;
+            nav.non_parking_reload = None;
+            nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
+            nav.native_incarnation = nav.native_incarnation.saturating_add(1);
+            nav.committed.committed_gen = nav.committed.committed_gen.saturating_add(1);
+            nav.committed.url = Some(url);
+            nav.committed.selected_wireguard = None;
+            nav.committed.last_remote_origin = None;
+            nav.committed.computers_error_page = computers_error_page;
+            nav.committed.document_support = crate::close_preflight::DocumentSupport::Unregistered;
+            nav.committed.launcher_listening = false;
+            nav.committed.support_notify.notify_waiters();
+        }
+        *lock_or_recover(&self.main_transport_state) = None;
+        lock_or_recover(&self.web_content_termination).pending_gen = None;
+    }
+
+    /// Whether a WebContent termination reload is still pending for `"main"`.
+    pub(crate) fn has_pending_web_content_termination(&self) -> bool {
+        let committed_gen = self.committed_gen();
+        lock_or_recover(&self.web_content_termination).pending_gen == Some(committed_gen)
+    }
+
     /// Snapshot `(committed_gen, document_support)` for the current committed
     /// document.
     #[cfg(test)]
@@ -1137,7 +1166,6 @@ impl AppState {
     }
 
     /// Whether a dispatched navigation is currently awaiting commit.
-    #[cfg(test)]
     pub(crate) fn has_pending_navigation(&self) -> bool {
         lock_or_recover(&self.navigation_lock).pending.is_some()
     }

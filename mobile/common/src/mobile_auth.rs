@@ -2413,6 +2413,7 @@ async fn recover_gateway<R: tauri::Runtime>(
                         })),
                     )
                     .await;
+                    crate::fallback_terminated_main_to_computers(app, state, &id).await;
                 }
             }
         }
@@ -3542,7 +3543,10 @@ pub(crate) fn park_for_listener_failure<R: tauri::Runtime>(
             .committed_url()
             .or_else(|| window.url().ok())
             .is_some_and(|url| crate::is_remote_devserver_page(state, &url));
-        if failure != ListenerFailure::Embedded || !remote_page {
+        if failure != ListenerFailure::Embedded
+            || !remote_page
+            || state.has_pending_web_content_termination()
+        {
             crate::show_computers_unavailable_on_ui_thread(window, state);
         }
     };

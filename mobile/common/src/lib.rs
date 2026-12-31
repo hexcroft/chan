@@ -1038,6 +1038,158 @@ pub(crate) fn on_main_page_load<R: tauri::Runtime>(
 const WEB_CONTENT_TERMINATION_RELOAD_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(2);
 
+/// Maximum wait for a gateway WireGuard recovery worker while `"main"` has a
+/// terminated WebContent process before falling back to the local Computers
+/// launcher so the user is never stranded on a black screen.
+#[cfg(not(test))]
+const WEB_CONTENT_TERMINATION_GATEWAY_FALLBACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(3);
+#[cfg(test)]
+const WEB_CONTENT_TERMINATION_GATEWAY_FALLBACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(50);
+
+/// Clear transient WebContent termination state when the OS destroys `"main"`
+/// (for example when iPadOS calls `sceneDidDisconnect:` in background).
+pub(crate) fn on_main_window_destroyed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    tracing::warn!("main window destroyed; clearing pending WebContent termination state");
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        state
+            .web_content_termination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_gen = None;
+    }
+}
+
+/// Rebuild `"main"` when iOS reconnects a previously discarded `UIWindowScene`
+/// (`RunEvent::SceneRequested` or foreground activation after
+/// `sceneDidDisconnect:`). Always opens on `boot_page_url` (Computers or the
+/// native reconnecting page) and ensures foreground recovery is running so the
+/// app never wakes to an empty black scene.
+pub fn ensure_main_window_for_scene(app: &tauri::AppHandle) {
+    if app.get_webview_window("main").is_some() {
+        return;
+    }
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        tracing::warn!("scene reconnect requested before AppState was managed");
+        return;
+    };
+    let state = Arc::clone(state.inner());
+    let url = match boot::boot_page_url(&state) {
+        Ok(url) => url,
+        Err(error) => {
+            tracing::warn!(%error, "computing boot URL for reconnected scene failed");
+            computers_unavailable_url()
+        }
+    };
+    let (build_url, native_page) = boot::main_build_target(&url);
+    let builder =
+        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(build_url))
+            .title("Chan")
+            .initialization_script(boot::MOBILE_KEY_BRIDGE_JS);
+    let builder = {
+        let app_for_navigation = app.clone();
+        let state_for_navigation = Arc::clone(&state);
+        let gate = navigation::ExternalOpenGate::default();
+        builder.on_navigation(move |url| {
+            navigation::filter_main(&app_for_navigation, &state_for_navigation, &gate, url)
+        })
+    };
+    #[cfg(target_os = "ios")]
+    let builder = builder.with_input_accessory_view_builder(|_| None);
+    #[cfg(target_os = "ios")]
+    let builder = {
+        let downloads = downloads::Downloads::new(std::env::temp_dir().join("downloads"));
+        builder
+            .on_download(move |webview, event| downloads::on_download(&downloads, webview, event))
+    };
+    let main = match builder.build() {
+        Ok(main) => main,
+        Err(error) => {
+            tracing::error!(%error, "rebuilding main WebView for reconnected scene failed");
+            return;
+        }
+    };
+    if let Some(page) = native_page {
+        if let Err(error) = main.navigate(page) {
+            tracing::warn!(%error, "navigating rebuilt main WebView to native page failed");
+        }
+    }
+    finish_rebuilt_main_for_scene(app, &state, url);
+}
+
+fn finish_rebuilt_main_for_scene<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    url: url::Url,
+) {
+    let unavailable = url.scheme() == "data";
+    state.reset_for_rebuilt_main(url, unavailable);
+    if let Ok(platform) = state.platform() {
+        platform.on_main_webview_ready();
+    }
+    tracing::info!(
+        unavailable,
+        "rebuilt main WebView for reconnected iOS scene"
+    );
+    if state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        resume_if_suspended(app);
+    } else if unavailable {
+        mobile_auth::schedule_listener_recovery(app);
+    }
+}
+
+/// Start foreground resume if mobile state is still marked suspended (for
+/// example after an iPadOS scene reconnect that bypassed
+/// `UIApplicationWillEnterForegroundNotification`).
+pub fn resume_if_suspended<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    if !state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let ticket = match mobile_auth::foreground_resume_ticket(app) {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            tracing::warn!(%error, "capturing foreground resume on activation failed");
+            return;
+        }
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = mobile_auth::complete_mobile_foreground_resume(&app, ticket).await;
+    });
+}
+
+/// Report a silent `WKWebView` WebContent death detected by the iOS platform
+/// liveness probe (for example `[wkWebView URL] == nil` or
+/// `WKErrorWebContentProcessTerminated` on foreground activation).
+pub fn report_main_web_content_terminated<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    let _ = on_main_web_content_process_terminated_for_app(app, state.inner());
+}
+
+/// Whether `"main"` currently has a committed document and no navigation is in
+/// flight (used by the iOS foreground liveness probe to avoid racing cold boot
+/// or intentional navigations).
+pub fn main_has_committed_document_without_pending_nav<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> bool {
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return false;
+    };
+    state.committed_url().is_some() && !state.has_pending_navigation()
+}
+
 /// Handle `WKWebView`'s `webViewWebContentProcessDidTerminate:` callback on
 /// `"main"`. Tauri's default handler would call `webview.reload()` immediately
 /// even while `suspend_mobile` still has WireGuard and the CONNECT proxy shut
@@ -1146,10 +1298,112 @@ pub(crate) async fn reload_terminated_main_after_resume<R: tauri::Runtime>(
         if started_gateway_ids.contains(&gw_id.as_str())
             && mobile_auth::is_gateway_recovery_in_flight(state, &gw_id)
         {
+            // Bound how long the user can stare at a dead black WebView while
+            // waiting on WireGuard: if recovery does not finish quickly, fall
+            // back to the local Computers launcher.
+            let app_for_fallback = app.clone();
+            let state_for_fallback = Arc::clone(state);
+            let gw_for_fallback = gw_id;
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(WEB_CONTENT_TERMINATION_GATEWAY_FALLBACK_TIMEOUT).await;
+                let _ = fallback_terminated_main_to_computers(
+                    &app_for_fallback,
+                    &state_for_fallback,
+                    &gw_for_fallback,
+                )
+                .await;
+            });
             return false;
         }
     }
     reload_terminated_main_inner(app, state, dead_gen).await
+}
+
+/// If `"main"` still has a terminated WebContent process on `gateway_id` while
+/// gateway recovery failed or exceeded the short black-screen budget, navigate
+/// `"main"` to the local Computers launcher (or visible unavailable page) so
+/// the user is never stranded on a blank black screen.
+pub(crate) async fn fallback_terminated_main_to_computers<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    gateway_id: &str,
+) -> bool {
+    if state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return false;
+    }
+    let pending = state
+        .web_content_termination
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_gen;
+    let Some(dead_gen) = pending else {
+        return false;
+    };
+    if mobile_auth::committed_gateway_id_for_main(app, state).as_deref() != Some(gateway_id) {
+        return false;
+    }
+    let ticket = state.capture_navigation_ticket();
+    if ticket.page_generation != dead_gen {
+        let mut term = state
+            .web_content_termination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if term.pending_gen == Some(dead_gen) {
+            term.pending_gen = None;
+        }
+        return false;
+    }
+    {
+        let mut term = state
+            .web_content_termination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if term.pending_gen != Some(dead_gen) {
+            return false;
+        }
+        term.pending_gen = None;
+        term.last_reload_at = Some(std::time::Instant::now());
+    }
+    let Some(main) = app.get_webview_window("main") else {
+        return false;
+    };
+    let target = boot::boot_page_url(state).unwrap_or_else(|_| computers_unavailable_url());
+    let unavailable = target.scheme() == "data";
+    let meta = state::StagedNavigationMeta {
+        target_computers_error_page: unavailable,
+        ..Default::default()
+    };
+    tracing::warn!(
+        committed_gen = dead_gen,
+        gateway = %gateway_id,
+        unavailable,
+        "gateway recovery did not finish for terminated WebContent; falling back to Computers"
+    );
+    match navigate_main_async(
+        app,
+        &main,
+        state,
+        target,
+        state::NavigationClaim::Exact(ticket),
+        meta,
+        None,
+    )
+    .await
+    {
+        Ok(_dispatch_id) => {
+            if unavailable {
+                mobile_auth::schedule_listener_recovery(app);
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "falling back terminated main to Computers failed");
+            false
+        }
+    }
 }
 
 async fn reload_terminated_main_inner<R: tauri::Runtime>(
@@ -17955,5 +18209,72 @@ mod tests {
             state.web_content_termination.lock().unwrap().pending_gen,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn rebuilt_main_for_scene_resets_committed_state_and_clears_termination() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let remote: url::Url = "https://scene-test.example/ws?w=w-1".parse().unwrap();
+        let _main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        state.set_committed_url_for_test(Some(remote));
+        state.set_committed_last_remote_origin(Some((
+            "https://scene-test.example".into(),
+            "gw-scene".into(),
+        )));
+        let before_gen = state.committed_gen();
+        let before_incarnation = state.native_incarnation();
+        state.web_content_termination.lock().unwrap().pending_gen = Some(before_gen);
+
+        // Simulate scene disconnect followed by rebuilding main on Computers.
+        on_main_window_destroyed(app.handle());
+        assert_eq!(
+            state.web_content_termination.lock().unwrap().pending_gen,
+            None
+        );
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        finish_rebuilt_main_for_scene(app.handle(), &state, home.clone());
+        assert!(state.committed_gen() > before_gen);
+        assert!(state.native_incarnation() > before_incarnation);
+        assert_eq!(state.committed_url(), Some(home));
+        assert!(state.last_remote_origin_snapshot().is_none());
+        assert!(!state.is_computers_error_page());
+    }
+
+    #[tokio::test]
+    async fn web_content_termination_falls_back_to_computers_when_gateway_recovery_fails() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::SeqCst);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://gw-fallback.example";
+        let remote: url::Url = format!("{origin}/notes?w=w-gw").parse().unwrap();
+        let devserver_id = "d".repeat(64);
+        let synth_id = gateway::synthesized_row_id("gw-fb", "alice", &devserver_id);
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        state.set_committed_url_for_test(Some(remote));
+        state.set_committed_last_remote_origin(Some((origin.into(), synth_id)));
+        let dead_gen = state.committed_gen();
+        state.web_content_termination.lock().unwrap().pending_gen = Some(dead_gen);
+
+        assert!(
+            fallback_terminated_main_to_computers(app.handle(), &state, "gw-fb").await,
+            "failed gateway recovery with terminated WebContent must fall back to Computers"
+        );
+        assert_eq!(
+            state.web_content_termination.lock().unwrap().pending_gen,
+            None
+        );
+        // Without a live WireGuard fabric in the unit fixture, boot_page_url
+        // serves the visible native unavailable page (never leaving a black view).
+        assert_eq!(main.url().unwrap(), computers_unavailable_url());
+        assert!(state.is_computers_error_page());
     }
 }

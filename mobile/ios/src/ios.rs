@@ -82,13 +82,9 @@ mod native {
     /// the swipe ends for the life of the process.
     static BACK_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
-    /// Whether the back gesture installed on `"main"`'s `UIWindow`. Checked and
-    /// set inside the `with_webview` main-thread closure so a windowless early
-    /// call cannot mark installation done prematurely.
-    static BACK_GESTURE_DONE: AtomicBool = AtomicBool::new(false);
-
     /// Address of the `UIWindow` that already carries our recognizer, preventing
-    /// duplicate attachment if setup and page load enqueue concurrent closures.
+    /// duplicate attachment on the same window while still attaching to a newly
+    /// created `UIWindow` after an iOS scene disconnect/reconnect.
     static ATTACHED_UI_WINDOW: AtomicUsize = AtomicUsize::new(0);
 
     static BACK_GESTURE_TARGET: OnceLock<Retained<BackGestureTarget>> = OnceLock::new();
@@ -132,13 +128,11 @@ mod native {
         let _ = BACK_APP.set(app.clone());
     }
 
-    /// Install the native back affordance on `"main"`'s `UIWindow` if it is not
-    /// yet in place. Dispatches onto `"main"`'s `WKWebView` so `BACK_GESTURE_DONE`
-    /// flips only after a non-null `UIWindow` receives the recognizer.
+    /// Install the native back affordance on `"main"`'s `UIWindow` if that
+    /// window does not yet carry it. Dispatches onto `"main"`'s `WKWebView` so
+    /// a newly created `UIWindow` after an iOS scene reconnect also receives
+    /// the recognizer.
     pub(crate) fn ensure_back_gesture() {
-        if BACK_GESTURE_DONE.load(Ordering::SeqCst) {
-            return;
-        }
         let Some(app) = BACK_APP.get() else {
             tracing::warn!("iOS back gesture checked before app handle was stored");
             return;
@@ -475,11 +469,8 @@ mod native {
 
     /// Attach the left-edge swipe recognizer to `"main"`'s owning `UIWindow`.
     /// Must run on the main thread inside `with_webview` so `[wk_webview window]`
-    /// is valid and `BACK_GESTURE_DONE` reflects real attachment.
+    /// is valid and `ATTACHED_UI_WINDOW` matches the live window pointer.
     fn install_back_gesture_on_webview(wk_webview_ptr: *mut std::ffi::c_void) {
-        if BACK_GESTURE_DONE.load(Ordering::SeqCst) {
-            return;
-        }
         if wk_webview_ptr.is_null() {
             tracing::warn!("iOS back gesture received a null WKWebView pointer");
             return;
@@ -496,7 +487,6 @@ mod native {
             }
             let window_addr = ui_window as usize;
             if ATTACHED_UI_WINDOW.load(Ordering::SeqCst) == window_addr {
-                BACK_GESTURE_DONE.store(true, Ordering::SeqCst);
                 return;
             }
             let target = BACK_GESTURE_TARGET.get_or_init(BackGestureTarget::new);
@@ -521,7 +511,6 @@ mod native {
             let _: () = msg_send![&*swipe, setDelegate: &**delegate];
             let _: () = msg_send![&*ui_window, addGestureRecognizer: &*swipe];
             ATTACHED_UI_WINDOW.store(window_addr, Ordering::SeqCst);
-            BACK_GESTURE_DONE.store(true, Ordering::SeqCst);
             tracing::info!("iOS back gesture installed on main UIWindow");
         }
     }
