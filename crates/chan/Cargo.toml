@@ -135,7 +135,7 @@ chan-server = { workspace = true, default-features = false, features = ["metal",
 
 [package.metadata.deb]
 maintainer = "Hexcroft <chan@hexcroft.com>"
-copyright = "2026 Alexandre Fiori"
+copyright = "2026 Hexcroft Ltd"
 license-file = ["../../LICENSE", "0"]
 extended-description = """
 chan is a supercharged terminal emulator: scriptable from the shell,
