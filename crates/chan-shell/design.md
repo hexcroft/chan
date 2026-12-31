@@ -10,7 +10,8 @@ The second reason the crate exists is packaging. The `chan` binary and chan-desk
 
 In scope:
 
-- The wire types: `ControlRequest`, `ControlResponse` and the payload types they carry (tab destinations, pane operations, survey specs and replies, team operations, the serving identity, the shared workspace-search request). Serde only, no transport, no clap, always compiled.
+- The wire types: `ControlRequest`, `ControlResponse` and the payload types they carry (tab destinations, VNC targets, pane operations, survey specs and replies, team operations, the serving identity, the shared workspace-search request). Serde only, no transport, no clap, always compiled.
+- The VNC URI parser and validator (`vnc.rs`), shared between `cs open` and `chan-server` so TCP targets (`vnc://host[:port]`, default 5900, strict TCP ports with no display-number shorthand) and Unix domain sockets (`vnc+unix:///abs/path`, with relative paths resolved against the caller's cwd on the client) follow one contract and reject embedded credentials or port 0 before crossing the wire.
 - The `cs` clap surface (`ShellAction`, `TerminalAction` and their subtrees) and the `dispatch` that turns each parsed action into a control-socket exchange.
 - The transport: one JSON request line, one JSON response line, over a per-user Unix-domain socket on Unix and a named pipe on Windows, with the three connection lifetimes described below.
 - The agent submit-chord map: the per-agent byte sequences that make a coding agent submit its compose buffer hands-free, and the derivation from a spawn command to an agent. Compiled even without the client feature, because chan-server applies the chord server-side.
@@ -82,7 +83,7 @@ Rather than enumerate every variant, the requests group into families by how the
 ```mermaid
 flowchart TD
   REQ["ControlRequest line (tag = type)"] --> MATCH["chan-server handle_request: match the type tag"]
-  MATCH --> F1["exact-window push<br/>open, graph, dashboard, terminal new, upload, download"]
+  MATCH --> F1["exact-window push<br/>open, open_vnc, graph, dashboard, terminal new, upload, download"]
   MATCH --> F2["registry-resolved, no window id<br/>terminal write/list/restart/close/scrollback/status, search, window list, session list/info/detach, team, identify"]
   MATCH --> F3["parked until a reply<br/>pane, copy, paste, export, terminal survey, session self/handover"]
   MATCH --> F4["desktop window lifecycle<br/>window new/open/rm/hide"]
@@ -137,7 +138,7 @@ One case is recoverable. A devserver can restore a terminal in a tenant mounted 
 
 ## Command availability by tenant
 
-The control socket serves two tenant kinds, a workspace and the standalone terminal, and a command's availability follows from what it needs. The server enforces it in one chokepoint, so the policy is table-testable and reaches every client at once. Commands that act on terminals, panes, the clipboard, uploads and downloads, client sessions and the window registry run on both. `open PATH` and `terminal new PATH` need a served filesystem. The graph, search, export, leadership handover and every `terminal team` form need a workspace and refuse on a standalone terminal with one message family. The desktop window verbs are a separate axis: `new`, `open` and `hide` need the embedded desktop host's bridge, while `rm` works headless. `cs tunnel` needs a devserver viewed by chan-desktop or the phone app; the desktop's embedded host refuses it. No environment variable distinguishes the two tenants; a workspace-only command's refusal is the check. The lists are in `cs --help`.
+The control socket serves two tenant kinds, a workspace and the standalone terminal, and a command's availability follows from what it needs. The server enforces it in one chokepoint, so the policy is table-testable and reaches every client at once. Commands that act on terminals, panes, VNC tabs (`open` of a `vnc://` or `vnc+unix://` target), the clipboard, uploads and downloads, client sessions and the window registry run on both. `open PATH` and `terminal new PATH` need a served filesystem. The graph, search, export, leadership handover and every `terminal team` form need a workspace and refuse on a standalone terminal with one message family. The desktop window verbs are a separate axis: `new`, `open` and `hide` need the embedded desktop host's bridge, while `rm` works headless. `cs tunnel` needs a devserver viewed by chan-desktop or the phone app; the desktop's embedded host refuses it. No environment variable distinguishes the two tenants; a workspace-only command's refusal is the check. The lists are in `cs --help`.
 
 ## Client sessions and leadership
 

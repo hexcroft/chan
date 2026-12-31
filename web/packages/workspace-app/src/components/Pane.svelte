@@ -76,6 +76,7 @@
   import CommandIcon from "@lucide/svelte/icons/command";
   import LayoutGrid from "@lucide/svelte/icons/layout-grid";
   import KeyRound from "@lucide/svelte/icons/key-round";
+  import Monitor from "@lucide/svelte/icons/monitor";
   import Network from "@lucide/svelte/icons/network";
   import Palette from "@lucide/svelte/icons/palette";
   import Pause from "@lucide/svelte/icons/pause";
@@ -148,6 +149,8 @@
   import { applyPageWidthToElement, pageWidth } from "../state/pageWidth.svelte";
   import { windowCaps } from "../state/windowCaps";
   import { terminalLayer } from "../state/terminalDock.svelte";
+  import { vncLayer } from "../state/vncDock.svelte";
+  import { vncConnectionState } from "../state/vnc.svelte";
   import { paneBodyDropZone, type PaneBodyDropZone } from "../state/paneDropZone";
   import {
     commandById,
@@ -646,6 +649,7 @@
     "app.slides.new": Presentation,
     "app.terminal.teamWork": Users,
     "app.terminal.toggle": Terminal,
+    "app.vnc.open": Monitor,
   };
   const appRows: AppRow[] = Object.entries(APP_ROW_ICONS)
     .map(([id, icon]) => ({ id, title: commandTitle(id), icon }))
@@ -949,6 +953,7 @@
       case "graph":
       case "browser":
       case "dashboard":
+      case "vnc":
         return { kind: t.kind, ser: crossWindowTabSnapshot(t) };
       default: {
         // Exhaustiveness, deliberately not a fallback: a NEW tab kind must
@@ -1043,7 +1048,8 @@
     if (
       parsed.kind === "graph" ||
       parsed.kind === "browser" ||
-      parsed.kind === "dashboard"
+      parsed.kind === "dashboard" ||
+      parsed.kind === "vnc"
     ) {
       if (!parsed.ser) return false;
       return adoptCrossWindowTab(pane.id, parsed.ser) !== null;
@@ -1588,7 +1594,7 @@
       if (e.button === 0 && (e.target as Element | null)?.closest(".dead-zone")) {
         e.preventDefault();
         setActivePane(pane.id);
-        if (active?.kind === "terminal" || active?.kind === "file" || active?.kind === "browser") bumpTabFocusPulse();
+        if (active?.kind === "terminal" || active?.kind === "file" || active?.kind === "browser" || active?.kind === "vnc") bumpTabFocusPulse();
         else if (!active) paneEl?.querySelector<HTMLElement>(".welcome")?.focus({ preventScroll: true });
       }
       // The browser blurs the current surface on a right press in empty
@@ -1653,7 +1659,7 @@
           clearPendingTerminalPress();
           selectTabInPane(pane.id, t.id);
           if (t.kind === "terminal") setTerminalActivity(t, false);
-          if (t.kind === "terminal" || t.kind === "file") bumpTabFocusPulse();
+          if (t.kind === "terminal" || t.kind === "file" || t.kind === "vnc") bumpTabFocusPulse();
         }}
         onmouseup={(e) => {
           if (e.button !== 0) return;
@@ -1665,7 +1671,7 @@
             // Keep that default so native tab dragstart still works.
             selectTabInPane(pane.id, t.id);
             setTerminalActivity(t, false);
-          } else if (t.kind === "file" || t.kind === "browser") {
+          } else if (t.kind === "file" || t.kind === "browser" || t.kind === "vnc") {
             // The press's default action focused the strip after the press
             // pulse; take the keyboard back to the surface.
             bumpTabFocusPulse();
@@ -1773,6 +1779,19 @@
             <span class="tab-icon" aria-hidden="true">
               <Blocks size={14} strokeWidth={1.75} />
             </span>
+          {:else if t.kind === "vnc"}
+            {@const vncState = vncConnectionState(t.id)}
+            <span class="tab-icon" aria-hidden="true">
+              <Monitor size={14} strokeWidth={1.75} />
+            </span>
+            <span
+              class="vnc-status-dot"
+              class:connected={vncState === "connected"}
+              class:connecting={vncState === "connecting" || vncState === "auth"}
+              data-vnc-dot={vncState}
+              title={`VNC: ${vncState}`}
+              aria-hidden="true"
+            ></span>
           {/if}
           <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
           <span
@@ -2118,9 +2137,11 @@
                           ? "dashboard"
                           : active?.kind === "extension"
                             ? `extension: ${active.extensionId}`
-                          : paneMode.tmux
-                            ? "terminal"
-                            : "no active tab"}
+                            : active?.kind === "vnc"
+                              ? "VNC"
+                              : paneMode.tmux
+                                ? "terminal"
+                                : "no active tab"}
               </div>
             {/if}
           </div>
@@ -2181,6 +2202,7 @@
           pointer-events: none` rule does the hiding).
         -->
     <div class="terminal-layer" {@attach terminalLayer(pane.id)}></div>
+    <div class="vnc-layer" {@attach vncLayer(pane.id)}></div>
         <!--
           File tabs are kept mounted for the same reason as terminals:
           unmounting destroys the CM6 EditorView, and on remount
@@ -2325,10 +2347,30 @@
     display: none;
   }
 
-  /* Docked terminals position against the pane body, as the tab bodies
-     beside them do, so the layer adds no box. */
-  .terminal-layer {
+  /* Docked terminals and VNC tabs position against the pane body, as the tab
+     bodies beside them do, so the layers add no box. */
+  .terminal-layer,
+  .vnc-layer {
     display: contents;
+  }
+
+  .vnc-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-secondary);
+    opacity: 0.45;
+  }
+
+  .vnc-status-dot.connected {
+    background: #22c55e;
+    opacity: 1;
+  }
+
+  .vnc-status-dot.connecting {
+    background: var(--warn-text, #d29922);
+    opacity: 1;
   }
 
   .pane {

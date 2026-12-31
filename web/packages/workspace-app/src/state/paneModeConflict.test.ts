@@ -345,6 +345,12 @@ const allCurrentTabFields = {
   ds: true,
   ar: true,
   xi: true,
+  vh: true,
+  vp: true,
+  vu: true,
+  vs: true,
+  vo: true,
+  vk: true,
 } satisfies Record<keyof SerTab, true>;
 
 const representativeTabs = {
@@ -419,6 +425,7 @@ const representativeTabs = {
   } as SerTab,
   d: { k: "d", a: 1, cs: 1, ds: [1], ar: true, dsi: "directory:docs", de: ["docs"], dc: ["notes"], iw: 320 } as SerTab,
   x: { k: "x", a: 1, xi: "calendar", n: "Calendar" } as SerTab,
+  v: { k: "v", a: 1, vh: "127.0.0.1", vp: 5900, vu: "/tmp/qemu.sock", vs: "a", vo: 1, vk: 0, n: "127.0.0.1:5900" } as SerTab,
 } satisfies Record<TabKind, SerTab>;
 
 const representativeLayout = {

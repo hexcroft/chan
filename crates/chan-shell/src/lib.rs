@@ -17,6 +17,7 @@
 mod control_dir;
 #[cfg(unix)]
 mod runtime_dir;
+mod vnc;
 mod window_title;
 mod wire;
 #[cfg(unix)]
@@ -32,6 +33,10 @@ pub use runtime_dir::{
 #[cfg(unix)]
 #[doc(hidden)]
 pub use runtime_dir::{isolate_runtime_dir_for_tests, set_runtime_dir_override};
+pub use vnc::{
+    is_vnc_uri, parse_vnc_uri, parse_vnc_uri_resolving_unix, validate_vnc_tcp_host,
+    validate_vnc_unix_path, VncTarget, DEFAULT_VNC_PORT, VNC_UNIX_URI_PREFIX, VNC_URI_PREFIX,
+};
 pub use window_title::captioned_window_title;
 pub use wire::{
     ControlRequest, ControlResponse, Identity, PaneOp, PaneSide, PastePrefer, ServeKind, SplitDir,

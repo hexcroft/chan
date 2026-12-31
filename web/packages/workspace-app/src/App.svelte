@@ -274,7 +274,7 @@
       // save.
       void node.theme;
       for (const t of allPaneTabs(node)) {
-        if (t.kind !== "extension") void t.inspectorWidth;
+        if (t.kind !== "extension" && t.kind !== "vnc") void t.inspectorWidth;
         if (t.kind === "file") void t.outlineWidth;
         if (t.kind === "terminal") {
           void t.title;
@@ -302,6 +302,10 @@
             void t.filters.folder;
           } else if (t.kind === "browser") {
             void t.inspectorOpen;
+          } else if (t.kind === "vnc") {
+            void t.scaleMode;
+            void t.viewOnly;
+            void t.keyBarOpen;
           } else {
             // Dashboard Details is tracked by the visibility effect below.
             // Keep observing tab-list mutations for the remaining kinds.
@@ -353,7 +357,7 @@
     for (const node of Object.values(layout.nodes)) {
       if (node.kind !== "leaf") continue;
       for (const tab of allPaneTabs(node)) {
-        if (tab.kind === "extension") continue;
+        if (tab.kind === "extension" || tab.kind === "vnc") continue;
         if (tab.kind === "dashboard") {
           void tab.indexingSelectedId;
         } else {
@@ -1675,6 +1679,8 @@
     // (EOF) to the shell. The shell exit collapses the tab through
     // the existing terminal-session lifecycle.
     if (active.kind === "terminal") return;
+    // VNC: leave Ctrl+D for the remote desktop guest.
+    if (active.kind === "vnc") return;
     // Excalidraw canvas: leave Ctrl+D for the board (its duplicate
     // chord off macOS). Only in canvas mode; source mode of the same
     // file closes the tab like any other editor.
@@ -1925,11 +1931,10 @@
         return;
       }
     }
-    // Extension commands register after the process catalog loads, so they
-    // cannot have compile-time switch cases. Resolve them through the same
-    // registry used by the launcher; this is also the path user-assigned
-    // extension shortcuts and native command dispatch take.
-    if (commandName.startsWith("extension.")) {
+    // Extension and VNC commands resolve through the command catalog so
+    // pane hamburger rows, user-assigned shortcuts, and host dispatch share
+    // one implementation with the launcher.
+    if (commandName.startsWith("extension.") || commandName.startsWith("app.vnc.")) {
       const command = allCommands().find((candidate) => candidate.id === commandName);
       if (command?.available(commandContext())) command.run();
     }

@@ -393,7 +393,7 @@ Save the complete manual to a file:
 "#;
 
 /// `cs open` long help (manpage head).
-pub(crate) const CS_OPEN: &str = r#"Open a path, directory, or chan://graph link in a window and side.
+pub(crate) const CS_OPEN: &str = r#"Open a path, directory, chan://graph link, or VNC target in a window.
 
 The tab opens in the background. --focus selects it and its pane. A
 background reopen of an open text file leaves its caret in place. A
@@ -412,6 +412,10 @@ in source mode. A path that does not exist yet is created as an empty
 file and opened, as long as its name is a text-class name. An argument
 starting with chan://graph? (the string a graph tab's "Copy graph link"
 produces) reopens that graph view instead of touching the filesystem.
+An argument starting with vnc:// (TCP host and optional port, default
+5900) or vnc+unix:// (a Unix domain socket path on Unix hosts) opens a
+new VNC client tab connected through the serving chan-server, in
+workspace and standalone terminal windows alike.
 
 A path inside the workspace opens in the target window, which defaults
 to $CHAN_WINDOW_ID; `--window`, `--pane`, and `--side a|b` select its
@@ -435,6 +439,10 @@ pub(crate) const CS_OPEN_AFTER: &str = r#"EXAMPLES:
     Opens the File Browser on the terminal's current directory.
   cs open data/rows.csv
     Opens the table view.
+  cs open vnc://127.0.0.1:5900
+    Opens a new VNC client tab connected to localhost port 5900.
+  cs open vnc+unix:///tmp/qemu.sock
+    Opens a new VNC client tab connected to a QEMU Unix socket.
   cs open notes/plan.md --window win-2 --pane pane-4 --side b
     Opens the note directly in pane-4 side B of win-2.
 
@@ -452,6 +460,14 @@ CAUTIONS:
   on screen. A stale pane id can still fail when the SPA dequeues it.
 
 CAVEATS:
+  VNC targets (`vnc://host[:port]` and `vnc+unix:///abs/path`) work in
+  workspace and standalone terminal windows alike, with no filesystem
+  required. Port defaults to 5900 and is always a TCP port number (no
+  display-number shorthand). Embedded credentials (`user:pass@`) are
+  refused; the tab prompts inline when the server requires auth. Each
+  open creates a new individual VNC tab. `vnc+unix://` requires a Unix
+  server host; relative Unix paths resolve against the caller's cwd.
+
   A file whose bytes are not text does not open in the editor: the
   File Browser opens on its directory with the file selected.
 

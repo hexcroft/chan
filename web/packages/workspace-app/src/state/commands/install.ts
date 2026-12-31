@@ -18,3 +18,4 @@ import "./graph";
 import "./panes";
 import "./paneTree";
 import "./extension";
+import "./vnc";

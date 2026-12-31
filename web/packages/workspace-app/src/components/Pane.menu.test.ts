@@ -148,6 +148,7 @@ describe("the pane's hamburger menu", () => {
       ...SPAWNERS,
       { choice: "app.terminal.profile", option: "bash" },
       { choice: "app.terminal.profile", option: "zsh" },
+      { command: "app.vnc.open" },
       ...COLOURS,
       { command: "app.pane.kill" },
     ]);
@@ -254,6 +255,7 @@ describe("New terminal's shell rows", () => {
         ...SPAWNERS,
         { choice: "app.terminal.profile", option: "bash" },
         { choice: "app.terminal.profile", option: "zsh" },
+        { command: "app.vnc.open" },
         { command: "app.pane.kill" },
       ]);
     } finally {

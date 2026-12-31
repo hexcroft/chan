@@ -87,6 +87,14 @@
     const root = el.closest('.terminal-tab');
     return root !== null && root.classList.contains('active');
   }
+  // True while the keyboard belongs to an active VNC tab, so Ctrl+F / Ctrl+G
+  // pass through to the remote guest instead of triggering page find.
+  function vncHasFocus() {
+    const el = document.activeElement;
+    if (!el || typeof el.closest !== 'function') return false;
+    const root = el.closest('.vnc-tab');
+    return root !== null && root.classList.contains('active');
+  }
   // True while a page-owned modal keyboard surface (Pane Tree or Hybrid Nav)
   // is active, so mobile yields pane/tab/reload chords regardless of where
   // focus currently sits behind it. Desktop mode never enters this branch.
@@ -279,14 +287,14 @@
         // still opens find for a file editor. Off-mac the terminal's find
         // chord is Ctrl+Shift+F, which the shift branch never claims.
         case 'KeyF':
-          if (terminalHasFocus()) return;
+          if (terminalHasFocus() || (!e.metaKey && vncHasFocus())) return;
           fire(e, 'app.find.open');
           return;
         // Find next. Ctrl+G is 0x07 to a focused shell, so the Ctrl form is
         // released there; Cmd+G keeps its claim, which is find navigation
         // for a file editor and is not a chord the shell reads.
         case 'KeyG':
-          if (!e.metaKey && terminalHasFocus()) return;
+          if (!e.metaKey && (terminalHasFocus() || vncHasFocus())) return;
           fire(e, 'app.find.next');
           return;
         // Cmd+I does NOT open Dashboard; it is reserved for the editor's

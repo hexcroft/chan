@@ -108,6 +108,19 @@ function sourceCodeProLicense(): Plugin {
   };
 }
 
+// Ship the MPL-2.0 licence notice for `@novnc/novnc`, which is bundled lazily
+// for VNC tabs. Same static-copy pattern as `sourceCodeProLicense`.
+function novncLicense(): Plugin {
+  return {
+    name: "novnc-license",
+    async writeBundle(options) {
+      if (!options.dir) return;
+      const src = join(dirname(require.resolve("@novnc/novnc")), "../LICENSE.txt");
+      await cp(src, join(options.dir, "static/licenses/novnc-MPL-2.0.txt"));
+    },
+  };
+}
+
 // Serve the URL of the terminal widget's lazily loaded chunk as the default
 // export of `virtual:ghostty-widget-url`. An engine may keep a failed module
 // import for the page's life (WebKit does), so the terminal loader asks for
@@ -246,7 +259,7 @@ function appHasOneTerminal(): Plugin {
 
 export default defineConfig({
   base: "./",
-  plugins: [svelte(), excalidrawFonts(), sourceCodeProLicense(), ghosttyWidgetUrl(), appHasOneTerminal()],
+  plugins: [svelte(), excalidrawFonts(), sourceCodeProLicense(), novncLicense(), ghosttyWidgetUrl(), appHasOneTerminal()],
   resolve: {
     alias: {
       "@chan/web-shared/command-deck": join(dirname(fileURLToPath(import.meta.url)), "../web-shared/src/command-deck/model.ts"),
@@ -269,6 +282,7 @@ export default defineConfig({
     // rebuilding the binary on every change.
     proxy: {
       "/api/terminal/ws": { target: "ws://127.0.0.1:8787", ws: true },
+      "/api/vnc/ws": { target: "ws://127.0.0.1:8787", ws: true },
       "/api": "http://127.0.0.1:8787",
       "/ws": { target: "ws://127.0.0.1:8787", ws: true },
     },

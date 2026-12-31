@@ -8,6 +8,7 @@
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import FileText from "@lucide/svelte/icons/file-text";
   import LinkIcon from "@lucide/svelte/icons/link";
+  import Monitor from "@lucide/svelte/icons/monitor";
   import Pencil from "@lucide/svelte/icons/pencil";
   import Radio from "@lucide/svelte/icons/radio";
   import Search from "@lucide/svelte/icons/search";
@@ -3474,7 +3475,7 @@
              ends. A refused entry stays in place, disabled, with its reason. -->
         {@const linkMenu = links.menu}
         {@const link = linkMenu.link}
-        {@const target = link.kind === "web" ? link.url : link.path}
+        {@const target = link.kind === "file" ? link.path : link.url}
         {@const clickChord = currentOS() === "mac" ? "\u2318 Click" : "Ctrl+Click"}
         <div class="action-list" use:takeLinkMenuFocus>
           {#if link.kind === "web" && link.host}
@@ -3484,7 +3485,7 @@
             </div>
           {/if}
           <div class="terminal-link-target">
-            <span>{link.kind === "web" ? "Link" : "Path"}</span>
+            <span>{link.kind === "file" ? "Path" : "Link"}</span>
             <span
               class="terminal-link-value"
               data-terminal-link-target={target}
@@ -3501,6 +3502,26 @@
             >
               <span class="mbtn-icon"><ExternalLink size={16} strokeWidth={1.75} aria-hidden="true" /></span>
               <span class="mbtn-label">Open in browser</span>
+              <span class="mbtn-chord">{clickChord}</span>
+            </button>
+            {#if link.refusal}
+              <div class="terminal-link-reason" data-terminal-link-reason>{link.refusal}</div>
+            {/if}
+            <button class="mbtn" role="menuitem" data-terminal-link-action="copy-link" onclick={() => links.copyTarget()}>
+              <span class="mbtn-icon"><LinkIcon size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <span class="mbtn-label">Copy link</span>
+              <span class="mbtn-chord"></span>
+            </button>
+          {:else if link.kind === "vnc"}
+            <button
+              class="mbtn"
+              role="menuitem"
+              data-terminal-link-action="open-vnc"
+              disabled={link.refusal !== null}
+              onclick={() => links.openInVnc()}
+            >
+              <span class="mbtn-icon"><Monitor size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <span class="mbtn-label">Open in VNC</span>
               <span class="mbtn-chord">{clickChord}</span>
             </button>
             {#if link.refusal}
