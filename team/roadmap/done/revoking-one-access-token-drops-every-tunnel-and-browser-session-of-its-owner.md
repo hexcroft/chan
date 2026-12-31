@@ -35,7 +35,7 @@ The pieces a narrower cut needs exist:
 On 2026-12-09 the owner settled both:
 
 1. **Sessions on the revoked devserver** end with its tunnel, which cannot come back once its token is revoked, so no session on that devserver outlives the cut ("yes revoking a token should revoke the browser sessions on that devserver; you recommended right").
-2. **Tokens without the tunnel scope** (the desktop's and the phones' sign-in tokens, revoked or given back) are to be narrowed by the same rule, so that revoking one ends only the sessions it opened, in a row of its own in v0.140.0, [revoking a desktop's or phone's sign-in token drops every tunnel and session of its owner](../v0.140.0/revoking-a-desktops-or-phones-sign-in-token-drops-every-tunnel-and-session-of-its-owner.md) ("let's do b but let's then move this as an item to v0.140 and we keep v0.139 lean"). This row leaves their cut as it is.
+2. **Tokens without the tunnel scope** (the desktop's and the phones' sign-in tokens, revoked or given back) are to be narrowed by the same rule, so that revoking one ends only the sessions it opened, in a row of its own in v0.140.0, [revoking a desktop's or phone's sign-in token drops every tunnel and session of its owner](revoking-a-desktops-or-phones-sign-in-token-drops-every-tunnel-and-session-of-its-owner.md) ("let's do b but let's then move this as an item to v0.140 and we keep v0.139 lean"). This row leaves their cut as it is.
 
 ## Implementation boundaries
 

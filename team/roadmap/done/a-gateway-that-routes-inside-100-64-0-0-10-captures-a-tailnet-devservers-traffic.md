@@ -1,6 +1,6 @@
 # A gateway that routes inside 100.64.0.0/10 captures a tailnet devserver's traffic
 
-Status: built and landed on local `main` at `c56166dc6` (`4ebaf3bfe`) on 2026-12-31. `packaging/gateway/scripts/configure.sh` now emits a non-fatal warning on stderr whenever an existing replaced or newly configured `WIREGUARD_POOL_V4` or `WIREGUARD_ALLOWED_IPS` entry overlaps Tailscale's `100.64.0.0/10` range (covering exact matches, sub-CIDRs, supernets, non-strict host bits, mixed IPv4/IPv6 lists, and clean adjacent boundaries), verified by `packaging/gateway/scripts/test-packaging-isolation.sh` (`make shell-check`, `make gateway-version-pin-check`, `make gateway-packaging-isolation-test` green). The consequence and retained post-disconnect protection are documented in `gateway/README.md` and `mobile/design.md`. Earlier history: accepted for v0.138.0 on 2026-12-04, carried through v0.139.0 to v0.140.0 on 2026-12-09.
+Status: shipped in v0.140.0; closed at [v0.140.0](../../release/release-v0.140.0.md). Prior status: built and landed on local `main` at `c56166dc6` (`4ebaf3bfe`) on 2026-12-31. `packaging/gateway/scripts/configure.sh` now emits a non-fatal warning on stderr whenever an existing replaced or newly configured `WIREGUARD_POOL_V4` or `WIREGUARD_ALLOWED_IPS` entry overlaps Tailscale's `100.64.0.0/10` range (covering exact matches, sub-CIDRs, supernets, non-strict host bits, mixed IPv4/IPv6 lists, and clean adjacent boundaries), verified by `packaging/gateway/scripts/test-packaging-isolation.sh` (`make shell-check`, `make gateway-version-pin-check`, `make gateway-packaging-isolation-test` green). The consequence and retained post-disconnect protection are documented in `gateway/README.md` and `mobile/design.md`. Earlier history: accepted for v0.138.0 on 2026-12-04, carried through v0.139.0 to v0.140.0 on 2026-12-09.
 
 ## What is asked
 
@@ -15,5 +15,3 @@ A person who runs a self-hosted gateway and also reaches devservers over Tailsca
 ## Acceptance
 
 - The gateway's configure step warns when a pool or routed CIDR overlaps 100.64.0.0/10; the gateway and phone docs state the consequence. Optionally, a device reading of the proxy's route log for a direct poll with an overlapping gateway connected.
-
-Next: landed.

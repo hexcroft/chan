@@ -32,8 +32,8 @@ android {
         applicationId = "app.chan.android"
         minSdk = 28
         targetSdk = 35
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "139000").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.139.0")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "140000").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.140.0")
     }
     if (signingConfigured) {
         signingConfigs.create("release") {

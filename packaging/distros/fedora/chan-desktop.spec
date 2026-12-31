@@ -9,7 +9,7 @@
 # and conflicts with the chan package instead of depending on it.
 
 %global debug_package %{nil}
-%global upstream_version 0.139.0
+%global upstream_version 0.140.0
 
 Name:           chan-desktop
 Version:        %(echo %{upstream_version} | tr - '~')
@@ -118,6 +118,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/chan-term.desktop
 %{_userunitdir}/chan-devserver.service
 
 %changelog
+* Thu Dec 31 2026 Hexcroft <chan@hexcroft.com> - 0.140.0-1
+- Update to 0.140.0.
+
 * Mon Dec 14 2026 Hexcroft <chan@hexcroft.com> - 0.139.0-1
 - Update to 0.139.0.
 
