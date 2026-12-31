@@ -1,11 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chan_tunnel_proto::gateway_assertion::ClientType;
 use chrono::{DateTime, Utc};
 use devserver_control_proto::BrowserSessionRow;
+use gateway_common::devserver_gate::ENTRY_CLOCK_SKEW_SECONDS;
 use rand::RngCore;
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, Notify};
@@ -72,15 +73,14 @@ pub struct SessionPrincipal {
 
 /// One opaque proxy session.
 ///
-/// The client type is an attribute of the session, not part of its
-/// principal: a user's desktop session and browser session on the same
-/// devserver are one principal, so they share the principal's session
-/// quota and extension bindings, and every revocation that reaches the
-/// principal reaches both.
+/// Different sign-ins for a principal share its quota. The sign-in token
+/// distinguishes which sessions and extension bindings a token cut reaches.
 #[derive(Clone)]
 pub struct SessionRecord {
     pub admin_session_id: Uuid,
     pub principal: SessionPrincipal,
+    /// The signed token ID, absent on browser and legacy entries.
+    pub token_id: Option<Uuid>,
     /// The client the entry credential that opened this session was minted
     /// for, signed into every assertion made under it.
     pub client: ClientType,
@@ -359,18 +359,15 @@ impl std::fmt::Debug for ExtensionTarget {
 /// can send no cookie, so the bound path carries the token instead, and the
 /// binding stands in for the session cookie on every request the frame makes.
 ///
-/// A binding belongs to its principal rather than to the session that minted
-/// it: an open extension tab keeps working when the same user signs in again
-/// before the minting session's hour runs out, just as the rest of that tab
-/// keeps working on the renewed cookie. It lives only while the principal has
-/// held a live session without a gap since it was minted, and any revocation
-/// that reaches the principal deletes it.
+/// A binding survives renewal only while the same principal and sign-in
+/// token have held a live session without a gap since it was minted.
 struct ExtensionBinding {
     verifier: [u8; BINDING_VERIFIER_BYTES],
     principal: SessionPrincipal,
+    token_id: Option<Uuid>,
     /// The client of the session whose frame navigation minted the binding.
     /// A bound request carries it while that client holds a live session for
-    /// the principal, and [`ClientType::Unknown`] otherwise, so a binding kept
+    /// this sign-in, and [`ClientType::Unknown`] otherwise, so a binding kept
     /// alive by another client's session never claims a client that neither
     /// opened the frame nor still holds a session.
     client: ClientType,
@@ -381,6 +378,10 @@ struct ExtensionBinding {
 }
 
 impl ExtensionBinding {
+    fn pending_drain(&self) -> bool {
+        self.cancellation.is_cancelled() && !self.operations.is_revoked_and_drained()
+    }
+
     fn revoke_authority(&self) {
         self.cancellation.cancel();
         self.operations.revoke(close_deadline());
@@ -423,6 +424,10 @@ pub enum Revocation {
     Subject {
         subject_user_id: Uuid,
     },
+    Token {
+        subject_user_id: Uuid,
+        token_id: Uuid,
+    },
     SessionId {
         admin_session_id: Uuid,
     },
@@ -440,6 +445,8 @@ pub(crate) enum SessionEvent {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum IssueError {
+    #[error("entry expired before session issuance")]
+    EntryExpired,
     #[error("proxy session authority is suspended")]
     AuthoritySuspended,
     #[error("proxy session capacity reached")]
@@ -561,20 +568,26 @@ impl SessionStore {
         }
     }
 
+    /// Exchange a verified entry, rechecking its signed expiry under the
+    /// same lock that fences sessions during a revocation.
     pub fn issue(
         &self,
         principal: SessionPrincipal,
         client: ClientType,
+        token_id: Option<Uuid>,
+        entry_expires_at: i64,
     ) -> Result<IssuedSession, IssueError> {
+        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
         let wall_now = Utc::now();
-        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if entry_expires_at < wall_now.timestamp() - ENTRY_CLOCK_SKEW_SECONDS {
+            return Err(IssueError::EntryExpired);
+        }
         if state.authority_suspended {
             return Err(IssueError::AuthoritySuspended);
         }
         // Expiring first is also what keeps a binding from outliving a gap:
-        // a principal whose last session lapsed loses its bindings here,
-        // before a new session for it is inserted.
+        // a token whose last session lapsed loses its bindings here.
         self.expire_due(&mut state, now);
         if state.sessions.len() >= self.max_sessions {
             return Err(IssueError::AtCapacity);
@@ -603,6 +616,7 @@ impl SessionStore {
         let record = SessionRecord {
             admin_session_id: Uuid::new_v4(),
             principal,
+            token_id,
             client,
             created_at: now,
             expires_at: now + self.lifetime,
@@ -638,8 +652,8 @@ impl SessionStore {
         if !valid_session_id(id) {
             return None;
         }
-        let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
         let record = state.sessions.get(id)?.clone();
         // A revoked record remains resident until every admitted transport has
         // drained. Keeping the tombstone is what makes a retried controller
@@ -659,72 +673,59 @@ impl SessionStore {
         Some(record)
     }
 
-    /// Revoke every matching session and every extension binding of a
-    /// principal the revocation reaches. An admin-session revocation reaches
-    /// the principal of the session it names, so it also ends the bindings
-    /// that principal's other sessions keep alive: a revocation never leaves
-    /// an extension link usable.
+    /// An admin-session cut ends the named session and every binding that
+    /// another session of the same principal and token could keep alive.
     pub async fn revoke(&self, revocation: &Revocation) -> Result<usize, RevokeError> {
-        let (revoked, bindings) = {
-            let state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            let revoked = state
+        self.revoke_matching(revocation, false).await
+    }
+
+    pub async fn clear(&self) -> Result<usize, RevokeError> {
+        self.revoke_matching(&Revocation::All, true).await
+    }
+
+    /// Fence under the store lock so no matching session can mint a binding
+    /// between selection and cancellation. Drain outside the lock, leaving
+    /// tombstones on timeout so a retried command must wait for the drain.
+    async fn revoke_matching(
+        &self,
+        revocation: &Revocation,
+        suspend_issuance: bool,
+    ) -> Result<usize, RevokeError> {
+        let (selected, bindings) = {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            // Grace expiry must also block exchanges that captured a registry
+            // row before the tunnels were evicted.
+            if suspend_issuance {
+                state.authority_suspended = true;
+            }
+            let selected = state
                 .sessions
                 .iter()
                 .filter(|(_, record)| revocation.matches(record))
                 .map(|(id, record)| (id.clone(), record.clone()))
                 .collect::<Vec<_>>();
-            let principals = revoked
+            let bindings = state
+                .bindings
                 .iter()
-                .map(|(_, record)| &record.principal)
-                .collect::<HashSet<_>>();
-            let bindings = binding_handles(&state, |principal| {
-                revocation.matches_principal(principal) || principals.contains(principal)
-            });
-            (revoked, bindings)
-        };
-
-        self.finish_revocation(revoked, bindings).await
-    }
-
-    pub async fn clear(&self) -> Result<usize, RevokeError> {
-        let (cleared, bindings) = {
-            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            // Grace expiry is an authority boundary. Suspending issuance in
-            // the same critical section closes the race with an entry
-            // exchange that captured a registry row before tunnel eviction.
-            state.authority_suspended = true;
-            let cleared = state
-                .sessions
-                .iter()
-                .map(|(id, record)| (id.clone(), record.clone()))
+                .filter(|(_, binding)| match revocation {
+                    Revocation::SessionId { .. } => selected.iter().any(|(_, record)| {
+                        record.principal == binding.principal && record.token_id == binding.token_id
+                    }),
+                    _ => revocation.matches_scope(&binding.principal, binding.token_id),
+                })
+                .map(|(selector, binding)| {
+                    binding.revoke_authority();
+                    BindingHandle {
+                        selector: selector.clone(),
+                        operations: binding.operations.clone(),
+                    }
+                })
                 .collect::<Vec<_>>();
-            (cleared, binding_handles(&state, |_| true))
+            for (_, record) in &selected {
+                record.revoke_authority();
+            }
+            (selected, bindings)
         };
-
-        self.finish_revocation(cleared, bindings).await
-    }
-
-    /// The tail every revocation shares once its sessions and bindings are
-    /// selected: cancel, drain, then remove. It returns within
-    /// [`REVOCATION_DRAIN_TIMEOUT`] plus [`ABORTED_DRAIN_TIMEOUT`], 2.5 s in
-    /// production. A drain that times out returns before anything is
-    /// removed, so the cancelled records and bindings stay in the store as
-    /// the tombstone a retried revocation must find.
-    async fn finish_revocation(
-        &self,
-        selected: Vec<(String, SessionRecord)>,
-        bindings: Vec<BindingHandle>,
-    ) -> Result<usize, RevokeError> {
-        // Bindings first: a request resolving a binding between the two steps
-        // then meets a cancelled binding rather than one whose sessions just
-        // went dead, which it would discard instead of leaving the tombstone
-        // a retried command must find.
-        for binding in &bindings {
-            binding.revoke_authority();
-        }
-        for (_, record) in &selected {
-            record.revoke_authority();
-        }
         // A bridge has until its drain deadline to send its Close and end,
         // and is aborted there; the tail is for aborted tasks to drop.
         let deadline = close_deadline() + ABORTED_DRAIN_TIMEOUT;
@@ -753,21 +754,20 @@ impl SessionStore {
         Ok(selected.len())
     }
 
-    /// Bind an extension link to `principal`, which must hold a live session,
-    /// for the client of the session that asked, and answer the token for the
-    /// bound path.
+    /// Mint a bound path only if the session that requested it is still live.
     pub fn bind_extension(
         &self,
-        principal: &SessionPrincipal,
-        client: ClientType,
+        issuer: &SessionRecord,
         target: ExtensionTarget,
     ) -> Result<String, BindError> {
-        let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
         self.expire_due(&mut state, now);
-        if live_session(&state, principal, now).is_none() {
-            return Err(BindError::NoLiveSession);
-        }
+        let principal = &issuer.principal;
+        let client = live_sessions(&state, principal, issuer.token_id, now)
+            .find(|record| Arc::ptr_eq(&record.operations, &issuer.operations))
+            .ok_or(BindError::NoLiveSession)?
+            .client;
         if self.max_bindings_per_principal == 0 {
             return Err(BindError::AtCapacity);
         }
@@ -782,13 +782,13 @@ impl SessionStore {
                     state
                         .bindings
                         .get(selector)
+                        .filter(|binding| !binding.pending_drain())
                         .map(|binding| (binding.last_used, selector.clone()))
                 })
                 .min();
-            if let Some((_, selector)) = evicted {
-                if let Some(binding) = remove_binding(&mut state, &selector) {
-                    binding.revoke_authority();
-                }
+            let (_, selector) = evicted.ok_or(BindError::AtCapacity)?;
+            if let Some(binding) = remove_binding(&mut state, &selector) {
+                binding.revoke_authority();
             }
         } else if state.bindings.len() >= self.max_bindings {
             return Err(BindError::AtCapacity);
@@ -813,6 +813,7 @@ impl SessionStore {
             ExtensionBinding {
                 verifier,
                 principal: principal.clone(),
+                token_id: issuer.token_id,
                 client,
                 target,
                 last_used: now,
@@ -825,25 +826,28 @@ impl SessionStore {
 
     /// Resolve a bound path's token to its target and the principal's
     /// authority for one request, or `None` when the token names no live
-    /// binding. A binding whose principal no longer holds a live session is
+    /// binding. A binding whose sign-in no longer holds a live session is
     /// deleted here, so it cannot come back when that user signs in again.
     pub fn resolve_extension_binding(&self, token: &str) -> Option<ResolvedBinding> {
         let (selector, verifier) = split_binding_token(token)?;
-        let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
         let binding = state.bindings.get(selector)?;
         if !bool::from(binding.verifier[..].ct_eq(&verifier[..]))
             || binding.cancellation.is_cancelled()
         {
             return None;
         }
-        let Some(session) = live_session(&state, &binding.principal, now).cloned() else {
+        let Some(session) = live_sessions(&state, &binding.principal, binding.token_id, now)
+            .max_by_key(|record| record.expires_at)
+            .cloned()
+        else {
             if let Some(binding) = remove_binding(&mut state, selector) {
                 binding.revoke_authority();
             }
             return None;
         };
-        let client = if live_sessions(&state, &binding.principal, now)
+        let client = if live_sessions(&state, &binding.principal, binding.token_id, now)
             .any(|record| record.client == binding.client)
         {
             binding.client
@@ -857,6 +861,7 @@ impl SessionStore {
             authorization: SessionRecord {
                 admin_session_id: session.admin_session_id,
                 principal: binding.principal.clone(),
+                token_id: binding.token_id,
                 client,
                 created_at: session.created_at,
                 expires_at: session.expires_at,
@@ -929,13 +934,11 @@ impl Revocation {
     fn matches(&self, record: &SessionRecord) -> bool {
         match self {
             Self::SessionId { admin_session_id } => record.admin_session_id == *admin_session_id,
-            _ => self.matches_principal(&record.principal),
+            _ => self.matches_scope(&record.principal, record.token_id),
         }
     }
 
-    /// Whether the revocation names `principal` by its own fields. An
-    /// admin-session revocation names a session, never a principal.
-    fn matches_principal(&self, principal: &SessionPrincipal) -> bool {
+    fn matches_scope(&self, principal: &SessionPrincipal, token: Option<Uuid>) -> bool {
         match self {
             Self::Exact {
                 subject_user_id,
@@ -953,6 +956,10 @@ impl Revocation {
                 principal.owner_user_id == *owner_user_id && principal.devserver_id == *devserver_id
             }
             Self::Subject { subject_user_id } => principal.subject_user_id == *subject_user_id,
+            Self::Token {
+                subject_user_id,
+                token_id,
+            } => principal.subject_user_id == *subject_user_id && token == Some(*token_id),
             Self::SessionId { .. } => false,
             Self::Owner { owner_user_id } => principal.owner_user_id == *owner_user_id,
             Self::All => true,
@@ -963,16 +970,10 @@ impl Revocation {
 /// What a revocation holds of a binding while it drains outside the lock.
 struct BindingHandle {
     selector: String,
-    cancellation: CancellationToken,
     operations: Arc<ActiveOperations>,
 }
 
 impl BindingHandle {
-    fn revoke_authority(&self) {
-        self.cancellation.cancel();
-        self.operations.revoke(close_deadline());
-    }
-
     /// Remove the binding this handle was taken from, and not a different
     /// binding that has since reused its selector.
     fn remove_from(&self, state: &mut SessionState) {
@@ -986,36 +987,11 @@ impl BindingHandle {
     }
 }
 
-fn binding_handles(
-    state: &SessionState,
-    mut reached: impl FnMut(&SessionPrincipal) -> bool,
-) -> Vec<BindingHandle> {
-    state
-        .bindings
-        .iter()
-        .filter(|(_, binding)| reached(&binding.principal))
-        .map(|(selector, binding)| BindingHandle {
-            selector: selector.clone(),
-            cancellation: binding.cancellation.clone(),
-            operations: binding.operations.clone(),
-        })
-        .collect()
-}
-
-/// The principal's live session with the latest expiry, the one a bound
-/// request's transport is allowed to outlast least.
-fn live_session<'a>(
-    state: &'a SessionState,
-    principal: &SessionPrincipal,
-    now: Instant,
-) -> Option<&'a SessionRecord> {
-    live_sessions(state, principal, now).max_by_key(|record| record.expires_at)
-}
-
-/// Every session of the principal that is neither revoked nor expired.
+/// Every session of this sign-in that is neither revoked nor expired.
 fn live_sessions<'a>(
     state: &'a SessionState,
     principal: &SessionPrincipal,
+    token_id: Option<Uuid>,
     now: Instant,
 ) -> impl Iterator<Item = &'a SessionRecord> {
     state
@@ -1024,7 +1000,11 @@ fn live_sessions<'a>(
         .into_iter()
         .flatten()
         .filter_map(|id| state.sessions.get(id))
-        .filter(move |record| !record.cancellation.is_cancelled() && record.expires_at > now)
+        .filter(move |record| {
+            record.token_id == token_id
+                && !record.cancellation.is_cancelled()
+                && record.expires_at > now
+        })
 }
 
 fn take_expired(state: &mut SessionState, now: Instant) -> Vec<SessionRecord> {
@@ -1043,7 +1023,7 @@ fn take_expired(state: &mut SessionState, now: Instant) -> Vec<SessionRecord> {
             continue;
         };
         // A retry must still see a timed-out transport, including one admitted
-        // through an extension binding of this principal.
+        // through an extension binding of this sign-in.
         if record.cancellation.is_cancelled()
             && (!record.operations.is_revoked_and_drained()
                 || state
@@ -1054,8 +1034,7 @@ fn take_expired(state: &mut SessionState, now: Instant) -> Vec<SessionRecord> {
                             .iter()
                             .filter_map(|selector| state.bindings.get(selector))
                             .any(|binding| {
-                                binding.cancellation.is_cancelled()
-                                    && !binding.operations.is_revoked_and_drained()
+                                binding.token_id == record.token_id && binding.pending_drain()
                             })
                     }))
         {
@@ -1075,6 +1054,7 @@ fn browser_session_row(record: &SessionRecord) -> BrowserSessionRow {
     BrowserSessionRow {
         admin_session_id: record.admin_session_id,
         subject_user_id: record.principal.subject_user_id,
+        token_id: record.token_id,
         owner_user_id: record.principal.owner_user_id,
         devserver_id: record.principal.devserver_id.clone(),
         created_at: record.created_at_wall,
@@ -1082,9 +1062,8 @@ fn browser_session_row(record: &SessionRecord) -> BrowserSessionRow {
     }
 }
 
-/// Remove a session. When it was its principal's last, the principal's
-/// extension bindings go with it: a binding never survives a moment in which
-/// its user held no session.
+/// No binding can outlive a gap in its sign-in's live sessions. A pending
+/// drain stays visible to retried revocations even after the last session.
 fn remove_session(state: &mut SessionState, id: &str) -> Option<SessionRecord> {
     let record = state.sessions.remove(id)?;
     decrement_count(&mut state.subject_counts, &record.principal.subject_user_id);
@@ -1097,12 +1076,22 @@ fn remove_session(state: &mut SessionState, id: &str) -> Option<SessionRecord> {
     };
     if last {
         state.principal_sessions.remove(&record.principal);
+    }
+    if live_sessions(state, &record.principal, record.token_id, Instant::now())
+        .next()
+        .is_none()
+    {
         for selector in state
             .principal_bindings
             .get(&record.principal)
             .cloned()
             .unwrap_or_default()
         {
+            if state.bindings.get(&selector).is_some_and(|binding| {
+                binding.token_id != record.token_id || binding.pending_drain()
+            }) {
+                continue;
+            }
             if let Some(binding) = remove_binding(state, &selector) {
                 binding.revoke_authority();
             }
@@ -1181,6 +1170,16 @@ fn split_binding_token(token: &str) -> Option<(&str, [u8; BINDING_VERIFIER_BYTES
 mod tests {
     use super::*;
 
+    impl SessionStore {
+        fn issue_legacy(
+            &self,
+            principal: SessionPrincipal,
+            client: ClientType,
+        ) -> Result<IssuedSession, IssueError> {
+            self.issue(principal, client, None, i64::MAX)
+        }
+    }
+
     fn principal(subject: u128, owner: u128, devserver_id: &str) -> SessionPrincipal {
         SessionPrincipal {
             subject_user_id: Uuid::from_u128(subject),
@@ -1194,10 +1193,10 @@ mod tests {
     fn issue_uses_unguessable_opaque_ids_and_preserves_authority() {
         let store = SessionStore::new(2, Duration::from_secs(60));
         let first = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let second = store
-            .issue(principal(2, 20, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(2, 20, "dev-b"), ClientType::Browser)
             .expect("issue");
 
         assert_eq!(first.id().len(), SESSION_ID_BYTES * 2);
@@ -1213,12 +1212,12 @@ mod tests {
     fn capacity_refuses_without_evicting_a_live_session() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
 
         assert_eq!(
             store
-                .issue(principal(2, 20, "dev-b"), ClientType::Browser)
+                .issue_legacy(principal(2, 20, "dev-b"), ClientType::Browser)
                 .err(),
             Some(IssueError::AtCapacity)
         );
@@ -1229,18 +1228,18 @@ mod tests {
     fn one_subject_cannot_exhaust_global_session_capacity() {
         let store = SessionStore::with_quotas(6, Duration::from_secs(60), 2, 2);
         let attacker = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("first");
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("second");
         assert_eq!(
             store
-                .issue(principal(1, 20, "dev-b"), ClientType::Browser)
+                .issue_legacy(principal(1, 20, "dev-b"), ClientType::Browser)
                 .err(),
             Some(IssueError::SubjectAtCapacity)
         );
-        let neighbor = store.issue(principal(2, 10, "dev-a"), ClientType::Browser);
+        let neighbor = store.issue_legacy(principal(2, 10, "dev-a"), ClientType::Browser);
         assert!(neighbor.is_ok(), "neighbor retains reserved capacity");
         assert!(store.lookup(attacker.id()).is_some());
     }
@@ -1249,19 +1248,19 @@ mod tests {
     fn one_principal_cannot_consume_a_subjects_whole_quota() {
         let store = SessionStore::with_quotas(6, Duration::from_secs(60), 4, 2);
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("first");
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("second");
         assert_eq!(
             store
-                .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+                .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
                 .err(),
             Some(IssueError::PrincipalAtCapacity)
         );
         assert!(store
-            .issue(principal(1, 10, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-b"), ClientType::Browser)
             .is_ok());
     }
 
@@ -1269,11 +1268,11 @@ mod tests {
     async fn revocation_releases_subject_and_principal_quotas() {
         let store = SessionStore::with_quotas(6, Duration::from_secs(60), 1, 1);
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("first");
         assert_eq!(
             store
-                .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+                .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
                 .err(),
             Some(IssueError::SubjectAtCapacity)
         );
@@ -1286,7 +1285,7 @@ mod tests {
             Ok(1)
         );
         assert!(store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .is_ok());
     }
 
@@ -1294,7 +1293,7 @@ mod tests {
     fn lookup_rejects_noncanonical_ids() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
 
         assert!(store.lookup("").is_none());
@@ -1307,7 +1306,7 @@ mod tests {
     async fn expiry_fails_closed_and_cancels_active_streams() {
         let store = SessionStore::new(1, Duration::from_secs(30));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let cancellation = issued.record.cancellation.clone();
 
@@ -1322,12 +1321,12 @@ mod tests {
     async fn issue_prunes_only_due_expiry_index_entries_before_capacity_check() {
         let store = SessionStore::new(1, Duration::from_secs(30));
         let expired = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         tokio::time::advance(Duration::from_secs(31)).await;
 
         let replacement = store
-            .issue(principal(2, 20, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(2, 20, "dev-b"), ClientType::Browser)
             .expect("expired capacity is reclaimed");
         assert!(expired.record.cancellation.is_cancelled());
         assert!(store.lookup(replacement.id()).is_some());
@@ -1338,7 +1337,7 @@ mod tests {
     async fn revocation_leaves_harmless_stale_expiry_index_entries() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let removed = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         assert_eq!(
             store
@@ -1349,7 +1348,7 @@ mod tests {
             Ok(1)
         );
         let replacement = store
-            .issue(principal(2, 20, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(2, 20, "dev-b"), ClientType::Browser)
             .expect("stale expiry entry does not consume capacity");
         assert!(removed.record.cancellation.is_cancelled());
         assert!(store.lookup(replacement.id()).is_some());
@@ -1359,13 +1358,13 @@ mod tests {
     async fn exact_revoke_cannot_cross_owner_or_devserver() {
         let store = SessionStore::new(4, Duration::from_secs(60));
         let target = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let other_owner = store
-            .issue(principal(1, 20, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 20, "dev-a"), ClientType::Browser)
             .expect("issue");
         let other_devserver = store
-            .issue(principal(1, 10, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-b"), ClientType::Browser)
             .expect("issue");
 
         let revoked = store
@@ -1389,65 +1388,41 @@ mod tests {
     async fn devserver_revoke_cuts_owner_and_grantees_on_target_devserver_only() {
         let store = SessionStore::new(10, Duration::from_secs(60));
         let owner_browser = store
-            .issue(principal(10, 10, "dev-1"), ClientType::Browser)
+            .issue_legacy(principal(10, 10, "dev-1"), ClientType::Browser)
             .expect("issue");
         let owner_desktop = store
-            .issue(principal(10, 10, "dev-1"), ClientType::Desktop)
+            .issue_legacy(principal(10, 10, "dev-1"), ClientType::Desktop)
             .expect("issue");
         let grantee_browser = store
-            .issue(principal(20, 10, "dev-1"), ClientType::Browser)
+            .issue_legacy(principal(20, 10, "dev-1"), ClientType::Browser)
             .expect("issue");
         let owner_other_devserver = store
-            .issue(principal(10, 10, "dev-2"), ClientType::Browser)
+            .issue_legacy(principal(10, 10, "dev-2"), ClientType::Browser)
             .expect("issue");
         let owner_as_grantee = store
-            .issue(principal(10, 30, "dev-3"), ClientType::Browser)
+            .issue_legacy(principal(10, 30, "dev-3"), ClientType::Browser)
             .expect("issue");
         let other_owner_same_devserver = store
-            .issue(principal(30, 30, "dev-1"), ClientType::Browser)
+            .issue_legacy(principal(30, 30, "dev-1"), ClientType::Browser)
             .expect("issue");
 
         let owner_browser_binding = store
-            .bind_extension(
-                &principal(10, 10, "dev-1"),
-                ClientType::Browser,
-                target('a'),
-            )
+            .bind_extension(&owner_browser.record, target('a'))
             .expect("bind");
         let owner_desktop_binding = store
-            .bind_extension(
-                &principal(10, 10, "dev-1"),
-                ClientType::Desktop,
-                target('b'),
-            )
+            .bind_extension(&owner_desktop.record, target('b'))
             .expect("bind");
         let grantee_binding = store
-            .bind_extension(
-                &principal(20, 10, "dev-1"),
-                ClientType::Browser,
-                target('c'),
-            )
+            .bind_extension(&grantee_browser.record, target('c'))
             .expect("bind");
         let owner_other_binding = store
-            .bind_extension(
-                &principal(10, 10, "dev-2"),
-                ClientType::Browser,
-                target('d'),
-            )
+            .bind_extension(&owner_other_devserver.record, target('d'))
             .expect("bind");
         let owner_as_grantee_binding = store
-            .bind_extension(
-                &principal(10, 30, "dev-3"),
-                ClientType::Browser,
-                target('e'),
-            )
+            .bind_extension(&owner_as_grantee.record, target('e'))
             .expect("bind");
         let other_owner_binding = store
-            .bind_extension(
-                &principal(30, 30, "dev-1"),
-                ClientType::Browser,
-                target('f'),
-            )
+            .bind_extension(&other_owner_same_devserver.record, target('f'))
             .expect("bind");
 
         let revoked = store
@@ -1489,16 +1464,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_id_cut_fences_only_the_named_sign_ins_bindings() {
+        let store = SessionStore::new(8, Duration::from_secs(60));
+        let phone_id = Uuid::new_v4();
+        let issue = |token_id| {
+            store
+                .issue(
+                    principal(1, 10, "dev-a"),
+                    ClientType::Mobile,
+                    Some(token_id),
+                    i64::MAX,
+                )
+                .unwrap()
+        };
+        let named = issue(phone_id);
+        let renewed = issue(phone_id);
+        let other = issue(Uuid::new_v4());
+        let bound = store.bind_extension(&renewed.record, target('a')).unwrap();
+        let sibling = store.bind_extension(&other.record, target('b')).unwrap();
+
+        assert_eq!(
+            store
+                .revoke(&Revocation::SessionId {
+                    admin_session_id: named.record.admin_session_id,
+                })
+                .await,
+            Ok(1)
+        );
+        assert!(store.lookup(named.id()).is_none());
+        assert!(store.lookup(renewed.id()).is_some());
+        assert!(store.resolve_extension_binding(&bound).is_none());
+        assert!(store.resolve_extension_binding(&sibling).is_some());
+        // The named session passed lookup before the cut. A still-live
+        // renewal must not let its delayed navigation mint a binding.
+        assert_eq!(
+            store.bind_extension(&named.record, target('c')),
+            Err(BindError::NoLiveSession)
+        );
+        assert!(store.bind_extension(&renewed.record, target('c')).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn binding_renewal_and_client_attribution_require_the_same_token() {
+        let store = SessionStore::new(8, Duration::from_secs(60));
+        let id = Uuid::new_v4();
+        let issue = |client, token_id| {
+            store
+                .issue(principal(1, 10, "dev-a"), client, Some(token_id), i64::MAX)
+                .unwrap()
+        };
+        let first = issue(ClientType::Mobile, id);
+        let bound = store.bind_extension(&first.record, target('a')).unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let renewal = issue(ClientType::Desktop, id);
+        tokio::time::advance(Duration::from_secs(15)).await;
+        let sibling = issue(ClientType::Mobile, Uuid::new_v4());
+        let other = store.bind_extension(&sibling.record, target('b')).unwrap();
+
+        tokio::time::advance(Duration::from_secs(16)).await;
+        let auth = store
+            .resolve_extension_binding(&bound)
+            .unwrap()
+            .authorization;
+        assert_eq!(auth.admin_session_id, renewal.record.admin_session_id);
+        assert_eq!(auth.token_id, Some(id));
+        assert_eq!(auth.client, ClientType::Unknown);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        store.prune_expired();
+        assert_eq!(store.binding_count(), 1);
+        assert!(auth.cancellation.is_cancelled());
+        issue(ClientType::Mobile, id);
+        assert!(store.resolve_extension_binding(&bound).is_none());
+        assert!(store.resolve_extension_binding(&other).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_lru_cannot_discard_a_timed_out_phone_drain() {
+        let store = SessionStore::new(16, Duration::from_secs(60));
+        let phone_id = Uuid::new_v4();
+        let phone = store
+            .issue(
+                principal(1, 10, "dev-a"),
+                ClientType::Mobile,
+                Some(phone_id),
+                i64::MAX,
+            )
+            .unwrap();
+        let frame = store.bind_extension(&phone.record, target('a')).unwrap();
+        let auth = store
+            .resolve_extension_binding(&frame)
+            .unwrap()
+            .authorization;
+        let held = auth.begin_operation().unwrap();
+        let revoke = Revocation::Token {
+            subject_user_id: Uuid::from_u128(1),
+            token_id: phone_id,
+        };
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let desktop = store
+            .issue(
+                principal(1, 10, "dev-a"),
+                ClientType::Desktop,
+                Some(Uuid::new_v4()),
+                i64::MAX,
+            )
+            .unwrap();
+        assert_eq!(store.revoke(&revoke).await, Err(RevokeError::DrainTimedOut));
+        assert!(auth.cancellation.is_cancelled());
+        assert!(auth.begin_operation().is_none());
+        assert!(phone.record.begin_operation().is_none());
+        for _ in 0..MAX_BINDINGS_PER_PRINCIPAL * 2 {
+            let fresh = store.bind_extension(&desktop.record, target('b')).unwrap();
+            assert!(store.resolve_extension_binding(&fresh).is_some());
+        }
+        assert_eq!(store.binding_count(), MAX_BINDINGS_PER_PRINCIPAL);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        store.prune_expired();
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.revoke(&revoke).await, Err(RevokeError::DrainTimedOut));
+        drop(held);
+        assert_eq!(store.revoke(&revoke).await, Ok(1));
+        assert_eq!(store.binding_count(), MAX_BINDINGS_PER_PRINCIPAL - 1);
+        assert!(store.lookup(desktop.id()).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn token_retries_find_undrained_bindings_even_without_a_session() {
+        let store = SessionStore::with_binding_quotas(4, Duration::from_secs(60), 4, 1);
+        let token_id = Uuid::new_v4();
+        let phone = store
+            .issue(
+                principal(1, 10, "dev-a"),
+                ClientType::Mobile,
+                Some(token_id),
+                i64::MAX,
+            )
+            .unwrap();
+        let desktop = store
+            .issue(
+                principal(1, 10, "dev-a"),
+                ClientType::Desktop,
+                Some(Uuid::new_v4()),
+                i64::MAX,
+            )
+            .unwrap();
+        let frame = store.bind_extension(&phone.record, target('a')).unwrap();
+        let held = store
+            .resolve_extension_binding(&frame)
+            .unwrap()
+            .authorization
+            .begin_operation()
+            .unwrap();
+        let revoke = Revocation::Token {
+            subject_user_id: Uuid::from_u128(1),
+            token_id,
+        };
+        assert_eq!(
+            store
+                .revoke(&Revocation::Token {
+                    subject_user_id: Uuid::from_u128(2),
+                    token_id
+                })
+                .await,
+            Ok(0)
+        );
+        assert!(store.resolve_extension_binding(&frame).is_some());
+        assert_eq!(store.revoke(&revoke).await, Err(RevokeError::DrainTimedOut));
+        remove_session(&mut store.inner.lock().unwrap(), phone.id()).unwrap();
+        assert_eq!(
+            store.bind_extension(&desktop.record, target('b')),
+            Err(BindError::AtCapacity)
+        );
+        assert_eq!(store.revoke(&revoke).await, Err(RevokeError::DrainTimedOut));
+        drop(held);
+        assert_eq!(store.revoke(&revoke).await, Ok(0));
+        assert_eq!(store.binding_count(), 0);
+        assert!(store.bind_extension(&desktop.record, target('b')).is_ok());
+    }
+
+    #[tokio::test]
     async fn subject_revoke_cancels_every_matching_session_only() {
         let store = SessionStore::new(4, Duration::from_secs(60));
         let first = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let second = store
-            .issue(principal(1, 20, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(1, 20, "dev-b"), ClientType::Browser)
             .expect("issue");
         let untouched = store
-            .issue(principal(2, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(2, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
 
         assert_eq!(
@@ -1519,13 +1673,13 @@ mod tests {
     async fn admin_owner_and_all_revocations_target_redacted_inventory_ids() {
         let store = SessionStore::new(6, Duration::from_secs(60));
         let first = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let second = store
-            .issue(principal(2, 10, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(2, 10, "dev-b"), ClientType::Browser)
             .expect("issue");
         let third = store
-            .issue(principal(3, 20, "dev-c"), ClientType::Browser)
+            .issue_legacy(principal(3, 20, "dev-c"), ClientType::Browser)
             .expect("issue");
         let cookie_id = first.id().to_string();
         let admin_id = first.record.admin_session_id;
@@ -1564,10 +1718,10 @@ mod tests {
     async fn clear_cancels_and_drains_every_session_for_fail_closed_control_loss() {
         let store = SessionStore::new(2, Duration::from_secs(60));
         let first = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let second = store
-            .issue(principal(2, 20, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(2, 20, "dev-b"), ClientType::Browser)
             .expect("issue");
 
         assert_eq!(store.clear().await, Ok(2));
@@ -1576,13 +1730,13 @@ mod tests {
         assert!(store.is_empty());
         assert_eq!(
             store
-                .issue(principal(3, 30, "dev-c"), ClientType::Browser)
+                .issue_legacy(principal(3, 30, "dev-c"), ClientType::Browser)
                 .err(),
             Some(IssueError::AuthoritySuspended)
         );
         store.resume_authority();
         assert!(store
-            .issue(principal(3, 30, "dev-c"), ClientType::Browser)
+            .issue_legacy(principal(3, 30, "dev-c"), ClientType::Browser)
             .is_ok());
     }
 
@@ -1590,7 +1744,7 @@ mod tests {
     async fn control_loss_clear_retains_a_tombstone_until_transport_drain_is_proven() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let operation = issued
             .record
@@ -1644,10 +1798,10 @@ mod tests {
     async fn exact_revoke_force_aborts_nonreading_http_bridge_before_ack() {
         let store = SessionStore::new(2, Duration::from_secs(60));
         let target = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let untouched = store
-            .issue(principal(2, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(2, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
         blocked_transport(
@@ -1677,10 +1831,10 @@ mod tests {
     async fn subject_revoke_force_aborts_nonreading_websocket_bridges_before_ack() {
         let store = SessionStore::new(3, Duration::from_secs(60));
         let first = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let second = store
-            .issue(principal(1, 20, "dev-b"), ClientType::Browser)
+            .issue_legacy(principal(1, 20, "dev-b"), ClientType::Browser)
             .expect("issue");
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (second_tx, second_rx) = tokio::sync::oneshot::channel();
@@ -1711,7 +1865,7 @@ mod tests {
     async fn revoke_refuses_to_ack_when_an_operation_cannot_be_force_aborted() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let _unattached = issued
             .record
@@ -1766,7 +1920,7 @@ mod tests {
     async fn a_revocation_lets_a_closing_transport_end_itself() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
         let closing = REVOCATION_DRAIN_TIMEOUT / 2;
@@ -1796,7 +1950,7 @@ mod tests {
     async fn a_revocation_aborts_a_closing_transport_at_the_drain_deadline() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
         closing_transport(
@@ -1826,10 +1980,10 @@ mod tests {
     async fn an_expiry_lets_a_closing_transport_end_itself_until_the_drain_deadline() {
         let store = SessionStore::new(2, Duration::from_secs(60));
         let lingering = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let closing = store
-            .issue(principal(2, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(2, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let (lingering_tx, lingering_rx) = tokio::sync::oneshot::channel();
         let (closing_tx, closing_rx) = tokio::sync::oneshot::channel();
@@ -1875,10 +2029,10 @@ mod tests {
     fn a_binding_resolves_to_its_principal_only_with_the_exact_token() {
         let store = SessionStore::new(4, Duration::from_secs(60));
         let session = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let token = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a'))
+            .bind_extension(&session.record, target('a'))
             .expect("bind");
 
         assert_eq!(token.len(), EXTENSION_BINDING_HEX_LEN);
@@ -1913,17 +2067,20 @@ mod tests {
     #[test]
     fn a_principal_with_no_live_session_cannot_bind() {
         let store = SessionStore::new(4, Duration::from_secs(60));
+        let foreign = SessionStore::new(4, Duration::from_secs(60))
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
+            .unwrap();
         assert_eq!(
-            store.bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a')),
+            store.bind_extension(&foreign.record, target('a')),
             Err(BindError::NoLiveSession)
         );
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-b"), ClientType::Browser)
             .expect("issue");
         // A session for the same subject on another devserver is another
         // principal.
         assert_eq!(
-            store.bind_extension(&principal(1, 10, "dev-b"), ClientType::Browser, target('a')),
+            store.bind_extension(&foreign.record, target('a')),
             Err(BindError::NoLiveSession)
         );
     }
@@ -1934,16 +2091,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_binding_survives_the_principal_renewing_its_session() {
         let store = SessionStore::new(4, Duration::from_secs(60));
-        store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+        let session = store
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("first session");
         let token = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a'))
+            .bind_extension(&session.record, target('a'))
             .expect("bind");
 
         tokio::time::advance(Duration::from_secs(40)).await;
         let renewed = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("renewal");
         tokio::time::advance(Duration::from_secs(30)).await;
 
@@ -1962,15 +2119,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_binding_dies_when_its_principal_goes_without_a_session() {
         let store = SessionStore::new(4, Duration::from_secs(30));
-        store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+        let session = store
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let noticed_at_sign_in = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a'))
+            .bind_extension(&session.record, target('a'))
             .expect("bind");
         tokio::time::advance(Duration::from_secs(31)).await;
-        store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+        let renewed = store
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("sign in again");
         assert!(store
             .resolve_extension_binding(&noticed_at_sign_in)
@@ -1978,7 +2135,7 @@ mod tests {
         assert_eq!(store.binding_count(), 0);
 
         let noticed_at_request = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('b'))
+            .bind_extension(&renewed.record, target('b'))
             .expect("bind under the new session");
         tokio::time::advance(Duration::from_secs(31)).await;
         assert!(store
@@ -1986,7 +2143,7 @@ mod tests {
             .is_none());
         assert_eq!(store.binding_count(), 0);
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("sign in again");
         assert!(store
             .resolve_extension_binding(&noticed_at_request)
@@ -2025,13 +2182,13 @@ mod tests {
         for index in 0..6 {
             let store = SessionStore::new(8, Duration::from_secs(60));
             let first = store
-                .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+                .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
                 .expect("issue");
             store
-                .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+                .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
                 .expect("second session");
             let token = store
-                .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a'))
+                .bind_extension(&first.record, target('a'))
                 .expect("bind");
             let revocation = revocations(first.record.admin_session_id).remove(index);
             let authorization = store
@@ -2065,14 +2222,14 @@ mod tests {
     #[tokio::test]
     async fn a_revocation_that_misses_the_principal_leaves_its_binding() {
         let store = SessionStore::new(8, Duration::from_secs(60));
-        store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+        let session = store
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let other = store
-            .issue(principal(2, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(2, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let token = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a'))
+            .bind_extension(&session.record, target('a'))
             .expect("bind");
 
         for revocation in [
@@ -2110,18 +2267,14 @@ mod tests {
     #[tokio::test]
     async fn clearing_the_store_ends_every_binding() {
         let store = SessionStore::new(8, Duration::from_secs(60));
-        store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+        let a = store
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
-        store
-            .issue(principal(2, 20, "dev-b"), ClientType::Browser)
+        let b = store
+            .issue_legacy(principal(2, 20, "dev-b"), ClientType::Browser)
             .expect("issue");
-        let first = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a'))
-            .expect("bind");
-        let second = store
-            .bind_extension(&principal(2, 20, "dev-b"), ClientType::Browser, target('b'))
-            .expect("bind");
+        let first = store.bind_extension(&a.record, target('a')).expect("bind");
+        let second = store.bind_extension(&b.record, target('b')).expect("bind");
 
         assert_eq!(store.clear().await, Ok(2));
         assert!(store.resolve_extension_binding(&first).is_none());
@@ -2132,11 +2285,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_binding_transport_that_will_not_drain_keeps_the_revocation_pending() {
         let store = SessionStore::new(4, Duration::from_secs(60));
-        store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+        let session = store
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let token = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a'))
+            .bind_extension(&session.record, target('a'))
             .expect("bind");
         let operation = store
             .resolve_extension_binding(&token)
@@ -2169,16 +2322,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_principal_reloading_frames_evicts_its_least_recently_used_binding() {
         let store = SessionStore::with_binding_quotas(4, Duration::from_secs(600), 100, 2);
-        store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+        let session = store
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let bind = |capability| {
             store
-                .bind_extension(
-                    &principal(1, 10, "dev-a"),
-                    ClientType::Browser,
-                    target(capability),
-                )
+                .bind_extension(&session.record, target(capability))
                 .expect("bind")
         };
         let first = bind('a');
@@ -2198,21 +2347,17 @@ mod tests {
     #[test]
     fn a_full_binding_table_refuses_without_evicting_another_users_binding() {
         let store = SessionStore::with_binding_quotas(4, Duration::from_secs(60), 2, 32);
-        store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+        let a = store
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
-        store
-            .issue(principal(2, 10, "dev-a"), ClientType::Browser)
+        let b = store
+            .issue_legacy(principal(2, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
-        let first = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('a'))
-            .expect("bind");
-        let second = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('b'))
-            .expect("bind");
+        let first = store.bind_extension(&a.record, target('a')).expect("bind");
+        let second = store.bind_extension(&a.record, target('b')).expect("bind");
 
         assert_eq!(
-            store.bind_extension(&principal(2, 10, "dev-a"), ClientType::Browser, target('c')),
+            store.bind_extension(&b.record, target('c')),
             Err(BindError::AtCapacity)
         );
         assert!(store.resolve_extension_binding(&first).is_some());
@@ -2230,7 +2375,7 @@ mod tests {
     async fn expiry_retains_cancellation_until_operation_admission_is_revoked() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .unwrap();
         // Pause revocation between token cancellation and closing admission.
         issued.record.cancellation.cancel();
@@ -2251,11 +2396,11 @@ mod tests {
         for through_binding in [false, true] {
             let store = SessionStore::new(1, Duration::from_secs(60));
             let who = principal(1, 10, "dev-a");
-            let issued = store.issue(who.clone(), ClientType::Browser).unwrap();
+            let issued = store
+                .issue_legacy(who.clone(), ClientType::Browser)
+                .unwrap();
             let record = if through_binding {
-                let token = store
-                    .bind_extension(&who, ClientType::Browser, target('a'))
-                    .unwrap();
+                let token = store.bind_extension(&issued.record, target('a')).unwrap();
                 store
                     .resolve_extension_binding(&token)
                     .unwrap()
@@ -2282,7 +2427,9 @@ mod tests {
                 store.revoke(&revocation).await,
                 Err(RevokeError::DrainTimedOut)
             );
-            assert!(store.issue(who.clone(), ClientType::Browser).is_err());
+            assert!(store
+                .issue_legacy(who.clone(), ClientType::Browser)
+                .is_err());
             let mut events = store.events.subscribe();
             drop(operation);
             store.prune_expired();
@@ -2294,7 +2441,7 @@ mod tests {
             assert!(
                 matches!(events.try_recv().unwrap(), SessionEvent::Down(id) if id == issued.record.admin_session_id)
             );
-            assert!(store.issue(who, ClientType::Browser).is_ok());
+            assert!(store.issue_legacy(who, ClientType::Browser).is_ok());
         }
     }
 
@@ -2302,7 +2449,7 @@ mod tests {
     async fn retried_revoke_keeps_timed_out_transport_pending_until_it_drains() {
         let store = SessionStore::new(1, Duration::from_secs(60));
         let issued = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("issue");
         let operation = issued
             .record
@@ -2328,20 +2475,18 @@ mod tests {
         assert!(store.is_empty());
     }
 
-    /// The client is an attribute of a session, not part of its principal. A
-    /// user's desktop session and browser session on one devserver share the
-    /// principal's quota, and every revocation form reaches the principal's
-    /// binding whichever of the two sessions minted it: exact, devserver,
-    /// subject, owner and all revoke both sessions, and an admin-session
-    /// revocation of either one ends the binding the other keeps alive.
+    /// Legacy desktop sessions and browser sessions on one devserver
+    /// share the principal's quota and have the same absent sign-in token.
+    /// An admin-session cut ends their shared bindings while leaving the
+    /// other session live.
     #[tokio::test]
     async fn a_users_desktop_and_browser_sessions_are_one_principal() {
         let store = SessionStore::with_quotas(8, Duration::from_secs(60), 8, 2);
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Desktop)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Desktop)
             .expect("desktop session");
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("browser session");
         for client in [
             ClientType::Desktop,
@@ -2350,7 +2495,7 @@ mod tests {
             ClientType::Unknown,
         ] {
             assert_eq!(
-                store.issue(principal(1, 10, "dev-a"), client).err(),
+                store.issue_legacy(principal(1, 10, "dev-a"), client).err(),
                 Some(IssueError::PrincipalAtCapacity),
                 "{client:?}"
             );
@@ -2389,13 +2534,18 @@ mod tests {
                 for binding_client in [named_client, other_client] {
                     let store = SessionStore::new(8, Duration::from_secs(60));
                     let named = store
-                        .issue(principal(1, 10, "dev-a"), named_client)
+                        .issue_legacy(principal(1, 10, "dev-a"), named_client)
                         .expect("named session");
                     let other = store
-                        .issue(principal(1, 10, "dev-a"), other_client)
+                        .issue_legacy(principal(1, 10, "dev-a"), other_client)
                         .expect("other session");
+                    let issuer = if binding_client == named_client {
+                        &named
+                    } else {
+                        &other
+                    };
                     let token = store
-                        .bind_extension(&principal(1, 10, "dev-a"), binding_client, target('a'))
+                        .bind_extension(&issuer.record, target('a'))
                         .expect("bind");
                     let revocation = revocations(named.record.admin_session_id).remove(index);
                     let by_session = matches!(revocation, Revocation::SessionId { .. });
@@ -2424,7 +2574,7 @@ mod tests {
             ClientType::Unknown,
         ] {
             let issued = store
-                .issue(principal(1, 10, "dev-a"), client)
+                .issue_legacy(principal(1, 10, "dev-a"), client)
                 .expect("issue");
             assert_eq!(issued.record.client, client);
             assert_eq!(store.lookup(issued.id()).expect("lookup").client, client);
@@ -2440,17 +2590,17 @@ mod tests {
     async fn a_bound_request_carries_the_minting_client_only_while_that_client_holds_a_session() {
         let store = SessionStore::new(8, Duration::from_secs(60));
         let desktop = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Desktop)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Desktop)
             .expect("desktop session");
         let desktop_token = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Desktop, target('a'))
+            .bind_extension(&desktop.record, target('a'))
             .expect("desktop binding");
         tokio::time::advance(Duration::from_secs(30)).await;
         let browser = store
-            .issue(principal(1, 10, "dev-a"), ClientType::Browser)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Browser)
             .expect("browser session");
         let browser_token = store
-            .bind_extension(&principal(1, 10, "dev-a"), ClientType::Browser, target('b'))
+            .bind_extension(&browser.record, target('b'))
             .expect("browser binding");
 
         let client_of = |token: &str| {
@@ -2477,7 +2627,7 @@ mod tests {
         assert_eq!(client_of(&browser_token), ClientType::Browser);
 
         store
-            .issue(principal(1, 10, "dev-a"), ClientType::Desktop)
+            .issue_legacy(principal(1, 10, "dev-a"), ClientType::Desktop)
             .expect("the desktop signs in again");
         assert_eq!(client_of(&desktop_token), ClientType::Desktop);
     }

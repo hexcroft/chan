@@ -2979,6 +2979,7 @@ pub(super) mod tests {
     ) -> BrowserSessionRow {
         let created_at = Utc::now();
         BrowserSessionRow {
+            token_id: None,
             admin_session_id,
             subject_user_id,
             owner_user_id,
@@ -4331,6 +4332,11 @@ pub(super) mod tests {
         let owner_user_id = Uuid::new_v4();
         let first_id = Uuid::new_v4();
         let second_id = Uuid::new_v4();
+        let token_id = Uuid::new_v4();
+        let native_row = |id, devserver| BrowserSessionRow {
+            token_id: Some(token_id),
+            ..browser_row(id, subject_user_id, owner_user_id, devserver)
+        };
         let mut state = ControllerState::new(100);
         let (proxy_id, incarnation) = begin(&mut state, "p1", now);
         state
@@ -4340,7 +4346,7 @@ pub(super) mod tests {
                 0,
                 Vec::new(),
                 Vec::new(),
-                vec![browser_row(first_id, subject_user_id, owner_user_id, "one")],
+                vec![native_row(first_id, "one")],
                 now,
                 wall_now,
             )
@@ -4356,12 +4362,23 @@ pub(super) mod tests {
                 &proxy_id,
                 incarnation,
                 1,
-                browser_row(second_id, subject_user_id, owner_user_id, "two"),
+                native_row(second_id, "two"),
                 now + CONVERGENCE_WINDOW,
                 wall_now,
             )
             .unwrap();
-        assert_eq!(state.read_browser_sessions().unwrap().len(), 2);
+        let views = state.read_browser_sessions().unwrap();
+        assert_eq!(views.len(), 2);
+        for view in views {
+            assert_eq!(
+                state.browser_sessions[&view.id].row.token_id,
+                Some(token_id)
+            );
+            assert!(serde_json::to_value(view)
+                .unwrap()
+                .get("token_id")
+                .is_none());
+        }
         state
             .browser_session_down(
                 &proxy_id,
@@ -4471,12 +4488,23 @@ pub(super) mod tests {
 
     #[test]
     fn session_revocation_fans_out_to_active_and_warming_proxies() {
+        let subject_user_id = Uuid::new_v4();
+        for revocation in [
+            SessionRevocation::Subject { subject_user_id },
+            SessionRevocation::Token {
+                subject_user_id,
+                token_id: Uuid::new_v4(),
+            },
+        ] {
+            assert_session_revocation_fanout(revocation);
+        }
+    }
+
+    fn assert_session_revocation_fanout(revocation: SessionRevocation) {
         let now = Instant::now();
         let mut state = ControllerState::new(100);
         let (p1, p1_incarnation) = begin(&mut state, "p1", now);
         let (p2, p2_incarnation) = begin(&mut state, "p2", now);
-        let subject_user_id = Uuid::new_v4();
-        let revocation = SessionRevocation::Subject { subject_user_id };
         let (command_ids, effects, unreachable, authority_ready) = state
             .begin_session_revocation(revocation.clone(), now)
             .unwrap();

@@ -1310,6 +1310,7 @@ mod tests {
 
     fn browser_row(id: Uuid) -> BrowserSessionRow {
         BrowserSessionRow {
+            token_id: None,
             admin_session_id: id,
             subject_user_id: Uuid::nil(),
             owner_user_id: crate::state::legacy_owner_user_id("alice"),

@@ -28,9 +28,9 @@
 //!     (`/{tenant}/_chan/extensions/{id}/{64-hex}/...`) is never
 //!     forwarded: a same-origin iframe navigation carrying a valid
 //!     `__Host-devserver_gate` cookie binds it to that session's
-//!     principal and 303s to the bound path; anything else -> 404
+//!     principal and token and 303s to the bound path. Anything else -> 404
 //!   * an extension bound path (`/{tenant}/_chan/extensions/{id}/{96-hex}/...`)
-//!     whose binding's principal still holds a live session -> forwarded
+//!     whose binding's sign-in still holds a live session -> forwarded
 //!     to the devserver's capability path as that principal, with no
 //!     cookie, CSRF or WS Origin check (the opaque-origin frame can send
 //!     none); anything else -> 404. Every response on either extension
@@ -94,7 +94,7 @@ use crate::error::{Error, Result};
 use crate::http::AppState;
 use crate::registry::Entry;
 use crate::session_store::{
-    ActiveOperation, BindError, ExtensionTarget, SessionPrincipal, SessionRecord,
+    ActiveOperation, BindError, ExtensionTarget, IssueError, SessionPrincipal, SessionRecord,
     EXTENSION_BINDING_HEX_LEN,
 };
 
@@ -579,17 +579,7 @@ fn exchange_entry(
                 return (StatusCode::SERVICE_UNAVAILABLE, "entry capacity reached").into_response()
             }
         }
-        let mut response = issue_session_cookie(
-            &state.sessions,
-            claims.sub,
-            claims.owner_user_id,
-            claims.client,
-            &devserver_id,
-            aud,
-            &claims.next_path,
-        );
-        apply_credentialed_response_policy(&mut response, false);
-        return response;
+        return issue_session_cookie(&state.sessions, claims);
     }
     entry_not_found_response()
 }
@@ -616,10 +606,9 @@ impl From<ExtensionLane<'_>> for OwnedExtensionLane {
 }
 
 /// A capability link is never forwarded. A signed-in browser's iframe
-/// navigation to it binds the link to that session's principal and sends
-/// the frame to the bound path, keeping the rest of the path and the query;
-/// anything else, an anonymous holder of the link included, meets the
-/// session gate's 404.
+/// navigation binds the link to the session's principal and sign-in token.
+/// The redirect keeps the rest of the path and the query. Any other
+/// request meets the session gate's 404.
 fn bind_extension_link(
     state: &AppState,
     req: &Request,
@@ -639,10 +628,7 @@ fn bind_extension_link(
             extension_id: lane.extension_id.clone(),
             capability: lane.credential.clone(),
         };
-        let token = match state
-            .sessions
-            .bind_extension(&record.principal, record.client, target)
-        {
+        let token = match state.sessions.bind_extension(&record, target) {
             Ok(token) => token,
             Err(BindError::NoLiveSession) => return not_found_response(req.headers()),
             Err(BindError::AtCapacity) => {
@@ -1297,26 +1283,27 @@ fn apply_credentialed_response_policy(response: &mut Response, extension_frame: 
 /// it.
 fn issue_session_cookie(
     sessions: &crate::session_store::SessionStore,
-    sub: Uuid,
-    owner_user_id: Uuid,
-    client: gateway_assertion::ClientType,
-    devserver_id: &str,
-    aud: &str,
-    next_path: &str,
+    claims: devserver_gate::Claims,
 ) -> Response {
     let issued = match sessions.issue(
         SessionPrincipal {
-            subject_user_id: sub,
-            owner_user_id,
-            devserver_id: devserver_id.to_string(),
-            audience: aud.to_string(),
+            subject_user_id: claims.sub,
+            owner_user_id: claims.owner_user_id,
+            devserver_id: claims.drv,
+            audience: claims.aud,
         },
-        client,
+        claims.client,
+        claims.token_id,
+        claims.exp,
     ) {
         Ok(issued) => issued,
+        Err(IssueError::EntryExpired) => return entry_not_found_response(),
         Err(error) => {
             tracing::warn!(?error, "proxy-local browser session capacity reached");
-            return (StatusCode::SERVICE_UNAVAILABLE, "session capacity reached").into_response();
+            let mut response =
+                (StatusCode::SERVICE_UNAVAILABLE, "session capacity reached").into_response();
+            apply_credentialed_response_policy(&mut response, false);
+            return response;
         }
     };
     let csrf = random_csrf_token();
@@ -1339,7 +1326,7 @@ fn issue_session_cookie(
     let mut res = (StatusCode::SEE_OTHER, "").into_response();
     res.headers_mut().insert(
         header::LOCATION,
-        HeaderValue::from_str(next_path).unwrap_or(HeaderValue::from_static("/")),
+        HeaderValue::from_str(&claims.next_path).unwrap_or(HeaderValue::from_static("/")),
     );
     res.headers_mut().append(
         header::SET_COOKIE,
@@ -1349,6 +1336,7 @@ fn issue_session_cookie(
         header::SET_COOKIE,
         HeaderValue::from_str(&csrf_cookie).unwrap_or(HeaderValue::from_static(CSRF_COOKIE_NAME)),
     );
+    apply_credentialed_response_policy(&mut res, false);
     res
 }
 
@@ -3143,6 +3131,55 @@ mod tests {
             .header(header::ORIGIN, "null")
             .body(Body::empty())
             .unwrap()
+    }
+
+    #[test]
+    fn expiry_after_replay_consumption_returns_the_same_entry_refusal() {
+        let state = test_state();
+        let owner = Uuid::new_v4();
+        let signer =
+            devserver_gate::EntrySigner::from_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .unwrap();
+        let credential = devserver_gate::encode_entry(
+            &signer,
+            &devserver_gate::EntryGrant {
+                sub: owner,
+                owner_user_id: owner,
+                client: devserver_gate::ClientType::Mobile,
+                token_id: Some(Uuid::new_v4()),
+                started_at: chrono::Utc::now(),
+            },
+            "blog",
+            "alice.p1.proxy.chan.app",
+            "p1",
+            "/blog/",
+        )
+        .unwrap();
+        let mut claims = devserver_gate::decode_entry(
+            &state.cfg.entry_verifiers,
+            &credential,
+            "p1",
+            "alice.p1.proxy.chan.app",
+            "blog",
+            owner,
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        state
+            .entry_replays
+            .consume(
+                claims.jti,
+                owner,
+                claims.exp + devserver_gate::ENTRY_CLOCK_SKEW_SECONDS,
+                now,
+            )
+            .unwrap();
+        // Model a pause between verification and acquiring the store lock.
+        claims.exp = now - devserver_gate::ENTRY_CLOCK_SKEW_SECONDS - 1;
+        let refused = issue_session_cookie(&state.sessions, claims);
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        assert_eq!(refused.headers(), entry_not_found_response().headers());
+        assert!(state.sessions.is_empty());
     }
 
     /// With no live devserver both lanes 404, but only the extension
