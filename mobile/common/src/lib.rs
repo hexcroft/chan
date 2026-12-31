@@ -4279,8 +4279,12 @@ mod tests {
         assert_eq!(current_page(&state), 1, "a reload");
         mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
         assert_eq!(current_page(&state), 2, "the way back to Computers");
+        state.listeners_proved.store(false, Ordering::Release);
         show_computers_unavailable(&main, &state);
+        assert!(state.is_computers_error_page());
+        assert!(state.committed_url() == Some(computers_unavailable_url()));
         assert_eq!(current_page(&state), 3, "the Computers error page");
+        state.listeners_proved.store(true, Ordering::Release);
         let conn = devserver::DevserverConn {
             https: true,
             host: "example.com".into(),
