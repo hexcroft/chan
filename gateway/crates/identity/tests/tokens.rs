@@ -1268,10 +1268,11 @@ impl RevocationEnv {
             .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
             .body(Body::empty())
             .unwrap();
-        with_cuts_settled(self.router.clone().oneshot(req))
-            .await
-            .unwrap()
-            .status()
+        with_cuts_settled(async {
+            let response = self.router.clone().oneshot(req).await.unwrap();
+            response.status()
+        })
+        .await
     }
 
     async fn profile_admin_revoke_token(

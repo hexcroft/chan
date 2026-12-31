@@ -14,6 +14,8 @@ pub async fn give_back_pending(pool: &PgPool, id: Uuid) -> bool {
 /// The handler carries its subscriber into each detached cut with
 /// `with_current_subscriber`. Its last drop therefore follows both the
 /// request and every cut, even when the cut has not yet been polled.
+/// Drop the `TraceLayer` response inside `request`. Its body holds a span
+/// that keeps the subscriber alive and prevents completion.
 pub async fn with_cuts_settled<F: std::future::Future>(request: F) -> F::Output {
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
