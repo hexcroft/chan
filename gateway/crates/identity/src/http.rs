@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, TimeDelta, Utc};
-use gateway_common::token_revocation::TokenRevocationCut;
+use gateway_common::token_revocation::{classify_token_revocation, TokenRevocationCut};
 use gateway_common::validators::{valid_username, MAX_USERNAME_EDITS};
 use oauth2::PkceCodeVerifier;
 use rustrict::CensorStr;
@@ -1436,87 +1436,53 @@ async fn tokens_revoke(
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Best-effort immediate data-plane cut after a single PAT is revoked.
-///
-/// The cut follows the scope classified by profile-service: a pure tunnel
-/// token evicts only its own tunnel registration and devserver-scoped tenant
-/// sessions so unrelated sessions survive, a non-tunnel sign-in token cuts all
-/// of the owner's tunnels and subject sessions, and a mixed token cuts both.
-/// Profile reserves the matching durable outbox job in its revocation
-/// transaction, so a failed leg delays teardown until outbox retry without
-/// failing the revoke response.
+/// Try every leg independently. A failure leaves profile's durable retry
+/// responsible for that same scope, even when the first cut is partial.
 async fn first_cut(state: &AppState, user_id: Uuid, user_label: &str, cut: &TokenRevocationCut) {
+    let control = &state.cfg.workspace_admin;
+    let devserver_sessions = async |id: &str| {
+        if let Err(error) = control.revoke_devserver_sessions(user_id, id).await {
+            tracing::warn!(?error, user = %user_label, devserver_id = %id, "PAT first devserver session cut failed");
+        }
+    };
+    let devserver = async |id: &str| {
+        let (kill, ()) = tokio::join!(control.kill_tunnel(user_id, id), devserver_sessions(id));
+        if let Err(error) = kill {
+            tracing::warn!(?error, user = %user_label, devserver_id = %id, "PAT first tunnel cut failed");
+        }
+    };
+    let subject = async {
+        let (kill, revoke) = tokio::join!(
+            control.kill_owner_tunnels(user_id),
+            control.revoke_subject_sessions(user_id),
+        );
+        if let Err(error) = kill {
+            tracing::warn!(?error, user = %user_label, "PAT first tunnel cut failed");
+        }
+        if let Err(error) = revoke {
+            tracing::warn!(?error, user = %user_label, "PAT first subject session cut failed");
+        }
+    };
     match cut {
-        TokenRevocationCut::Devserver { devserver_id } => {
-            let (kill, revoke) = tokio::join!(
-                state.cfg.workspace_admin.kill_tunnel(user_id, devserver_id),
-                state
-                    .cfg
-                    .workspace_admin
-                    .revoke_devserver_sessions(user_id, devserver_id),
-            );
-            if let Err(error) = kill {
-                tracing::warn!(
-                    error = ?error,
-                    user = %user_label,
-                    devserver_id = %devserver_id,
-                    "PAT first tunnel cut failed"
-                );
-            }
-            if let Err(error) = revoke {
-                tracing::warn!(
-                    error = ?error,
-                    user = %user_label,
-                    devserver_id = %devserver_id,
-                    "PAT first devserver session cut failed"
-                );
+        TokenRevocationCut::Token {
+            token_id,
+            devserver_id,
+        } => {
+            let sessions = async {
+                if let Err(error) = control.revoke_token_sessions(user_id, *token_id).await {
+                    tracing::warn!(?error, user = %user_label, %token_id, "PAT first token session cut failed");
+                }
+            };
+            if let Some(id) = devserver_id {
+                tokio::join!(sessions, devserver(id));
+            } else {
+                sessions.await;
             }
         }
-        TokenRevocationCut::Subject => {
-            let (kill, revoke) = tokio::join!(
-                state.cfg.workspace_admin.kill_owner_tunnels(user_id),
-                state.cfg.workspace_admin.revoke_subject_sessions(user_id),
-            );
-            if let Err(error) = kill {
-                tracing::warn!(error = ?error, user = %user_label, "PAT first tunnel cut failed");
-            }
-            if let Err(error) = revoke {
-                tracing::warn!(error = ?error, user = %user_label, "PAT first session cut failed");
-            }
-        }
+        TokenRevocationCut::Devserver { devserver_id } => devserver(devserver_id).await,
+        TokenRevocationCut::Subject => subject.await,
         TokenRevocationCut::SubjectAndDevserver { devserver_id } => {
-            let (kill, revoke_subject, revoke_devserver) = tokio::join!(
-                state.cfg.workspace_admin.kill_owner_tunnels(user_id),
-                state.cfg.workspace_admin.revoke_subject_sessions(user_id),
-                state
-                    .cfg
-                    .workspace_admin
-                    .revoke_devserver_sessions(user_id, devserver_id),
-            );
-            if let Err(error) = kill {
-                tracing::warn!(
-                    error = ?error,
-                    user = %user_label,
-                    devserver_id = %devserver_id,
-                    "PAT first tunnel cut failed"
-                );
-            }
-            if let Err(error) = revoke_subject {
-                tracing::warn!(
-                    error = ?error,
-                    user = %user_label,
-                    devserver_id = %devserver_id,
-                    "PAT first subject session cut failed"
-                );
-            }
-            if let Err(error) = revoke_devserver {
-                tracing::warn!(
-                    error = ?error,
-                    user = %user_label,
-                    devserver_id = %devserver_id,
-                    "PAT first devserver session cut failed"
-                );
-            }
+            tokio::join!(subject, devserver_sessions(devserver_id));
         }
     }
 }
@@ -1530,10 +1496,10 @@ async fn first_cut(state: &AppState, user_id: Uuid, user_label: &str, cut: &Toke
 ///
 /// The revoke is the soft one (`revoked_at` set, the row and its audit
 /// kept), audited as `revoked_via_desktop` so the owner's history never
-/// shows it as their own revoke. A token nothing had used gets no more:
-/// it opened nothing. A used one gets the owner's revoke cut as well,
-/// through [`cut_given_back_token`]. A task owns both the revoke and the
-/// cut's spawn, so a client leaving at the commit cannot lose the cut.
+/// shows it as their own revoke. An unused token opened nothing. A used
+/// one also gets its scope-matched cut through [`cut_given_back_token`].
+/// One task owns both the revoke and dispatch, so a client leaving at
+/// the commit cannot lose the cut.
 async fn desktop_token_revoke(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1574,8 +1540,15 @@ async fn client_token_revoke(
 ) -> Result<StatusCode> {
     let token = bearer_token(&headers).ok_or(Error::Unauthorized)?;
     let presented = state.api_tokens.presented(token).await?;
-    if !presented
+    // A NULL scope element disqualifies the narrow cut just like any
+    // unrecognized scope, even alongside a valid client scope.
+    let scopes: Vec<_> = presented
         .scopes
+        .iter()
+        .cloned()
+        .map(Option::unwrap_or_default)
+        .collect();
+    if !scopes
         .iter()
         .any(|scope| allowed_scopes.contains(&scope.as_str()))
     {
@@ -1588,13 +1561,12 @@ async fn client_token_revoke(
     use tracing::instrument::WithSubscriber as _;
     use tracing::Instrument as _;
 
-    let fallback_cut = if presented.scopes.iter().any(|s| s == TUNNEL_SCOPE) {
-        TokenRevocationCut::SubjectAndDevserver {
-            devserver_id: chan_tunnel_proto::gateway_assertion::devserver_id_from_token(token),
-        }
-    } else {
-        TokenRevocationCut::Subject
-    };
+    let fallback_cut = classify_token_revocation(
+        presented.token_id,
+        &scopes,
+        &crate::api_tokens::hash_token(token),
+    )
+    .unwrap_or(TokenRevocationCut::Subject);
     let meta = request_meta(&headers);
     // Commit and cut dispatch share a task the request only joins. Dropping
     // the request after the database commits cannot cancel the next step.
@@ -1630,7 +1602,7 @@ async fn client_token_revoke(
 /// profile returns a legacy empty `202` (`owner_user_id` is `None`) or the
 /// reservation fails, identity logs any reservation error and still issues the
 /// immediate cut using `fallback_cut` derived from the presented token's
-/// scopes.
+/// scopes. The pending marker lets profile recover an interrupted reservation.
 async fn cut_given_back_token(
     state: AppState,
     presented: PresentedToken,

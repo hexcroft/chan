@@ -174,7 +174,8 @@ pub struct PresentedToken {
     pub token_id: Uuid,
     pub user_id: Uuid,
     pub username: String,
-    pub scopes: Vec<String>,
+    /// Preserve unknown scope elements for conservative revocation.
+    pub scopes: Vec<Option<String>>,
 }
 
 /// What [`ApiTokenService::give_back`] found as it revoked a token.
@@ -406,10 +407,21 @@ impl ApiTokenService {
     /// row commit together, so an error never follows a revoke that landed
     /// and a landed revoke always has its row.
     pub async fn revoke(&self, user_id: Uuid, token_id: Uuid, meta: &RequestMeta) -> Result<bool> {
-        let revoked = self
-            .soft_revoke(user_id, token_id, ACTION_REVOKED, meta)
-            .await?;
-        Ok(revoked.is_some())
+        let mut tx = self.pool.begin().await?;
+        let revoked = sqlx::query(
+            "UPDATE api_tokens SET revoked_at = now() \
+             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(token_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        if revoked.rows_affected() == 0 {
+            return Ok(false);
+        }
+        insert_audit(&mut *tx, token_id, ACTION_REVOKED, meta).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// The soft revoke of [`Self::revoke`] for a desktop giving back the
@@ -447,9 +459,26 @@ impl ApiTokenService {
         action: &str,
         meta: &RequestMeta,
     ) -> Result<Option<GivenBack>> {
-        let revoked = self.soft_revoke(user_id, token_id, action, meta).await?;
+        // If identity stops before profile reserves the cut, the marker
+        // lets profile recover it. Unused tokens have no live authority.
+        let mut tx = self.pool.begin().await?;
+        let pending = sqlx::query_scalar::<_, bool>(
+            "UPDATE api_tokens SET revoked_at = now(), \
+                    give_back_pending = (last_used_at IS NOT NULL) \
+             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL \
+             RETURNING give_back_pending",
+        )
+        .bind(token_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(used) = pending else {
+            return Ok(None);
+        };
+        insert_audit(&mut *tx, token_id, action, meta).await?;
+        tx.commit().await?;
         #[cfg(feature = "test-util")]
-        if revoked.is_some() {
+        {
             let hold = self
                 .give_back_hold
                 .lock()
@@ -460,42 +489,11 @@ impl ApiTokenService {
                 let _ = hold.release.await;
             }
         }
-        Ok(revoked.map(|used| {
-            if used {
-                GivenBack::Used
-            } else {
-                GivenBack::Unused
-            }
+        Ok(Some(if used {
+            GivenBack::Used
+        } else {
+            GivenBack::Unused
         }))
-    }
-
-    /// Revoke an active token and write its `action` audit row in one
-    /// transaction. `Some(used)` when this call revoked it, `used` saying
-    /// whether `last_used_at` was set; `None` when it was already revoked.
-    async fn soft_revoke(
-        &self,
-        user_id: Uuid,
-        token_id: Uuid,
-        action: &str,
-        meta: &RequestMeta,
-    ) -> Result<Option<bool>> {
-        let mut tx = self.pool.begin().await.map_err(Error::from)?;
-        let used = sqlx::query_scalar::<_, bool>(
-            "UPDATE api_tokens SET revoked_at = now() \
-             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL \
-             RETURNING last_used_at IS NOT NULL",
-        )
-        .bind(token_id)
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(Error::from)?;
-        let Some(used) = used else {
-            return Ok(None);
-        };
-        insert_audit(&mut *tx, token_id, action, meta).await?;
-        tx.commit().await.map_err(Error::from)?;
-        Ok(Some(used))
     }
 
     pub async fn audit(
@@ -766,7 +764,7 @@ fn generate_token() -> (String, String) {
     (secret, hash)
 }
 
-fn hash_token(token: &str) -> String {
+pub(crate) fn hash_token(token: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
 

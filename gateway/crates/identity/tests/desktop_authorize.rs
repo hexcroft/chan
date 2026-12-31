@@ -16,10 +16,12 @@
 //!   * audit rows record `created_via_desktop` + `desktop.redeem`
 //!   * self-revoke: `DELETE /desktop/v1/token` revokes the presented PAT
 //!     and nothing else, keeps its row and audit under its own action,
-//!     cuts the owner's live surface only when the PAT was used, refuses
+//!     cuts the token's sessions only when the PAT was used, refuses
 //!     a session alone, and answers every invalid bearer as the PAT auth
 //!     does
 
+#[path = "support/give_back.rs"]
+mod give_back;
 #[path = "../../../tests-shared/identity_config.rs"]
 mod identity_config;
 #[path = "../../../tests-shared/log_capture.rs"]
@@ -48,6 +50,7 @@ use identity::http;
 use identity::profile_client::ProfileClient;
 use identity::providers::github::{GitHubEndpoints, GitHubProvider};
 
+use give_back::{give_back_pending, with_cuts_settled};
 use log_capture::capture_logs;
 
 const PROFILE_TOKEN: &str = "test-profile-token";
@@ -1457,6 +1460,7 @@ async fn enroll_failure_revokes_the_pat_and_reports_wireguard_enroll_failed() {
     let rows = app.api_tokens.list(uid).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].revoked_at.is_some());
+    assert!(!give_back_pending(&app.pool, rows[0].id).await);
     let audits: Vec<String> =
         sqlx::query_scalar("SELECT action FROM api_token_audit WHERE token_id = $1 ORDER BY id")
             .bind(rows[0].id)
@@ -1518,35 +1522,6 @@ async fn send_as(
 /// `DELETE /desktop/v1/token` presenting `bearer`, with no session.
 async fn self_revoke(app: &TestApp, bearer: Option<&str>) -> (StatusCode, Vec<u8>) {
     send_as(app, Method::DELETE, "/desktop/v1/token", bearer, None, None).await
-}
-
-/// The handler carries its subscriber into each detached cut with
-/// `with_current_subscriber`. Its last drop therefore follows both the
-/// request and every cut, even when the cut has not yet been polled.
-async fn with_cuts_settled<F: std::future::Future>(request: F) -> F::Output {
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    struct Finished(Option<tokio::sync::oneshot::Sender<()>>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Finished {}
-
-    impl Drop for Finished {
-        fn drop(&mut self) {
-            if let Some(finished) = self.0.take() {
-                let _ = finished.send(());
-            }
-        }
-    }
-
-    let (finished, completion) = tokio::sync::oneshot::channel();
-    let subscriber = tracing_subscriber::registry().with(Finished(Some(finished)));
-    let response = request.with_subscriber(subscriber).await;
-    tokio::time::timeout(Duration::from_secs(10), completion)
-        .await
-        .expect("the request and its detached cuts finish")
-        .expect("the last subscriber drop signals completion");
-    response
 }
 
 #[tokio::test]
@@ -1644,22 +1619,18 @@ async fn received_at(server: &MockServer, at: &str) -> Vec<wiremock::Request> {
         .collect()
 }
 
-/// The owner's revoke cut as it reaches the services: profile's revoke,
-/// which reserves the durable cut, and devserver-control's first cut of the
-/// owner's tunnels and of the sessions they are the subject of.
-struct OwnerCut {
+/// Profile reserves one durable job. Control only receives a token cut.
+struct TokenCut {
     profile_revoke: String,
-    tunnel_kill: String,
+    sessions: serde_json::Value,
 }
 
-impl OwnerCut {
-    /// Answer `uid`'s cut for token `token_id` as profile and
-    /// devserver-control answer it.
+impl TokenCut {
+    /// Exercise the empty reply of an older profile.
     async fn mount(app: &TestApp, uid: Uuid, token_id: Uuid) -> Self {
         Self::mount_answering(app, uid, token_id, ResponseTemplate::new(202)).await
     }
 
-    /// [`Self::mount`], with profile's revoke answered by `profile`.
     async fn mount_answering(
         app: &TestApp,
         uid: Uuid,
@@ -1668,7 +1639,7 @@ impl OwnerCut {
     ) -> Self {
         let cut = Self {
             profile_revoke: format!("/v1/users/{uid}/tokens/{token_id}/revoke"),
-            tunnel_kill: format!("/admin/v1/owners/{uid}/tunnels/kill"),
+            sessions: json!({"scope": "token", "subject_user_id": uid, "token_id": token_id}),
         };
         Mock::given(method("POST"))
             .and(path(cut.profile_revoke.as_str()))
@@ -1676,15 +1647,8 @@ impl OwnerCut {
             .mount(&app.profile)
             .await;
         Mock::given(method("POST"))
-            .and(path(cut.tunnel_kill.as_str()))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"killed": 1})))
-            .mount(&app.control)
-            .await;
-        Mock::given(method("POST"))
             .and(path("/admin/v1/sessions/revoke"))
-            .and(body_json(
-                json!({"scope": "subject", "subject_user_id": uid}),
-            ))
+            .and(body_json(&cut.sessions))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "revoked": 1,
                 "tenant_sessions_revoked": 1,
@@ -1696,29 +1660,24 @@ impl OwnerCut {
         cut
     }
 
-    /// How many times each part of the cut was asked for: profile's
-    /// revoke, the tunnel kill and the subject's session drain.
-    async fn counts(&self, app: &TestApp) -> (usize, usize, usize) {
+    async fn counts(&self, app: &TestApp) -> (usize, usize) {
+        let requests = app.control.received_requests().await.unwrap();
+        for req in &requests {
+            assert_eq!(req.url.path(), "/admin/v1/sessions/revoke");
+            assert_eq!(req.body_json::<serde_json::Value>().unwrap(), self.sessions);
+        }
         (
             received_at(&app.profile, &self.profile_revoke).await.len(),
-            received_at(&app.control, &self.tunnel_kill).await.len(),
-            received_at(&app.control, "/admin/v1/sessions/revoke")
-                .await
-                .len(),
+            requests.len(),
         )
     }
 
-    /// [`Self::counts`] once they reach `expected`, or after ten seconds:
-    /// a used token's cut runs after the give-back has answered.
-    async fn settled(
-        &self,
-        app: &TestApp,
-        expected: (usize, usize, usize),
-    ) -> (usize, usize, usize) {
+    /// The log-capture test already owns the request's tracing subscriber.
+    async fn settled(&self, app: &TestApp) -> (usize, usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let counts = self.counts(app).await;
-            if counts == expected || tokio::time::Instant::now() >= deadline {
+            if counts == (1, 1) || tokio::time::Instant::now() >= deadline {
                 return counts;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1766,13 +1725,14 @@ async fn redeemed_pat_revokes_itself_and_keeps_its_row() {
     let mut c = Client::new(&app);
     let uid = Uuid::new_v4();
     let (token_id, secret) = redeem_account_pat(&app, &mut c, uid).await;
-    let cut = OwnerCut::mount(&app, uid, token_id).await;
+    let cut = TokenCut::mount(&app, uid, token_id).await;
 
     let (status, body) = with_cuts_settled(self_revoke(&app, Some(&secret))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(body.is_empty());
     // Nothing presented the token before, so it opened nothing to cut.
-    assert_eq!(cut.counts(&app).await, (0, 0, 0));
+    assert_eq!(cut.counts(&app).await, (0, 0));
+    assert!(!give_back_pending(&app.pool, token_id).await);
 
     // The account page reads the row back: kept, with `revoked_at` set,
     // and its audit ends in the desktop's own revoke action, not the
@@ -1882,7 +1842,7 @@ async fn self_revoke_touches_only_the_presented_token() {
 }
 
 #[tokio::test]
-async fn self_revoke_of_a_used_token_gets_the_owner_cut() {
+async fn self_revoke_of_a_used_token_only_cuts_its_sessions() {
     let app = TestApp::new().await;
     let uid = Uuid::new_v4();
     app.insert_user(uid, "used@example.com").await;
@@ -1894,21 +1854,15 @@ async fn self_revoke_of_a_used_token_gets_the_owner_cut() {
         .validate_no_audit(&used.secret)
         .await
         .expect("the token is live");
-    let used_cut = OwnerCut::mount(&app, uid, used.token.id).await;
-    let unused_cut = OwnerCut::mount(&app, uid, unused.token.id).await;
+    let used_cut = TokenCut::mount(&app, uid, used.token.id).await;
+    let unused_cut = TokenCut::mount(&app, uid, unused.token.id).await;
 
     let (status, body) = with_cuts_settled(self_revoke(&app, Some(&used.secret))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(body.is_empty());
     assert!(!active(&app, used.token.id).await);
-    // Profile reserved its durable cut for the token, and the first cut of
-    // the owner's tunnels and of the sessions they are the subject of ran.
-    assert_eq!(used_cut.counts(&app).await, (1, 1, 1));
-    let drain = &received_at(&app.control, "/admin/v1/sessions/revoke").await[0];
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&drain.body).unwrap(),
-        json!({"scope": "subject", "subject_user_id": uid})
-    );
+    assert_eq!(used_cut.counts(&app).await, (1, 1));
+    assert!(give_back_pending(&app.pool, used.token.id).await);
     // The audit names the desktop's give-back, never the owner's revoke.
     // Profile is a stand-in here: that its revoke of a token already revoked
     // adds no audit row is pinned by profile's own
@@ -1918,13 +1872,15 @@ async fn self_revoke_of_a_used_token_gets_the_owner_cut() {
         ["created_via_desktop", "revoked_via_desktop"]
     );
 
-    // An unused token of the same owner is revoked with no cut at all: no
-    // reservation for it, and no second tunnel kill or session drain.
+    // An unused token of the same owner incurs no cut at all.
     let (status, _) = with_cuts_settled(self_revoke(&app, Some(&unused.secret))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(!active(&app, unused.token.id).await);
-    assert_eq!(unused_cut.counts(&app).await.0, 0);
-    assert_eq!(used_cut.counts(&app).await, (1, 1, 1));
+    assert!(received_at(&app.profile, &unused_cut.profile_revoke)
+        .await
+        .is_empty());
+    assert!(!give_back_pending(&app.pool, unused.token.id).await);
+    assert_eq!(used_cut.counts(&app).await, (1, 1));
     assert_eq!(
         audit_actions(&app, unused.token.id).await,
         ["created_via_desktop", "revoked_via_desktop"]
@@ -1943,7 +1899,7 @@ async fn a_used_tokens_cut_outlives_a_request_dropped_between_commit_and_spawn()
         .validate_no_audit(&used.secret)
         .await
         .expect("the token is live");
-    let cut = OwnerCut::mount(&app, uid, used.token.id).await;
+    let cut = TokenCut::mount(&app, uid, used.token.id).await;
     let (committed, release) = app.api_tokens.test_hold_give_back_after_commit();
 
     with_cuts_settled(async {
@@ -1955,7 +1911,8 @@ async fn a_used_tokens_cut_outlives_a_request_dropped_between_commit_and_spawn()
             answer = &mut request => panic!("request answered before the commit hold: {answer:?}"),
         }
         assert!(!active(&app, used.token.id).await, "the revoke committed");
-        assert_eq!(cut.counts(&app).await, (0, 0, 0), "the cut has not started");
+        assert!(give_back_pending(&app.pool, used.token.id).await);
+        assert_eq!(cut.counts(&app).await, (0, 0), "the cut has not started");
         drop(request);
         // A request-owned give-back drops this receiver on hang-up. Let the
         // completion observer finish in either case, then assert the cut.
@@ -1965,7 +1922,7 @@ async fn a_used_tokens_cut_outlives_a_request_dropped_between_commit_and_spawn()
 
     assert_eq!(
         cut.counts(&app).await,
-        (1, 1, 1),
+        (1, 1),
         "the committed give-back must start its cut after the request is dropped"
     );
     assert_eq!(
@@ -1989,7 +1946,7 @@ async fn a_used_tokens_cut_outlives_a_request_dropped_after_the_give_back() {
     // the request would still be waiting on it when the client goes.
     let started = Arc::new(tokio::sync::Notify::new());
     let cut_started = started.clone();
-    let cut = OwnerCut::mount_answering(&app, uid, used.token.id, move |_: &wiremock::Request| {
+    let cut = TokenCut::mount_answering(&app, uid, used.token.id, move |_: &wiremock::Request| {
         cut_started.notify_one();
         ResponseTemplate::new(202).set_delay(Duration::from_secs(1))
     })
@@ -2024,7 +1981,7 @@ async fn a_used_tokens_cut_outlives_a_request_dropped_after_the_give_back() {
     );
     assert_eq!(
         cut.counts(&app).await,
-        (1, 1, 1),
+        (1, 1),
         "profile's reservation and the first cut outlive the request"
     );
     assert_eq!(
@@ -2047,7 +2004,7 @@ async fn a_used_tokens_first_cut_runs_when_profile_fails() {
         .validate_no_audit(&used.secret)
         .await
         .expect("the token is live");
-    let cut = OwnerCut::mount_answering(&app, uid, used.token.id, ResponseTemplate::new(500)).await;
+    let cut = TokenCut::mount_answering(&app, uid, used.token.id, ResponseTemplate::new(500)).await;
 
     let (status, body) = self_revoke(&app, Some(&used.secret)).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -2055,10 +2012,11 @@ async fn a_used_tokens_first_cut_runs_when_profile_fails() {
     assert!(!active(&app, used.token.id).await, "the revoke stands");
     // Profile was asked once and failed; the first cut runs anyway.
     assert_eq!(
-        cut.settled(&app, (1, 1, 1)).await,
-        (1, 1, 1),
+        cut.settled(&app).await,
+        (1, 1),
         "the first cut runs after a failed reservation"
     );
+    assert!(give_back_pending(&app.pool, used.token.id).await);
     let captured = String::from_utf8(output.lock().unwrap().clone()).unwrap();
     assert!(
         captured.lines().any(|line| line

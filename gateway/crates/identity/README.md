@@ -227,7 +227,9 @@ Desktop API (Bearer PAT):
 | GET    | `/desktop/v1/devservers`      | account roster (ETag, 304)       |
 | DELETE | `/desktop/v1/token`           | the bearer PAT revokes itself    |
 
-The entry body optionally carries `{path, owner, owner_user_id, devserver_id}` to target an explicit devserver; the response is `{owner_user_id, username, devserver_id, proxy_origin, entry_exchange_url, entry_credential, expires_at}` with `Cache-Control: no-store`. A not-found adds a stable `reason` (`no_devserver`, `devserver_offline`, `access_denied`) so chan-desktop can narrate the failure. The roster answers `{user_id, username, devservers: [{owner_user_id, owner, devserver_id, label, online, proxy_origin|null}]}`. The token route reads no id and no body: the bearer, which must carry `desktop.connect` or `desktop.account`, is the only token it soft-revokes (`revoked_at` set, row and audit kept, a `revoked_via_desktop` audit row), answered 204; a token that was used also gets the PAT revoke cut (profile's scope-matched durable reservation and identity's matching best-effort first cut: the owner-wide subject cut for pure sign-in tokens, plus per-devserver session revocation if the token also carries `tunnel`), spawned by the task that commits the give-back, before that task returns the answer. The request awaits that task without owning its cancellation, so a client leaving between the commit and the spawn cannot lose the cut; the answer still does not wait for the cut to finish. A revoked, expired, unknown or non-desktop bearer, and a session cookie without one, get the same 401 `{"error":"unauthorized"}` as the other desktop routes.
+The entry body optionally carries `{path, owner, owner_user_id, devserver_id}` to target an explicit devserver. The response is `{owner_user_id, username, devserver_id, proxy_origin, entry_exchange_url, entry_credential, expires_at}` with `Cache-Control: no-store`. A not-found adds a stable `reason` (`no_devserver`, `devserver_offline`, `access_denied`) so chan-desktop can narrate the failure. The roster answers `{user_id, username, devservers: [{owner_user_id, owner, devserver_id, label, online, proxy_origin|null}]}`.
+
+The token route requires `desktop.connect` or `desktop.account` and reads no ID or body. It soft-revokes the bearer PAT, records `revoked_via_desktop` and returns 204 without waiting for live sessions to drain. Revoking a sign-in PAT ends only sessions opened with that PAT. If the PAT also carries `tunnel`, revocation also ends its tunnel and all sessions on that devserver. Identity records any pending cut in the give-back transaction so profile can recover it after an interruption. See [Personal access tokens](design.md#personal-access-tokens) for the fallback rules. A revoked, expired, unknown or non-desktop bearer, and a session cookie without a bearer, get the same 401 `{"error":"unauthorized"}` as the other desktop routes.
 
 Mobile authorize (PAT mint for the Chan mobile app, `chan://auth/callback` only):
 
@@ -240,7 +242,7 @@ Mobile authorize (PAT mint for the Chan mobile app, `chan://auth/callback` only)
 
 `/mobile/authorize` accepts only `redirect_uri=chan://auth/callback`, PKCE S256, sole scope `mobile.account`, ASCII-graphic `state` (1..=256 bytes), trimmed `label` (1..=64 bytes), and positive `expires_in` clamped to `[60, 7_776_000]`. When discovery advertises `wireguard.mobile_enrollment`, the optional `wireguard_public_key` uses the same key validation, consent, enrollment and response parameters as desktop authorize above. Redemption consumes strictly from the mobile store, writes `mobile.redeem`, and returns `{id, secret, label, expires_at}` plus `wireguard` only when a key was enrolled.
 
-Mobile API (Bearer PAT with `mobile.account` only):
+Mobile API (Bearer PAT with `mobile.account`):
 
 | Method | Path                         | Purpose                           |
 |--------|------------------------------|-----------------------------------|
@@ -248,7 +250,7 @@ Mobile API (Bearer PAT with `mobile.account` only):
 | GET    | `/mobile/v1/devservers`      | account roster (ETag, 304)        |
 | DELETE | `/mobile/v1/token`           | the bearer PAT revokes itself     |
 
-Discovery (`/.well-known/chan-gateway`, `api_version: 1`) advertises `mobile_authorize_url`, `mobile_entry_url` and `mobile_roster_url` alongside the desktop URLs. Each `/mobile/v1/*` route requires `mobile.account` and rejects `desktop.*` and `tunnel` tokens with 401; `/mobile/v1/devserver/entry` signs `ClientType::Mobile`, and `/mobile/v1/token` writes `revoked_via_mobile`.
+Discovery (`/.well-known/chan-gateway`, `api_version: 1`) advertises `mobile_authorize_url`, `mobile_entry_url` and `mobile_roster_url` alongside the desktop URLs. Each `/mobile/v1/*` route requires `mobile.account`. A desktop or tunnel PAT lacking that scope gets 401. The entry route signs `ClientType::Mobile`, and `/mobile/v1/token` writes `revoked_via_mobile` and applies the same revocation rules as the desktop route.
 
 Devserver API (Bearer PAT with `tunnel` scope only):
 

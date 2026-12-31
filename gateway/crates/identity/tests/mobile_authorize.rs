@@ -8,6 +8,8 @@
 //! `/desktop/v1/{devservers,devserver/entry,token}`, `POST /api/tokens`
 //! refusal of `mobile.*` scopes, and reserved username checks.
 
+#[path = "support/give_back.rs"]
+mod give_back;
 #[path = "../../../tests-shared/identity_config.rs"]
 mod identity_config;
 #[path = "../../../tests-shared/oidc_issuer.rs"]
@@ -16,7 +18,6 @@ mod oidc_issuer;
 mod test_db;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
@@ -30,6 +31,7 @@ use uuid::Uuid;
 use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use give_back::{give_back_pending, with_cuts_settled};
 use identity::api_tokens::{ApiTokenService, CreatedToken, NewToken, RequestMeta, TokenOrigin};
 use identity::config::Config;
 use identity::devserver_control_client::DevserverControlClient;
@@ -446,30 +448,6 @@ async fn mint_pat(app: &TestApp, uid: Uuid, scopes: &[&str], origin: TokenOrigin
         )
         .await
         .expect("mint pat")
-}
-
-async fn with_cuts_settled<F: std::future::Future>(request: F) -> F::Output {
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    struct Finished(Option<tokio::sync::oneshot::Sender<()>>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Finished {}
-    impl Drop for Finished {
-        fn drop(&mut self) {
-            if let Some(finished) = self.0.take() {
-                let _ = finished.send(());
-            }
-        }
-    }
-
-    let (finished, completion) = tokio::sync::oneshot::channel();
-    let subscriber = tracing_subscriber::registry().with(Finished(Some(finished)));
-    let response = request.with_subscriber(subscriber).await;
-    tokio::time::timeout(Duration::from_secs(10), completion)
-        .await
-        .expect("request and detached cuts finish")
-        .expect("last subscriber drop signals completion");
-    response
 }
 
 async fn mock_live_tunnel(app: &TestApp, owner_user_id: Uuid, username: &str, devserver_id: &str) {
@@ -993,7 +971,7 @@ async fn mobile_and_desktop_v1_routes_enforce_strict_scope_isolation() {
     assert_eq!(claims.token_id, Some(mobile_pat.token.id));
 
     // /mobile/v1/token revokes the used mobile.account PAT under
-    // `revoked_via_mobile` and triggers the owner cut.
+    // `revoked_via_mobile`. An empty legacy reply uses the local classification.
     Mock::given(method("POST"))
         .and(path(format!(
             "/v1/users/{uid}/tokens/{}/revoke",
@@ -1004,15 +982,9 @@ async fn mobile_and_desktop_v1_routes_enforce_strict_scope_isolation() {
         .mount(&app.profile)
         .await;
     Mock::given(method("POST"))
-        .and(path(format!("/admin/v1/owners/{uid}/tunnels/kill")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"killed": 1})))
-        .expect(1)
-        .mount(&app.control)
-        .await;
-    Mock::given(method("POST"))
         .and(path("/admin/v1/sessions/revoke"))
         .and(body_json(
-            json!({"scope": "subject", "subject_user_id": uid}),
+            json!({"scope": "token", "subject_user_id": uid, "token_id": mobile_pat.token.id}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "revoked": 1,
@@ -1033,6 +1005,19 @@ async fn mobile_and_desktop_v1_routes_enforce_strict_scope_isolation() {
     ))
     .await;
     assert_eq!(revoke_status, StatusCode::NO_CONTENT);
+    assert!(give_back_pending(&app.pool, mobile_pat.token.id).await);
+    assert_eq!(
+        app.control
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|req| req.method == "POST")
+            .count(),
+        1,
+        "only the token's sessions are cut"
+    );
+    app.control.verify().await;
 
     let mut actions: Vec<String> =
         sqlx::query_scalar("SELECT action FROM api_token_audit WHERE token_id = $1")
@@ -1340,6 +1325,7 @@ async fn enroll_failure_revokes_the_pat_and_reports_wireguard_enroll_failed() {
     let rows = app.api_tokens.list(uid).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].revoked_at.is_some());
+    assert!(!give_back_pending(&app.pool, rows[0].id).await);
     let audits: Vec<String> =
         sqlx::query_scalar("SELECT action FROM api_token_audit WHERE token_id = $1 ORDER BY id")
             .bind(rows[0].id)

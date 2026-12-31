@@ -13,6 +13,7 @@ mod identity_config;
 mod test_db;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
@@ -378,6 +379,85 @@ async fn entry_token_carries_only_immutable_authority() {
     let wire = serde_json::to_value(&claims).unwrap();
     assert!(wire.get("name").is_none());
     assert!(wire.get("email").is_none());
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn delayed_entry_and_admission_cannot_extend_authority_past_revocation() {
+    let app = TestApp::new().await;
+    let uid = app.insert_user().await;
+    let username = placeholder_username(uid);
+    let pat = app.pat_with_scopes(uid, &["desktop.account"]).await;
+    let tunnel = app.pat_with_scopes(uid, &["tunnel"]).await;
+    let ds = "e".repeat(64);
+    mock_tunnels(&app, uid, &username, &[&ds]).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/users/{uid}/devservers/{ds}/access")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access": true})))
+        .mount(&app.profile)
+        .await;
+    let service = ApiTokenService::with_admission_signer(
+        app.pool.clone(),
+        devserver_control_proto::AdmissionLeaseSigner::from_base64(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )
+        .unwrap(),
+    );
+    // Stop both validations after last_used_at commits, before either can
+    // finish its audit. Hold the mints across denial and a whole clock tick.
+    let mut tx = app.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE api_token_audit IN SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let deny = async {
+        loop {
+            let uses: i64 =
+                sqlx::query_scalar("SELECT count(last_used_at) FROM api_tokens WHERE user_id = $1")
+                    .bind(uid)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            if uses == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let validated_by = chrono::Utc::now().timestamp();
+        sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE user_id = $1")
+            .bind(uid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tx.commit().await.unwrap();
+        validated_by
+    };
+    let meta = RequestMeta::default();
+    let admission = service.validate_for_admission(
+        &tunnel,
+        devserver_control_proto::ProxyId::parse("p1").unwrap(),
+        Uuid::new_v4(),
+        &meta,
+    );
+    let ((status, body), admitted, validated_by) =
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(post_entry(&app, &pat), admission, deny)
+        })
+        .await
+        .expect("both validations must reach their audit");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let claims = decode_entry_credential(
+        body["entry_credential"].as_str().unwrap(),
+        &username,
+        &ds,
+        uid,
+    );
+    assert!(claims.iat <= validated_by);
+    assert!(claims.exp <= validated_by + devserver_gate::ENTRY_LIFETIME_SECONDS);
+    let expiry = admitted.unwrap().admission_lease_expires_at.unwrap();
+    assert!(expiry.timestamp() <= validated_by + 120);
+    assert_eq!(expiry.timestamp_subsec_nanos(), 0);
     app.cleanup().await;
 }
 

@@ -16,6 +16,9 @@ use uuid::Uuid;
 /// API token scope that binds a PAT to a devserver tunnel registration.
 pub const TUNNEL_SCOPE: &str = "tunnel";
 
+/// Opt in to receiving token-scoped revocation metadata from profile.
+pub const TOKEN_CUT_HEADER: &str = "x-chan-token-cut";
+
 /// Derive the 64-character lowercase hex devserver id from a stored API token
 /// hash (the canonical 43-character unpadded base64url SHA-256 digest of the
 /// raw PAT).
@@ -37,7 +40,7 @@ pub fn devserver_id_from_token_hash(token_hash: &str) -> Option<String> {
     Some(out)
 }
 
-/// Returned when a tunnel-scoped API token's stored hash cannot be decoded into
+/// Returned when an API token's stored hash cannot be decoded into
 /// a canonical 32-byte SHA-256 digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("api token hash is not a canonical 32-byte base64url digest")]
@@ -47,17 +50,41 @@ pub struct InvalidTokenHash;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum TokenRevocationCut {
+    /// Revoke sessions opened by this sign-in token across all owners.
+    /// A token with tunnel authority also needs a devserver cut.
+    Token {
+        token_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        devserver_id: Option<String>,
+    },
     /// Pure tunnel token: evict only this devserver's tunnel and its tenant
     /// sessions so unrelated desktop or browser sessions survive.
     Devserver { devserver_id: String },
-    /// Non-tunnel sign-in token, undecodable-hash fallback, or legacy empty
+    /// Unknown scopes, undecodable-hash fallback, or legacy empty
     /// `202 Accepted` response: evict the token owner's tunnels and revoke
     /// their subject sessions.
     #[default]
     Subject,
-    /// Mixed token carrying both `"tunnel"` and at least one non-tunnel scope:
+    /// Token carrying both `"tunnel"` and an unrecognized scope:
     /// cut both the tunnel devserver and the owner's subject sessions.
     SubjectAndDevserver { devserver_id: String },
+}
+
+impl TokenRevocationCut {
+    /// Preserve the response understood by callers without token selectors.
+    /// Only the response is projected. Durable jobs retain their exact scope.
+    pub fn into_legacy(self) -> Self {
+        match self {
+            Self::Token {
+                devserver_id: Some(devserver_id),
+                ..
+            } => Self::SubjectAndDevserver { devserver_id },
+            Self::Token {
+                devserver_id: None, ..
+            } => Self::Subject,
+            other => other,
+        }
+    }
 }
 
 /// Revocation scope metadata returned by profile-service on single-token
@@ -83,21 +110,33 @@ impl TokenRevocation {
 /// Classify the live data-plane revocation cut for one API token from its
 /// granted scopes and stored base64url SHA-256 hash.
 ///
-/// Non-tunnel tokens never carry a devserver binding, so `token_hash` is not
-/// inspected when `"tunnel"` is absent. Any token carrying `"tunnel"` must
-/// decode to a canonical 32-byte digest so callers can derive the exact
-/// devserver id.
+/// Only known native sign-in scopes can narrow a subject cut. Callers
+/// normalize null scope entries to empty strings and fall back to a subject
+/// cut if the stored digest is corrupt.
 pub fn classify_token_revocation(
+    token_id: Uuid,
     scopes: &[String],
     token_hash: &str,
 ) -> Result<TokenRevocationCut, InvalidTokenHash> {
-    let has_tunnel = scopes.iter().any(|s| s == TUNNEL_SCOPE);
-    let only_tunnel = !scopes.is_empty() && scopes.iter().all(|s| s == TUNNEL_SCOPE);
-    if !has_tunnel {
-        return Ok(TokenRevocationCut::Subject);
+    let mut tunnel = false;
+    let mut sign_in = false;
+    let mut unknown = false;
+    for scope in scopes {
+        match scope.as_str() {
+            TUNNEL_SCOPE => tunnel = true,
+            "desktop.account" | "desktop.connect" | "mobile.account" => sign_in = true,
+            _ => unknown = true,
+        }
     }
     let devserver_id = devserver_id_from_token_hash(token_hash).ok_or(InvalidTokenHash)?;
-    if only_tunnel {
+    if sign_in && !unknown && !token_id.is_nil() {
+        Ok(TokenRevocationCut::Token {
+            token_id,
+            devserver_id: tunnel.then_some(devserver_id),
+        })
+    } else if !tunnel {
+        Ok(TokenRevocationCut::Subject)
+    } else if !sign_in && !unknown {
         Ok(TokenRevocationCut::Devserver { devserver_id })
     } else {
         Ok(TokenRevocationCut::SubjectAndDevserver { devserver_id })
@@ -161,62 +200,93 @@ mod tests {
     }
 
     #[test]
-    fn classify_token_revocation_covers_tunnel_nontunnel_mixed_and_synthetic_hashes() {
-        let expected_id = ABC_SHA256_HEX.to_string();
+    fn only_known_sign_in_scopes_select_the_token() {
+        let token_id = Uuid::new_v4();
+        for account in [
+            vec!["desktop.account"],
+            vec!["desktop.connect"],
+            vec!["mobile.account"],
+            vec!["desktop.account", "mobile.account"],
+        ] {
+            let mut grants = scopes(&account);
+            let cut = classify_token_revocation(token_id, &grants, ABC_SHA256_B64URL).unwrap();
+            assert_eq!(
+                cut,
+                TokenRevocationCut::Token {
+                    token_id,
+                    devserver_id: None
+                }
+            );
+            assert_eq!(cut.into_legacy(), TokenRevocationCut::Subject);
+            grants.push("tunnel".into());
+            let mixed = classify_token_revocation(token_id, &grants, ABC_SHA256_B64URL).unwrap();
+            assert_eq!(
+                mixed,
+                TokenRevocationCut::Token {
+                    token_id,
+                    devserver_id: Some(ABC_SHA256_HEX.into()),
+                }
+            );
+            assert_eq!(
+                mixed.into_legacy(),
+                TokenRevocationCut::SubjectAndDevserver {
+                    devserver_id: ABC_SHA256_HEX.into(),
+                }
+            );
+        }
+        for items in [vec!["tunnel"], vec!["tunnel", "tunnel"]] {
+            assert_eq!(
+                classify_token_revocation(token_id, &scopes(&items), ABC_SHA256_B64URL),
+                Ok(TokenRevocationCut::Devserver {
+                    devserver_id: ABC_SHA256_HEX.into()
+                }),
+            );
+        }
+    }
 
+    #[test]
+    fn empty_unknown_and_corrupt_authority_never_selects_a_token() {
+        let token_id = Uuid::new_v4();
+        let classify =
+            |items: &[&str]| classify_token_revocation(token_id, &scopes(items), ABC_SHA256_B64URL);
+        assert_eq!(classify(&[]), Ok(TokenRevocationCut::Subject));
+        for unknown in [
+            "",
+            " ",
+            " desktop.account",
+            "mobile.account ",
+            "tunnel.public",
+            "other",
+        ] {
+            for mut items in [vec![unknown], vec!["mobile.account", unknown]] {
+                assert_eq!(classify(&items), Ok(TokenRevocationCut::Subject));
+                items.push("tunnel");
+                assert_eq!(
+                    classify(&items),
+                    Ok(TokenRevocationCut::SubjectAndDevserver {
+                        devserver_id: ABC_SHA256_HEX.into(),
+                    })
+                );
+            }
+        }
         assert_eq!(
-            classify_token_revocation(&scopes(&["tunnel"]), ABC_SHA256_B64URL),
-            Ok(TokenRevocationCut::Devserver {
-                devserver_id: expected_id.clone(),
-            })
-        );
-        assert_eq!(
-            classify_token_revocation(&scopes(&["tunnel", "tunnel"]), ABC_SHA256_B64URL),
-            Ok(TokenRevocationCut::Devserver {
-                devserver_id: expected_id.clone(),
-            })
-        );
-        assert_eq!(
-            classify_token_revocation(&scopes(&["desktop.account"]), ABC_SHA256_B64URL),
+            classify_token_revocation(
+                Uuid::nil(),
+                &scopes(&["desktop.account"]),
+                ABC_SHA256_B64URL
+            ),
             Ok(TokenRevocationCut::Subject)
         );
-        assert_eq!(
-            classify_token_revocation(&scopes(&["mobile.account"]), ABC_SHA256_B64URL),
-            Ok(TokenRevocationCut::Subject)
-        );
-        assert_eq!(
-            classify_token_revocation(&scopes(&[]), ABC_SHA256_B64URL),
-            Ok(TokenRevocationCut::Subject)
-        );
-        assert_eq!(
-            classify_token_revocation(&scopes(&["tunnel", "desktop.connect"]), ABC_SHA256_B64URL),
-            Ok(TokenRevocationCut::SubjectAndDevserver {
-                devserver_id: expected_id.clone(),
-            })
-        );
-        assert_eq!(
-            classify_token_revocation(&scopes(&["tunnel", "desktop.account"]), ABC_SHA256_B64URL),
-            Ok(TokenRevocationCut::SubjectAndDevserver {
-                devserver_id: expected_id,
-            })
-        );
-
-        assert_eq!(
-            classify_token_revocation(&scopes(&["desktop.account"]), "hash-synthetic"),
-            Ok(TokenRevocationCut::Subject)
-        );
-        assert_eq!(
-            classify_token_revocation(&scopes(&[]), "hash-synthetic"),
-            Ok(TokenRevocationCut::Subject)
-        );
-        assert_eq!(
-            classify_token_revocation(&scopes(&["tunnel"]), "hash-synthetic"),
-            Err(InvalidTokenHash)
-        );
-        assert_eq!(
-            classify_token_revocation(&scopes(&["tunnel", "desktop.connect"]), "hash-synthetic"),
-            Err(InvalidTokenHash)
-        );
+        for items in [
+            vec!["desktop.account"],
+            vec!["tunnel"],
+            vec!["tunnel", "desktop.connect"],
+        ] {
+            assert_eq!(
+                classify_token_revocation(token_id, &scopes(&items), "hash-synthetic"),
+                Err(InvalidTokenHash)
+            );
+        }
     }
 
     #[test]

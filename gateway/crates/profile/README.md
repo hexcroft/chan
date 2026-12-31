@@ -126,7 +126,9 @@ Admin API (`/v1/admin/*`):
 
 Plus `GET /healthz` (no auth).
 
-Block, pending delete, PAT revoke and claimed-grant delete each reserve a durable revocation job in the same transaction as the state change, answer accepted, and let the background worker confirm the fleet cut through devserver-control with retries that survive restarts. `POST /v1/admin/users/{id}/access/revoke` only revokes PATs and writes the audit row; identity's composite admin route performs the live cuts. Policy routes only persist state; identity owns the drain that follows a stricter user policy or a fleet pause.
+Block, access revoke, pending delete, PAT revoke and claimed-grant delete reserve durable revocation jobs in the same transaction as the state change. The background worker confirms the fleet cut through devserver-control with retries that survive restarts. Policy routes only persist state. Identity owns the drain that follows a stricter user policy or a fleet pause.
+
+Both PAT revoke routes return 202 with `owner_user_id` and `cut`. Send a single `X-Chan-Token-Cut: 1` header to receive `{"scope":"token","token_id":"..."}` for a sign-in token. A token that can also publish a tunnel includes `devserver_id` in the cut. Without the header, these responses use the legacy `subject` and `subject_and_devserver` shapes. Duplicate or malformed headers return 400. The queued work always uses the token's actual scope, including for CLI requests without the header.
 
 Identity supplies the peer's public key and newly minted token id after browser consent. The private key and PAT secret never enter enrollment storage. Agents read the active set through identity's internal relay; they hold no profile bearer.
 
