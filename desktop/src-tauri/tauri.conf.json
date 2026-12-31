@@ -41,7 +41,7 @@
     "longDescription": "Chan Desktop is a supercharged terminal emulator: scriptable, multiplexed, the same locally and on remote machines, with workspaces for any directory.",
     "macOS": {
       "minimumSystemVersion": "14.4",
-      "signingIdentity": "Developer ID Application: Alexandre Fiori (W73XV5CK3N)"
+      "signingIdentity": "Developer ID Application: Hexcroft Ltd (VRU9BJ9R6G)"
     },
     "linux": {
       "deb": {
