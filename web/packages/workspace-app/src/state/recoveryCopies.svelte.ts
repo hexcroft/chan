@@ -2332,7 +2332,9 @@ export function reserveCopiesForReload(): void {
       s.setItem(reloadKey(id), value);
       reloadReserved.add(id);
     } catch {
-      // The copy goes unreserved: another window may take it first, as it would with no reservation at all.
+      // A fallback reload replaced the window's token. Its first
+      // reservation would now make this window wait on itself.
+      if (reloadReserved.has(id) && removeKey(reloadKey(id))) reloadReserved.delete(id);
     }
   }
 }

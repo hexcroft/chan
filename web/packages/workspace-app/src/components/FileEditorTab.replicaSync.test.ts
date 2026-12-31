@@ -1789,7 +1789,6 @@ describe("a pumped tab whose file is gone", () => {
 
 describe("a pumped tab that waits", () => {
   withCopies();
-  const SUSPENDED = `Another window of this browser still holds some of this tab's earlier edits, so sending waits until it lets them go. ${STILL}`;
   const AWAITING = `Sending this tab's edits waits until another window of this browser lets go of them. ${STILL}`;
   const NO_ALLOCATOR = `Your newest edits are past the numbering limit, and this page could not start a new count to send them. ${STILL}`;
 
@@ -1803,7 +1802,7 @@ describe("a pumped tab that waits", () => {
     const pressed = await press(target, "Keep my text as a copy");
 
     expect({ waiting, pressed, note: notes.at(-1), kept: textCopies(), text: hub().text() }).toEqual({
-      waiting: [{ text: SUSPENDED, role: "alert", buttons: ["Keep my text as a copy", "Download"] }],
+      waiting: [{ text: AWAITING, role: "alert", buttons: ["Keep my text as a copy", "Download"] }],
       pressed: true,
       note: "Kept the text of a.md on this device. The tab loads the file from the server again.",
       kept: ["hello!\n"],
@@ -1821,6 +1820,17 @@ describe("a pumped tab that waits", () => {
       awaiting: allocator,
       banners: [{ text: AWAITING, role: "alert", buttons: ["Keep my text as a copy", "Download"] }],
     });
+  });
+
+  test("the wait banner stays the same when the copy reports the hold after the pump", async () => {
+    const target = await pumpedTab();
+    stores.disowned.add(hub().replica().clientId);
+    await edit("hello!\n");
+    const waiting = banners(target);
+    expect(waiting).toEqual([{ text: AWAITING, role: "alert", buttons: ["Keep my text as a copy", "Download"] }]);
+    stores.suspended = true;
+    await edit("hello!!\n");
+    expect(banners(target)).toEqual(waiting);
   });
 
   test("where no fresh count can be started says so and offers Keep my text as a copy", async () => {

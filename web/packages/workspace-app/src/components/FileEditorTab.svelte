@@ -761,7 +761,6 @@
   }
 
   /// What the tab says while it waits on another window or cannot number its edits. Each offers Keep my text as a copy, which keeps the text on this device and lets the tab load the file again; nothing sends the edits regardless.
-  const SUSPENDED_TEXT = `Another window of this browser still holds some of this tab's earlier edits, so sending waits until it lets them go. ${STILL_IN_TAB}`;
   /// A tab is suspended with no other window to wait on once the browser's lock manager failed: the ids its edits are under can no longer be proved this page's, so nothing more of them is sent.
   const STRANDED_TEXT = `This browser stopped granting the locks this tab needs to send its edits. ${STILL_IN_TAB}`;
   const AWAITING_TEXT = `Sending this tab's edits waits until another window of this browser lets go of them. ${STILL_IN_TAB}`;
@@ -826,8 +825,9 @@
     }
     // A wait on another window's names ranks over the numbering limit: numbering held for want of the allocator's name is that wait, not the limit.
     // A tab the lock manager's failure stranded reads suspended too, and says why in words of its own.
-    if (copy.suspended) return { text: copy.stranded ? STRANDED_TEXT : SUSPENDED_TEXT, keepCopy: true, ...copyOffered, download: true };
-    if (r.awaitingOwner !== null && r.status !== "saved") return { text: AWAITING_TEXT, keepCopy: true, ...copyOffered, download: true };
+    if (copy.suspended || (r.awaitingOwner !== null && r.status !== "saved")) {
+      return { text: copy.stranded ? STRANDED_TEXT : AWAITING_TEXT, keepCopy: true, ...copyOffered, download: true };
+    }
     if (r.numberingHeld) {
       return { text: `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL_IN_TAB}`, copy: true, download: true };
     }
