@@ -406,7 +406,31 @@ def address_pool(answer):
     print(f"{address}/{pool.prefixlen}")
 
 
-MODES = {"node-id": node_id, "ingresses": ingress_list, "pool": address_pool}
+def warn_tailnet(old_pool, old_routes, pool, routes):
+    tailnet = ipaddress.IPv4Network("100.64.0.0/10")
+    for source, setting, values in (
+        ("existing", "WIREGUARD_POOL_V4", old_pool),
+        ("existing", "WIREGUARD_ALLOWED_IPS", old_routes),
+        ("new", "WIREGUARD_POOL_V4", pool),
+        ("new", "WIREGUARD_ALLOWED_IPS", routes),
+    ):
+        for value in values.split(","):
+            try:
+                network = ipaddress.IPv4Network(value.strip(), strict=False)
+            except ValueError:
+                continue
+            if network.overlaps(tailnet):
+                print(
+                    f"warning: {source} {setting} {network} overlaps Tailscale's {tailnet}. "
+                    "A matching gateway route sends phone traffic for a direct devserver "
+                    "through the gateway and can block it after disconnect. "
+                    "Choose a pool and routes outside this range.",
+                    file=sys.stderr,
+                )
+                return
+
+
+MODES = {"node-id": node_id, "ingresses": ingress_list, "pool": address_pool, "tailnet": warn_tailnet}
 MODES[sys.argv[1]](*sys.argv[2:])
 PYTHON
 }
@@ -563,6 +587,8 @@ if [[ -n $WG_INGRESSES ]]; then
         echo "nothing moves them into the new pool. Each node's interface takes the Address printed at the end."
     fi
 fi
+check_answer tailnet "$REPLACED_POOL_V4" "${REPLACED[WIREGUARD_ALLOWED_IPS]:-}" \
+    "${WG_POOL_V4:-}" "${WG_ALLOWED_IPS:-}"
 
 echo
 echo "Configure at least one sign-in provider: GitHub, Google, GitLab or an"
