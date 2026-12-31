@@ -22,6 +22,7 @@
 //! the timers anyway, and the foreground transition resyncs immediately
 //! instead of waiting out the poll period.
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -3141,7 +3142,12 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
     }
     if proxy_unsafe || embedded_unsafe {
         if park_on_failure && !state.is_non_parking_reload_active() {
-            park_for_listener_failure(app, state, proxy_unsafe);
+            let failure = if proxy_unsafe {
+                ListenerFailure::Proxy
+            } else {
+                ListenerFailure::Embedded
+            };
+            park_for_listener_failure(app, state, failure);
         } else if let Some(server) = state.embedded() {
             server.rotate_launcher_bearer();
         }
@@ -3274,15 +3280,14 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
         {
             return Err("mobile listener proof was superseded by a background transition".into());
         }
-        state
-            .listeners_proved
-            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(fabric) = proxy {
             fabric
                 .cache_ready
                 .store(true, std::sync::atomic::Ordering::Release);
             fabric.set_proxy_loopback_allowed(true);
         }
+        // Publish readiness before looking for a committed unavailable page.
+        state.listeners_proved.store(true, SeqCst);
     }
     reopen_parked_launcher(app, state);
 
@@ -3458,10 +3463,7 @@ pub(crate) fn reopen_parked_launcher<R: tauri::Runtime>(
         return;
     };
     let reopen = move |state: &crate::AppState| {
-        if !state
-            .listeners_proved
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !state.listeners_proved.load(SeqCst) {
             return;
         }
         if let Err(error) = navigate_main_to_launcher_with_claim(
@@ -3483,10 +3485,17 @@ pub(crate) fn reopen_parked_launcher<R: tauri::Runtime>(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerFailure {
+    Embedded,
+    Proxy,
+    ProxyCache,
+}
+
 pub(crate) fn park_for_listener_failure<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
-    proxy_unsafe: bool,
+    failure: ListenerFailure,
 ) {
     if let Some(server) = state.embedded() {
         server.rotate_launcher_bearer();
@@ -3495,14 +3504,18 @@ pub(crate) fn park_for_listener_failure<R: tauri::Runtime>(
         return;
     };
     let park_on_ui = move |window: &tauri::WebviewWindow<R>, state: &crate::AppState| {
-        if state.is_non_parking_reload_active() {
+        // A queued park can outlive the failure. While the cache is missing,
+        // even a concurrent reload must give way to the unavailable page.
+        if state.listeners_proved.load(SeqCst)
+            || (failure != ListenerFailure::ProxyCache && state.is_non_parking_reload_active())
+        {
             return;
         }
         let remote_page = state
             .committed_url()
             .or_else(|| window.url().ok())
             .is_some_and(|url| crate::is_remote_devserver_page(state, &url));
-        if proxy_unsafe || !remote_page {
+        if failure != ListenerFailure::Embedded || !remote_page {
             crate::show_computers_unavailable_on_ui_thread(window, state);
         }
     };

@@ -1,11 +1,12 @@
 //! WebView and Android download readiness share listener ownership proof.
 
-use std::sync::atomic::Ordering::{Acquire, Release};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::Manager;
 
+use crate::mobile_auth::ListenerFailure;
 use crate::wireguard::Fabric;
 use crate::{AppState, MobilePlatform, ProxyClient};
 
@@ -79,10 +80,11 @@ pub(crate) async fn ensure<R: tauri::Runtime>(
     }
     let installed = fabric.capability().is_ok();
     // The very first view on a fresh endpoint has no cached credential.
-    let cold = !fabric
-        .cache_attempted
-        .swap(true, std::sync::atomic::Ordering::AcqRel);
-    if installed && !cold && current() && check(platform, fabric, false).await {
+    if installed
+        && current()
+        && fabric.cache_attempted.swap(true, AcqRel)
+        && check(platform, fabric, false).await
+    {
         return Ok(());
     }
     {
@@ -96,7 +98,7 @@ pub(crate) async fn ensure<R: tauri::Runtime>(
         // A reload cannot repair a missing Chromium proxy credential.
         state.clear_non_parking_reload();
     }
-    crate::mobile_auth::park_for_listener_failure(app, state, true);
+    crate::mobile_auth::park_for_listener_failure(app, state, ListenerFailure::ProxyCache);
     if !installed
         || !current()
         || !check(platform, fabric, true).await
@@ -125,21 +127,31 @@ pub(crate) fn watch<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &Arc<Ap
         loop {
             client.wait_for_auth_miss().await;
             let Some(state) = weak.upgrade() else { break };
-            let epoch = state.suspend_epoch.load(Acquire);
-            if !state.mobile_suspended.load(Acquire)
-                && state.listeners_proved.load(Acquire)
-                && crate::mobile_auth::restart_listeners_for_epoch(&app, &state, Some(epoch))
-                    .await
-                    .is_err()
-                && state.suspend_epoch.load(Acquire) == epoch
-                && !state.mobile_suspended.load(Acquire)
-            {
-                crate::mobile_auth::schedule_listener_recovery(&app);
-            }
+            let delay = recheck_after_miss(&app, &state).await;
             drop(state);
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(delay).await;
         }
     });
+}
+
+async fn recheck_after_miss<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+) -> Duration {
+    let epoch = state.suspend_epoch.load(Acquire);
+    if state.mobile_suspended.load(Acquire) || !state.listeners_proved.load(Acquire) {
+        // A skipped wake must not suppress a real miss after foregrounding.
+        return Duration::from_secs(1);
+    }
+    if crate::mobile_auth::restart_listeners_for_epoch(app, state, Some(epoch))
+        .await
+        .is_err()
+        && state.suspend_epoch.load(Acquire) == epoch
+        && !state.mobile_suspended.load(Acquire)
+    {
+        crate::mobile_auth::schedule_listener_recovery(app);
+    }
+    Duration::from_secs(30)
 }
 
 #[cfg(test)]
@@ -169,9 +181,13 @@ mod tests {
         assert!(!state.listeners_proved.load(Acquire));
     }
 
-    #[tokio::test]
-    async fn launcher_recovers_when_parking_commits_after_the_cache_check() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn recovery_fixture(
+        dir: &tempfile::TempDir,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        Arc<AppState>,
+        Arc<FakePlatform>,
+    ) {
         let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
             dir.path().join("config.json"),
         )));
@@ -184,18 +200,148 @@ mod tests {
         let fabric = Fabric::bind_for_mobile().await.unwrap();
         fabric.set_capability(Ok(()));
         fabric.cache_attempted.store(true, Release);
+        fabric.cache_ready.store(true, Release);
+        state.listeners_proved.store(true, Release);
         state.gateway_manager.fabric.set(fabric).ok().unwrap();
         let platform = Arc::new(FakePlatform::default());
-        *platform.proxy_checks.lock().unwrap() =
-            Some([(false, false), (true, true), (false, true)].into());
         state.platform.set(platform.clone()).ok().unwrap();
         let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(state.clone());
+        (app, state, platform)
+    }
+
+    #[tokio::test]
+    async fn only_an_attempted_cache_check_consumes_the_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, platform) = recovery_fixture(&dir).await;
+        *platform.proxy_checks.lock().unwrap() = Some([(false, true)].into());
+        state.mobile_suspended.store(true, Release);
+        let suspended = recheck_after_miss(app.handle(), &state).await;
+        state.mobile_suspended.store(false, Release);
+        state.listeners_proved.store(false, Release);
+        let unproved = recheck_after_miss(app.handle(), &state).await;
+        for delay in [suspended, unproved] {
+            assert!(!delay.is_zero() && delay < Duration::from_secs(30));
+        }
+        state.listeners_proved.store(true, Release);
+        assert_eq!(
+            recheck_after_miss(app.handle(), &state).await,
+            Duration::from_secs(30)
+        );
+        assert!(platform
+            .proxy_checks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_empty());
+        assert!(state.listeners_proved.load(Acquire));
+    }
+
+    #[tokio::test]
+    async fn ios_late_park_commit_reopens_the_proved_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, platform) = recovery_fixture(&dir).await;
+        assert!(!platform.needs_proxy_cache());
+        let home = crate::mobile_auth::mobile_launcher_url(&state).unwrap();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        state.embedded().unwrap().stop_listener_for_test().await;
+        state.set_defer_mock_commit_for_test(true);
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert!(state.listeners_proved.load(Acquire));
+        assert!(state.has_pending_navigation());
+        assert!(main.url().unwrap() == crate::computers_unavailable_url());
+        state.set_defer_mock_commit_for_test(false);
+        assert!(crate::commit_navigation(
+            app.handle(),
+            &state,
+            &crate::computers_unavailable_url(),
+            None
+        ));
+        assert!(main.url().unwrap() == crate::mobile_auth::mobile_launcher_url(&state).unwrap());
+        assert!(!state.is_computers_error_page());
+    }
+
+    #[tokio::test]
+    async fn queued_park_does_not_displace_a_recovered_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, _) = recovery_fixture(&dir).await;
         let main = crate::runtime_capability::tests::window_at(
             &app,
             "main",
             "https://remote.example.test/notes",
         );
-        app.manage(state.clone());
+        let before = main.url().unwrap();
+        let (send, queued) = std::sync::mpsc::channel();
+        *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+            send.send(job).unwrap();
+            Ok(())
+        }));
+        let fabric = state.gateway_manager.fabric.get().unwrap();
+        fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::WouldBlock));
+        assert!(restart_listeners(app.handle(), &state).await.is_err());
+        let park = queued.try_recv().unwrap();
+        restart_listeners(app.handle(), &state).await.unwrap();
+        assert!(state.listeners_proved.load(Acquire));
+        park();
+        assert!(main.url().unwrap() == before);
+    }
+
+    #[tokio::test]
+    async fn reload_cannot_cancel_parking_after_a_cache_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, platform) = recovery_fixture(&dir).await;
+        *platform.proxy_checks.lock().unwrap() = Some([(false, false), (true, false)].into());
+        let main = crate::runtime_capability::tests::window_at(
+            &app,
+            "main",
+            "https://remote.example.test/notes",
+        );
+        state.set_committed_url_for_test(Some(main.url().unwrap()));
+        state.set_committed_last_remote_origin(Some((
+            "https://remote.example.test".into(),
+            "dev".into(),
+        )));
+        let fabric = state.gateway_manager.fabric.get().unwrap();
+        let ticket = state.capture_navigation_ticket();
+        let epoch = state.suspend_epoch.load(Acquire);
+        let resume = Some(fabric.resume_ticket());
+        assert!(state.arm_non_parking_reload(ticket, epoch, resume));
+        let weak = Arc::downgrade(&state);
+        let (send, rearmed) = std::sync::mpsc::channel();
+        *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+            let state = weak.upgrade().unwrap();
+            send.send(state.arm_non_parking_reload(ticket, epoch, resume))
+                .unwrap();
+            job();
+            Ok(())
+        }));
+        assert!(restart_listeners(app.handle(), &state).await.is_err());
+        assert!(!state.listeners_proved.load(Acquire));
+        assert!(!fabric.cache_ready.load(Acquire));
+        assert_eq!(main.url().unwrap(), crate::computers_unavailable_url());
+        assert!(!rearmed.try_recv().unwrap());
+        assert!(!state.is_non_parking_reload_active());
+        assert!(platform
+            .proxy_checks
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn launcher_recovers_when_parking_commits_after_the_cache_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, platform) = recovery_fixture(&dir).await;
+        *platform.proxy_checks.lock().unwrap() =
+            Some([(false, false), (true, true), (false, true)].into());
+        let main = crate::runtime_capability::tests::window_at(
+            &app,
+            "main",
+            "https://remote.example.test/notes",
+        );
         state.set_defer_mock_commit_for_test(true);
         restart_listeners(app.handle(), &state).await.unwrap();
         assert!(state.listeners_proved.load(Acquire));
@@ -245,10 +391,11 @@ mod tests {
         script(&[]);
         platform.fail_install.store(true, Release);
         assert!(restart_listeners(handle, &state).await.is_err());
+        assert!(!fabric.cache_attempted.load(Acquire));
         assert!(!state.listeners_proved.load(Acquire));
         assert!(download_proxy(handle, port).await.is_none());
         platform.fail_install.store(false, Release);
-        script(&[(false, false), (true, true), (false, true)]);
+        script(&[(true, true), (false, true)]);
         restart_listeners(handle, &state).await.unwrap();
         assert!(state.listeners_proved.load(Acquire));
         assert!(download_proxy(handle, port).await.is_some());
@@ -261,6 +408,9 @@ mod tests {
         script(&[(false, true)]);
         restart_listeners(handle, &state).await.unwrap();
         assert!(state.is_non_parking_reload_active());
+        fabric.cache_ready.store(false, Release);
+        assert!(!state.is_non_parking_reload_active());
+        fabric.cache_ready.store(true, Release);
         script(&[(false, false), (true, true), (false, false)]);
         assert!(restart_listeners(handle, &state).await.is_err());
         assert!(!state.is_non_parking_reload_active());

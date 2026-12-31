@@ -750,13 +750,13 @@ pub(crate) fn commit_navigation<R: tauri::Runtime>(
     }
     if res.committed
         && committed_url.scheme() == "data"
-        && state.platform.get().is_some_and(|p| p.needs_proxy_cache())
+        && *committed_url == computers_unavailable_url()
         && state
             .listeners_proved
-            .load(std::sync::atomic::Ordering::Acquire)
+            .load(std::sync::atomic::Ordering::SeqCst)
     {
-        // Android may commit the unavailable page after the cache proof
-        // already finished. Whichever finishes last returns to the launcher.
+        // The listener proof and the native page commit can finish in either
+        // order. The later one must see the other before it tries to reopen.
         mobile_auth::reopen_parked_launcher(app, state);
     }
     res.committed
