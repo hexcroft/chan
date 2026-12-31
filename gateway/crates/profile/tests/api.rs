@@ -6,6 +6,8 @@
 
 #[path = "../../../tests-shared/pg.rs"]
 mod test_db;
+#[path = "api/token_revocation.rs"]
+mod token_revocation;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
@@ -2593,6 +2595,8 @@ async fn tunnel_pat_revoke_via_user_and_admin_reserves_devserver_cut() {
 async fn sign_in_and_mixed_scope_pat_revoke_reserves_expected_jobs() {
     let app = TestApp::new().await;
 
+    // No opt-in header: both shapes remain readable by older identity
+    // processes, while the queued work always targets the actual token.
     for (email, scope, byte) in [
         ("desktop-pat@x.com", "desktop.account", 0x31u8),
         ("mobile-pat@x.com", "mobile.account", 0x32u8),
@@ -2625,7 +2629,7 @@ async fn sign_in_and_mixed_scope_pat_revoke_reserves_expected_jobs() {
         .unwrap();
         assert_eq!(
             jobs,
-            vec![(format!("subject:{user}"), "subject".to_string())]
+            vec![(format!("token:{user}:{token_id}"), "token".to_string())]
         );
     }
 
@@ -2666,13 +2670,7 @@ async fn sign_in_and_mixed_scope_pat_revoke_reserves_expected_jobs() {
     .unwrap();
     assert_eq!(
         mixed_jobs,
-        vec![
-            (
-                format!("devserver:{alice}:{mixed_devserver}"),
-                "devserver".to_string(),
-            ),
-            (format!("subject:{alice}"), "subject".to_string()),
-        ]
+        vec![(format!("token:{alice}:{mixed_token}"), "token".to_string())]
     );
 
     // Synthetic/malformed hash on a tunnel token fails closed to a subject cut.
@@ -6399,9 +6397,8 @@ async fn delete_devserver_grant_serializes_with_grantee_account_delete() {
 
     // Case 1: grantee `account_delete` finalization holds `users(grantee) FOR
     // UPDATE` and deletes the grantee while `DELETE /v1/users/{owner}/grants/{id}`
-    // is in flight. Grant deletion blocks on `users` before touching
-    // `devserver_grants` or `control_revocation_jobs`, avoiding 40P01/23503
-    // and answering 404 Not Found once the cascade commits.
+    // and an operator's PAT revocation are in flight. Both wait on users
+    // before touching grants or tokens, then see the committed cascade.
     let owner1: Uuid = mk_user(&app, "grant-del-owner1@x.com")
         .await
         .parse()
@@ -6420,6 +6417,14 @@ async fn delete_devserver_grant_serializes_with_grantee_account_delete() {
         .await;
     assert_eq!(status, StatusCode::CREATED);
     let grant1: Uuid = created1["id"].as_str().unwrap().parse().unwrap();
+    let (token1, _) = insert_api_token_with_digest(
+        &app.pool,
+        grantee1,
+        "phone",
+        [0x96; 32],
+        &["mobile.account"],
+    )
+    .await;
 
     let mut tx1 = app.pool.begin().await.unwrap();
     let holder1: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -6442,7 +6447,22 @@ async fn delete_devserver_grant_serializes_with_grantee_account_delete() {
             .unwrap();
         router1.oneshot(req).await.unwrap().status()
     });
-    lock_waiters(&app.pool, &pids, holder1, 1).await;
+    let admin = app.router.clone();
+    let revoke = tokio::spawn(async move {
+        let req = Request::post(format!("/v1/admin/tokens/{token1}/revoke"))
+            .header(header::AUTHORIZATION, format!("Bearer {ADMIN_TOKEN}"))
+            .header("X-Chan-Token-Cut", "1")
+            .body(Body::empty())
+            .unwrap();
+        admin.oneshot(req).await.unwrap().status()
+    });
+    lock_waiters(&app.pool, &pids, holder1, 2).await;
+
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM api_tokens WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(token1)
+        .fetch_one(&mut *tx1)
+        .await
+        .expect("admin_revoke_token must lock users before api_tokens");
 
     sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM devserver_grants WHERE id = $1 FOR UPDATE NOWAIT",
@@ -6459,6 +6479,7 @@ async fn delete_devserver_grant_serializes_with_grantee_account_delete() {
     tx1.commit().await.unwrap();
 
     assert_eq!(del1.await.unwrap(), StatusCode::NOT_FOUND);
+    assert_eq!(revoke.await.unwrap(), StatusCode::NOT_FOUND);
     let grantee1_jobs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM control_revocation_jobs WHERE subject_user_id = $1",
     )

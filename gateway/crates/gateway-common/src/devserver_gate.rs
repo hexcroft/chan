@@ -13,7 +13,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -116,6 +116,9 @@ pub struct Claims {
     pub iss: String,
     /// Immutable caller user id.
     pub sub: Uuid,
+    /// Sign-in token that authorized this entry. Browser and older entries omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<Uuid>,
     /// Immutable owner of the exact devserver data plane.
     pub owner_user_id: Uuid,
     /// The client this credential was minted for, stated by the identity
@@ -178,35 +181,55 @@ pub enum DevserverGateError {
 
 pub type DevserverGateResult<T> = Result<T, DevserverGateError>;
 
-/// Mint an entry token (30s exp).
-#[allow(clippy::too_many_arguments)]
+/// Authority resolved by identity for a single proxy entry.
+pub struct EntryGrant {
+    pub sub: Uuid,
+    pub owner_user_id: Uuid,
+    pub client: ClientType,
+    /// Immutable sign-in token ID for native clients.
+    pub token_id: Option<Uuid>,
+    /// Anchor expiry before checking authority so a slow lookup cannot
+    /// extend a credential past the revocation worker's quiet window.
+    pub started_at: DateTime<Utc>,
+}
+
+impl EntryGrant {
+    /// The same whole-second expiry that the proxy verifies.
+    pub fn expires_at(&self) -> DevserverGateResult<DateTime<Utc>> {
+        DateTime::from_timestamp(self.started_at.timestamp() + ENTRY_LIFETIME_SECONDS, 0)
+            .ok_or(DevserverGateError::WrongContext)
+    }
+}
+
+/// Mint a short-lived entry credential bound to the target proxy and tenant.
 pub fn encode_entry(
     signer: &EntrySigner,
-    sub: Uuid,
-    owner_user_id: Uuid,
-    client: ClientType,
+    grant: &EntryGrant,
     drv: &str,
     aud: &str,
     proxy_id: &str,
     next_path: &str,
 ) -> DevserverGateResult<String> {
     validate_entry_next_path(next_path)?;
-    let now = Utc::now();
+    if grant.token_id == Some(Uuid::nil()) {
+        return Err(DevserverGateError::WrongContext);
+    }
     let claims = Claims {
         purpose: ENTRY_PURPOSE.to_string(),
         version: ENTRY_VERSION,
         iss: "chan-gateway-identity".to_string(),
-        sub,
-        owner_user_id,
-        client,
+        sub: grant.sub,
+        token_id: grant.token_id,
+        owner_user_id: grant.owner_user_id,
+        client: grant.client,
         drv: drv.to_string(),
         aud: aud.to_string(),
         typ: "entry".to_string(),
         proxy_id: proxy_id.to_string(),
         jti: Uuid::new_v4(),
         next_path: next_path.to_string(),
-        iat: now.timestamp(),
-        exp: (now + Duration::seconds(ENTRY_LIFETIME_SECONDS)).timestamp(),
+        iat: grant.started_at.timestamp(),
+        exp: grant.expires_at()?.timestamp(),
     };
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
     let payload = URL_SAFE_NO_PAD.encode(
@@ -289,7 +312,7 @@ pub fn decode_entry(
     if claims.proxy_id != expected_proxy_id {
         return Err(DevserverGateError::WrongProxy);
     }
-    if claims.jti.is_nil() {
+    if claims.jti.is_nil() || claims.token_id == Some(Uuid::nil()) {
         return Err(DevserverGateError::WrongContext);
     }
     validate_entry_next_path(&claims.next_path)?;
@@ -347,6 +370,16 @@ mod tests {
         Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()
     }
 
+    fn sample_grant(client: ClientType) -> EntryGrant {
+        EntryGrant {
+            sub: sample_uuid(),
+            owner_user_id: sample_uuid(),
+            client,
+            token_id: None,
+            started_at: Utc::now(),
+        }
+    }
+
     fn entry_keys() -> (EntrySigner, EntryVerifierRing) {
         let signer = EntrySigner::from_base64(SIGNING_KEY).unwrap();
         let ring = EntryVerifierRing::from_base64_list(&signer.verifying_key_base64()).unwrap();
@@ -356,11 +389,14 @@ mod tests {
     #[test]
     fn entry_roundtrip_ok() {
         let (signer, ring) = entry_keys();
+        let grant = EntryGrant {
+            token_id: Some(Uuid::new_v4()),
+            started_at: Utc::now() - chrono::Duration::seconds(7),
+            ..sample_grant(ClientType::Desktop)
+        };
         let t = encode_entry(
             &signer,
-            sample_uuid(),
-            sample_uuid(),
-            ClientType::Desktop,
+            &grant,
             "blog",
             "alice--0123456789ab.p1.proxy.chan.app",
             "p1",
@@ -377,6 +413,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.sub, sample_uuid());
+        assert_eq!(c.token_id, grant.token_id);
+        assert_eq!(c.iat, grant.started_at.timestamp());
+        assert_eq!(c.exp, c.iat + ENTRY_LIFETIME_SECONDS);
+        assert_eq!(grant.expires_at().unwrap().timestamp_subsec_nanos(), 0);
         assert_eq!(c.drv, "blog");
         assert_eq!(c.aud, "alice--0123456789ab.p1.proxy.chan.app");
         assert_eq!(c.typ, "entry");
@@ -403,6 +443,48 @@ mod tests {
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
     }
 
+    fn signed_client_entry(token_id: Uuid) -> DevserverGateResult<Claims> {
+        let (signer, ring) = entry_keys();
+        let token = encode_entry(
+            &signer,
+            &sample_grant(ClientType::Mobile),
+            "blog",
+            "tenant.test",
+            "p1",
+            "/",
+        )?;
+        let mut payload = decode_claims(&token);
+        assert!(payload.get("token_id").is_none());
+        payload["token_id"] = serde_json::json!(token_id);
+        let signed = sign_payload(&signer, &payload);
+        decode_entry(&ring, &signed, "p1", "tenant.test", "blog", sample_uuid())
+    }
+
+    #[test]
+    fn client_entry_preserves_sign_in_token_id() {
+        let token_id = Uuid::new_v4();
+        let claims = signed_client_entry(token_id).unwrap();
+        assert_eq!(
+            serde_json::to_value(claims).unwrap()["token_id"],
+            serde_json::json!(token_id)
+        );
+    }
+
+    #[test]
+    fn client_entry_rejects_nil_sign_in_token_id() {
+        assert!(matches!(
+            signed_client_entry(Uuid::nil()),
+            Err(DevserverGateError::WrongContext)
+        ));
+        let (signer, _) = entry_keys();
+        let mut grant = sample_grant(ClientType::Mobile);
+        grant.token_id = Some(Uuid::nil());
+        assert!(matches!(
+            encode_entry(&signer, &grant, "blog", "tenant.test", "p1", "/"),
+            Err(DevserverGateError::WrongContext)
+        ));
+    }
+
     #[test]
     fn each_minted_client_type_decodes_as_itself() {
         let (signer, ring) = entry_keys();
@@ -413,9 +495,7 @@ mod tests {
         ] {
             let t = encode_entry(
                 &signer,
-                sample_uuid(),
-                sample_uuid(),
-                client,
+                &sample_grant(client),
                 "blog",
                 "alice--0123456789ab.p1.proxy.chan.app",
                 "p1",
@@ -446,9 +526,7 @@ mod tests {
         let (signer, ring) = entry_keys();
         let minted = encode_entry(
             &signer,
-            sample_uuid(),
-            sample_uuid(),
-            ClientType::Desktop,
+            &sample_grant(ClientType::Desktop),
             "blog",
             "alice--0123456789ab.p1.proxy.chan.app",
             "p1",
@@ -491,9 +569,7 @@ mod tests {
         let (signer, ring) = entry_keys();
         let t = encode_entry(
             &signer,
-            sample_uuid(),
-            sample_uuid(),
-            ClientType::Desktop,
+            &sample_grant(ClientType::Desktop),
             "blog",
             "alice--0123456789ab.p1.proxy.chan.app",
             "p1",
@@ -517,9 +593,7 @@ mod tests {
         let (signer, _) = entry_keys();
         let t = encode_entry(
             &signer,
-            sample_uuid(),
-            sample_uuid(),
-            ClientType::Desktop,
+            &sample_grant(ClientType::Desktop),
             "blog",
             "alice--0123456789ab.p1.proxy.chan.app",
             "p1",

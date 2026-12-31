@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::token_revocation::TokenRevocation;
+use crate::token_revocation::{TokenRevocation, TOKEN_CUT_HEADER};
 use crate::wireguard::{EnrolledPeer, PeerListResponse};
 
 #[derive(Debug, thiserror::Error)]
@@ -619,6 +619,7 @@ impl ProfileClient {
                 reqwest::Method::POST,
                 &format!("/v1/users/{user_id}/tokens/{token_id}/revoke"),
             )
+            .header(TOKEN_CUT_HEADER, "1")
             .json(&serde_json::json!({
                 "ip": ip,
                 "user_agent": user_agent,
@@ -638,6 +639,7 @@ impl ProfileClient {
                 reqwest::Method::POST,
                 &format!("/v1/admin/tokens/{token_id}/revoke"),
             )
+            .header(TOKEN_CUT_HEADER, "1")
             .send()
             .await?;
         parse_token_revocation(res).await
@@ -1214,23 +1216,18 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let router = Router::new()
-            .route(
-                "/v1/users/{user_id}/tokens/{token_id}/revoke",
-                post(
-                    |State((status, body)): State<(AxumStatusCode, String)>| async move {
-                        (status, body)
-                    },
-                ),
-            )
-            .route(
-                "/v1/admin/tokens/{token_id}/revoke",
-                post(
-                    |State((status, body)): State<(AxumStatusCode, String)>| async move {
-                        (status, body)
-                    },
-                ),
-            )
+            .route("/v1/users/{user_id}/tokens/{token_id}/revoke", post(revoke))
+            .route("/v1/admin/tokens/{token_id}/revoke", post(revoke))
             .with_state((status, body.into()));
+        async fn revoke(
+            State(reply): State<(AxumStatusCode, String)>,
+            headers: axum::http::HeaderMap,
+        ) -> (AxumStatusCode, String) {
+            let mut values = headers.get_all("x-chan-token-cut").iter();
+            assert_eq!(values.next().unwrap(), "1");
+            assert!(values.next().is_none());
+            reply
+        }
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
@@ -1254,6 +1251,20 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string();
 
         let cases = [
+            TokenRevocation {
+                owner_user_id: Some(owner_user_id),
+                cut: TokenRevocationCut::Token {
+                    token_id,
+                    devserver_id: None,
+                },
+            },
+            TokenRevocation {
+                owner_user_id: Some(owner_user_id),
+                cut: TokenRevocationCut::Token {
+                    token_id,
+                    devserver_id: Some(devserver_id.clone()),
+                },
+            },
             TokenRevocation {
                 owner_user_id: Some(owner_user_id),
                 cut: TokenRevocationCut::Devserver {

@@ -351,11 +351,31 @@ test_token_id=00000000-0000-0000-0000-000000000002
     -c "INSERT INTO public.api_tokens (id, user_id, label, token_hash) VALUES ('$test_token_id', '$test_user_id', 'wireguard', 'role-test-token-digest')" \
     -c "INSERT INTO public.api_token_audit (token_id, action) VALUES ('$test_token_id', 'created')" \
     -c "UPDATE public.api_tokens SET last_used_at = now() WHERE id = '$test_token_id'" \
-    -c "UPDATE public.api_tokens SET revoked_at = now() WHERE id = '$test_token_id'" \
+    -c "UPDATE public.api_tokens SET revoked_at = now(), give_back_pending = (last_used_at IS NOT NULL) WHERE id = '$test_token_id'" \
     -c "INSERT INTO public.api_token_audit (token_id, action) VALUES ('$test_token_id', 'revoked')"
 "${identity_psql[@]}" -Atqc \
     "SELECT count(*) FROM public.api_token_audit WHERE token_id = '$test_token_id'" \
     | grep -qx 2
+
+# Profile alone owns the outbox. Check the handoff and both targets of
+# a mixed job under the application roles, including affected rows.
+job_key="token:$test_user_id:$test_token_id"
+job_insert="INSERT INTO public.control_revocation_jobs (job_key, kind, subject_user_id, token_id)
+    VALUES ('$job_key', 'token', '$test_user_id', '$test_token_id')"
+assert_denied identity 'token revocation job insert' "$job_insert"
+handoff=$("${profile_psql[@]}" -X -v ON_ERROR_STOP=1 -Atq \
+    -c 'BEGIN' \
+    -c "UPDATE public.api_tokens SET give_back_pending = false
+        WHERE id = '$test_token_id' AND give_back_pending RETURNING give_back_pending" \
+    -c "$job_insert RETURNING token_id" \
+    -c "UPDATE public.control_revocation_jobs SET devserver_id = repeat('a', 64)
+        WHERE job_key = '$job_key' RETURNING length(devserver_id)" \
+    -c "DELETE FROM public.control_revocation_jobs WHERE job_key = '$job_key' RETURNING kind" \
+    -c 'COMMIT')
+[[ $handoff == $'f\n'"$test_token_id"$'\n64\ntoken' ]] \
+    || { echo 'FAIL: profile did not settle the pending token job' >&2; exit 1; }
+printf 'PASS: identity give-back and profile token job handoff\n'
+
 "${profile_psql[@]}" -v ON_ERROR_STOP=1 \
     -c "INSERT INTO public.wireguard_peers (user_id, token_id, public_key, address_v4) VALUES ('$test_user_id', '$test_token_id', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', '10.7.0.2')" \
     -c "UPDATE public.wireguard_peers SET address_v4 = '10.7.0.3' WHERE token_id = '$test_token_id'"

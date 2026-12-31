@@ -701,15 +701,24 @@ printf 'PASS configure: a new pool over a replaced one says what it does to enro
 while IFS='|' read -r pool routes warn; do
     plant_enrollment "$pool"
     printf 'WIREGUARD_ALLOWED_IPS="%s"\n' "$routes" >> "$full_root/identity.env"
-    configure_run "replaced pool $pool, routes $routes" "$WORK/postinst-bin" \
-        "$full_answers"$'wg0\n\n'"$oauth_answers"
+    WG_POOL_V4=100.64.0.0/16 WG_ALLOWED_IPS=100.64.1.1/32 \
+        configure_run "replaced pool $pool, routes $routes" "$WORK/postinst-bin" \
+            "$full_answers"$'wg0\n\n'"$oauth_answers"
     check_tailscale_warning "$warn" "pool $pool, routes $routes" "$WORK/configure-full.err"
 done <<'EOF'
 100.127.255.252/30|10.7.0.1/32|yes
 10.7.0.0/24| 2001:db8::/32, 100.100.0.1/32 , 10.7.0.1/32 |yes
 10.7.0.0/24|10.7.0.1/32,0.0.0.0/0|yes
+10.7.0.0/24|100.70.1.9/24|yes
 10.7.0.0/24|100.63.255.255/32, ::/0, 100.128.0.0/10|no
 EOF
+plant_enrollment 100.64.0.0/24
+configure_run 'both old and new pools overlap' "$WORK/postinst-bin" \
+    "$full_answers"$'wg0\n'"$kept_list"$'\n100.65.0.0/24\n'"$oauth_answers"
+for source in existing new; do
+    grep -Fq "warning: $source WIREGUARD_POOL_V4" "$WORK/configure-full.err" \
+        || die "configure missed the $source pool overlap"
+done
 printf 'PASS configure: replaced WireGuard pools and routes warn only on Tailscale overlap\n'
 
 # A replaced list the check refuses as it stands is shown as the file sets

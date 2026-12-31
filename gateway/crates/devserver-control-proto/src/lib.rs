@@ -426,6 +426,9 @@ pub struct TunnelRow {
 pub struct BrowserSessionRow {
     pub admin_session_id: Uuid,
     pub subject_user_id: Uuid,
+    /// Native sign-in token. Browser and older sessions omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<Uuid>,
     pub owner_user_id: Uuid,
     pub devserver_id: String,
     pub created_at: DateTime<Utc>,
@@ -436,6 +439,7 @@ impl BrowserSessionRow {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.admin_session_id.is_nil()
             || self.subject_user_id.is_nil()
+            || self.token_id.is_some_and(|id| id.is_nil())
             || self.owner_user_id.is_nil()
         {
             return Err(ValidationError::Uuid);
@@ -632,6 +636,11 @@ pub enum SessionRevocation {
     Subject {
         subject_user_id: Uuid,
     },
+    /// Every session opened by this sign-in token, across devserver owners.
+    Token {
+        subject_user_id: Uuid,
+        token_id: Uuid,
+    },
     SessionId {
         admin_session_id: Uuid,
     },
@@ -664,6 +673,15 @@ impl SessionRevocation {
             }
             Self::Subject { subject_user_id } => {
                 if subject_user_id.is_nil() {
+                    return Err(ValidationError::Uuid);
+                }
+                Ok(())
+            }
+            Self::Token {
+                subject_user_id,
+                token_id,
+            } => {
+                if subject_user_id.is_nil() || token_id.is_nil() {
                     return Err(ValidationError::Uuid);
                 }
                 Ok(())
@@ -1086,6 +1104,7 @@ mod tests {
         let browser_session = BrowserSessionRow {
             admin_session_id: Uuid::new_v4(),
             subject_user_id: Uuid::new_v4(),
+            token_id: Some(Uuid::new_v4()),
             owner_user_id,
             devserver_id: "devserver".into(),
             created_at: Utc::now(),
@@ -1176,6 +1195,13 @@ mod tests {
             ServerFrame::KillRegistrations {
                 command_id,
                 registration_ids: vec![registration_id],
+            },
+            ServerFrame::RevokeSessions {
+                command_id,
+                revocation: SessionRevocation::Token {
+                    subject_user_id: browser_session.subject_user_id,
+                    token_id: browser_session.token_id.unwrap(),
+                },
             },
             ServerFrame::RevokeSessions {
                 command_id,
@@ -1271,6 +1297,34 @@ mod tests {
             frame.validate(),
             Err(FrameError::SnapshotChunkTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn session_token_is_optional_and_non_nil() {
+        let mut row = BrowserSessionRow {
+            admin_session_id: Uuid::new_v4(),
+            subject_user_id: Uuid::new_v4(),
+            token_id: None,
+            owner_user_id: Uuid::new_v4(),
+            devserver_id: "one".into(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + chrono::Duration::minutes(30),
+        };
+        let legacy = serde_json::to_value(&row).unwrap();
+        assert!(legacy.get("token_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<BrowserSessionRow>(legacy).unwrap(),
+            row
+        );
+        assert!(row.validate().is_ok());
+        row.token_id = Some(Uuid::nil());
+        assert!(matches!(row.validate(), Err(ValidationError::Uuid)));
+        let selector = SessionRevocation::Token {
+            subject_user_id: row.subject_user_id,
+            token_id: Uuid::new_v4(),
+        };
+        assert!(selector.validate().is_ok());
+        assert_eq!(serde_json::to_value(selector).unwrap()["scope"], "token");
     }
 
     #[tokio::test]

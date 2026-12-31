@@ -1693,6 +1693,7 @@ mod tests {
         for chunk in 0..CHUNKS {
             let rows = (0..MAX_SNAPSHOT_CHUNK_ROWS)
                 .map(|_| BrowserSessionRow {
+                    token_id: None,
                     admin_session_id: Uuid::new_v4(),
                     subject_user_id: Uuid::new_v4(),
                     owner_user_id: Uuid::new_v4(),
@@ -1744,6 +1745,7 @@ mod tests {
         let created_at = chrono::Utc::now();
         let browser_chunk = ClientFrame::BrowserSessionSnapshotChunk {
             rows: vec![BrowserSessionRow {
+                token_id: None,
                 admin_session_id: Uuid::new_v4(),
                 subject_user_id: Uuid::new_v4(),
                 owner_user_id: Uuid::new_v4(),
@@ -2352,6 +2354,7 @@ mod tests {
                     &[ClientFrame::BrowserSessionUp {
                         generation: 1,
                         row: BrowserSessionRow {
+                            token_id: None,
                             admin_session_id,
                             subject_user_id: incumbent.owner_user_id,
                             owner_user_id: incumbent.owner_user_id,

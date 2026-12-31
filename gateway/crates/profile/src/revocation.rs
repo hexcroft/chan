@@ -12,7 +12,8 @@
 
 use std::time::Duration;
 
-use gateway_common::devserver_control_client::DevserverControlClient;
+use gateway_common::devserver_control_client::{DevserverControlClient, SessionRevocationResult};
+use gateway_common::token_revocation::{classify_token_revocation, TokenRevocationCut};
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -23,10 +24,21 @@ const DEFER_SECONDS: i64 = 5;
 const RETRY_WINDOW_SECONDS: i64 = 5 * 60;
 pub const SETTLEMENT_SECONDS: i64 = gateway_common::devserver_gate::ENTRY_LIFETIME_SECONDS
     + 2 * gateway_common::devserver_gate::ENTRY_CLOCK_SKEW_SECONDS;
+// Entry verification accepts the whole last second of skew.
+const TOKEN_SETTLEMENT_SECONDS: i64 = SETTLEMENT_SECONDS + 1;
+// Identity signs 120-second leases and control tolerates 30 seconds of skew.
+const ADMISSION_SETTLEMENT_SECONDS: i64 = 120 + 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevocationJob {
     Subject(Uuid),
+    /// All sessions opened by this sign-in token, plus its own tunnel and
+    /// devserver sessions if the same credential also carries tunnel scope.
+    Token {
+        subject_user_id: Uuid,
+        token_id: Uuid,
+        devserver_id: Option<String>,
+    },
     Devserver {
         owner_user_id: Uuid,
         devserver_id: String,
@@ -44,7 +56,10 @@ impl RevocationJob {
         match self {
             Self::Subject(id) | Self::AccountDelete(id) => *id,
             Self::Devserver { owner_user_id, .. } => *owner_user_id,
-            Self::Exact {
+            Self::Token {
+                subject_user_id, ..
+            }
+            | Self::Exact {
                 subject_user_id, ..
             } => *subject_user_id,
         }
@@ -53,6 +68,13 @@ impl RevocationJob {
     fn key(&self) -> String {
         match self {
             Self::Subject(id) | Self::AccountDelete(id) => format!("subject:{id}"),
+            Self::Token {
+                subject_user_id,
+                token_id,
+                ..
+            } => {
+                format!("token:{subject_user_id}:{token_id}")
+            }
             Self::Devserver {
                 owner_user_id,
                 devserver_id,
@@ -68,14 +90,20 @@ impl RevocationJob {
     fn kind(&self) -> &'static str {
         match self {
             Self::Subject(_) => "subject",
+            Self::Token { .. } => "token",
             Self::Devserver { .. } => "devserver",
             Self::Exact { .. } => "exact",
             Self::AccountDelete(_) => "account_delete",
         }
     }
 
-    fn owner_and_devserver(&self) -> (Option<Uuid>, Option<&str>) {
+    fn targets(&self) -> (Option<Uuid>, Option<&str>, Option<Uuid>) {
         match self {
+            Self::Token {
+                token_id,
+                devserver_id,
+                ..
+            } => (None, devserver_id.as_deref(), Some(*token_id)),
             Self::Devserver {
                 owner_user_id,
                 devserver_id,
@@ -84,8 +112,21 @@ impl RevocationJob {
                 owner_user_id,
                 devserver_id,
                 ..
-            } => (Some(*owner_user_id), Some(devserver_id)),
-            Self::Subject(_) | Self::AccountDelete(_) => (None, None),
+            } => (Some(*owner_user_id), Some(devserver_id), None),
+            Self::Subject(_) | Self::AccountDelete(_) => (None, None, None),
+        }
+    }
+
+    /// Seconds from the confirmed first cut to the next cut and to the
+    /// earliest possible completion. Mixed tokens need both quiet windows.
+    fn settlement_windows(&self) -> (i64, i64) {
+        match self {
+            Self::Token {
+                devserver_id: Some(_),
+                ..
+            } => (TOKEN_SETTLEMENT_SECONDS, ADMISSION_SETTLEMENT_SECONDS),
+            Self::Token { .. } => (TOKEN_SETTLEMENT_SECONDS, TOKEN_SETTLEMENT_SECONDS),
+            _ => (SETTLEMENT_SECONDS, SETTLEMENT_SECONDS),
         }
     }
 }
@@ -114,6 +155,9 @@ pub async fn reserve_tx(
         return Ok(());
     }
     match job {
+        // Neither a subject nor a devserver cut covers every leg of a mixed
+        // token, and an exact grant cut reaches sessions opened by other tokens.
+        RevocationJob::Token { .. } => {}
         RevocationJob::Subject(_) | RevocationJob::AccountDelete(_) => {
             // Leave `devserver` rows intact: a subject cut only revokes the
             // owner's own sessions and does not evict grantees on a revoked
@@ -158,12 +202,13 @@ pub async fn reserve_tx(
         }
     }
 
-    let (owner, devserver) = job.owner_and_devserver();
+    let (owner, devserver, token) = job.targets();
     sqlx::query(
         "INSERT INTO control_revocation_jobs \
-         (job_key, kind, subject_user_id, owner_user_id, devserver_id, next_attempt_at) \
-         VALUES ($1, $2, $3, $4, $5, now()) \
+         (job_key, kind, subject_user_id, owner_user_id, devserver_id, token_id, next_attempt_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, now()) \
          ON CONFLICT (job_key) DO UPDATE SET \
+           token_id = EXCLUDED.token_id, devserver_id = EXCLUDED.devserver_id, \
            kind = CASE \
              WHEN control_revocation_jobs.kind = 'account_delete' OR EXCLUDED.kind = 'account_delete' \
              THEN 'account_delete' ELSE EXCLUDED.kind END, \
@@ -178,6 +223,7 @@ pub async fn reserve_tx(
     .bind(subject)
     .bind(owner)
     .bind(devserver)
+    .bind(token)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -203,6 +249,109 @@ pub async fn reserve(pool: &PgPool, job: &RevocationJob) -> sqlx::Result<()> {
     tx.commit().await
 }
 
+/// The caller holds the user and token locks, in that order. Take over a
+/// pending give-back even on an already revoked token. A failed reservation
+/// rolls the marker clear back along with any denial and audit.
+pub(crate) async fn revoke_token_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    token_id: Uuid,
+    token_hash: &str,
+    raw_scopes: Vec<Option<String>>,
+) -> sqlx::Result<TokenRevocationCut> {
+    sqlx::query(
+        "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, now()), give_back_pending = false \
+         WHERE id = $1 AND user_id = $2 AND (revoked_at IS NULL OR give_back_pending)",
+    )
+    .bind(token_id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+
+    let scopes: Vec<String> = raw_scopes
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    let cut = classify_token_revocation(token_id, &scopes, token_hash).unwrap_or_else(|_| {
+        tracing::warn!(
+            %token_id,
+            %user_id,
+            "api token hash is not a canonical digest; falling back to subject revocation"
+        );
+        TokenRevocationCut::Subject
+    });
+    let devserver = |id: &str| RevocationJob::Devserver {
+        owner_user_id: user_id,
+        devserver_id: id.to_owned(),
+    };
+    let job = match &cut {
+        TokenRevocationCut::Token {
+            token_id,
+            devserver_id,
+        } => RevocationJob::Token {
+            subject_user_id: user_id,
+            token_id: *token_id,
+            devserver_id: devserver_id.clone(),
+        },
+        TokenRevocationCut::Subject => RevocationJob::Subject(user_id),
+        TokenRevocationCut::Devserver { devserver_id } => devserver(devserver_id),
+        TokenRevocationCut::SubjectAndDevserver { devserver_id } => {
+            reserve_tx(tx, &RevocationJob::Subject(user_id)).await?;
+            devserver(devserver_id)
+        }
+    };
+    reserve_tx(tx, &job).await?;
+    Ok(cut)
+}
+
+async fn recover_give_back(pool: &PgPool, user_id: Uuid, token_id: Uuid) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    let user = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM users WHERE id = $1 FOR KEY SHARE SKIP LOCKED",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if user.is_none() {
+        return tx.rollback().await;
+    }
+    let pending = sqlx::query_as::<_, (String, Vec<Option<String>>)>(
+        "SELECT token_hash, scopes FROM api_tokens \
+         WHERE id = $1 AND user_id = $2 AND give_back_pending FOR UPDATE SKIP LOCKED",
+    )
+    .bind(token_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((hash, scopes)) = pending {
+        revoke_token_tx(&mut tx, user_id, token_id, &hash, scopes).await?;
+    }
+    tx.commit().await
+}
+
+async fn sweep_give_backs(pool: &PgPool, cursor: &mut Option<(Uuid, Uuid)>) -> sqlx::Result<()> {
+    // Page over the partial index without taking out-of-order token locks.
+    // Even a full batch of locked or failing rows must advance the cursor.
+    let (user_id, token_id) = cursor.unzip();
+    let pending = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT user_id, id FROM api_tokens WHERE give_back_pending \
+         AND ($1::uuid IS NULL OR (user_id, id) > ($1, $2)) \
+         ORDER BY user_id, id LIMIT $3",
+    )
+    .bind(user_id)
+    .bind(token_id)
+    .bind(MAX_CONCURRENCY)
+    .fetch_all(pool)
+    .await?;
+    *cursor = pending.last().copied();
+    for (user_id, token_id) in pending {
+        if let Err(error) = recover_give_back(pool, user_id, token_id).await {
+            tracing::error!(?error, %user_id, %token_id, "give-back reservation failed");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct JobRow {
     job_key: String,
@@ -210,6 +359,7 @@ struct JobRow {
     subject_user_id: Uuid,
     owner_user_id: Option<Uuid>,
     devserver_id: Option<String>,
+    token_id: Option<Uuid>,
     phase: String,
     attempts: i32,
     generation: i64,
@@ -222,6 +372,13 @@ impl JobRow {
         match self.kind.as_str() {
             "subject" => Ok(RevocationJob::Subject(self.subject_user_id)),
             "account_delete" => Ok(RevocationJob::AccountDelete(self.subject_user_id)),
+            "token" => Ok(RevocationJob::Token {
+                subject_user_id: self.subject_user_id,
+                token_id: self
+                    .token_id
+                    .ok_or_else(|| anyhow::anyhow!("token job missing token"))?,
+                devserver_id: self.devserver_id.clone(),
+            }),
             "devserver" => {
                 let owner_user_id = self
                     .owner_user_id
@@ -264,11 +421,15 @@ impl JobRow {
 pub async fn run(pool: PgPool, client: DevserverControlClient, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cursor = None;
     loop {
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => break,
             _ = interval.tick() => {}
+        }
+        if let Err(error) = sweep_give_backs(&pool, &mut cursor).await {
+            tracing::error!(?error, "pending give-back sweep failed");
         }
         if let Err(error) = process_once(&pool, &client).await {
             tracing::error!(?error, "durable revocation worker tick failed");
@@ -290,7 +451,7 @@ pub async fn process_once(pool: &PgPool, client: &DevserverControlClient) -> sql
            next_attempt_at = now() + make_interval(secs => $2), updated_at = now() \
          FROM due WHERE j.job_key = due.job_key \
          RETURNING j.job_key, j.kind, j.subject_user_id, j.owner_user_id, \
-                   j.devserver_id, j.phase, j.attempts, j.generation, \
+                   j.devserver_id, j.token_id, j.phase, j.attempts, j.generation, \
                    (j.phase = 'settling' AND j.settle_not_before <= now()) AS settlement_due, \
                    (j.deadline <= now()) AS deadline_elapsed",
     )
@@ -316,8 +477,46 @@ pub async fn process_once(pool: &PgPool, client: &DevserverControlClient) -> sql
     Ok(count)
 }
 
+fn require_confirmation(result: SessionRevocationResult) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        result.proxies_confirmed == result.proxies_expected,
+        "session revocation confirmed by {}/{} proxies",
+        result.proxies_confirmed,
+        result.proxies_expected,
+    );
+    Ok(())
+}
+
+async fn cut_devserver(
+    client: &DevserverControlClient,
+    owner: Uuid,
+    devserver_id: &str,
+) -> anyhow::Result<()> {
+    let (kill, revoke) = tokio::join!(
+        client.kill_tunnel(owner, devserver_id),
+        client.revoke_devserver_sessions(owner, devserver_id),
+    );
+    kill?;
+    require_confirmation(revoke?)
+}
+
 async fn attempt(client: &DevserverControlClient, job: &RevocationJob) -> anyhow::Result<()> {
     let result = match job {
+        RevocationJob::Token {
+            subject_user_id,
+            token_id,
+            devserver_id,
+        } => {
+            let sessions = client.revoke_token_sessions(*subject_user_id, *token_id);
+            if let Some(devserver) = devserver_id {
+                let (target, token) =
+                    tokio::join!(cut_devserver(client, *subject_user_id, devserver), sessions);
+                target?;
+                token?
+            } else {
+                sessions.await?
+            }
+        }
         RevocationJob::Subject(id) | RevocationJob::AccountDelete(id) => {
             let (kill, revoke) = tokio::join!(
                 client.kill_owner_tunnels(*id),
@@ -329,14 +528,7 @@ async fn attempt(client: &DevserverControlClient, job: &RevocationJob) -> anyhow
         RevocationJob::Devserver {
             owner_user_id,
             devserver_id,
-        } => {
-            let (kill, revoke) = tokio::join!(
-                client.kill_tunnel(*owner_user_id, devserver_id),
-                client.revoke_devserver_sessions(*owner_user_id, devserver_id),
-            );
-            kill?;
-            revoke?
-        }
+        } => return cut_devserver(client, *owner_user_id, devserver_id).await,
         RevocationJob::Exact {
             subject_user_id,
             owner_user_id,
@@ -347,13 +539,7 @@ async fn attempt(client: &DevserverControlClient, job: &RevocationJob) -> anyhow
                 .await?
         }
     };
-    anyhow::ensure!(
-        result.proxies_confirmed == result.proxies_expected,
-        "session revocation confirmed by {}/{} proxies",
-        result.proxies_confirmed,
-        result.proxies_expected,
-    );
-    Ok(())
+    require_confirmation(result)
 }
 
 async fn process_job(
@@ -370,19 +556,21 @@ async fn process_job(
     };
     match attempt(client, &job).await {
         Ok(()) if row.phase == "pending_first_cut" => {
+            let (next, settle) = job.settlement_windows();
             sqlx::query(
                 "UPDATE control_revocation_jobs SET phase = 'settling', \
                  first_cut_confirmed_at = now(), \
-                 settle_not_before = now() + make_interval(secs => $3), \
+                 settle_not_before = now() + make_interval(secs => $4), \
                  next_attempt_at = now() + make_interval(secs => $3), \
-                 deadline = now() + make_interval(secs => $4), \
+                 deadline = now() + make_interval(secs => $5), \
                  attempts = 0, updated_at = now() \
                  WHERE job_key = $1 AND generation = $2",
             )
             .bind(&row.job_key)
             .bind(row.generation)
-            .bind(SETTLEMENT_SECONDS as f64)
-            .bind((SETTLEMENT_SECONDS + RETRY_WINDOW_SECONDS) as f64)
+            .bind(next as f64)
+            .bind(settle as f64)
+            .bind((settle + RETRY_WINDOW_SECONDS) as f64)
             .execute(pool)
             .await?;
             Ok(())
@@ -470,19 +658,20 @@ async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
             tx.rollback().await?;
             return Ok(());
         }
-        // Defer deleting the user while any per-devserver revocation job is
-        // still pending: `DELETE FROM users` cascades away outbox rows, which
-        // would drop grantee session cuts on already-revoked devservers.
-        let pending_devserver = sqlx::query_scalar::<_, bool>(
+        // The user cascade must not discard a pending give-back or the
+        // grantee-session coverage of a devserver or mixed-token job.
+        let pending = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS( \
                SELECT 1 FROM control_revocation_jobs \
-               WHERE subject_user_id = $1 AND owner_user_id = $1 AND kind = 'devserver' \
+               WHERE subject_user_id = $1 AND kind IN ('devserver', 'token') \
+             ) OR EXISTS( \
+               SELECT 1 FROM api_tokens WHERE user_id = $1 AND give_back_pending \
              )",
         )
         .bind(row.subject_user_id)
         .fetch_one(&mut *tx)
         .await?;
-        if pending_devserver {
+        if pending {
             sqlx::query(
                 "UPDATE control_revocation_jobs \
                  SET next_attempt_at = now() + make_interval(secs => $3), \
@@ -521,7 +710,7 @@ async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
         .bind(row.generation)
         .execute(pool)
         .await?;
-        if row.kind == "devserver" && deleted.rows_affected() > 0 {
+        if matches!(row.kind.as_str(), "devserver" | "token") && deleted.rows_affected() > 0 {
             wake_deferred_account_delete(pool, row.subject_user_id).await?;
         }
     }
@@ -586,7 +775,7 @@ async fn exhaust(pool: &PgPool, row: &JobRow, note: &str) -> sqlx::Result<()> {
             .await?;
     }
     tx.commit().await?;
-    if row.kind == "devserver" {
+    if matches!(row.kind.as_str(), "devserver" | "token") {
         wake_deferred_account_delete(pool, row.subject_user_id).await?;
     }
     Ok(())
@@ -607,6 +796,103 @@ mod tests {
     }
 
     #[test]
+    fn token_job_round_trips_with_both_quiet_windows() {
+        let subject = Uuid::new_v4();
+        let token = Uuid::new_v4();
+        for (devserver, windows) in [(None, (41, 41)), (Some("a".repeat(64)), (41, 150))] {
+            let job = RevocationJob::Token {
+                subject_user_id: subject,
+                token_id: token,
+                devserver_id: devserver.clone(),
+            };
+            assert_eq!(job.key(), format!("token:{subject}:{token}"));
+            assert_eq!(job.subject_user_id(), subject);
+            assert_eq!(job.kind(), "token");
+            assert_eq!(job.targets(), (None, devserver.as_deref(), Some(token)));
+            assert_eq!(job.settlement_windows(), windows);
+            let mut row = JobRow {
+                kind: job.kind().into(),
+                job_key: job.key(),
+                token_id: Some(token),
+                ..devserver_job_row(subject, None, devserver)
+            };
+            assert_eq!(row.job().unwrap(), job);
+            row.token_id = None;
+            assert!(row.job().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn token_attempt_requires_every_matching_cut() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::body::Bytes;
+        use axum::http::{StatusCode, Uri};
+        use axum::response::IntoResponse;
+        use axum::{Json, Router};
+        use serde_json::{json, Value};
+
+        let subject = Uuid::new_v4();
+        let token = Uuid::new_v4();
+        let devserver = "c".repeat(64);
+        let session_cut = json!({"scope":"token","subject_user_id":subject,"token_id":token});
+        let device_cut =
+            json!({"scope":"devserver","owner_user_id":subject,"devserver_id":devserver});
+        let kill = json!(format!("/admin/v1/tunnels/{subject}/{devserver}/kill"));
+
+        for (mixed, fail) in [
+            (false, ""),
+            (true, "token"),
+            (true, "devserver"),
+            (true, "kill"),
+            (true, ""),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let log = calls.clone();
+            let control = Router::new().fallback(move |uri: Uri, bytes: Bytes| {
+                let log = log.clone();
+                async move {
+                    if uri.path() != "/admin/v1/sessions/revoke" {
+                        log.lock().unwrap().push(json!(uri.path()));
+                        return if fail == "kill" {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                        .into_response();
+                    }
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    let confirmed = if body["scope"] == fail { 1 } else { 2 };
+                    log.lock().unwrap().push(body);
+                    Json(json!({"revoked":0,"proxies_confirmed":confirmed,"proxies_expected":2}))
+                        .into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, control).await.unwrap() });
+            let client =
+                DevserverControlClient::new(url.parse().unwrap(), "test-control".into()).unwrap();
+            let job = RevocationJob::Token {
+                subject_user_id: subject,
+                token_id: token,
+                devserver_id: mixed.then(|| devserver.clone()),
+            };
+            let outcome = attempt(&client, &job).await;
+            server.abort();
+            let _ = server.await;
+            assert_eq!(outcome.is_ok(), fail.is_empty(), "{fail}: {outcome:?}");
+            let calls = calls.lock().unwrap();
+            assert!(calls.contains(&session_cut));
+            assert_eq!(calls.len(), if mixed { 3 } else { 1 });
+            if mixed {
+                assert!(calls.contains(&device_cut));
+                assert!(calls.contains(&kill));
+            }
+        }
+    }
+
+    #[test]
     fn devserver_job_metadata_and_key() {
         let owner = Uuid::new_v4();
         let devserver_id = "a".repeat(64);
@@ -618,8 +904,8 @@ mod tests {
         assert_eq!(job.key(), format!("devserver:{owner}:{devserver_id}"));
         assert_eq!(job.kind(), "devserver");
         assert_eq!(
-            job.owner_and_devserver(),
-            (Some(owner), Some(devserver_id.as_str()))
+            job.targets(),
+            (Some(owner), Some(devserver_id.as_str()), None)
         );
     }
 
@@ -636,6 +922,7 @@ mod tests {
             subject_user_id,
             owner_user_id,
             devserver_id,
+            token_id: None,
             phase: "pending_first_cut".to_string(),
             attempts: 0,
             generation: 0,

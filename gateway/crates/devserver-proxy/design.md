@@ -38,8 +38,8 @@ flowchart TD
     B -->|no| K{extension lane shape?}
     K -->|capability link| G{same-origin iframe navigation with a valid opaque session?}
     G -->|no| N
-    G -->|yes| Y["bind the link to the session principal; 303 to the bound path"]
-    K -->|bound path| Z{binding principal holds a live session?}
+    G -->|yes| Y["bind the link to the principal and sign-in token, then 303 to the bound path"]
+    K -->|bound path| Z{same principal and token hold a live session?}
     Z -->|no| N
     Z -->|yes| W["authorize operation; sign assertion as that principal; forward to the capability path"]
     K -->|neither| C{valid opaque session?}
@@ -49,7 +49,7 @@ flowchart TD
 
 *The gate order on the public listener: request shape is checked before the registry, the management API is never forwarded, and every unknown, unauthenticated or mismatched case shares one not-found.*
 
-The public wildcard routing is deliberately small. `/_chan/entry` validates method, exact `Origin`, exact `Content-Type` and a bounded form with exactly one `credential` field before consulting the registry. `/api/devserver/*` is always not-found because that management API is local-only. An extension capability link is never forwarded; a bound path forwards only while its principal holds a live session. An ordinary path requires a valid gate cookie. An unauthenticated bare `/` redirects to the identity dashboard, because the proxy renders no UI. Everything else answers the same not-found shape. The aggregate `/admin/v1/*` tree exists only on devserver-control.
+The public wildcard routing is deliberately small. `/_chan/entry` validates method, exact `Origin`, exact `Content-Type` and a bounded form with exactly one `credential` field before consulting the registry. `/api/devserver/*` is always not-found because that management API is local-only. An extension capability link is never forwarded. A bound path forwards only while its principal and sign-in token hold a live session. An ordinary path requires a valid gate cookie. An unauthenticated bare `/` redirects to the identity dashboard, because the proxy renders no UI. Everything else answers the same not-found shape. The aggregate `/admin/v1/*` tree exists only on devserver-control.
 
 ## Tunnel registration and admission
 
@@ -63,21 +63,21 @@ Admission leases expire unless the client re-presents its PAT over a dedicated r
 
 ## Browser entry exchange
 
-identity performs the binary owner-or-grantee access check and signs a short-lived Ed25519 entry credential whose claims bind the purpose and version, the caller and the owner, the client it was minted for (`desktop` or `browser`), the exact devserver id, canonical audience and provisioned proxy id, a random single-use replay id, and the relative clean navigation path.
+identity performs the binary owner-or-grantee access check and signs a short-lived Ed25519 entry credential whose claims bind the purpose and version, the caller and the owner, the client it was minted for (`desktop`, `mobile` or `browser`), the exact devserver id, canonical audience and provisioned proxy id, a random single-use replay id, and the relative clean navigation path. Native entries also carry the sign-in token UUID. Browser and legacy entries omit it.
 
 The browser or the desktop posts one `credential` field to the fixed exchange path. Before reading registry state, the proxy requires the method, exactly one canonical content type, exactly one `Origin` equal to identity's configured public origin, a bounded body and exactly one nonempty field. Those refusals therefore depend only on request shape, never on whether zero, one or several devservers are live, and every entry-specific not-found is the same JSON body regardless of `Accept`. Credentials in query strings are not accepted.
 
-The proxy verifies the signature under a one-or-two-key rotation ring, checks every binding against the live tunnel and the inbound host, and retains the replay id through the credential's acceptance window; a replay, or replay-cache pressure, fails closed. A credential without a recognisable client claim opens a session whose client is `unknown`, so identity and the proxy can deploy in either order without refusing credentials in flight. Success answers a redirect to the signed path and sets two host-only cookies: `__Host-devserver_gate` (HttpOnly, Secure, SameSite=Lax, the opaque session id) and `__Host-devserver_csrf` (Secure, SameSite=Lax, readable by same-origin JS). The credential never appears in browser history, a redirect or the clean URL.
+The proxy verifies the signature under a one-or-two-key rotation ring, checks every binding against the live tunnel and the inbound host, and retains the replay id through the credential's acceptance window. A replay or replay-cache pressure fails closed. After consuming the replay id the proxy rechecks entry expiry under the session store lock so an exchange delayed past revocation settlement cannot issue a session. A credential without a recognisable client claim opens a session whose client is `unknown`. Success redirects to the signed path and sets two host-only cookies, `__Host-devserver_gate` (HttpOnly, Secure, SameSite=Lax, the opaque session id) and `__Host-devserver_csrf` (Secure, SameSite=Lax, readable by same-origin JS). The credential never appears in browser history, a redirect or the clean URL.
 
 ## Opaque sessions and revocation
 
-The gate cookie is an opaque lookup key, not a self-contained token. A session record holds a separate random admin session id, the immutable caller, owner, devserver and audience, the client its credential was minted for, creation and expiry, a cancellation token and the set of transports admitted under it. The client is an attribute of the session, not of its principal: a user's desktop and browser sessions on one devserver are the same `(subject, owner, devserver, audience)` principal, share its quota and extension bindings, and every revocation that reaches the principal reaches both.
+The gate cookie is an opaque lookup key. A session record holds a separate random admin session id, the immutable caller, owner, devserver and audience, the client its credential was minted for, the optional sign-in token UUID, creation and expiry, a cancellation token and the set of transports admitted under it. The user's sessions for one `(subject, owner, devserver, audience)` principal share its quota across clients and sign-in tokens.
 
-Bounds are fail-closed: a process-wide active-session cap, a per-subject cap, a per-principal cap, an absolute lifetime that cannot exceed one hour, and a restart that clears every session. The store publishes a redacted snapshot and up/down events to the control supervisor; snapshot chunks and tunnel and session deltas share one connection-local generation, so a gap retracts both authorities and forces a resync. The published view contains only the admin id, subject, owner, devserver id, proxy id, creation and expiry.
+The proxy enforces a process-wide active-session cap, a per-subject cap, a per-principal cap and an absolute lifetime of at most one hour. A restart clears every session. The store publishes a redacted snapshot and up/down events to the control supervisor. Snapshot chunks and tunnel and session deltas share one connection-local generation, so a gap retracts both authorities and forces a resync. The optional token UUID travels on snapshot and up frames. The controller's admin view contains only the admin id, subject, owner, devserver id, proxy id, creation and expiry.
 
-Revocation supports exact `(subject, owner, devserver)`, devserver (every session and extension binding on one `(owner, devserver_id)`), subject, admin session id, owner and all. The proxy first makes matching records lookup-dead and cancels their tokens, then stops their transports: an HTTP task is aborted at once, a WebSocket bridge is left to send its close frame and is aborted only at a short drain deadline. The proxy acknowledges only after every registered operation guard has dropped, within a bound that stays inside the controller's command timeout. A drain that times out leaves a tombstone, so a retried command cannot observe zero records and falsely confirm. Expiry stops a session's transports the same way. New session issuance is suspended during control-loss cleanup and resumes only after a fresh `FleetReady`.
+Revocation supports `(subject, token_id)` across all owners, exact `(subject, owner, devserver)`, devserver (every session and extension binding on one `(owner, devserver_id)`), subject, admin session id, owner and all. A token cut leaves browser and legacy sessions to their usual expiry. The proxy cancels matching bindings and then sessions while holding the store lock, then waits outside it for their transports to stop. It aborts an HTTP task at once and gives a WebSocket bridge until a short drain deadline to send its close frame. The proxy acknowledges only after every registered operation guard has dropped, within a bound that stays inside the controller's command timeout. A drain that times out leaves a tombstone, so a retried command cannot observe zero records and falsely confirm. Expiry stops a session's transports the same way. New session issuance is suspended during control-loss cleanup and resumes only after a fresh `FleetReady`.
 
-Profile persists revocation work transactionally with each grant delete, block, PAT revoke or account delete, and its worker makes two confirmed cuts across the entry-credential quiet window. The controller reports partial failure while any connected proxy has not confirmed or any disconnected proxy authority marker remains. The absolute one-hour expiry is the final backstop once the bounded retry window is exhausted and audited.
+Profile persists revocation work transactionally with each grant delete, block, PAT revoke or account delete, and its worker repeats confirmed cuts across the entry-credential quiet window. A token with both sign-in and tunnel scopes also needs a cut after the admission lease window. The controller reports partial failure while any connected proxy has not confirmed or any disconnected proxy authority marker remains. The absolute one-hour expiry is the final backstop once the bounded retry window is exhausted and audited.
 
 ## Request authorization
 
@@ -107,10 +107,10 @@ sequenceDiagram
     participant DS as chan devserver
     App->>PX: navigate iframe to /{tenant}/_chan/extensions/{id}/{capability}/ (gate cookie attached)
     Note over PX: Sec-Fetch says same-origin iframe navigation<br/>session valid for host, devserver and owner
-    PX->>PX: mint a binding for the session principal
+    PX->>PX: mint a binding for the principal and sign-in token
     PX-->>Frame: 303 to /{tenant}/_chan/extensions/{id}/{binding}/
     Frame->>PX: GET or WebSocket on the bound path (no cookie)
-    PX->>PX: resolve binding, principal still holds a live session
+    PX->>PX: resolve binding, same sign-in still holds a live session
     PX->>DS: forward to the capability path with an assertion naming the real subject
     DS-->>PX: response (Location rewritten back onto the bound path)
     PX-->>Frame: response with the extension response policy
@@ -120,9 +120,9 @@ sequenceDiagram
 
 - A `GET` carrying the Fetch Metadata of a same-origin iframe navigation, plus a session cookie valid for the host, devserver and owner, mints a binding for that session's principal and is answered with a redirect to the bound path, keeping the rest of the path and the query. The parent page starts that navigation, so the browser attaches the `SameSite=Lax` cookie despite the sandbox. Page script cannot set Fetch Metadata, so the frame's own fetches, subresources, WebSockets, top-level opens, navigations the sandboxed document starts itself, frames on sibling tenants and browsers that send no Fetch Metadata all get the ordinary not-found, cookie or not.
 - A binding token is a lookup selector plus a verifier compared in constant time. It resolves to the principal, the tenant, the extension id and the devserver capability, and the path's tenant, extension id and host must match. A bound request is forwarded to the capability path with an assertion naming the principal's real subject. It needs no cookie, CSRF header or WebSocket `Origin`, none of which the frame can present.
-- A binding belongs to its principal rather than to the session that minted it, so an open extension tab survives the user signing in again. It lives only while the principal holds a live session without a gap: when the principal's last session is removed, by expiry or revocation, its bindings go with it, and every revocation that reaches the principal deletes its bindings and drains their transports with the same tombstone-on-timeout rule as sessions.
+- The proxy checks that the issuing session is still live under the store lock. The binding survives renewal only while the same principal and optional token UUID hold a live session without a gap. Only those sessions count toward client attribution. Browser and legacy entries share the absent UUID. Revoking an admin session id ends the named session and every binding for its principal and token, including those renewed by another session of that sign-in.
 - A path on either shape that holds a dot segment, raw or percent-encoded through repeated decoding, is answered with the lane's not-found before any session or binding is consulted and is never forwarded. The check reads at least as much into a path as the devserver's own extension route does, so a bound path stays inside its extension whatever the devserver does with it. No browser sends a dot segment, so this refuses only hand-built requests.
-- Bindings are bounded per principal, with least-recently-used eviction so reloading frames rotates rather than accumulates, and bounded per process, answering unavailable rather than evicting another principal's binding.
+- Bindings are bounded per principal and per process. Reloading frames rotates the least recently used binding within the principal. Cancelled bindings with outstanding transports remain available to a retried drain. The proxy answers unavailable when the quota is full and no binding is evictable.
 
 Every response on either shape carries the extension response policy (`Access-Control-Allow-Origin: null`, no-store, nosniff, no-referrer, no `Set-Cookie`), refusals included, so the frame reads true statuses. Both shapes keep the extension's path depth, so the frame's relative URLs resolve as they would on the capability path, and the trace span redacts either credential segment.
 
@@ -144,7 +144,7 @@ The controller retains a disconnected proxy's authority marker for longer than e
 
 A proxy node is credential-poor relative to identity and profile, but it is still a data-plane trust boundary. A fully compromised assigned proxy can capture the PAT of every tunnel currently connected to it and reuse it until identity revokes it or it expires, because the proxy process holds those PATs at dial, at the Hello-name announcement and at refresh, and inside the h2 connection's header decoder for the life of the connection; `crates/chan-tunnel-server/design.md` has the detail. It can also mint per-request assertions for tunnels currently assigned to it. The protocol prevents that node from joining as another provisioned proxy, fabricating an identity-signed admission or entry credential, or turning one node credential into fleet authority. Node isolation, deprovisioning and PAT rotation remain the incident response; this design is not a trusted execution environment.
 
-An extension bound path carries its binding in the URL, because the opaque-origin frame can present no cookie. A leaked bound path is therefore usable as that user, from any client, until the user holds no live session or a revocation reaches them. The capability link on its own grants nothing.
+An extension bound path carries its binding in the URL, because the opaque-origin frame can present no cookie. A leaked bound path is therefore usable as that user, from any client, until its sign-in holds no live session, a revocation reaches it or the binding is evicted. The capability link on its own grants nothing.
 
 The replay cache, opaque sessions, extension bindings, registry and controller fleet view are memory-only by design. Restart fails tunnels and sessions closed. Controller HA, durable fleet state, automatic DNS and certificate provisioning, and proxy-to-proxy traffic are outside this component.
 
@@ -158,7 +158,7 @@ The replay cache, opaque sessions, extension bindings, registry and controller f
 - Revocation acknowledgement means every registered matching transport has stopped; timeouts remain visible to retries.
 - Every tunnel-bound HTTP request and WebSocket carries a fresh per-tunnel gateway assertion; the client cannot supply one.
 - Unsafe browser methods require CSRF and cookie-authenticated WebSockets require exact Origin; the cookieless extension bound path is the one exception, and it requires a live binding instead.
-- No request reaches a tunnel without a signed-in principal, and every assertion names that principal's real subject; a capability link is never forwarded, and a bound path forwards only while its principal holds a live session.
+- No request reaches a tunnel without a signed-in principal, and every assertion names that principal's real subject. A capability link is never forwarded, and a bound path forwards only while its principal and sign-in token hold a live session.
 - No extension lane path with a dot segment, raw or percent-encoded, is forwarded or mints a binding.
 - The public wildcard never exposes `/api/devserver/*`, `/tls-ask` or an admin route.
 - When `TLS_ASK_BIND_ADDR` is configured, `/tls-ask` lives only on that dedicated internal listener, fails closed when not `FleetReady`, and admits only exact `{owner}--{disc}` live tunnels.

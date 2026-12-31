@@ -5,9 +5,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use gateway_common::devserver_control_client::DevserverControlClient;
-use gateway_common::token_revocation::{
-    classify_token_revocation, TokenRevocation, TokenRevocationCut,
-};
+use gateway_common::token_revocation::{TokenRevocation, TOKEN_CUT_HEADER};
 use gateway_common::validators::{valid_username, MAX_USERNAME_EDITS};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -428,113 +426,95 @@ struct RevokeUserToken {
     user_agent: Option<String>,
 }
 
-/// Classify one revoked API token into its narrowest live data-plane cut and
-/// reserve the matching durable outbox job(s) inside the denial transaction.
-/// A non-canonical token hash fails closed to a subject cut so a corrupt row
-/// cannot under-revoke.
-async fn reserve_token_cut(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    token_id: Uuid,
-    user_id: Uuid,
-    token_hash: &str,
-    scopes: &[String],
-) -> sqlx::Result<TokenRevocation> {
-    let cut = match classify_token_revocation(scopes, token_hash) {
-        Ok(cut) => cut,
-        Err(_) => {
-            tracing::warn!(
-                %token_id,
-                %user_id,
-                "api token hash is not a canonical digest; falling back to subject revocation"
-            );
-            TokenRevocationCut::Subject
-        }
-    };
-    match &cut {
-        TokenRevocationCut::Devserver { devserver_id } => {
-            crate::revocation::reserve_tx(
-                tx,
-                &crate::revocation::RevocationJob::Devserver {
-                    owner_user_id: user_id,
-                    devserver_id: devserver_id.clone(),
-                },
-            )
-            .await?;
-        }
-        TokenRevocationCut::Subject => {
-            crate::revocation::reserve_tx(tx, &crate::revocation::RevocationJob::Subject(user_id))
-                .await?;
-        }
-        TokenRevocationCut::SubjectAndDevserver { devserver_id } => {
-            crate::revocation::reserve_tx(tx, &crate::revocation::RevocationJob::Subject(user_id))
-                .await?;
-            crate::revocation::reserve_tx(
-                tx,
-                &crate::revocation::RevocationJob::Devserver {
-                    owner_user_id: user_id,
-                    devserver_id: devserver_id.clone(),
-                },
-            )
-            .await?;
-        }
-    }
-    Ok(TokenRevocation {
-        owner_user_id: Some(user_id),
-        cut,
-    })
+enum TokenRevoker {
+    Owner(Uuid, RevokeUserToken),
+    Admin,
 }
 
-/// Identity-service PAT revocation boundary. Profile owns both the token row
-/// and revocation outbox, so ownership verification, local denial, audit, and
-/// durable first-cut reservation commit atomically.
 async fn revoke_user_token(
     State(state): State<AppState>,
     Path((id, token_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     Json(body): Json<RevokeUserToken>,
 ) -> Result<(StatusCode, Json<TokenRevocation>)> {
-    let mut tx = state.pool.begin().await?;
-    // Lock `users` before `api_tokens` so single-token revocation shares the
-    // `users -> api_tokens -> control_revocation_jobs` lock order with account
-    // deletion and cannot deadlock against cascading deletes.
-    let user_exists =
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if user_exists.is_none() {
-        return Err(Error::NotFound);
+    revoke_token(
+        &state.pool,
+        token_id,
+        TokenRevoker::Owner(id, body),
+        &headers,
+    )
+    .await
+}
+
+fn accepts_token_cut(headers: &HeaderMap) -> Result<bool> {
+    let mut values = headers.get_all(TOKEN_CUT_HEADER).iter();
+    match (values.next(), values.next()) {
+        (None, _) => Ok(false),
+        (Some(value), None) if value == "1" => Ok(true),
+        _ => Err(Error::BadRequest("invalid X-Chan-Token-Cut".into())),
     }
-    let (token_hash, raw_scopes, active): (String, Vec<Option<String>>, bool) = sqlx::query_as(
+}
+
+/// Owner and operator revocation both commit denial, one audit and the
+/// outbox reservation together. The caller's wire version affects only
+/// the response, never the scope of the durable job.
+async fn revoke_token(
+    pool: &PgPool,
+    token_id: Uuid,
+    actor: TokenRevoker,
+    headers: &HeaderMap,
+) -> Result<(StatusCode, Json<TokenRevocation>)> {
+    let token_cut = accepts_token_cut(headers)?;
+    let mut tx = pool.begin().await?;
+    let (user_id, action, ip, user_agent) = match actor {
+        TokenRevoker::Owner(id, body) => (id, "revoked", body.ip, body.user_agent),
+        TokenRevoker::Admin => {
+            // Look up the owner unlocked so we lock users before api_tokens,
+            // in the same order as account deletion and give-back recovery.
+            let id = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM api_tokens WHERE id = $1")
+                .bind(token_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            (id, "revoked_via_admin", None, None)
+        }
+    };
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let (token_hash, scopes, active): (String, Vec<Option<String>>, bool) = sqlx::query_as(
         "SELECT token_hash, scopes, revoked_at IS NULL FROM api_tokens \
          WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(token_id)
-    .bind(id)
+    .bind(user_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
-    let scopes: Vec<String> = raw_scopes
-        .into_iter()
-        .map(Option::unwrap_or_default)
-        .collect();
     if active {
-        sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
-            .bind(token_id)
-            .execute(&mut *tx)
-            .await?;
         sqlx::query(
             "INSERT INTO api_token_audit (token_id, action, ip, user_agent) \
-             VALUES ($1, 'revoked', $2, $3)",
+             VALUES ($1, $2, $3, $4)",
         )
         .bind(token_id)
-        .bind(body.ip.as_deref())
-        .bind(body.user_agent.as_deref())
+        .bind(action)
+        .bind(ip)
+        .bind(user_agent)
         .execute(&mut *tx)
         .await?;
     }
-    let revocation = reserve_token_cut(&mut tx, token_id, id, &token_hash, &scopes).await?;
+    let cut =
+        crate::revocation::revoke_token_tx(&mut tx, user_id, token_id, &token_hash, scopes).await?;
     tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(revocation)))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(TokenRevocation {
+            owner_user_id: Some(user_id),
+            cut: if token_cut { cut } else { cut.into_legacy() },
+        }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1307,63 +1287,12 @@ async fn admin_user_tokens(
     Ok(Json(rows))
 }
 
-/// Soft-revoke any non-revoked token, from the operator surface. The
-/// audit row says `revoked_via_admin` so the owner's token audit does
-/// not attribute an operator's action to them. Answers 202 with the
-/// classified cut: the local denial is committed while the durable
-/// revocation outbox settles the matching data-plane scope. An
-/// already-revoked token re-reserves that settlement without a
-/// duplicate audit row, so a CLI retry does not error out; an unknown
-/// token id 404s so the CLI flags the typo.
 async fn admin_revoke_token(
     State(state): State<AppState>,
-    Path(id): Path<Uuid>,
+    Path(token_id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<TokenRevocation>)> {
-    let mut tx = state.pool.begin().await?;
-    // Read the owner unlocked first so we acquire `FOR KEY SHARE` on `users`
-    // before `FOR UPDATE` on `api_tokens`, matching the global lock order.
-    let user_id = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM api_tokens WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::NotFound)?;
-    let user_exists =
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if user_exists.is_none() {
-        return Err(Error::NotFound);
-    }
-    let (token_hash, raw_scopes, active): (String, Vec<Option<String>>, bool) = sqlx::query_as(
-        "SELECT token_hash, scopes, revoked_at IS NULL FROM api_tokens \
-         WHERE id = $1 AND user_id = $2 FOR UPDATE",
-    )
-    .bind(id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Error::NotFound)?;
-    let scopes: Vec<String> = raw_scopes
-        .into_iter()
-        .map(Option::unwrap_or_default)
-        .collect();
-    if active {
-        sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "INSERT INTO api_token_audit (token_id, action) \
-             VALUES ($1, 'revoked_via_admin')",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let revocation = reserve_token_cut(&mut tx, id, user_id, &token_hash, &scopes).await?;
-    tx.commit().await?;
-    Ok((StatusCode::ACCEPTED, Json(revocation)))
+    revoke_token(&state.pool, token_id, TokenRevoker::Admin, &headers).await
 }
 
 /// Idempotent devserver create. Re-issuing for the same
@@ -2143,7 +2072,21 @@ async fn require_user(pool: &PgPool, id: Uuid) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::dedup_label;
+    use super::{accepts_token_cut, dedup_label, HeaderMap, TOKEN_CUT_HEADER};
+
+    #[test]
+    fn token_cut_requires_one_exact_opt_in() {
+        let mut headers = HeaderMap::new();
+        assert!(!accepts_token_cut(&headers).unwrap());
+        for value in ["", "0", " 1", "1 ", "01", "1,1"] {
+            headers.insert(TOKEN_CUT_HEADER, value.parse().unwrap());
+            assert!(accepts_token_cut(&headers).is_err(), "{value:?}");
+        }
+        headers.insert(TOKEN_CUT_HEADER, "1".parse().unwrap());
+        assert!(accepts_token_cut(&headers).unwrap());
+        headers.append(TOKEN_CUT_HEADER, "1".parse().unwrap());
+        assert!(accepts_token_cut(&headers).is_err());
+    }
 
     fn taken(labels: &[&str]) -> Vec<String> {
         labels.iter().map(|l| l.to_string()).collect()

@@ -817,6 +817,9 @@ where
                             SessionRevocation::Subject { subject_user_id } => {
                                 crate::session_store::Revocation::Subject { subject_user_id }
                             }
+                            SessionRevocation::Token { subject_user_id, token_id } => {
+                                crate::session_store::Revocation::Token { subject_user_id, token_id }
+                            }
                             SessionRevocation::SessionId { admin_session_id } => {
                                 crate::session_store::Revocation::SessionId { admin_session_id }
                             }
@@ -1565,14 +1568,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_revokes_devserver_sessions_without_touching_other_devservers() {
+    async fn stream_revokes_sign_in_sessions_while_warming_then_one_devserver() {
         let config = test_config("127.0.0.1:1".parse().unwrap());
         let registry = Registry::new();
         let sessions = SessionStore::new(100, Duration::from_secs(3600));
         let owner = Uuid::new_v4();
         let grantee = Uuid::new_v4();
         let other_owner = Uuid::new_v4();
-        let issue = |subject_user_id, owner_user_id, devserver_id: &str| {
+        let issue = |subject_user_id, owner_user_id, devserver_id: &str, token_id: Option<Uuid>| {
             sessions
                 .issue(
                     crate::session_store::SessionPrincipal {
@@ -1581,14 +1584,22 @@ mod tests {
                         devserver_id: devserver_id.into(),
                         audience: format!("https://alice--{devserver_id}.p1.proxy.chan.app"),
                     },
-                    chan_tunnel_proto::gateway_assertion::ClientType::Browser,
+                    if token_id.is_some() {
+                        chan_tunnel_proto::gateway_assertion::ClientType::Mobile
+                    } else {
+                        chan_tunnel_proto::gateway_assertion::ClientType::Browser
+                    },
+                    token_id,
+                    i64::MAX,
                 )
                 .unwrap()
         };
-        let owner_d1 = issue(owner, owner, "d1");
-        let grantee_d1 = issue(grantee, owner, "d1");
-        let owner_d2 = issue(owner, owner, "d2");
-        let other_d3 = issue(owner, other_owner, "d3");
+        let token_id = Uuid::new_v4();
+        let owner_d1 = issue(owner, owner, "d1", None);
+        let grantee_d1 = issue(grantee, owner, "d1", None);
+        let owner_d2 = issue(owner, owner, "d2", None);
+        let other_d3 = issue(owner, other_owner, "d3", None);
+        let phone = issue(owner, owner, "d1", Some(token_id));
 
         let (_requests_tx, mut requests_rx) = mpsc::channel(1);
         let (readiness_tx, mut readiness) = watch::channel(false);
@@ -1624,18 +1635,69 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut snapshot_sessions = 0_usize;
+        let mut snapshot_sessions = Vec::new();
         let base_generation = loop {
             match read_frame::<_, ClientFrame>(&mut controller).await.unwrap() {
                 ClientFrame::SnapshotStart { .. } => {}
                 ClientFrame::BrowserSessionSnapshotChunk { rows } => {
-                    snapshot_sessions += rows.len();
+                    snapshot_sessions.extend(rows);
                 }
                 ClientFrame::SnapshotEnd { base_generation } => break base_generation,
                 other => panic!("unexpected frame during snapshot: {other:?}"),
             }
         };
-        assert_eq!(snapshot_sessions, 4);
+        assert_eq!(snapshot_sessions.len(), 5);
+        assert_eq!(
+            snapshot_sessions
+                .iter()
+                .find(|row| row.admin_session_id == phone.record.admin_session_id)
+                .unwrap()
+                .token_id,
+            Some(token_id)
+        );
+        let shared_phone = issue(owner, other_owner, "d3", Some(token_id));
+        assert!(matches!(
+            read_frame::<_, ClientFrame>(&mut controller).await.unwrap(),
+            ClientFrame::BrowserSessionUp { row, .. }
+                if row.admin_session_id == shared_phone.record.admin_session_id
+                    && row.token_id == Some(token_id)
+        ));
+
+        // A cut during convergence reaches both the snapshot and its deltas.
+        let warming_id = Uuid::new_v4();
+        write_frame(
+            &mut controller,
+            &ServerFrame::RevokeSessions {
+                command_id: warming_id,
+                revocation: SessionRevocation::Token {
+                    subject_user_id: owner,
+                    token_id,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame::<_, ClientFrame>(&mut controller).await.unwrap(),
+            ClientFrame::SessionRevocationResult { command_id, revoked: 2 } if command_id == warming_id
+        ));
+        let mut down = vec![
+            phone.record.admin_session_id,
+            shared_phone.record.admin_session_id,
+        ];
+        for _ in 0..2 {
+            let ClientFrame::BrowserSessionDown {
+                admin_session_id, ..
+            } = read_frame::<_, ClientFrame>(&mut controller).await.unwrap()
+            else {
+                panic!("missing session down");
+            };
+            down.retain(|id| *id != admin_session_id);
+        }
+        assert!(down.is_empty());
+        assert!(sessions.lookup(phone.id()).is_none());
+        assert!(sessions.lookup(shared_phone.id()).is_none());
+        assert_eq!(sessions.len(), 4);
         write_frame(
             &mut controller,
             &ServerFrame::SnapshotAccepted { base_generation },
@@ -2585,6 +2647,8 @@ mod tests {
                     audience: "https://alice--0123456789ab.p1.proxy.chan.app".into(),
                 },
                 chan_tunnel_proto::gateway_assertion::ClientType::Browser,
+                None,
+                i64::MAX,
             )
             .unwrap();
         assert_eq!(proxy.sessions.len(), 1);
@@ -2973,6 +3037,8 @@ mod tests {
                     audience: "https://alice--0123456789ab.p1.proxy.chan.app".into(),
                 },
                 chan_tunnel_proto::gateway_assertion::ClientType::Browser,
+                None,
+                i64::MAX,
             )
             .unwrap();
     }

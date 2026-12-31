@@ -367,6 +367,7 @@ fn scope_authorizes_revocation(scope: AdminScope, revocation: &SessionRevocation
             revocation,
             SessionRevocation::Exact { .. }
                 | SessionRevocation::Devserver { .. }
+                | SessionRevocation::Token { .. }
                 | SessionRevocation::Subject { .. }
         ),
     }
@@ -917,6 +918,37 @@ mod tests {
             .status(),
             StatusCode::BAD_GATEWAY,
         );
+    }
+
+    #[tokio::test]
+    async fn token_revocation_requires_both_ids_and_a_ready_fleet() {
+        let credentials = crate::config::AdminCredentials::for_test(
+            "operator-token",
+            "identity-token",
+            "profile-token",
+        );
+        let app = router(crate::spawn_controller(100), credentials);
+        let subject = Uuid::new_v4();
+        let token = Uuid::new_v4();
+        for (user_id, token_id, status) in [
+            (subject, token, StatusCode::BAD_GATEWAY),
+            (Uuid::nil(), token, StatusCode::NOT_FOUND),
+            (subject, Uuid::nil(), StatusCode::NOT_FOUND),
+        ] {
+            let body = serde_json::json!({
+                "scope": "token", "subject_user_id": user_id, "token_id": token_id,
+            });
+            for credential in ["profile-token", "identity-token", "operator-token"] {
+                let response = post_json(
+                    app.clone(),
+                    "/admin/v1/sessions/revoke",
+                    Some(credential),
+                    body.clone(),
+                )
+                .await;
+                assert_eq!(response.status(), status);
+            }
+        }
     }
 
     #[tokio::test]

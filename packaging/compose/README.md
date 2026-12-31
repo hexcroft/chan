@@ -108,7 +108,10 @@ docker compose stop identity profile
 docker compose up --no-deps --force-recreate --exit-code-from db-prepare db-prepare
 docker compose up --no-deps --force-recreate --exit-code-from db-migrate db-migrate
 docker compose up --no-deps --force-recreate --exit-code-from db-reconcile db-reconcile
+docker compose up -d --no-deps devserver-control devserver-proxy
 docker compose up -d
 ```
+
+Keep old profile workers stopped until migration 21 finishes and the controller and all proxies run the same release. An old worker can discard a token revocation job. Starting the control pair with `--no-deps` keeps the proxy's identity dependency from bringing up the workers early.
 
 Back up `.secrets/master.env`, `.env`, and the `pgdata` volume (for example with `docker compose exec postgres pg_dump -U chan_gateway_migrate chan_gateway`). The `caddy_data` volume holds ACME account keys and issued certificates and is recreated automatically if lost (subject to ACME rate limits).

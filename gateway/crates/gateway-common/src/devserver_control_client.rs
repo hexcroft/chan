@@ -132,6 +132,10 @@ enum SessionRevocationRequest<'a> {
     Subject {
         subject_user_id: Uuid,
     },
+    Token {
+        subject_user_id: Uuid,
+        token_id: Uuid,
+    },
     Devserver {
         owner_user_id: Uuid,
         devserver_id: &'a str,
@@ -282,6 +286,19 @@ impl DevserverControlClient {
     ) -> DevserverControlResult<SessionRevocationResult> {
         self.revoke_sessions(SessionRevocationRequest::Subject { subject_user_id })
             .await
+    }
+
+    /// Revoke sessions opened by one subject's sign-in token on any devserver.
+    pub async fn revoke_token_sessions(
+        &self,
+        subject_user_id: Uuid,
+        token_id: Uuid,
+    ) -> DevserverControlResult<SessionRevocationResult> {
+        self.revoke_sessions(SessionRevocationRequest::Token {
+            subject_user_id,
+            token_id,
+        })
+        .await
     }
 
     pub async fn revoke_devserver_sessions(
@@ -737,6 +754,21 @@ mod tests {
                 "scope": "devserver",
                 "owner_user_id": owner_user_id,
                 "devserver_id": devserver_id,
+            })
+        );
+
+        let token_id = Uuid::new_v4();
+        let result = client
+            .revoke_token_sessions(owner_user_id, token_id)
+            .await
+            .unwrap();
+        assert_eq!(result.proxies_confirmed, result.proxies_expected);
+        assert_eq!(
+            captured.lock().unwrap().as_ref().unwrap().body,
+            serde_json::json!({
+                "scope": "token",
+                "subject_user_id": owner_user_id,
+                "token_id": token_id,
             })
         );
 

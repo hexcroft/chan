@@ -46,6 +46,7 @@ erDiagram
         text token_hash UK
         text scopes "text[] default tunnel"
         timestamptz revoked_at
+        bool give_back_pending
     }
     API_TOKEN_AUDIT {
         bigint id PK
@@ -120,9 +121,23 @@ Two workers start with the HTTP server and stop with it: the revocation worker a
 
 ### Durable revocation
 
-Every denial mutation (block, pending delete, PAT revoke, claimed-grant delete, access revoke) writes its primary state, its audit row and a durable revocation-outbox generation in one transaction, then answers. Outbox rows carry one of four kinds: `exact` for a single claimed-grant delete (revoking that grantee's sessions on one `(owner_user_id, devserver_id)`), `devserver` for a tunnel-scoped PAT revoke (targeting one `(owner_user_id, devserver_id)` exact tunnel kill, treating `404` as idempotent absence, and per-devserver session revocation for every session on that devserver), `subject` for a non-tunnel PAT revoke, block or access revoke (owner-wide tunnel kill and subject session revocation), and `account_delete` (the same cut as `subject`, finalizing deletion after settlement). A mixed-scope PAT carrying both `tunnel` and a non-tunnel scope reserves both `devserver` and `subject` jobs. Coalescing preserves distinct coverage: reserving `subject` or `account_delete` supersedes matching `exact` rows for that subject while preserving pending `devserver` rows (because subject session revocation does not reach grantees on the owner's devservers), and reserving `devserver` supersedes matching `(owner_user_id, devserver_id)` `exact` rows without touching unrelated grants. The worker claims each job and runs its data-plane cut against devserver-control: it confirms a first post-commit cut, waits the entry-credential quiet window (the credential lifetime plus clock skew, so a credential minted just before the denial cannot create a session after the cut), then requires a second confirmed cut before settling. Each cut retries with backoff to a deadline; exhaustion writes one audit row and drops `exact`, `devserver` and `subject` jobs.
+Profile commits the denial and its durable revocation jobs together. An owner or operator revoking a PAT locks the user before the token, writes a token audit only on the first denial, and reserves a fresh job generation even on retry. No transaction holds these locks while contacting devserver-control.
 
-An account-delete job is never dropped: an exhausted one is reset and rescheduled, and the user row is deleted only after both cuts are confirmed, at which point the foreign-key cascades remove identities, indexed sessions, tokens and grants. While that job exists, generic unblock refuses the account. Every worker write is one statement or one transaction, so an abort, a crash or a SIGKILL leaves each job as it was claimed or as its last finished step left it, and a claim pushes the job's next attempt out, which is how a job claimed by a process that died is picked up by the next one.
+The five job kinds cover different sets of sessions.
+
+- `exact` removes a grantee's sessions on one owner's devserver after a grant deletion.
+- `devserver` removes one tunnel and every session on it, including grantees. A missing tunnel (404) already meets the tunnel requirement.
+- `token` removes sessions opened by a specific sign-in token across all owners. A PAT carrying both sign-in and `tunnel` scopes also requires the devserver cut in this same job. The worker requires full proxy confirmation of both session cuts.
+- `subject` removes the owner's tunnels and the subject's sessions across all devservers for block and access revoke.
+- `account_delete` performs the subject cut and finalizes the deletion after settlement.
+
+Profile and identity use the same classifier. A token carrying only `desktop.account`, `desktop.connect` or `mobile.account` scopes gets a token job. Adding `tunnel` includes its devserver in that job. A pure tunnel token gets a devserver job. Unknown scopes, including blank or null elements, and empty scope lists get a subject job, plus a devserver job if `tunnel` is present. An unreadable digest falls back to subject alone. A subject or account-delete job covers exact jobs for that subject. A devserver job covers exact jobs on that devserver. Token jobs stay independent of all three.
+
+When a client returns a used token, identity revokes it and sets `give_back_pending` in the same transaction. Any profile reservation for that token clears the marker atomically. Each second the revocation worker scans a bounded page of pending tokens, resuming by user and token UUID. It skips locked users and tokens, rechecks the marker under both locks, and reserves any outstanding cut. This recovers a give-back even if identity stopped before calling profile.
+
+The worker starts the quiet window only after confirming a post-commit cut. Token jobs repeat the cut after 41 seconds to cover entry lifetime, symmetric clock skew and the inclusive expiry second. Mixed tokens repeat all three calls then and settle only on success at or after 150 seconds, covering the admission lease and its skew. Other jobs repeat after 40 seconds. Each job has a five-minute retry window for the first cut and another five minutes beyond the settlement time. A claim postpones the next attempt so another process can resume it after a crash. A stale generation cannot advance a newer reservation.
+
+Exhaustion writes a failure audit and drops the job, except that account deletion retries on a fresh generation. An account-delete job prevents unblock. Finalization locks the user and defers the cascade while any give-back marker or token or devserver job remains. Completion or exhaustion of a token or devserver job wakes an eligible deferred deletion.
 
 ### Registry sweeper
 

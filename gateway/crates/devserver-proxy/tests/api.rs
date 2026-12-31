@@ -429,6 +429,7 @@ fn mint_for_owner(sub: Uuid, owner_user_id: Uuid, drv: &str, aud: &str, next_pat
         sub,
         owner_user_id,
         devserver_gate::ClientType::Browser,
+        None,
         drv,
         aud,
         next_path,
@@ -439,15 +440,20 @@ fn mint_for_client(
     sub: Uuid,
     owner_user_id: Uuid,
     client: devserver_gate::ClientType,
+    token_id: Option<Uuid>,
     drv: &str,
     aud: &str,
     next_path: &str,
 ) -> String {
     devserver_gate::encode_entry(
         &test_entry_signer(),
-        sub,
-        owner_user_id,
-        client,
+        &devserver_gate::EntryGrant {
+            sub,
+            owner_user_id,
+            client,
+            token_id,
+            started_at: chrono::Utc::now(),
+        },
         drv,
         aud,
         "p1",
@@ -531,6 +537,8 @@ fn opaque_session_for_client(
                 audience: host.to_string(),
             },
             client,
+            None,
+            i64::MAX,
         )
         .unwrap();
     issued.id().to_string()
@@ -742,6 +750,69 @@ async fn entry_token_mints_session_cookie() {
                 && !v.contains("HttpOnly")),
         "csrf cookie missing from {set_cookies:?}",
     );
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn token_cut_ends_only_its_signed_entries_and_frames_on_a_live_tunnel() {
+    use devserver_gate::ClientType;
+    use devserver_proxy::session_store::Revocation;
+
+    let app = TestApp::new().await;
+    let owner = Uuid::new_v4();
+    let host = host_for("alice");
+    let phone = Uuid::new_v4();
+    let desktop = Uuid::new_v4();
+    app.register_tunnel(
+        "alice",
+        "blog",
+        owner,
+        capturing_router(Captured::default()),
+    )
+    .await;
+    let mut opened = Vec::new();
+    for (client, token_id) in [
+        (ClientType::Mobile, Some(phone)),
+        (ClientType::Desktop, Some(desktop)),
+        (ClientType::Browser, None),
+        (ClientType::Mobile, None),
+    ] {
+        let credential = mint_for_client(owner, owner, client, token_id, "blog", &host, "/blog/");
+        let (status, headers, _) = exchange_entry(&app.router, &host, &credential).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let cookie = gate_cookie(&headers);
+        let bound = bind_extension_link(&app.router, &host, &ext_path("/"), &cookie).await;
+        opened.push((cookie, bound, token_id));
+    }
+    for token_id in [phone, desktop] {
+        assert_eq!(
+            app.sessions
+                .revoke(&Revocation::Token {
+                    subject_user_id: owner,
+                    token_id
+                })
+                .await,
+            Ok(1)
+        );
+        for (cookie, bound, entry) in &opened {
+            let expected = if *entry == Some(phone) || *entry == Some(token_id) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            let (status, _, _) = send_host(
+                &app.router,
+                Method::GET,
+                &host,
+                "/blog/page",
+                &[("cookie", cookie.as_str())],
+            )
+            .await;
+            assert_eq!(status, expected, "cookie for {entry:?}");
+            let (status, _, _) = frame_request(&app.router, Method::GET, &host, bound, "").await;
+            assert_eq!(status, expected, "frame for {entry:?}");
+        }
+    }
     app.cleanup().await;
 }
 
@@ -1217,9 +1288,13 @@ async fn entry_token_with_bad_signature_is_404() {
             .unwrap();
     let bad = devserver_gate::encode_entry(
         &other_signer,
-        uid,
-        uid,
-        devserver_gate::ClientType::Browser,
+        &devserver_gate::EntryGrant {
+            sub: uid,
+            owner_user_id: uid,
+            client: devserver_gate::ClientType::Browser,
+            token_id: None,
+            started_at: chrono::Utc::now(),
+        },
         "blog",
         &host,
         "p1",
@@ -3843,7 +3918,7 @@ async fn the_entry_credentials_client_reaches_the_devserver_on_every_lane() {
 
     for client in [ClientType::Desktop, ClientType::Mobile, ClientType::Browser] {
         seen.lock().unwrap().clear();
-        let credential = mint_for_client(owner, owner, client, "blog", &host, "/blog/");
+        let credential = mint_for_client(owner, owner, client, None, "blog", &host, "/blog/");
         let (status, headers, _) = exchange_entry(&app.router, &host, &credential).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{client:?}");
         let gate = gate_cookie(&headers);
@@ -3957,7 +4032,15 @@ async fn a_credential_without_a_known_client_is_exchanged_and_asserted_as_unknow
     ];
     for (case, edit, expected) in cases {
         captured.requests.lock().unwrap().clear();
-        let minted = mint_for_client(owner, owner, ClientType::Desktop, "blog", &host, "/blog/");
+        let minted = mint_for_client(
+            owner,
+            owner,
+            ClientType::Desktop,
+            None,
+            "blog",
+            &host,
+            "/blog/",
+        );
         let credential = resign_entry(&minted, edit);
         let (status, headers, _) = exchange_entry(&app.router, &host, &credential).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{case}");

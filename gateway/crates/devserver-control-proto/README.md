@@ -20,8 +20,8 @@ cargo test  -p devserver-control-proto
 - `ClientFrame` and `ServerFrame`: the versioned, serde-tagged frame enums for combined tunnel and tenant-session snapshot staging, contiguous deltas, admission, kills, revocations, heartbeat, resync and readiness.
 - `read_frame` and `write_frame`: a big-endian length prefix plus a JSON body, capped at `MAX_FRAME_BYTES`.
 - `TunnelRow`: one registration with its verified signed per-user limit.
-- `BrowserSessionRow`: one redacted tenant-session row keyed by an admin UUID, never by its cookie id.
-- `SessionRevocation`: exact, per-devserver (`owner + devserver`), subject, admin-session-id, owner and fleet-wide revocation selectors.
+- `BrowserSessionRow` carries a random admin UUID and an optional sign-in token UUID. Browser and legacy sessions omit the latter. Cookie IDs stay on the proxy.
+- `SessionRevocation` selects sessions by exact subject/owner/devserver, subject and sign-in token, devserver (owner and devserver id), subject, admin session id, owner or the entire fleet.
 - `AdmissionDecision`: `Admit`, `AtCapacity`, `ControlWarming`, `Stale`.
 - `AdmissionLease` with `AdmissionLeaseSigner` and `AdmissionLeaseVerifier`: the identity-signed Ed25519 admission lease. Its claims carry the admission purpose, the protocol version, a binding of `(owner_user_id, user, devserver_id, registration_id, proxy_id)`, a positive bounded `max_connected_devservers`, and an issued and expiry pair with a bounded lifetime and clock skew.
 - `ProxyId`, `CanonicalOrigin`, `ProxyOriginTemplate`: a validated node id (one lowercase DNS label), a canonical http(s) origin, and the origin template with exactly one `{proxy_id}` placeholder used to check a proxy's announced base URL.
