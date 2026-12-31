@@ -106,6 +106,7 @@ function toolbarPage({ filter = "", sections = [], hit = () => sections.length ?
   const pill = { textContent: "  Workspace warning  " };
   const document = {
     querySelector(selector) {
+      if (selector === CLEAR_FILTER && !filter) return null;
       assert.equal(selector, filter ? CLEAR_FILTER : PATH_BUTTON);
       return { getBoundingClientRect: () => ({ left: 20, top: 30, width: 30, height: 20 }) };
     },
@@ -121,6 +122,7 @@ function toolbarPage({ filter = "", sections = [], hit = () => sections.length ?
   };
   return Object.assign(page, {
     steps,
+    clearFilter() { filter = ""; },
     evaluate: async (fn, arg) => {
       if (arg.listSelector) return { visible: true, directory, filter, retry: false, status: [] };
       const result = new Function("document", `return (${fn});`)(document)(arg);
@@ -132,7 +134,11 @@ function toolbarPage({ filter = "", sections = [], hit = () => sections.length ?
     },
     $: async (selector) => {
       if (selector === CLEAR_FILTER) return filter ? {
-        click: async () => { steps.push("clear"); filter = ""; },
+        click: async () => {
+          if (!filter) throw new Error("Node is detached from document");
+          steps.push("clear");
+          filter = "";
+        },
         dispose: async () => {},
       } : null;
       assert.equal(selector, CLOSE_STATUS);
@@ -167,6 +173,35 @@ test("navigation clears a covering warning before the filter click even at the r
   const page = toolbarPage({ filter: "abc", sections: ["hide workspace warnings"] });
   await navigateFiles(page, "", SCOPE);
   assert.deepEqual(page.steps, ["hide workspace warnings", "dispose", "clear"]);
+});
+
+test("a section that unmounts mid-click leaves the next cover to be closed", async () => {
+  const sections = ["index", "dismiss status"];
+  const page = toolbarPage({ sections });
+  const find = page.$;
+  page.$ = async (selector) => {
+    const handle = await find(selector);
+    if (selector === CLOSE_STATUS && sections[0] === "index") {
+      handle.click = async () => {
+        sections.shift();
+        throw new Error("Node is detached from document");
+      };
+    }
+    return handle;
+  };
+  await navigateFiles(page, "notes", SCOPE);
+  assert.deepEqual(page.steps, ["dispose", "dismiss status", "dispose", "path"]);
+});
+
+test("a filter cleared while the warning closes needs no click", async () => {
+  const sections = ["dismiss status"];
+  const page = toolbarPage({ filter: "abc", sections, hit: () => {
+    if (sections.length) return ".app-statusbar";
+    page.clearFilter();
+    return null;
+  } });
+  await navigateFiles(page, "", SCOPE);
+  assert.deepEqual(page.steps, ["dismiss status", "dispose"]);
 });
 
 test("a modal covering the path button leaves the status controls alone", async () => {

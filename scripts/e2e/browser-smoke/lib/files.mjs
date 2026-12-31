@@ -143,6 +143,11 @@ export async function clearStatusBarCover(page, selector, { timeout = 5_000, int
     if (close) {
       try {
         await close.click();
+      } catch (error) {
+        if (!rowWentAway(error)) throw error;
+        // The index can finish on its own while the pointer moves.
+        cover = await read();
+        continue;
       } finally {
         await close.dispose();
       }
@@ -167,13 +172,18 @@ export async function navigateFiles(page, directory, scope = "") {
   await showFiles(page, scope);
   scope = await paneScope(page, scope);
   const clearButton = within(scope, 'button[aria-label="Clear filter"]');
-  const clear = await page.$(clearButton);
-  if (clear) {
-    try {
-      await clearStatusBarCover(page, clearButton);
-      await clear.click();
-    } finally {
-      await clear.dispose();
+  const filter = await page.$(clearButton);
+  if (filter) {
+    await filter.dispose();
+    await clearStatusBarCover(page, clearButton);
+    // A selection reveal can clear the filter while the status bar closes.
+    const clear = await page.$(clearButton);
+    if (clear) {
+      try {
+        await clear.click();
+      } finally {
+        await clear.dispose();
+      }
     }
   }
   if ((await readFiles(page, scope)).directory !== directory) {

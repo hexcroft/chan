@@ -72,6 +72,17 @@ test("a refused check socket leaves M1 queued without a confirmation", () => {
   assert.equal(seen.queued, true);
 });
 
+test("a refused check socket that also reports removal cannot leave M1 unconfirmed", () => {
+  const traffic = refused();
+  traffic.received.push({ socket: 2, at: 412, type: "removed", body: { type: "removed" } });
+  const { seen, failures } = uncertainSaveHere(traffic, M1, QUEUED, WITHHELD);
+  assert.deepEqual(seen.confirmations, []);
+  assert.deepEqual(failures, [
+    "M1 was confirmed 0 time(s), not once on the check's connection",
+    "M1 is still queued after its confirmation",
+  ]);
+});
+
 test("an attach-only sync refusal proves absence with M1 still queued", () => {
   const traffic = checking();
   traffic.requests.push(sync(500, { path: "doc.md", client: "c1" }, [{ type: "hello" }, REFUSAL]));
