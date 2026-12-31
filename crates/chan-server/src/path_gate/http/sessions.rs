@@ -84,6 +84,7 @@ pub(crate) enum SessionEnd<I> {
 }
 
 /// Why a session operation did not end well.
+#[derive(Debug)]
 pub(crate) enum SessionRefused {
     /// Refused, with no effect on the window and nothing written.
     Op(OpRefused),
@@ -272,13 +273,13 @@ impl TenantWorkspace {
     /// for this operation, or that a route's mint made; a gate that is
     /// closed or has left the admit's generation, at any of those looks,
     /// whether the store holds the blob or not; and a cell that is held or
-    /// empty in that generation. A store that cannot say whether it holds
-    /// the blob, and a job that does not return, are answered as no blob,
-    /// and a delete the store refuses as the delete.
+    /// empty in that generation. A failed lookup or delete reports the
+    /// store error. If the blob goes away between the lookup and deletion,
+    /// the store treats the deletion as successful.
     pub(in crate::path_gate) async fn op_session_delete_for_control(
         &self,
         admit: Admit<SessionDelete>,
-    ) -> Result<StaleLayout, OpRefused> {
+    ) -> Result<StaleLayout, SessionRefused> {
         let admitted = admit.verify(self).and_then(Admitted::from_control)?;
         let expected = admitted.expected;
         #[cfg(test)]
@@ -287,39 +288,34 @@ impl TenantWorkspace {
         let workspace = self.with_cell_in(expected, |cell| Arc::clone(&cell.workspace))?;
         // The job outlives this call's borrows.
         let tenant = self.clone();
-        let ended = tokio::task::spawn_blocking(move || -> Result<StaleLayout, OpRefused> {
+        run_blocking("delete saved layout", move || {
             // A reset or an import may have moved the gate while the job
             // waited for the pool: the store is then a retired
             // workspace's, and whether it holds the blob answers nothing.
             tenant.open_in(expected)?;
-            let kept = workspace
-                .get_session(&key)
-                .map(|blob| blob.is_some())
-                .unwrap_or(false);
+            let kept = workspace.get_session(&key).map(|blob| blob.is_some());
             #[cfg(test)]
             tenant.gate.test_witness().step(Step::Released);
             // Or while the store was read: that it holds no blob is an
             // answer of the workspace as much as the delete is.
             tenant.open_in(expected)?;
-            if !kept {
+            if !kept? {
                 return Ok(StaleLayout::Absent);
             }
-            // Only a delete that held is recorded.
-            if workspace.delete_session(&key).is_ok() {
-                #[cfg(test)]
-                tenant.gate.test_witness().effect(EffectRecord {
-                    nonce,
-                    generation: expected,
-                    effect: Effect::Session {
-                        op: SessionDelete::ID,
-                        key,
-                    },
-                });
-            }
+            workspace.delete_session(&key)?;
+            #[cfg(test)]
+            tenant.gate.test_witness().effect(EffectRecord {
+                nonce,
+                generation: expected,
+                effect: Effect::Session {
+                    op: SessionDelete::ID,
+                    key,
+                },
+            });
             Ok(StaleLayout::Deleted)
         })
-        .await;
-        ended.unwrap_or(Ok(StaleLayout::Absent))
+        .await
+        .map_err(SessionRefused::Unreturned)?
     }
 
     /// What a session operation does before any effect, once its admit is
@@ -1268,6 +1264,62 @@ mod tests {
             force: false,
             cancel_on_eof: false,
         }
+    }
+
+    #[tokio::test]
+    async fn stale_layout_delete_reports_a_store_failure() {
+        let tenant = tenant();
+        let state = &tenant.state;
+        tenant.workspace.put_session(WINDOW, LAYOUT).unwrap();
+        let blob = tenant.workspace.paths().sessions.join(WINDOW);
+        let replaced = blob.clone();
+        watch(state, Step::Released, move |_| {
+            std::fs::remove_file(&replaced).unwrap();
+            std::fs::create_dir(&replaced).unwrap();
+        });
+
+        let told = test_request(close_of_the_window(), &ready_open_context(state)).await;
+        assert!(blob.is_dir());
+        assert!(
+            matches!(&told, ControlResponse::Error { message } if message.contains("saved layout") && message.contains("delete")),
+            "failed unlink: {told:?}"
+        );
+        assert_no_record(state, "failed unlink");
+    }
+
+    #[tokio::test]
+    async fn stale_layout_delete_distinguishes_an_unreadable_blob_from_a_missing_one() {
+        let tenant = tenant();
+        let state = &tenant.state;
+        let ctx = ready_open_context(state);
+        let absent = test_request(close_of_the_window(), &ctx).await;
+        assert!(
+            matches!(&absent, ControlResponse::Error { message } if message == &format!("no window or saved layout for {WINDOW}")),
+            "{absent:?}"
+        );
+        std::fs::create_dir_all(tenant.workspace.paths().sessions.join(WINDOW)).unwrap();
+        let failed = test_request(close_of_the_window(), &ctx).await;
+        assert!(
+            matches!(&failed, ControlResponse::Error { message } if message.contains("cannot delete saved layout")),
+            "{failed:?}"
+        );
+        assert_no_record(state, "failed lookup");
+    }
+
+    #[tokio::test]
+    async fn stale_layout_delete_is_idempotent_if_the_blob_disappears() {
+        let tenant = tenant();
+        let state = &tenant.state;
+        tenant.workspace.put_session(WINDOW, LAYOUT).unwrap();
+        let blob = tenant.workspace.paths().sessions.join(WINDOW);
+        watch(state, Step::Released, move |_| {
+            std::fs::remove_file(&blob).unwrap();
+        });
+        let told = test_request(close_of_the_window(), &ready_open_context(state)).await;
+        assert!(
+            matches!(&told, ControlResponse::Ok { message } if message == &format!("deleted saved layout for {WINDOW} (no live window)")),
+            "{told:?}"
+        );
     }
 
     /// A window close of a window that left no layout in the workspace's

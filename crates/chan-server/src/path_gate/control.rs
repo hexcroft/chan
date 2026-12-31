@@ -55,7 +55,7 @@ use chan_shell::{ControlResponse, Identity, ServeKind, TabDestination};
 use chan_workspace::Workspace;
 use tokio::sync::broadcast;
 
-use super::http::sessions::StaleLayout;
+use super::http::sessions::{SessionRefused, StaleLayout};
 use super::http::Nonce;
 use super::op::{
     Admit, Admitted, ControlCommand, ControlOp, OpRefused, OpenPath, SessionDelete, WriteTeamConfig,
@@ -400,7 +400,7 @@ pub(crate) async fn dispatch_workspace(
 /// held, or the gate is closed or has left the generation the admit was
 /// minted in. A store that holds no such layout, and a cell that holds no
 /// workspace, answer that nothing by the window's id exists.
-fn stale_layout_answer(id: &str, ended: Result<StaleLayout, OpRefused>) -> ControlResponse {
+fn stale_layout_answer(id: &str, ended: Result<StaleLayout, SessionRefused>) -> ControlResponse {
     match ended {
         Ok(StaleLayout::Deleted) => ControlResponse::Ok {
             message: format!("deleted saved layout for {id} (no live window)"),
@@ -408,16 +408,24 @@ fn stale_layout_answer(id: &str, ended: Result<StaleLayout, OpRefused>) -> Contr
         // A delete that could not look does not know whether the window
         // left a saved layout. With no window closed either, that is not an
         // answer that nothing by this id exists.
-        Err(OpRefused::Busy | OpRefused::State(StateAccessError::Busy)) => ControlResponse::Error {
-            message: crate::error::WORKSPACE_BUSY.to_string(),
-        },
-        Ok(StaleLayout::Absent)
-        | Err(OpRefused::State(StateAccessError::Missing | StateAccessError::Reopening)) => {
+        Err(SessionRefused::Op(OpRefused::Busy | OpRefused::State(StateAccessError::Busy))) => {
             ControlResponse::Error {
-                message: format!("no window or saved layout for {id}"),
+                message: crate::error::WORKSPACE_BUSY.to_string(),
             }
         }
-        Err(OpRefused::Identity) => ControlResponse::Error {
+        Ok(StaleLayout::Absent)
+        | Err(SessionRefused::Op(OpRefused::State(
+            StateAccessError::Missing | StateAccessError::Reopening,
+        ))) => ControlResponse::Error {
+            message: format!("no window or saved layout for {id}"),
+        },
+        Err(SessionRefused::Failed(error)) => ControlResponse::Error {
+            message: format!("cannot delete saved layout for {id}: {error}"),
+        },
+        Err(SessionRefused::Unreturned(failed)) => ControlResponse::Error {
+            message: failed.words(),
+        },
+        Err(SessionRefused::Op(OpRefused::Identity)) => ControlResponse::Error {
             message: "operation identity mismatch".to_owned(),
         },
     }
@@ -2568,7 +2576,10 @@ env = { CHAN_AGENT = "codex" }
         // A route's admit, at the socket's entry.
         let minted = route_delete_admit(&state).await;
         let refused = tenant.op_session_delete_for_control(minted).await;
-        assert!(matches!(refused, Err(OpRefused::Identity)), "{refused:?}");
+        assert!(
+            matches!(refused, Err(SessionRefused::Op(OpRefused::Identity))),
+            "{refused:?}"
+        );
 
         assert_eq!(kept(&state, &workspace), Kept::untouched());
         assert_eq!(log.effects(), [], "a refused admit deletes nothing");
@@ -2642,7 +2653,10 @@ env = { CHAN_AGENT = "codex" }
         );
         let misnamed = control_delete_admit(&ctx.adapter, ControlCommand::Open);
         let refused = tenant.op_session_delete_for_control(misnamed).await;
-        assert!(matches!(refused, Err(OpRefused::Identity)), "{refused:?}");
+        assert!(
+            matches!(refused, Err(SessionRefused::Op(OpRefused::Identity))),
+            "{refused:?}"
+        );
 
         let named: Vec<_> = log
             .dispatches()
