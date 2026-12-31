@@ -108,7 +108,7 @@ for service in profile identity; do
     assert_contains "$REPO/gateway/crates/$service/packaging/chan-gateway-$service.service" \
         "ExecStartPre=/usr/lib/chan-gateway/check-database-ready"
     assert_contains "$REPO/gateway/crates/$service/packaging/$service.env" \
-        "EXPECTED_SQLX_MIGRATION=20"
+        "EXPECTED_SQLX_MIGRATION=21"
     assert_contains "$REPO/gateway/crates/$service/packaging/$service.env" \
         "DATABASE_ROLE_POLICY_VERSION=2"
     if grep -Fq 'postgres://chan:chan@' \
@@ -117,7 +117,7 @@ for service in profile identity; do
     fi
 done
 assert_contains "$migrate_packaging/migrate.env" "CHAN_GATEWAY_MIGRATIONS=only"
-assert_contains "$migrate_packaging/migrate.env" "EXPECTED_SQLX_MIGRATION=20"
+assert_contains "$migrate_packaging/migrate.env" "EXPECTED_SQLX_MIGRATION=21"
 assert_contains "$migrate_packaging/migrate.env" "DATABASE_ROLE_POLICY_VERSION=2"
 assert_contains "$migrate_packaging/postinst" \
     "      chown root:chan-gateway-migrate /etc/chan-gateway/migrate.env"
@@ -191,6 +191,10 @@ configure_env_body() {
         inside { print }
     ' "$REPO/packaging/gateway/scripts/configure.sh"
 }
+for service in migrate identity profile; do
+    configure_env_body "/etc/chan-gateway/$service.env" | grep -Fx 'EXPECTED_SQLX_MIGRATION=21' >/dev/null \
+        || die "configure.sh must pin migration 21 in $service.env"
+done
 for env_file in /etc/chan-gateway/identity.env /etc/chan-gateway/wireguard-agent.env; do
     configure_env_body "$env_file" | grep -Fqx 'WIREGUARD_AGENT_TOKEN=${WIREGUARD_AGENT_TOKEN}' \
         || die "configure.sh does not write WIREGUARD_AGENT_TOKEN into $env_file"

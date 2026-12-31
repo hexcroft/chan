@@ -427,7 +427,7 @@ def warn_tailnet(old_pool, old_routes, pool, routes):
                     "Choose a pool and routes outside this range.",
                     file=sys.stderr,
                 )
-                return
+                break
 
 
 MODES = {"node-id": node_id, "ingresses": ingress_list, "pool": address_pool, "tailnet": warn_tailnet}
@@ -552,6 +552,8 @@ echo "prints on that node, and the endpoint is the host:port desktops reach its"
 echo "interface on. This node's entry is:"
 echo "    ${PROXY_ID}=<public key>@$(origin_host "$PROXY_BASE_URL"):51820"
 read -rp "WireGuard ingresses (empty to leave enrollment off): " WG_INGRESSES || true
+WG_POOL_V4=
+WG_ALLOWED_IPS=
 # WireGuard enrollment is identity's ingress list and profile's address
 # pool, written together or not at all: identity refuses a partial set, and
 # a list without a pool fails every desktop sign-in that enrolls a key.
@@ -588,7 +590,7 @@ if [[ -n $WG_INGRESSES ]]; then
     fi
 fi
 check_answer tailnet "$REPLACED_POOL_V4" "${REPLACED[WIREGUARD_ALLOWED_IPS]:-}" \
-    "${WG_POOL_V4:-}" "${WG_ALLOWED_IPS:-}"
+    "$WG_POOL_V4" "$WG_ALLOWED_IPS"
 
 echo
 echo "Configure at least one sign-in provider: GitHub, Google, GitLab or an"
@@ -878,7 +880,7 @@ DATABASE_URL=${MIGRATION_DATABASE_URL}
 IDENTITY_DATABASE_PASSWORD=${IDENTITY_DATABASE_PASSWORD}
 PROFILE_DATABASE_PASSWORD=${PROFILE_DATABASE_PASSWORD}
 CHAN_GATEWAY_MIGRATIONS=only
-EXPECTED_SQLX_MIGRATION=20
+EXPECTED_SQLX_MIGRATION=21
 DATABASE_ROLE_POLICY_VERSION=2
 EOF
 )"
@@ -925,7 +927,7 @@ write_env /etc/chan-gateway/profile.env chan-gateway-profile 0640 "$(cat <<EOF
 BIND_ADDR=127.0.0.1:7001
 DATABASE_URL=${PROFILE_DATABASE_URL}
 CHAN_GATEWAY_MIGRATIONS=external
-EXPECTED_SQLX_MIGRATION=20
+EXPECTED_SQLX_MIGRATION=21
 DATABASE_ROLE_POLICY_VERSION=2
 PROFILE_AUTH_TOKEN=${PROFILE_AUTH_TOKEN}
 PROFILE_ADMIN_TOKEN=${PROFILE_ADMIN_TOKEN}
@@ -969,7 +971,7 @@ BIND_ADDR=127.0.0.1:7000
 INTERNAL_BIND_ADDR=127.0.0.1:7004
 DATABASE_URL=${IDENTITY_DATABASE_URL}
 CHAN_GATEWAY_MIGRATIONS=external
-EXPECTED_SQLX_MIGRATION=20
+EXPECTED_SQLX_MIGRATION=21
 DATABASE_ROLE_POLICY_VERSION=2
 COOKIE_SECURE=true
 PROFILE_SERVICE_URL=http://127.0.0.1:7001

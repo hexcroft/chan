@@ -193,9 +193,12 @@ kubectl rollout status deployment/chan-gateway-postgres
 
 # 2. Stop old DB clients before prepare revokes their ACLs. On a first install
 # the Deployments do not exist, so the guarded scale is a no-op.
-if kubectl get deployment chan-gateway-profile chan-gateway-identity >/dev/null 2>&1; then
-    kubectl scale deployment/chan-gateway-profile deployment/chan-gateway-identity --replicas=0
-fi
+for service in profile identity; do
+    if kubectl get deployment "chan-gateway-$service" >/dev/null 2>&1; then
+        kubectl scale "deployment/chan-gateway-$service" --replicas=0
+        kubectl wait --for=delete pod -l "app.kubernetes.io/name=$service" --timeout=5m
+    fi
+done
 
 # 3. Job templates are immutable. Delete previous completed Jobs, then apply
 # and wait each phase in order. Never apply all three Jobs concurrently.
@@ -209,12 +212,13 @@ kubectl wait --for=condition=complete --timeout=5m job/chan-gateway-database-mig
 kubectl apply -f packaging/kube/database-reconcile.yaml
 kubectl wait --for=condition=complete --timeout=5m job/chan-gateway-database-reconcile
 
-# 4. Only now start app workloads and the Caddy TLS edge. The app init containers
-# independently require the exact EXPECTED_SQLX_MIGRATION and
-# DATABASE_ROLE_POLICY_VERSION marker.
+# 4. Upgrade the controller and proxies as a matching pair before starting
+# profile and identity. An old profile worker discards unknown token jobs.
 kubectl label namespace chan-gateway networking.chan.app/edge=true --overwrite
+kubectl apply -f packaging/kube/devserver-control.yaml -f packaging/kube/devserver-proxy.yaml
+kubectl rollout status deployment/chan-gateway-devserver-control
+kubectl rollout status deployment/chan-gateway-devserver-proxy
 kubectl apply -f packaging/kube/profile.yaml -f packaging/kube/identity.yaml \
-    -f packaging/kube/devserver-control.yaml -f packaging/kube/devserver-proxy.yaml \
     -f packaging/kube/caddy.yaml
 ```
 
