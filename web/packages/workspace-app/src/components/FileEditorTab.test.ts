@@ -1802,17 +1802,12 @@ describe("a recovery copy another window wrote", () => {
         flushSync(() => { tab.content = "# Plan\n\nTyped.\n"; });
         flushSync(() => { tab.content = DOC; });
       } else if (action === "saves") {
-        // Typed and saved inside the write debounce, so this tab never stores
-        // an entry of its own. The clock is the test's: the save is given at
-        // most 400 ms of it, so the 500 ms recovery write cannot fire first.
+        // Keep the recovery write debounce frozen while the save hashes the
+        // loaded text. Advancing fake timers cannot make Web Crypto finish.
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         try {
           flushSync(() => { tab.content = "# Plan\n\nSaved here.\n"; });
-          let done = false;
-          const saving = saveTab(tab).finally(() => { done = true; });
-          for (let ms = 0; ms < 400 && !done; ms += 10) await vi.advanceTimersByTimeAsync(10);
-          expect(done, "the save answered inside the debounce").toBe(true);
-          await saving;
+          await saveTab(tab);
           expect(tab.saved).toBe("# Plan\n\nSaved here.\n");
         } finally {
           vi.useRealTimers();
