@@ -1,10 +1,10 @@
 //! iOS / iPadOS hardware keyboard menu cleanup and priority key commands.
 //!
 //! UIKit's default main menu claims `Cmd+W` (`UIMenuClose` / Stage Manager
-//! Close Window), `Cmd+Shift+[` / `Cmd+Shift+]` (`UIMenuFormat` text alignment
-//! `Cmd+{` / `Cmd+}`), and `Cmd+F`/`G`/`Shift+G` (`UIMenuFind`) before
-//! `WKWebView` delivers `keydown` to `key_bridge.js`. Strip the conflicting
-//! system menus while keeping standard edit and undo/redo, and claim `Cmd+W`
+//! Close Window), `Cmd+P` (Print), `Cmd+Shift+[` / `Cmd+Shift+]` (`UIMenuFormat`
+//! text alignment `Cmd+{` / `Cmd+}`), and `Cmd+F`/`G`/`Shift+G` (`UIMenuFind`)
+//! before `WKWebView` delivers `keydown` to `key_bridge.js`. Strip the conflicting
+//! system menus, keep standard edit and undo/redo, and claim `Cmd+W`, `Cmd+P`
 //! and `Cmd+Shift+[`/`]` with `wantsPriorityOverSystemBehavior` so they route
 //! back through `key_bridge.js` on `"main"`.
 
@@ -37,9 +37,17 @@ pub(crate) struct PriorityChord {
     pub(crate) shift_key: bool,
 }
 
-/// Chords that iPadOS Stage Manager or `WKContentView` text editing otherwise
+/// Chords that Stage Manager, Print or `WKContentView` text editing can
 /// intercept before `WKWebView` delivers `keydown` to `key_bridge.js`.
 pub(crate) const PRIORITY_CHORDS: &[PriorityChord] = &[
+    PriorityChord {
+        input: "p",
+        modifier_flags: UI_KEY_MODIFIER_COMMAND,
+        disable_mirroring: false,
+        dom_key: "p",
+        dom_code: "KeyP",
+        shift_key: false,
+    },
     PriorityChord {
         input: "w",
         modifier_flags: UI_KEY_MODIFIER_COMMAND,
@@ -81,7 +89,7 @@ pub(crate) fn match_priority_chord(
 
 /// Build the JavaScript snippet that forwards a natively intercepted chord into
 /// the active element (or `window`) so `key_bridge.js` remains the single owner
-/// of modal guards, focus checks, and `chan:command` dispatch.
+/// of modal guards, focus checks, and shortcut dispatch.
 pub(crate) fn synthetic_keydown_js(chord: &PriorityChord) -> String {
     let key = serde_json::to_string(chord.dom_key).expect("static key string serializes");
     let code = serde_json::to_string(chord.dom_code).expect("static code string serializes");
@@ -482,6 +490,17 @@ mod tests {
     }
 
     #[test]
+    fn claims_cmd_p_for_computers_without_control_or_shift() {
+        let chord = match_priority_chord("p", UI_KEY_MODIFIER_COMMAND).expect("Cmd+P matches");
+        assert_eq!(PRIORITY_CHORDS.iter().filter(|c| c.input == "p").count(), 1);
+        assert!(!chord.disable_mirroring);
+        assert!(match_priority_chord("p", UI_KEY_MODIFIER_CONTROL).is_none());
+        for extra in [UI_KEY_MODIFIER_CONTROL, UI_KEY_MODIFIER_SHIFT] {
+            assert!(match_priority_chord("p", UI_KEY_MODIFIER_COMMAND | extra).is_none());
+        }
+    }
+
+    #[test]
     fn matches_cmd_shift_brackets_with_mirroring_disabled() {
         let prev = match_priority_chord("[", UI_KEY_MODIFIER_COMMAND | UI_KEY_MODIFIER_SHIFT)
             .expect("Cmd+Shift+[ matches");
@@ -503,13 +522,15 @@ mod tests {
 
     #[test]
     fn synthetic_keydown_js_dispatches_expected_fields() {
-        let cmd_w = match_priority_chord("w", UI_KEY_MODIFIER_COMMAND).unwrap();
-        let js_w = synthetic_keydown_js(cmd_w);
-        assert!(js_w.contains("new KeyboardEvent('keydown'"));
-        assert!(js_w.contains("key: \"w\""));
-        assert!(js_w.contains("code: \"KeyW\""));
-        assert!(js_w.contains("metaKey: true"));
-        assert!(js_w.contains("shiftKey: false"));
+        for (key, code) in [("w", "KeyW"), ("p", "KeyP")] {
+            let chord = match_priority_chord(key, UI_KEY_MODIFIER_COMMAND).unwrap();
+            let js = synthetic_keydown_js(chord);
+            assert!(js.contains("new KeyboardEvent('keydown'"));
+            assert!(js.contains(&format!("key: \"{key}\"")));
+            assert!(js.contains(&format!("code: \"{code}\"")));
+            assert!(js.contains("metaKey: true"));
+            assert!(js.contains("shiftKey: false"));
+        }
 
         let cmd_shift_prev =
             match_priority_chord("[", UI_KEY_MODIFIER_COMMAND | UI_KEY_MODIFIER_SHIFT).unwrap();
