@@ -445,9 +445,13 @@ fn mint_for_client(
 ) -> String {
     devserver_gate::encode_entry(
         &test_entry_signer(),
-        sub,
-        owner_user_id,
-        client,
+        &devserver_gate::EntryGrant {
+            sub,
+            owner_user_id,
+            client,
+            token_id: None,
+            started_at: chrono::Utc::now(),
+        },
         drv,
         aud,
         "p1",
@@ -1217,9 +1221,13 @@ async fn entry_token_with_bad_signature_is_404() {
             .unwrap();
     let bad = devserver_gate::encode_entry(
         &other_signer,
-        uid,
-        uid,
-        devserver_gate::ClientType::Browser,
+        &devserver_gate::EntryGrant {
+            sub: uid,
+            owner_user_id: uid,
+            client: devserver_gate::ClientType::Browser,
+            token_id: None,
+            started_at: chrono::Utc::now(),
+        },
         "blog",
         &host,
         "p1",

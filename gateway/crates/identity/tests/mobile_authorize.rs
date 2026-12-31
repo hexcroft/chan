@@ -990,6 +990,7 @@ async fn mobile_and_desktop_v1_routes_enforce_strict_scope_isolation() {
     )
     .expect("entry credential verifies");
     assert_eq!(claims.client, devserver_gate::ClientType::Mobile);
+    assert_eq!(claims.token_id, Some(mobile_pat.token.id));
 
     // /mobile/v1/token revokes the used mobile.account PAT under
     // `revoked_via_mobile` and triggers the owner cut.

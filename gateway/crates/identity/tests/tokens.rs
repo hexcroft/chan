@@ -965,7 +965,10 @@ async fn a_stalled_profile_does_not_hold_the_admission_validate() {
         .as_str()
         .expect("admission_lease")
         .is_empty());
-    assert!(v["admission_lease_expires_at"].is_string());
+    let expiry =
+        chrono::DateTime::parse_from_rfc3339(v["admission_lease_expires_at"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(expiry.timestamp_subsec_nanos(), 0);
 
     // The row is still ensured: profile holds the POST, it just has not
     // answered it.

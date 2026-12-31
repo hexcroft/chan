@@ -552,11 +552,13 @@ impl ApiTokenService {
         registration_id: Uuid,
         meta: &RequestMeta,
     ) -> Result<ValidatedToken> {
+        // A slow validation must not extend a lease beyond revocation settlement.
+        const LEASE_SECONDS: i64 = 120;
+        let now = Utc::now();
         let mut validated = self.validate(token, meta).await?;
         let signer = self.admission_signer.as_ref().ok_or_else(|| {
             Error::Anyhow(anyhow::anyhow!("admission lease signer is not configured"))
         })?;
-        let now = Utc::now();
         let admission_lease = signer
             .sign(
                 AdmissionLeaseBinding {
@@ -568,11 +570,14 @@ impl ApiTokenService {
                 },
                 validated.max_connected_devservers,
                 now,
-                120,
+                LEASE_SECONDS,
             )
             .map_err(|error| Error::Anyhow(anyhow::anyhow!(error)))?;
         validated.admission_lease = Some(admission_lease);
-        validated.admission_lease_expires_at = Some(now + chrono::Duration::seconds(120));
+        validated.admission_lease_expires_at = Some(
+            DateTime::from_timestamp(now.timestamp() + LEASE_SECONDS, 0)
+                .ok_or_else(|| Error::Anyhow(anyhow::anyhow!("invalid admission expiry")))?,
+        );
         Ok(validated)
     }
 

@@ -1939,6 +1939,7 @@ async fn landing(
     workspace: Option<String>,
     query: ShareQuery,
 ) -> Result<Response> {
+    let started_at = Utc::now();
     let owner = owner.trim().to_ascii_lowercase();
     let workspace = workspace.map(|workspace| workspace.trim().to_ascii_lowercase());
     if !valid_username(&owner)
@@ -2059,9 +2060,13 @@ async fn landing(
     // the credential is for a browser.
     let token = gateway_common::devserver_gate::encode_entry(
         &state.cfg.entry_signer,
-        uid,
-        owner_user.id,
-        gateway_common::devserver_gate::ClientType::Browser,
+        &gateway_common::devserver_gate::EntryGrant {
+            sub: uid,
+            owner_user_id: owner_user.id,
+            client: gateway_common::devserver_gate::ClientType::Browser,
+            token_id: None,
+            started_at,
+        },
         &devserver_id,
         &aud,
         &proxy_id,
@@ -2261,6 +2266,7 @@ async fn client_devserver_entry(
     client_type: gateway_common::devserver_gate::ClientType,
     client_label: &'static str,
 ) -> Result<Response> {
+    let started_at = Utc::now();
     let token = bearer_token(&headers).ok_or(Error::Unauthorized)?;
     let validated = state
         .api_tokens
@@ -2430,11 +2436,16 @@ async fn client_devserver_entry(
         tenant_url.scheme(),
         &tenant.authority,
     );
+    let grant = gateway_common::devserver_gate::EntryGrant {
+        sub: validated.user_id,
+        owner_user_id: owner_id,
+        client: client_type,
+        token_id: Some(validated.token_id),
+        started_at,
+    };
     let entry_token = gateway_common::devserver_gate::encode_entry(
         &state.cfg.entry_signer,
-        validated.user_id,
-        owner_id,
-        client_type,
+        &grant,
         &devserver_id,
         &aud,
         &proxy_id,
@@ -2461,7 +2472,9 @@ async fn client_devserver_entry(
         proxy_origin,
         entry_exchange_url,
         entry_credential: entry_token,
-        expires_at: Utc::now() + chrono::Duration::seconds(30),
+        expires_at: grant
+            .expires_at()
+            .map_err(|error| Error::Anyhow(error.into()))?,
     })
     .into_response();
     response

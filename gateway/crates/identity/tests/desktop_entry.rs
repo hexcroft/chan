@@ -405,6 +405,14 @@ async fn the_desktop_entry_mints_every_credential_for_the_desktop_client() {
         let claims = decode_entry_credential(credential, &username, &dsid, uid);
         assert_eq!(claims.sub, uid, "{scopes:?}");
         assert_eq!(
+            claims.token_id,
+            Some(app.api_tokens.presented(&pat).await.unwrap().token_id)
+        );
+        let expires_at =
+            chrono::DateTime::parse_from_rfc3339(body["expires_at"].as_str().unwrap()).unwrap();
+        assert_eq!(expires_at.timestamp(), claims.exp);
+        assert_eq!(expires_at.timestamp_subsec_nanos(), 0);
+        assert_eq!(
             claims.client,
             devserver_gate::ClientType::Desktop,
             "{scopes:?}"
