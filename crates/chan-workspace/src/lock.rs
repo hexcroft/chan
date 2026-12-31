@@ -22,7 +22,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -71,10 +71,15 @@ pub(crate) fn pause_for_unrecorded_hold(deadline: Instant) -> bool {
     true
 }
 
-/// Owns an exclusive advisory lock and unlocks before closing its file.
+/// Owns an advisory lock and unlocks before closing its file.
 pub(crate) struct FileLock(File);
 
 impl FileLock {
+    pub(crate) fn try_shared(file: File) -> std::io::Result<Self> {
+        FileExt::try_lock_shared(&file)?;
+        Ok(Self(file))
+    }
+
     pub(crate) fn try_exclusive(file: File) -> std::io::Result<Self> {
         FileExt::try_lock_exclusive(&file)?;
         Ok(Self(file))
@@ -700,7 +705,7 @@ fn open_in(locks: &cap_std::fs::Dir, name: &str) -> std::io::Result<(File, bool)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    let own = link_count(&file)? == 1
+    let own = file_information(&file)?.nNumberOfLinks == 1
         && matches!(
             (file_of_handle(&file)?, file_at(locks, OsStr::new(name))?),
             (Some(opened), Some(named)) if opened.node() == named.node()
@@ -708,9 +713,11 @@ fn open_in(locks: &cap_std::fs::Dir, name: &str) -> std::io::Result<(File, bool)
     Ok((file, own))
 }
 
-/// How many names the file the handle `file` is open on has.
+/// Inspect the file through the opened handle, even for reparse points.
 #[cfg(windows)]
-fn link_count(file: &File) -> std::io::Result<u32> {
+fn file_information(
+    file: &File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -723,7 +730,7 @@ fn link_count(file: &File) -> std::io::Result<u32> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(info.nNumberOfLinks)
+    Ok(info)
 }
 
 /// Nothing is opened where no open refuses a link at the name.
@@ -824,9 +831,9 @@ fn read_record_for(lock_dir: &Path) -> Option<(LockRecord, RecordSource)> {
 /// drop, so "no strong refs" is not the same as "flock free".
 pub fn is_free(lock_dir: &Path) -> bool {
     let path = lock_dir.join(LOCK_FILE);
-    let file = match open_lock_file(&path) {
+    let file = match regular_file(&path, false) {
         Ok(file) => file,
-        Err(_) if matches!(lock_dir.try_exists(), Ok(false)) => return true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
         Err(_) => return false,
     };
     match FileLock::try_exclusive(file) {
@@ -887,8 +894,9 @@ pub enum ForeignHolder {
 /// this process or a dead holder as [`ForeignHolder::Present`].
 pub fn probe_foreign_holder(lock_dir: &Path, root_key: &Path) -> ForeignHolder {
     let path = lock_dir.join(LOCK_FILE);
-    match open_lock_file(&path) {
+    match regular_file(&path, false) {
         Ok(file) => classify_lock_attempt(FileLock::try_exclusive(file), lock_dir, root_key),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ForeignHolder::Absent,
         Err(e) => ForeignHolder::Unknown {
             reason: format!("could not open {}: {e}", path.display()),
         },
@@ -936,6 +944,73 @@ fn classify_lock_attempt(
             reason: format!("could not test the lock in {}: {e}", lock_dir.display()),
         },
     }
+}
+
+/// Validate the opened handle, never a separate lookup of its name.
+pub(crate) fn regular_file(path: &Path, create: bool) -> io::Result<File> {
+    let file = open_leaf(path, create)?;
+    if !is_regular(&file).map_err(io::Error::other)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_leaf(path: &Path, create: bool) -> io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+    let access = if create {
+        OFlags::CREATE | OFlags::RDWR
+    } else {
+        OFlags::RDONLY
+    };
+    let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    Ok(File::from(openat(
+        CWD,
+        path,
+        flags,
+        Mode::from_raw_mode(0o600),
+    )?))
+}
+
+#[cfg(windows)]
+fn open_leaf(path: &Path, create: bool) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    File::options()
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_leaf(_path: &Path, _create: bool) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no non-following file open",
+    ))
+}
+
+#[cfg(not(windows))]
+fn is_regular(file: &File) -> io::Result<bool> {
+    Ok(file.metadata()?.is_file())
+}
+
+#[cfg(windows)]
+fn is_regular(file: &File) -> io::Result<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let info = file_information(file)?;
+    Ok(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) == 0)
 }
 
 pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
@@ -1304,6 +1379,7 @@ mod tests {
     fn is_free_reflects_held_state() {
         let tmp = TempDir::new().unwrap();
         assert!(is_free(tmp.path())); // nothing holds it
+        assert!(!tmp.path().join(LOCK_FILE).exists());
         let held = WorkspaceLock::acquire(tmp.path(), &root(&tmp)).unwrap();
         assert!(!is_free(tmp.path())); // a live holder
         drop(held);
@@ -1326,6 +1402,7 @@ mod tests {
     #[test]
     fn is_free_releases_a_duplicated_lock() {
         let tmp = TempDir::new().unwrap();
+        File::create(tmp.path().join(LOCK_FILE)).unwrap();
         let (free, duplicate) = with_lock_duplicate(|| is_free(tmp.path()));
         assert!(free);
         let next = WorkspaceLock::acquire(tmp.path(), &root(&tmp));
@@ -1341,6 +1418,7 @@ mod tests {
     #[test]
     fn foreign_probe_releases_a_duplicated_lock() {
         let tmp = TempDir::new().unwrap();
+        File::create(tmp.path().join(LOCK_FILE)).unwrap();
         let (holder, duplicate) =
             with_lock_duplicate(|| probe_foreign_holder(tmp.path(), &root(&tmp)));
         assert_eq!(holder, ForeignHolder::Absent);

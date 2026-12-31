@@ -22,6 +22,7 @@ use chan_workspace::daemon_lock::{
     corroborate_daemon_record, daemon_lock_held, read_daemon_record, DaemonAcquire, DaemonLock,
     DaemonRecord, DaemonRecordMethod,
 };
+use chan_workspace::home_writer_guard::HomeWriterGuard;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -48,18 +49,20 @@ fn recorded_daemon_addr(record: &DaemonRecord) -> Option<SocketAddr> {
 /// `chan devserver start --service=chan`: start the background daemon and return.
 /// Idempotent when the same daemon is already running on the requested address.
 pub async fn run_devserver_as_chan(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     force: bool,
     verbose: bool,
     tunnel: Option<chan_server::DevserverTunnel>,
 ) -> Result<()> {
-    start_devserver_chan(addr, force, verbose, tunnel)
+    start_devserver_chan(writer, addr, force, verbose, tunnel)
         .await
         .map(|_| ())
 }
 
 /// `chan devserver start --service=chan`: start the background daemon and return.
 pub async fn start_devserver_chan(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     force: bool,
     verbose: bool,
@@ -83,7 +86,7 @@ pub async fn start_devserver_chan(
     }
 
     clear_stale_record(&lock_path, &record_path);
-    let mut child = spawn_daemon_child(addr, tunnel, &log_path)?;
+    let mut child = spawn_daemon_child(writer, addr, tunnel, &log_path)?;
     let record =
         wait_for_spawned_daemon(&mut child, addr, &lock_path, &record_path, &log_path).await?;
     crate::devserver::management::emit_devserver_token_marker(
@@ -100,6 +103,7 @@ pub async fn start_devserver_chan(
 
 /// `chan devserver restart --service=chan`: stop any running daemon, then start a new background daemon.
 pub async fn restart_devserver_chan(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     force: bool,
     verbose: bool,
@@ -112,7 +116,7 @@ pub async fn restart_devserver_chan(
         print_daemon_paths(&lock_path, &record_path, &log_path);
     }
     stop_live_daemon(&lock_path, &record_path, STOP_TIMEOUT)?;
-    let record = start_devserver_chan(addr, force, false, tunnel).await?;
+    let record = start_devserver_chan(writer, addr, force, false, tunnel).await?;
     eprintln!(
         "chan devserver: restarted the self-managed daemon (pid {}) on {}.",
         record.pid, record.addr
@@ -123,18 +127,20 @@ pub async fn restart_devserver_chan(
 /// `chan devserver join --service=chan`: start the background daemon if needed, then attach
 /// as a watchdog until interrupted. Ctrl-C detaches and leaves the daemon alive.
 pub async fn join_devserver_chan(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     force: bool,
     verbose: bool,
     tunnel: Option<chan_server::DevserverTunnel>,
 ) -> Result<()> {
-    let record = start_devserver_chan(addr, force, verbose, tunnel).await?;
+    let record = start_devserver_chan(writer, addr, force, verbose, tunnel).await?;
     watchdog(record).await
 }
 
 /// Hidden child command. This process owns the daemon lock and foreground
 /// devserver; its parent owns detaching, log redirection, and readiness waits.
 pub async fn run_devserver_daemon_child(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     tunnel: Option<chan_server::DevserverTunnel>,
 ) -> Result<()> {
@@ -143,7 +149,7 @@ pub async fn run_devserver_daemon_child(
     match DaemonLock::acquire(&lock_path, &record_path, &addr.to_string(), false)
         .map_err(|e| anyhow::anyhow!("acquiring the devserver daemon lock: {e}"))?
     {
-        DaemonAcquire::Daemon(guard) => serve_as_daemon(guard, addr, tunnel).await,
+        DaemonAcquire::Daemon(guard) => serve_as_daemon(&writer, guard, addr, tunnel).await,
         DaemonAcquire::Running(record) => anyhow::bail!(
             "chan devserver: a self-managed daemon is already running on {} (pid {}).",
             record.addr,
@@ -167,11 +173,11 @@ pub async fn stop_devserver_chan(verbose: bool) -> Result<()> {
             "chan devserver: stopped the self-managed daemon (pid {pid})."
         ),
         None => match prior {
-            Some(record) => eprintln!(
+            Some(record) if !record_path.exists() => eprintln!(
                 "chan devserver: no self-managed daemon is running (cleared a stale pidfile for pid {}).",
                 record.pid
             ),
-            None => eprintln!("chan devserver: no self-managed daemon is running."),
+            _ => eprintln!("chan devserver: no self-managed daemon is running."),
         },
     }
     Ok(())
@@ -215,14 +221,13 @@ pub fn status_devserver_chan(verbose: bool, show_url: bool) -> Result<()> {
                 })
             );
         }
-        Some(r) => {
-            let _ = std::fs::remove_file(&record_path);
+        Some(r) if clear_stale_record(&lock_path, &record_path) => {
             println!(
                 "chan devserver (chan): not running (cleared a stale pidfile for pid {}).",
                 r.pid
             );
         }
-        None => println!("chan devserver (chan): not running."),
+        _ => println!("chan devserver (chan): not running."),
     }
     Ok(())
 }
@@ -281,17 +286,20 @@ async fn attach_existing(
 }
 
 async fn serve_as_daemon(
+    writer: &HomeWriterGuard,
     guard: DaemonLock,
     addr: SocketAddr,
     tunnel: Option<chan_server::DevserverTunnel>,
 ) -> Result<()> {
     eprintln!("chan devserver: self-managed daemon running in the background (bind={addr}).");
-    let result = crate::devserver::foreground::run_devserver_foreground(addr, tunnel, true).await;
+    let result =
+        crate::devserver::foreground::run_devserver_foreground(writer, addr, tunnel, true).await;
     drop(guard);
     result
 }
 
 fn spawn_daemon_child(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     tunnel: Option<chan_server::DevserverTunnel>,
     log_path: &Path,
@@ -306,6 +314,7 @@ fn spawn_daemon_child(
     let mut cmd = daemon_command(&exe, addr, tunnel, &home, std::env::vars_os());
     cmd.stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
     detach_command(&mut cmd);
+    drop(writer);
     cmd.spawn()
         .with_context(|| format!("spawning `{}` __devserver-daemon", exe.display()))
 }
@@ -631,12 +640,16 @@ fn live_record(lock_path: &Path, record: &DaemonRecord) -> bool {
     check.live
 }
 
-fn clear_stale_record(lock_path: &Path, record_path: &Path) {
-    if let Some(record) = read_daemon_record(record_path) {
-        if !live_record(lock_path, &record) {
-            let _ = std::fs::remove_file(record_path);
-        }
-    }
+fn clear_stale_record(lock_path: &Path, record_path: &Path) -> bool {
+    let Some(home) = record_path.parent().and_then(Path::parent) else {
+        return false;
+    };
+    HomeWriterGuard::with_compatible_home_in(home, || {
+        read_daemon_record(record_path).is_some_and(|record| {
+            !live_record(lock_path, &record) && std::fs::remove_file(record_path).is_ok()
+        })
+    })
+    .unwrap_or(false)
 }
 
 fn stop_live_daemon(lock_path: &Path, record_path: &Path, timeout: Duration) -> Result<()> {

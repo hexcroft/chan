@@ -13,15 +13,14 @@
 //! reading any state; on Windows a holder still booting, its claim held and
 //! its pipe not created yet, is waited for first. When that desktop does not
 //! answer, or is still shutting down past the wait, the launch says so in a
-//! native message before it exits, unless its stderr is a terminal that has
-//! the log line. The CLI personalities and the `chan-term` launch never reach
-//! this: they are dispatched before it in `main`.
+//! native message before it exits for a local launch without a terminal.
+//! The CLI personalities and `chan-term` bypass the handoff
+//! check. A standalone terminal can still show a startup error.
 //!
 //! The endpoint is per account (the runtime directory on unix, the account's
 //! SID in both pipes' names on Windows), not per `CHAN_HOME`.
 
 use std::collections::HashSet;
-use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -220,7 +219,7 @@ pub(crate) fn guard(paths: &[String], terminal: Option<&str>) -> Option<Endpoint
         },
     };
     report(&startup, |notice| {
-        tell_user(notice, std::io::stderr().is_terminal(), show_message)
+        crate::startup_notice::show(notice.title(), notice.text())
     });
     if let Some(code) = startup.exit_code() {
         std::process::exit(code);
@@ -301,65 +300,6 @@ impl Notice {
         }
     }
 }
-
-/// The hook the exiting arms call. A launch whose stderr is a terminal has
-/// the log line in front of whoever started it, so it shows nothing more: a
-/// modal there would hold that shell until dismissed, and over SSH there is
-/// no display to show it on. The Dock, the Start menu and a launcher leave
-/// stderr on `/dev/null`, a pipe or a file, and get the message.
-fn tell_user(notice: Notice, stderr_is_terminal: bool, show: impl FnOnce(Notice)) {
-    if !stderr_is_terminal {
-        show(notice);
-    }
-}
-
-/// Show `notice` as a native message and return once it is dismissed. The
-/// guard runs before the Tauri app is built, so the dialog plugin, which
-/// needs an app handle, is out of reach; rfd is the library under it, at the
-/// version it links. On macOS rfd shows a message that needs no window of
-/// the app's as a user notification alert, and on Windows a task dialog.
-#[cfg(any(target_os = "macos", windows))]
-fn show_message(notice: Notice) {
-    rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Warning)
-        .set_title(notice.title())
-        .set_description(notice.text())
-        .set_buttons(rfd::MessageButtons::Ok)
-        .show();
-}
-
-/// Show `notice` as a GTK message and return once it is dismissed. Not
-/// through rfd: its blocking GTK dialog waits for a GTK thread that ends at
-/// once when GTK cannot open a display, so it would never return and the
-/// launch would hang instead of exiting. `gtk::init` reports that, and the
-/// launch exits with the log line alone. The process exits right after, which
-/// takes the dialog's window with it.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn show_message(notice: Notice) {
-    use gtk::prelude::*;
-    if let Err(error) = gtk::init() {
-        tracing::warn!(%error, "no display to show the message on");
-        return;
-    }
-    let dialog = gtk::MessageDialog::new(
-        None::<&gtk::Window>,
-        gtk::DialogFlags::MODAL,
-        gtk::MessageType::Warning,
-        gtk::ButtonsType::Ok,
-        notice.title(),
-    );
-    dialog.set_title(notice.title());
-    dialog.set_secondary_text(Some(notice.text()));
-    dialog.run();
-}
-
-#[cfg(not(any(
-    target_os = "macos",
-    windows,
-    target_os = "linux",
-    target_os = "freebsd"
-)))]
-fn show_message(_: Notice) {}
 
 fn check_at(path: &Path, bounds: Bounds, paths: &[String]) -> Startup<EndpointClaim> {
     check_with(path, bounds, |startup_id, budget| {
@@ -1659,21 +1599,9 @@ mod tests {
         }
     }
 
-    /// A launch from a terminal has the log line there and shows nothing
-    /// more; any other launch shows the message.
-    #[test]
-    fn a_launch_from_a_terminal_keeps_the_line_and_shows_no_message() {
-        tell_user(Notice::NotAnswering, true, |notice| {
-            panic!("a launch from a terminal must show no message: {notice:?}")
-        });
-        let mut shown = None;
-        tell_user(Notice::NotAnswering, false, |notice| shown = Some(notice));
-        assert_eq!(shown, Some(Notice::NotAnswering));
-    }
-
     /// The guard reports before it ends the process, since the message is
     /// shown while `report` runs and an exit first would show none; and the
-    /// hook it passes reads the launch's own stderr and shows the message.
+    /// hook it passes routes the notice through the startup dialog.
     #[test]
     fn the_guard_reports_through_the_hook_before_it_exits() {
         let (production, _) = include_str!("single_instance.rs")
@@ -1693,7 +1621,7 @@ mod tests {
             .expect("the guard ends the process for an exit");
         assert!(reported < exited, "the guard must report before it exits");
         assert!(
-            guard.contains("tell_user(notice, std::io::stderr().is_terminal(), show_message)"),
+            guard.contains("crate::startup_notice::show(notice.title(), notice.text())"),
             "{guard}"
         );
     }

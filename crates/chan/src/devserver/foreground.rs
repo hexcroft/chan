@@ -3,7 +3,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::registry::library;
+use chan_workspace::home_writer_guard::HomeWriterGuard;
+
 use crate::DEFAULT_PORT;
 
 /// Devserver twin of [`devserver_port_collision_hint`]: an actionable message
@@ -304,12 +305,14 @@ pub(super) fn resolve_devserver_port(
 /// here. `tunnel` carries the gateway registration when `--tunnel-token` is
 /// set; the supervised backends never pass it (tunnel mode is foreground-only).
 pub(crate) async fn run_devserver_foreground(
+    writer: &HomeWriterGuard,
     addr: SocketAddr,
     tunnel: Option<chan_server::DevserverTunnel>,
     listen: bool,
 ) -> Result<()> {
-    let lib = library()?;
+    let lib = chan_workspace::Library::open().context("opening chan registry")?;
     let result = chan_server::run_devserver(
+        writer,
         lib,
         chan_server::DevserverConfig {
             addr,

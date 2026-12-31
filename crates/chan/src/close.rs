@@ -7,7 +7,7 @@ use chan_workspace::{ChanError, KnownWorkspace, Library, UnsavedText};
 use serde::Deserialize;
 
 use crate::control::control_socket_for_pid;
-use crate::registry::{library, same_path};
+use crate::registry::{same_path, writer_library};
 use crate::remote::{cmd_workspace_close_remote, cmd_workspace_forget_remote};
 use crate::Personality;
 
@@ -227,7 +227,7 @@ async fn cmd_close(
     unsaved: UnsavedText,
     personality: Personality,
 ) -> Result<()> {
-    let lib = library()?;
+    let (_writer, lib) = writer_library()?;
     let row = if remove {
         stored_row_named_by(&lib, &path)?
     } else {

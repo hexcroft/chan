@@ -603,6 +603,21 @@ impl Library {
     /// rooted beside this file, so the Library never consults ambient home
     /// state after construction.
     pub fn open_at(config_path: PathBuf) -> Result<Self> {
+        Self::load_registry(config_path, true)
+    }
+
+    /// Load the default registry without persisting default upgrades.
+    /// Opening workspaces or mutating this handle still requires a writer guard.
+    pub fn open_read_only() -> Result<Self> {
+        Self::open_at_read_only(paths::global_config_path())
+    }
+
+    /// Like [`Self::open_read_only`] with an explicit registry path.
+    pub fn open_at_read_only(config_path: PathBuf) -> Result<Self> {
+        Self::load_registry(config_path, false)
+    }
+
+    fn load_registry(config_path: PathBuf, persist_defaults: bool) -> Result<Self> {
         let chan_home = config_path
             .parent()
             .map(Path::to_path_buf)
@@ -618,7 +633,9 @@ impl Library {
         if upgraded {
             registry.index_excluded_dirs = current_default_index_excluded_dirs();
         }
-        if upgraded || (config_path.exists() && !config_declares_index_excluded_dirs(&config_path))
+        if persist_defaults
+            && (upgraded
+                || (config_path.exists() && !config_declares_index_excluded_dirs(&config_path)))
         {
             if let Err(e) = registry.save_to(&config_path) {
                 tracing::warn!(
@@ -836,6 +853,11 @@ impl Library {
     /// Snapshot of the current filter. Cheap clone (Arc).
     pub fn walk_filter(&self) -> Arc<WalkFilter> {
         Arc::clone(&self.inner.walk_filter.lock().unwrap())
+    }
+
+    /// Directory containing this registry and its workspace metadata.
+    pub fn chan_home(&self) -> &Path {
+        &self.inner.chan_home
     }
 
     /// Path backing this library's registry config.
@@ -2147,6 +2169,20 @@ mod tests {
 
         assert!(!lib.walk_filter().is_excluded("node_modules"));
         assert!(lib.walk_filter().is_excluded("dist"));
+    }
+
+    #[test]
+    fn read_only_open_preserves_the_registry() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let body = "workspaces = []\n";
+        std::fs::write(&path, body).unwrap();
+        let lib = Library::open_at_read_only(path.clone()).unwrap();
+        assert_eq!(lib.chan_home(), tmp.path());
+        assert!(lib.list_workspaces().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        Library::open_at(path.clone()).unwrap();
+        assert_ne!(std::fs::read_to_string(path).unwrap(), body);
     }
 
     #[test]

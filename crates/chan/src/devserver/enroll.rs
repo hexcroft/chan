@@ -49,6 +49,7 @@ pub(super) async fn cmd_devserver_enroll(
     write_config: Option<PathBuf>,
     json: bool,
 ) -> Result<()> {
+    let _writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()?;
     let token = tunnel_token.filter(|t| !t.trim().is_empty()).context(
         "chan devserver enroll: requires a tunnel PAT (--tunnel-token or CHAN_TUNNEL_TOKEN)",
     )?;

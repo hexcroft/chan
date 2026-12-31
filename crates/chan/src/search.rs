@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::cli::WorkspaceTargets;
 use crate::control::{control_socket_for_workspace, control_socket_for_workspace_in_dirs};
-use crate::registry::library;
+use crate::registry::read_only_library;
 
 #[derive(Debug, Serialize)]
 struct MultiWorkspaceSearchOutput {
@@ -35,7 +35,7 @@ pub(super) async fn cmd_workspace_search(
     json: bool,
     pretty: bool,
 ) -> Result<()> {
-    let lib = library()?;
+    let lib = read_only_library()?;
     let (selected, mut errors) = select_workspace_targets(&lib, &targets)?;
     let mut results = Vec::new();
     for workspace in selected {
@@ -231,6 +231,12 @@ async fn execute_workspace_search_with_dirs(
         }
         chan_workspace::lock::ForeignHolder::Absent => {}
     }
+    let _writer =
+        chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared_in(lib.chan_home())
+            .map_err(|error| WorkspaceExecutionFailure {
+                code: "workspace_open_failed",
+                message: error.to_string(),
+            })?;
     match lib.open_workspace(&known.root_path) {
         Ok(workspace) => {
             workspace

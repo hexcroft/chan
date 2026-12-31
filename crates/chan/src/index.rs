@@ -3,9 +3,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 
 use crate::cli::IndexAction;
-use crate::registry::{ensure_workspace_registered, library};
+use crate::registry::{ensure_workspace_registered, writer_library};
 #[cfg(feature = "embeddings")]
-use crate::registry::{missing_workspace_path, not_a_chan_workspace_hint, same_path};
+use crate::registry::{
+    missing_workspace_path, not_a_chan_workspace_hint, read_only_library, same_path,
+};
 
 pub(super) fn cmd_index(action: IndexAction) -> Result<()> {
     match action {
@@ -31,7 +33,7 @@ pub(super) fn cmd_index(action: IndexAction) -> Result<()> {
 }
 
 fn cmd_index_rebuild(path: PathBuf) -> Result<()> {
-    let lib = library()?;
+    let (_writer, lib) = writer_library()?;
     // Idempotent: registering an already-known workspace only touches
     // last_seen_at. CLI users expect `chan workspace index rebuild /some/path`
     // to work without a prior `chan workspace add`.
@@ -193,7 +195,7 @@ fn cmd_index_set_model(path: Option<PathBuf>, model: &str) -> Result<()> {
             "unknown embedding model: {model} (run `chan workspace index list-models` to list supported models)"
         );
     }
-    let lib = library()?;
+    let (_writer, lib) = writer_library()?;
     let root = path.ok_or_else(|| {
         missing_workspace_path(
             "index set-model",
@@ -225,7 +227,7 @@ fn cmd_index_set_model(path: Option<PathBuf>, model: &str) -> Result<()> {
 #[cfg(feature = "embeddings")]
 fn cmd_index_set_semantic(path: Option<PathBuf>, enabled: bool) -> Result<()> {
     use chan_workspace::index::embeddings::resolve_model;
-    let lib = library()?;
+    let (_writer, lib) = writer_library()?;
     let root = path.ok_or_else(|| {
         let (cmd, hint) = if enabled {
             (
@@ -282,7 +284,7 @@ fn cmd_index_set_semantic(path: Option<PathBuf>, enabled: bool) -> Result<()> {
 #[cfg(feature = "embeddings")]
 fn cmd_index_status(path: Option<PathBuf>, json: bool) -> Result<()> {
     use chan_workspace::index::embeddings::{global_models_dir, repo_dir_name, resolve_model};
-    let lib = library()?;
+    let lib = read_only_library()?;
     let root = path.ok_or_else(|| {
         missing_workspace_path("index status", "chan workspace index status --path .")
     })?;

@@ -90,6 +90,7 @@ async fn drain_devserver_terminals_with_token(
 /// printed: the marker is the scrapers' distribution channel, and a
 /// rotation that does not re-emit it strands them on a dead token.
 pub(super) async fn cmd_rotate_devserver_token() -> Result<()> {
+    let _writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()?;
     let Some(current) = chan_server::persisted_devserver_token() else {
         anyhow::bail!(
             "chan devserver rotate-token: no devserver config with a token \
