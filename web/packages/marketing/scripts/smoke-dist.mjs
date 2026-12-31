@@ -129,6 +129,13 @@ function get(port, route) {
 }
 
 async function main() {
+  // The build and the route checks share packageChannels, so pin the defaults independently.
+  assert.deepEqual(packageChannels({}), {
+    homebrewTap: "hexcroft/tap",
+    launchpadPpa: "ppa:hexcroft/chan",
+    coprProject: "hexcroft/chan",
+    dockerNamespace: "hexcroft",
+  });
   await assertDistReady();
   const server = createServer(handleRequest);
   await listen(server);

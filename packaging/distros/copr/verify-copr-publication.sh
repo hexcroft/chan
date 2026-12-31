@@ -38,7 +38,7 @@
 #                      webhook-absent verdict
 #   POSTED_AT          epoch seconds of the webhook POST; builds at/after it are
 #                      candidates. Defaults to 0 (any build) when unset.
-#   COPR_OWNER         default fiorix; a Fedora group is spelled @group
+#   COPR_OWNER         default hexcroft; a Fedora group is spelled @group
 #   COPR_PROJECT       default chan
 #   COPR_API_BASE      default https://copr.fedorainfracloud.org/api_3
 #   COPR_POLL_INTERVAL default 30 (seconds between polls)
@@ -67,7 +67,7 @@ WEBHOOK_PRESENT="${WEBHOOK_PRESENT:-0}"
 CANONICAL="${CANONICAL:-false}"
 POSTED_AT="${POSTED_AT:-0}"
 [ -n "$POSTED_AT" ] || POSTED_AT=0
-COPR_OWNER="${COPR_OWNER:-fiorix}"
+COPR_OWNER="${COPR_OWNER:-hexcroft}"
 # COPR's web pages put a group project under /coprs/g/<group>/, a user's
 # under /coprs/<user>/; the API takes either owner as ownername.
 case "$COPR_OWNER" in

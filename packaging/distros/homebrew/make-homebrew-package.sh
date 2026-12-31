@@ -15,10 +15,9 @@
 #
 # GITHUB_REPOSITORY (owner/name) names the repository whose release assets
 # the definitions download. Actions sets it to the repository running the
-# release; a local run defaults to fiorix/chan, which GitHub redirects to
-# hexcroft/chan once the repository has moved. HOMEBREW_TAP_OWNER (default fiorix) owns
-# the tap the definitions are published to, <owner>/homebrew-tap, and names
-# it in their caveats.
+# release. A local run defaults to hexcroft/chan. HOMEBREW_TAP_OWNER
+# (default hexcroft) identifies the tap <owner>/homebrew-tap and names
+# it in the caveats.
 
 set -euo pipefail
 
@@ -61,12 +60,12 @@ command -v ruby >/dev/null 2>&1 || {
     exit 1
 }
 [ -f "$tpl" ] || { echo "error: no template at $tpl" >&2; exit 1; }
-github_repo="${GITHUB_REPOSITORY:-fiorix/chan}"
+github_repo="${GITHUB_REPOSITORY:-hexcroft/chan}"
 [[ "$github_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
     echo "error: GITHUB_REPOSITORY must be owner/name, got '$github_repo'" >&2
     exit 1
 }
-tap_owner="${HOMEBREW_TAP_OWNER:-fiorix}"
+tap_owner="${HOMEBREW_TAP_OWNER:-hexcroft}"
 [[ "$tap_owner" =~ ^[A-Za-z0-9-]+$ ]] || {
     echo "error: HOMEBREW_TAP_OWNER must be a GitHub owner, got '$tap_owner'" >&2
     exit 1

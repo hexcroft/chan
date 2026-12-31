@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Proves publish-homebrew.sh's push against a local bare repository standing
-# in for fiorix/homebrew-tap, with a second clone standing in for the tap's
-# own update workflow:
+# in for hexcroft/homebrew-tap, with a second clone simulating another writer.
 #
 #   1. a commit to Casks/minitile.rb lands after the publisher's clone: the
 #      push rebases over it and lands on top, minitile untouched;
@@ -41,7 +40,7 @@ git -C "$bare" config receive.denyNonFastForwards true
 git init -q -b main "$work/seed"
 mkdir -p "$work/seed/Casks"
 printf 'cask "minitile" do\n  version "0.1.0"\nend\n' > "$work/seed/Casks/minitile.rb"
-printf '# fiorix/homebrew-tap\n' > "$work/seed/README.md"
+printf '# hexcroft/homebrew-tap\n' > "$work/seed/README.md"
 git -C "$work/seed" add -A
 git -C "$work/seed" "${bot[@]}" commit -q -m "Add minitile"
 git -C "$work/seed" push -q "$bare" main
@@ -62,7 +61,7 @@ run_publish() {
     set -e
 }
 
-# 1. The tap's own workflow commits after the publisher cloned.
+# 1. Another writer commits after the publisher cloned.
 git clone -q "$bare" "$work/a"
 git clone -q "$bare" "$work/b"
 printf 'cask "minitile" do\n  version "0.2.0"\nend\n' > "$work/b/Casks/minitile.rb"

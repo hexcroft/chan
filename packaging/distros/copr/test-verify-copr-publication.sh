@@ -22,6 +22,7 @@
 # Run: packaging/distros/copr/test-verify-copr-publication.sh
 
 set -uo pipefail
+unset COPR_OWNER COPR_PROJECT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROBE="${COPR_PROBE_UNDER_TEST:-$SCRIPT_DIR/verify-copr-publication.sh}"
@@ -232,7 +233,8 @@ run_probe "$fix" "$WORK/nobuild.log" COPR_POLL_BUDGET=1
 assert_status 1 $? "no matching build past budget fails the probe"
 assert_grep "no COPR build for chan appeared" "$WORK/nobuild.log" "the red says no build appeared"
 assert_grep "UNCONFIRMED (not failed)" "$WORK/nobuild.log" "the absent-build red says unconfirmed, not failed"
-assert_grep "coprs/fiorix/chan/ by hand" "$WORK/nobuild.log" "the red links the default owner's project"
+assert_grep "ownername=hexcroft&projectname=chan" "$fix/.urls" "the API query names the default owner"
+assert_grep "coprs/hexcroft/chan/ by hand" "$WORK/nobuild.log" "the red links the default owner's project"
 
 echo "== a Fedora group owner -> the API takes @group, the web link uses /g/group/"
 fix="$(new_fixture groupowner)"

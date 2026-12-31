@@ -29,16 +29,16 @@ Source packaging for Fedora COPR, Ubuntu Launchpad (PPA), the Arch User Reposito
 
 ## Channel namespaces
 
-Each publication channel's owner is a repository variable that `publish-downstream.yml` reads, so one channel can move to another namespace without touching the others. An unset variable keeps the channel in the `fiorix` namespace, except `DOCKERHUB_NAMESPACE`, which a publishing run requires. The install page on chan.app is built with the same variables (`web/packages/marketing/scripts/channels.mjs`), so its commands name the channels the release published to.
+Each publication channel's owner is a repository variable that `publish-downstream.yml` reads, so one channel can move to another namespace without touching the others. Channel owners default to `hexcroft`. Docker publishing requires an explicit `DOCKERHUB_NAMESPACE`. The install page on chan.app is built with the same variables (`web/packages/marketing/scripts/channels.mjs`), so its commands name the channels the release published to.
 
 | Variable | Channel | Unset |
 |---|---|---|
-| `DOCKERHUB_NAMESPACE` | Docker Hub images `<namespace>/chan` and `<namespace>/chan-gateway-*`; `packaging/docker/check-image-namespace.sh` holds `packaging/compose/compose.yaml` and the `packaging/kube` manifests to the same namespace | publishing fails; the install page shows `fiorix` |
-| `HOMEBREW_TAP_OWNER` | the tap repository `<owner>/homebrew-tap`, tap name `<owner>/tap` | `fiorix` |
-| `LAUNCHPAD_PPA_OWNER` | the PPA `ppa:<owner>/chan`; the owner is the Launchpad person who uploads, so the `LAUNCHPAD_*` secrets hold that person's keys | `fiorix` |
-| `COPR_OWNER` | the COPR project `<owner>/chan`; a Fedora group owner is spelled `@group` | `fiorix` |
+| `DOCKERHUB_NAMESPACE` | Docker Hub images `<namespace>/chan` and `<namespace>/chan-gateway-*`; `packaging/docker/check-image-namespace.sh` holds `packaging/compose/compose.yaml` and the `packaging/kube` manifests to the same namespace | Publishing fails. The install page shows `hexcroft`. |
+| `HOMEBREW_TAP_OWNER` | the tap repository `<owner>/homebrew-tap`, tap name `<owner>/tap` | `hexcroft` |
+| `LAUNCHPAD_PPA_OWNER` | the PPA `ppa:<owner>/chan`; the owner is the Launchpad person who uploads, so the `LAUNCHPAD_*` secrets hold that person's keys | `hexcroft` |
+| `COPR_OWNER` | the COPR project `<owner>/chan`; a Fedora group owner is spelled `@group` | `hexcroft` |
 
-The scripts here take the same owners from the environment (`HOMEBREW_TAP_OWNER`, `PPA`, `COPR_OWNER`) with the same defaults, for local runs. The release assets the AUR recipes and the Homebrew definitions download come from the repository running the release (`GITHUB_REPOSITORY`, default `fiorix/chan` for local runs, which GitHub redirects to `hexcroft/chan` once the repository has moved).
+The scripts here take the same owners from the environment (`HOMEBREW_TAP_OWNER`, `PPA`, `COPR_OWNER`) with the same defaults, for local runs. The release assets the AUR recipes and the Homebrew definitions download come from the repository running the release (`GITHUB_REPOSITORY`, default `hexcroft/chan` for local runs).
 
 ## Service configuration
 
@@ -89,12 +89,12 @@ Launchpad (`ppa:<LAUNCHPAD_PPA_OWNER>/chan`, processors amd64 and arm64; Launchp
 - `python3 packaging/distros/debian/test-lp-builds.py` checks the reader with a recorded response and a curl stand-in, without a server or network request. The downstream upload job prints the reader command and finishes without waiting for binary builds.
 - The default PPA quota is about 2 GiB; each upstream version stores the orig tarball twice (one per source package). Delete superseded versions or request a quota bump as needed.
 
-Homebrew tap (`<HOMEBREW_TAP_OWNER>/homebrew-tap` on GitHub, Apple Silicon macOS only), which chan shares with the maintainer's other macOS packages; chan's workflow writes only its own two files there:
+The Homebrew tap (`<HOMEBREW_TAP_OWNER>/homebrew-tap` on GitHub) supports Apple Silicon macOS only.
 
 - One cask (`chan-desktop`, installs `Chan.app` from the released DMG) and one binary formula (`chan`, installs the released darwin CLI tarball). Users run `brew install --cask <owner>/tap/chan-desktop` or `brew install <owner>/tap/chan`; the tap is implied by the qualified name.
-- chan's part of the tap is two rendered files, `Casks/chan-desktop.rb` and `Formula/chan.rb`. The templates and renderer live here, in `homebrew/`; CI regenerates both files from the templates on every GA, so they are never edited by hand. The tap's README is edited by hand, and its other packages are kept current by the tap's own update workflow, which never touches chan's files.
+- chan's part of the tap is two rendered files, `Casks/chan-desktop.rb` and `Formula/chan.rb`. The templates and renderer live here, in `homebrew/`; CI regenerates both files from the templates on every GA, so they are never edited by hand.
 - The cask declares `auto_updates true` and no `binary` stanzas: the app's Tauri updater owns upgrades and the app itself maintains the `~/.local/bin/{chan,cs}` shims (`desktop/src-tauri/src/cs_install.rs`). The formula installs `bin/chan` plus the `cs` symlink, matching install.sh.
-- Publication pushes to the tap over SSH with the `HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64` repo secret, the private half of a write deploy key on the tap repo, stored base64-encoded on one line because a multiline key does not survive every paste path. The auth probe expects the deploy-key greeting naming `<HOMEBREW_TAP_OWNER>/homebrew-tap`, so a key registered any other way, or on another repository, fails the chain. The tap's own update workflow commits to the same branch, so a push rejected because another commit landed first is rebased onto the tap's branch and tried again, up to five attempts, never forced; a rebase that stops means a chan file was edited in the tap, and the push fails naming it.
+- Publication pushes to the tap over SSH with the `HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64` repo secret, the private half of a write deploy key on the tap repo, stored base64-encoded on one line because a multiline key does not survive every paste path. The auth probe expects the deploy-key greeting naming `<HOMEBREW_TAP_OWNER>/homebrew-tap`, so a key registered any other way, or on another repository, fails the chain. If another commit lands first, the script rebases and retries up to five attempts in total. A conflict stops publication and names the affected file. The script never forces a push.
 - Local iteration: `make homebrew-check` renders both definitions from the released assets and syntax-checks them with `ruby -c`. There is no local `brew` on Linux hosts; `brew style`, `brew audit`, and the install smoke run in the workflow's macOS job. `HOMEBREW_VERSION=X.Y.Z` renders a version other than the workspace one; `HOMEBREW_LOCAL_ASSET` hashes a local asset instead of the published one.
 - Backfill or repair: dispatch `publish-downstream` with the tag and `targets=homebrew`. The homebrew jobs check out the dispatching ref, not the tag, so template fixes publish without a new chan release. The tag must be an existing GA release: the renderer hashes its published assets.
 

@@ -38,7 +38,8 @@
 #                                 precedent)
 #   DOCKERHUB_USERNAME            Docker Hub account name
 #   DOCKERHUB_TOKEN               scoped Docker Hub access token
-# Variables (each moves one channel; unset keeps the fiorix namespace):
+# Channel owners default to hexcroft. Docker publishing requires
+# DOCKERHUB_NAMESPACE.
 #   DOCKERHUB_NAMESPACE           Docker Hub organization/user namespace;
 #                                 must match the image prefix default in
 #                                 packaging/compose/compose.yaml
@@ -106,9 +107,9 @@ concurrency:
 # The channel namespaces the variables above select, for every step and
 # for the scripts they run.
 env:
-  HOMEBREW_TAP_OWNER: ${{ vars.HOMEBREW_TAP_OWNER || 'fiorix' }}
-  PPA: ppa:${{ vars.LAUNCHPAD_PPA_OWNER || 'fiorix' }}/chan
-  COPR_OWNER: ${{ vars.COPR_OWNER || 'fiorix' }}
+  HOMEBREW_TAP_OWNER: ${{ vars.HOMEBREW_TAP_OWNER || 'hexcroft' }}
+  PPA: ppa:${{ vars.LAUNCHPAD_PPA_OWNER || 'hexcroft' }}/chan
+  COPR_OWNER: ${{ vars.COPR_OWNER || 'hexcroft' }}
 
 # release.yml runs only on tag pushes and workflow_dispatch, so a
 # workflow_run whose triggering event is `push` is necessarily a
@@ -1223,8 +1224,7 @@ jobs:
             exit 1
           fi
 
-      # The tap's own update workflow commits to the same branch, so the
-      # script rebases a rejected push onto it and retries; see the script.
+      # If another commit lands first, the script rebases and retries.
       - name: Push to the tap
         if: env.PUBLISH == 'true' && env.PUSHABLE == 'true'
         env:

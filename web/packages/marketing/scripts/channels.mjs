@@ -2,10 +2,10 @@
 // Each owner comes from the repository variable of the same name that
 // .github/workflows/publish-downstream.yml publishes with; the release and
 // Pages builds pass those variables in the environment, so the page names the
-// channels the release went to. An unset variable keeps the channel in the
-// fiorix namespace, as the workflow does.
+// channels the release went to. The page defaults to hexcroft for all four
+// channels. Docker publishing requires an explicit DOCKERHUB_NAMESPACE.
 
-const defaultOwner = "fiorix";
+const defaultOwner = "hexcroft";
 
 function owner(env, name, pattern) {
   const value = (env[name] ?? "").trim() || defaultOwner;

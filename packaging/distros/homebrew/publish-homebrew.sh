@@ -4,7 +4,7 @@
 #
 # Usage: publish-homebrew.sh push <generated dir>
 #
-# Reads RELEASE_TAG, HOMEBREW_TAP_OWNER (default fiorix) and TAP_SSH_KEY_B64
+# Reads RELEASE_TAG, HOMEBREW_TAP_OWNER (default hexcroft) and TAP_SSH_KEY_B64
 # (base64, one line, of the private half of the write deploy key on
 # <HOMEBREW_TAP_OWNER>/homebrew-tap). <generated dir> holds
 # Casks/chan-desktop.rb and Formula/chan.rb. HOMEBREW_TAP_REMOTE names a
@@ -12,9 +12,8 @@
 # instead of cloning; both exist for test-publish-homebrew.sh, and the
 # workflow sets neither.
 #
-# The tap's own update workflow commits to the same branch (Casks/minitile.rb
-# only), so a push can meet a commit that landed after the clone. A rejected
-# push is fetched and rebased onto the tap's main and tried again, up to five
+# Another commit can land on the tap's main branch after the clone. On a
+# rejected push, fetch, rebase onto main and try again, up to five
 # attempts. This step writes only the two chan files, so a rebase that stops
 # means someone edited them in the tap by hand; it is aborted and the step
 # fails naming the path, since resolving it here would overwrite that edit.
@@ -25,7 +24,7 @@ set -euo pipefail
 mode="${1:?usage: publish-homebrew.sh push <generated dir>}"
 release_tag="${RELEASE_TAG:?RELEASE_TAG must name the GA tag}"
 version="${release_tag#v}"
-tap_owner="${HOMEBREW_TAP_OWNER:-fiorix}"
+tap_owner="${HOMEBREW_TAP_OWNER:-hexcroft}"
 remote="${HOMEBREW_TAP_REMOTE:-git@github.com:$tap_owner/homebrew-tap.git}"
 attempts=5
 

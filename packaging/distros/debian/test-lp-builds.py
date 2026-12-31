@@ -52,8 +52,8 @@ def request(url: str, response: object, *query: str, status: int = 0) -> dict:
     return {"args": args, "response": json.dumps(response), "status": status}
 
 
-def source_request(response: object = SOURCES) -> dict:
-    return request(ARCHIVE, response, "ws.op=getPublishedSources", "source_name=chan",
+def source_request(response: object = SOURCES, *, archive: str = ARCHIVE) -> dict:
+    return request(archive, response, "ws.op=getPublishedSources", "source_name=chan",
                    f"version={VERSION}", "exact_match=true")
 
 
@@ -63,14 +63,19 @@ def build_request(response: object) -> dict:
 
 class LaunchpadBuildTests(unittest.TestCase):
     def run_reader(self, requests: list[dict], expected: int, stdout: str | None = None,
-                   arguments: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+                   arguments: list[str] | None = None, *,
+                   ppa: str | None = "ppa:fiorix/chan") -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "curl").write_text(STUB)
             (root / "curl").chmod(0o755)
             (root / "requests.json").write_text(json.dumps(requests))
             env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
-                   "LP_TEST_DIR": directory, "LP_API_BASE": "https://api.launchpad.net", "PPA": "ppa:fiorix/chan"}
+                   "LP_TEST_DIR": directory, "LP_API_BASE": "https://api.launchpad.net"}
+            if ppa is None:
+                env.pop("PPA", None)
+            else:
+                env["PPA"] = ppa
             result = subprocess.run(["bash", str(SCRIPT), *(arguments if arguments is not None else ["chan", VERSION, "noble"])],
                                     text=True, capture_output=True, env=env, timeout=10)
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -79,6 +84,11 @@ class LaunchpadBuildTests(unittest.TestCase):
             calls = int((root / "count").read_text()) if (root / "count").exists() else 0
             self.assertEqual(calls, len(requests), result.stderr)
             return result
+
+    def test_default_archive(self) -> None:
+        empty = {"start": 0, "total_size": 0, "entries": []}
+        self.run_reader([source_request(empty, archive=f"{API}/~hexcroft/+archive/ubuntu/chan")],
+                        1, f"no publication: chan {VERSION} noble\n", ppa=None)
 
     def test_recorded_failed_builds(self) -> None:
         self.run_reader([source_request(), build_request(FIXTURE)], 1, "amd64 Failed to build\narm64 Failed to build\n")

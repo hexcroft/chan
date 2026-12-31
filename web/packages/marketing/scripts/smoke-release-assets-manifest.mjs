@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { releaseRepo } from "./repo.mjs";
 import { gatewayAssetVersion, gatewayPackageVersion } from "./release-version.mjs";
 import {
   archiveOptionalCliAssets,
@@ -34,6 +35,9 @@ const firstCliAsset = cliAssets()[0];
 const baseAssetCount =
   cliAssets().length + desktopAssets(version).length + gatewayDebAssets(version).length + 1;
 const windowsAssetCount = baseAssetCount + windowsAssets(version).length;
+
+assert(releaseRepo({}) === "hexcroft/chan", "unexpected local release repository");
+assert(releaseRepo({ GITHUB_REPOSITORY: "example/fork" }) === "example/fork", "GITHUB_REPOSITORY ignored");
 
 // Every updater payload the collector can publish is one the verifier requires
 // a signature for. The two lists used to be written out by hand side by side,

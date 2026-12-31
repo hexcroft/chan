@@ -19,7 +19,7 @@
 #
 #   no args   upload every *_source.changes under target/distros/ppa/
 #
-# Env: PPA (default ppa:fiorix/chan)
+# Env: PPA (default ppa:hexcroft/chan)
 #      DPUT_ATTEMPTS      per-series dput attempts (default 3)
 #      DPUT_BACKOFF_SECS  sleep between attempts (default 30)
 
@@ -27,7 +27,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-PPA="${PPA:-ppa:fiorix/chan}"
+PPA="${PPA:-ppa:hexcroft/chan}"
 DPUT_ATTEMPTS="${DPUT_ATTEMPTS:-3}"
 DPUT_BACKOFF_SECS="${DPUT_BACKOFF_SECS:-30}"
 
