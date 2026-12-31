@@ -35618,6 +35618,7 @@ mod text_safety_tests {
     async fn a_move_preserves_the_source_history_only_when_the_destination_is_an_alias() {
         for to in ["./Note.md", "note.md"] {
             let (_cfg, _root, state) = divert_app();
+            let _fallback = super::fallback_moves(&state);
             let workspace = state.workspace.test_workspace().unwrap();
             let history = cold_history(&workspace, "Note.md");
             let before = history();
