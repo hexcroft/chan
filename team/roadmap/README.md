@@ -58,7 +58,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [livetail]: done/a-live-sockets-lossy-recovery-past-a-lost-alternate-screen-exit-drops-the-retained-tail.md
 [trackris]: done/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md
 [invrange]: done/a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between.md
-[resume7577]: v0.140.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
+[resume7577]: v0.141.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
 [phonerefresh]: done/a-page-on-the-phone-apps-cannot-be-refreshed.md
 [phonetunnel]: done/cs-tunnel-does-not-reach-the-phone-apps.md
 [phonetunnelgw]: done/cs-tunnel-through-a-gateway-on-the-phones.md
@@ -89,7 +89,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [savepaths]: done/a-tab-whose-live-session-fails-can-be-left-unsavable-or-shown-saved-before-its-text-is-written.md
 [remountresume]: done/a-remounted-editor-can-push-old-text-over-a-peers-edit-and-a-dead-socket-keeps-edits-unsent.md
 [classicorder]: done/a-classic-save-whose-answer-was-lost-can-land-after-the-pages-later-requests.md
-[drawepoch]: v0.140.0/a-drawings-version-does-not-identify-which-session-issued-it.md
+[drawepoch]: v0.141.0/a-drawings-version-does-not-identify-which-session-issued-it.md
 [filesafety]: v0.140.0/a-draft-promotion-or-an-upload-can-replace-a-file-that-appeared-after-its-check.md
 [lineage]: v0.140.0/a-documents-version-and-id-end-with-its-server-object.md
 [settlement]: v0.140.0/a-lost-answer-to-a-live-push-is-settled-by-inference.md
@@ -115,12 +115,11 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 
 ### v0.140.0
 
-Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its small rows, its cheap cleanups, the token revoke and the changes for releasing from the repository's new home, and moved every other row here ("everything else moves to v0.140"), each with its state unchanged: program resume through OSC 7577 ([resume7577]); the text-safety rows of the harmonised editing design ([filesafety], [renameversions], [durableack], [lineage], [settlement], [replica], [recoverycopy], [latesave], [closeask], [pathgate]) and the two drawing rows, one of them parked ([drawepoch], [drawlate]); the Windows claim's readings ([winclaimread]); and five phone rows: the release-build hardening's seventh item and device readings ([phonehardening]), readiness scoped to a page's own ingress ([pageready]), a navigation filter for the phone WebView ([phonenavfilter]), the direct devserver token's storage ([directtoken]) and a gateway routing inside Tailscale's range ([tsoverlap]). The two cases the owner waived for v0.138.0, an acknowledged push lost by a crash within one record tick and a late board push over text typed in Source, stay open until [durableack] and [drawlate] close them. The same day the owner added here, not started, the revoke of a desktop's or phone's sign-in token ending only the sessions that token opened, where today it drops every tunnel and session of its owner, split from the v0.139.0 token revoke to keep that version lean ([accountrevoke]). On 2026-12-13 the owner moved two of the phone rows back to v0.139.0, where they shipped: the navigation filter ([phonenavfilter]) and the direct token's storage ([directtoken]). On 2026-12-15 the owner added hardware keyboard shortcuts in the native iPad app ([ipadkeys]) and prioritized Wave 1 to ship [ipadkeys], all ten harmonised text-safety rows, [pageready], and [drawlate] to local `main` before a fresh Wave 2 team picks up the remaining rows.
+Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its small rows, its cheap cleanups, the token revoke and the changes for releasing from the repository's new home, and moved every other row here ("everything else moves to v0.140"), each with its state unchanged: program resume through OSC 7577 ([resume7577]); the text-safety rows of the harmonised editing design ([filesafety], [renameversions], [durableack], [lineage], [settlement], [replica], [recoverycopy], [latesave], [closeask], [pathgate]) and the two drawing rows, one of them parked ([drawepoch], [drawlate]); the Windows claim's readings ([winclaimread]); and five phone rows: the release-build hardening's seventh item and device readings ([phonehardening]), readiness scoped to a page's own ingress ([pageready]), a navigation filter for the phone WebView ([phonenavfilter]), the direct devserver token's storage ([directtoken]) and a gateway routing inside Tailscale's range ([tsoverlap]). The two cases the owner waived for v0.138.0, an acknowledged push lost by a crash within one record tick and a late board push over text typed in Source, stay open until [durableack] and [drawlate] close them. The same day the owner added here, not started, the revoke of a desktop's or phone's sign-in token ending only the sessions that token opened, where today it drops every tunnel and session of its owner, split from the v0.139.0 token revoke to keep that version lean ([accountrevoke]). On 2026-12-13 the owner moved two of the phone rows back to v0.139.0, where they shipped: the navigation filter ([phonenavfilter]) and the direct token's storage ([directtoken]). On 2026-12-15 the owner added hardware keyboard shortcuts in the native iPad app ([ipadkeys]) and prioritized the first pass to land [ipadkeys], all ten harmonised text-safety rows, [pageready], and [drawlate] on local `main`. On 2026-12-16 the owner moved [resume7577] and [drawepoch] to v0.141.0 so v0.140.0 finishes with [tsoverlap], [accountrevoke], [phonehardening] item 7, and [winclaimread] ahead of `0.140.0-rc0`.
 
 | Item | State | Next |
 | --- | --- | --- |
 | [iPad hardware keyboard shortcuts][ipadkeys] | built | owner |
-| [program resume through OSC 7577][resume7577] | not started | design |
 | [creates and uploads that replace][filesafety] | built | landed |
 | [rename compares two versions][renameversions] | built | landed |
 | [a push acked before it is durable][durableack] | built | landed |
@@ -131,13 +130,21 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [a late classic save doubles][latesave] | built | landed |
 | [closes do not ask the page][closeask] | built | landed |
 | [writers around a live session][pathgate] | built | landed |
-| [drawings on the envelope][drawepoch] | parked | after documents |
 | [a late board push over Source text][drawlate] | built | landed |
 | [the Windows claim readings][winclaimread] | part read | continue |
-| [phone release-build hardening][phonehardening] | part built | credential, device reading |
+| [phone release-build hardening][phonehardening] | part built | design |
 | [page-scoped tunnel ready][pageready] | built | landed |
-| [Tailscale range overlap][tsoverlap] | not started | read |
+| [Tailscale range overlap][tsoverlap] | not started | build |
 | [a sign-in token revoke cuts the owner][accountrevoke] | not started | design |
+
+### v0.141.0
+
+Opened on 2026-12-31 per the owner's 2026-12-16 scope decision moving program resume through OSC 7577 ([resume7577]) and drawings on the envelope ([drawepoch]) out of v0.140.0 with their states unchanged.
+
+| Item | State | Next |
+| --- | --- | --- |
+| [program resume through OSC 7577][resume7577] | not started | design |
+| [drawings on the envelope][drawepoch] | parked | after documents |
 
 ## Completed
 
