@@ -47685,8 +47685,12 @@ mod text_safety_tests {
             let id = workspace.create_draft("d", "draft.md", "seed").unwrap();
             let uri = format!("/api/fs/d/new.md?root=draft&draft_id={id}&if_absent=1");
             let (tx, put, asked) = put_counted(&state, uri, "new".into());
-            until("the draft waiting for the rest of the body", || {
+            // The feeder can ask for another chunk before the worker starts.
+            let draft = workspace.drafts_dir().join("d");
+            until("the active draft write staging its first chunk", || {
                 asked.load(std::sync::atomic::Ordering::SeqCst) > 1
+                    && crate::bulk_transfer::test_support::lane_counts(&tenant) == (1, 0)
+                    && holds_a_staged_body(&draft)
             })
             .await;
             let ping = tokio::time::timeout(
