@@ -34735,10 +34735,15 @@ mod tests {
             enum RemoteCloseRace {
                 Replaced,
                 Ambiguous,
+                UnseededGateway,
+                NotApplied,
+                Unsent,
                 SettlementError,
             }
 
             async fn check_watcher_teardown(race: RemoteCloseRace) {
+                use std::sync::atomic::{AtomicBool, Ordering};
+
                 let label = "lib-retry::w-1";
                 let library = "lib-retry";
                 let owner = "ds-owner";
@@ -34762,8 +34767,11 @@ mod tests {
                         .unwrap()
                         .insert("ds-other".into(), Arc::clone(&unrelated));
                     let weak = Arc::downgrade(&state);
+                    let woken = AtomicBool::new(false);
                     view.set_on_wake_for_tests(move || {
                         let state = weak.upgrade().unwrap();
+                        assert!(!woken.swap(true, Ordering::Relaxed), "duplicate wake");
+                        assert!(reserved_labels(&state).is_empty());
                         assert!(!state.close_preflight.graceful_close_pending(label));
                     });
 
@@ -34798,9 +34806,16 @@ mod tests {
                             snapshot.lock().unwrap().windows.clear();
                             owner
                         };
-                        remote
-                            .devserver_feed
-                            .seed_library_id(id.into(), library.into());
+                        if matches!(race, RemoteCloseRace::UnseededGateway) {
+                            assert!(remote
+                                .devserver_feed
+                                .devserver_ids_for_library(library)
+                                .is_empty());
+                        } else {
+                            remote
+                                .devserver_feed
+                                .seed_library_id(id.into(), library.into());
+                        }
                         assert_eq!(remote.close_preflight.graceful_close_pending(label), kept);
                         if kept {
                             assert!(!window_watcher_wiring::destroy_watched_window_with(
@@ -34811,9 +34826,11 @@ mod tests {
                             ));
                         }
                         match race {
-                            RemoteCloseRace::Ambiguous => {
+                            RemoteCloseRace::Ambiguous | RemoteCloseRace::UnseededGateway => {
                                 RemoteClose::Ambiguous("lost reply".into())
                             }
+                            RemoteCloseRace::NotApplied => RemoteClose::NotApplied,
+                            RemoteCloseRace::Unsent => RemoteClose::Unsent("offline".into()),
                             _ => RemoteClose::Committed,
                         }
                     });
@@ -34831,32 +34848,51 @@ mod tests {
                     )
                     .await;
                     let expected = match race {
-                        RemoteCloseRace::Ambiguous => Answer::Indeterminate,
-                        _ => Answer::Closed,
+                        RemoteCloseRace::Ambiguous | RemoteCloseRace::UnseededGateway => {
+                            Ok(Answer::Indeterminate)
+                        }
+                        RemoteCloseRace::NotApplied => Ok(Answer::Stale),
+                        RemoteCloseRace::Unsent => Err("offline".to_string()),
+                        _ => Ok(Answer::Closed),
                     };
-                    assert_eq!(answer, Ok(expected));
-                    assert_eq!(
-                        state
-                            .close_preflight
-                            .registry
-                            .snapshot_window(label)
-                            .unwrap()
-                            .support,
-                        close_preflight::DocumentSupport::SettledInert
-                    );
+                    assert_eq!(answer, expected);
+                    let support = state
+                        .close_preflight
+                        .registry
+                        .snapshot_window(label)
+                        .unwrap()
+                        .support;
+                    let restored =
+                        matches!(race, RemoteCloseRace::NotApplied | RemoteCloseRace::Unsent);
+                    if restored {
+                        assert_eq!(driver.restored_labels(), vec![label.to_string()]);
+                        assert!(matches!(
+                            support,
+                            close_preflight::DocumentSupport::Registered { .. }
+                        ));
+                    } else {
+                        assert_eq!(support, close_preflight::DocumentSupport::SettledInert);
+                    }
+                    let graceful = kept && !restored;
                     assert!(window_watcher_wiring::destroy_watched_window_with(
                         &state.close_preflight,
                         label,
                         || {
-                            assert!(kept, "clean surface requested graceful close");
+                            assert!(
+                                graceful,
+                                "clean or restored surface requested graceful close"
+                            );
                             Ok::<(), ()>(())
                         },
                         || {
-                            assert!(!kept, "kept surface destroyed without flushing");
+                            assert!(!graceful, "kept surface destroyed without flushing");
                             true
                         },
                     ));
-                    assert_eq!(state.close_preflight.take_unprevented_close(label), kept);
+                    assert_eq!(
+                        state.close_preflight.take_unprevented_close(label),
+                        graceful
+                    );
                     assert!(!unrelated.has_reconcile_request());
                     assert_eq!(view.has_reconcile_request(), kept, "watcher retry");
                 }
@@ -34870,6 +34906,21 @@ mod tests {
             #[tokio::test]
             async fn remote_close_ambiguous_retries_watcher_teardown() {
                 check_watcher_teardown(RemoteCloseRace::Ambiguous).await;
+            }
+
+            #[tokio::test]
+            async fn remote_close_unseeded_gateway_retries_watcher_teardown() {
+                check_watcher_teardown(RemoteCloseRace::UnseededGateway).await;
+            }
+
+            #[tokio::test]
+            async fn remote_close_not_applied_retries_watcher_teardown() {
+                check_watcher_teardown(RemoteCloseRace::NotApplied).await;
+            }
+
+            #[tokio::test]
+            async fn remote_close_unsent_retries_watcher_teardown() {
+                check_watcher_teardown(RemoteCloseRace::Unsent).await;
             }
 
             #[tokio::test]

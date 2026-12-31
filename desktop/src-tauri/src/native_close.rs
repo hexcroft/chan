@@ -1288,6 +1288,11 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                     f.check.prepared.started_gen,
                 )
             });
+            // Settlement takes ownership of the binding on the main thread.
+            let bound_id = bound.devserver_id.clone();
+            let release_for_retry = |kept| {
+                release_kept_barrier_and_wake_watchers(state, label, kept, Some(bound_id.as_str()));
+            };
             match host.remote_close(state, &bound).await {
                 RemoteClose::Committed => {
                     let prepared_for_settle = frozen.as_ref().map(|f| f.check.prepared.clone());
@@ -1343,7 +1348,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                                 expected_identity,
                             );
                             drop(reservation.take());
-                            release_kept_barrier_and_wake_watchers(state, label, kept);
+                            release_for_retry(kept);
                             drop(window_claim.take());
                             return Ok(Answer::Closed);
                         }
@@ -1362,7 +1367,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                                 "scheduling post-remote-close settlement failed"
                             );
                             drop(reservation.take());
-                            release_kept_barrier_and_wake_watchers(state, label, kept);
+                            release_for_retry(kept);
                             drop(window_claim.take());
                             return Ok(Answer::Closed);
                         }
@@ -1372,12 +1377,16 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                     if let Some(frozen) = frozen {
                         frozen.restore().await;
                     }
+                    drop(reservation.take());
+                    release_for_retry(kept);
                     return Ok(Answer::Stale);
                 }
                 RemoteClose::Unsent(error) => {
                     if let Some(frozen) = frozen {
                         frozen.restore().await;
                     }
+                    drop(reservation.take());
+                    release_for_retry(kept);
                     return Err(error);
                 }
                 RemoteClose::Ambiguous(error) => {
@@ -1394,7 +1403,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                     );
                     tracing::warn!(window = %label, %error, "the owning close left but its outcome is unknown");
                     drop(reservation.take());
-                    release_kept_barrier_and_wake_watchers(state, label, kept);
+                    release_for_retry(kept);
                     drop(window_claim.take());
                     return Ok(Answer::Indeterminate);
                 }
@@ -1627,17 +1636,26 @@ fn record_kept_inert_surface_if_needed(
     }
 }
 
-fn release_kept_barrier_and_wake_watchers(state: &AppState, label: &str, kept: Option<KeptCopies>) {
+fn release_kept_barrier_and_wake_watchers(
+    state: &AppState,
+    label: &str,
+    kept: Option<KeptCopies>,
+    bound_id: Option<&str>,
+) {
     let Some(kept) = kept else {
         return;
     };
     // The feed can lose the record before the DELETE reply. A watcher that
     // yielded to the barrier needs another pass, even after a change of owner.
     drop(kept);
-    if let Some((library_id, _)) = label.split_once("::") {
-        let owners = state.devserver_feed.devserver_ids_for_library(library_id);
-        crate::wake_watcher_views_for_devservers(state, &owners);
+    let mut owners = label
+        .split_once("::")
+        .map(|(library_id, _)| state.devserver_feed.devserver_ids_for_library(library_id))
+        .unwrap_or_default();
+    if let Some(id) = bound_id.filter(|&id| !owners.iter().any(|owner| owner == id)) {
+        owners.push(id.to_owned());
     }
+    crate::wake_watcher_views_for_devservers(state, &owners);
 }
 
 /// The finalize reply budget for `label`'s visibility. Main thread only.
