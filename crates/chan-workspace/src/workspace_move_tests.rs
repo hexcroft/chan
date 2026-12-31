@@ -909,16 +909,48 @@ fn arm_other_domains() {
         assert_eq!(label(&unnamed), None);
         let _fed =
             ["", "notes", FILE].map(|rel| move_hooks::feed_domain(f.root(), rel, unnamed.clone()));
-        let observed = f.observe(FILE);
-        assert_saw(&observed, Saw::Read, "on a volume no record names");
-        let evidence = observed.evidence().unwrap();
-        assert_eq!(evidence.root, None, "an image of no root");
-        assert_eq!(
-            observed.against(&evidence),
-            Proof::Unproved(Unproved::Identity),
-            "an image of no root proves nothing"
-        );
+        assert_read_without_root(&f, "on a volume no record names");
     }
+}
+
+fn assert_read_without_root(f: &Fixture, arm: &str) {
+    let observed = f.observe(FILE);
+    assert_saw(&observed, Saw::Read, arm);
+    let evidence = observed.evidence().unwrap();
+    assert_eq!(evidence.root, None, "{arm}: an image of no root");
+    assert_eq!(
+        observed.against(&evidence),
+        Proof::Unproved(Unproved::Identity),
+        "{arm}: an image of no root proves nothing"
+    );
+}
+
+fn assert_mac_fallback(fs_type: &str, local: bool, volume_uuid: Option<[u8; 16]>) {
+    let f = unforced();
+    let _fed = [("", 2), ("notes", 3), (FILE, 4)].map(|(rel, ino)| {
+        let domain = RawDomain::Mac {
+            fs_type: fs_type.to_string(),
+            local,
+            dev: 16_777_234,
+            ino,
+            volume_uuid,
+        };
+        move_hooks::feed_domain(f.root(), rel, domain)
+    });
+    assert_read_without_root(&f, fs_type);
+    planned(&f, FILE, BESIDE, MoveArm::Fallback, MoveArm::Fallback);
+}
+
+#[test]
+fn a_mac_volume_outside_local_apfs_is_read_without_a_uuid() {
+    assert_mac_fallback("hfs", true, None);
+    assert_mac_fallback("smbfs", false, None);
+    assert_mac_fallback("apfs", false, None);
+}
+
+#[test]
+fn a_mac_volume_reporting_a_uuid_on_hfs_still_has_no_recorded_root() {
+    assert_mac_fallback("hfs", true, Some([0x22; 16]));
 }
 
 /// A step that fails is no observation, whichever step it is.
