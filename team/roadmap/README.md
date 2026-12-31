@@ -132,7 +132,7 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [writers around a live session][pathgate] | built | landed |
 | [a late board push over Source text][drawlate] | built | landed |
 | [the Windows claim readings][winclaimread] | read | landed |
-| [phone release-build hardening][phonehardening] | part built | design |
+| [phone release-build hardening][phonehardening] | built | owner |
 | [page-scoped tunnel ready][pageready] | built | landed |
 | [Tailscale range overlap][tsoverlap] | built | landed |
 | [a sign-in token revoke cuts the owner][accountrevoke] | built | landed |
