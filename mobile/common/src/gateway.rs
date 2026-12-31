@@ -828,7 +828,7 @@ fn roster_client() -> Result<reqwest::Client, String> {
             builder
                 .timeout(Duration::from_secs(ROSTER_HTTP_TIMEOUT_SECS))
                 .build()
-                .map_err(|e| e.to_string())
+                .map_err(crate::native_transfer::reason_without_url)
         })
         .map_err(|e| format!("building roster http client: {e}"))
 }
@@ -847,14 +847,14 @@ pub async fn fetch_roster(roster_url: &str, pat_secret: &str, etag: Option<&str>
     if let Some(etag) = etag {
         req = req.header(reqwest::header::IF_NONE_MATCH, etag);
     }
-    let resp = match req.send().await {
+    let resp = match crate::native_transfer::send_with_redirects(
+        req,
+        Duration::from_secs(ROSTER_HTTP_TIMEOUT_SECS),
+    )
+    .await
+    {
         Ok(r) => r,
-        Err(e) => {
-            return RosterFetch::Upstream(format!(
-                "roster request failed: {}",
-                crate::native_transfer::reason_without_url(e)
-            ))
-        }
+        Err(e) => return RosterFetch::Upstream(format!("roster request failed: {e}")),
     };
     match resp.status() {
         reqwest::StatusCode::NOT_MODIFIED => RosterFetch::NotModified,
@@ -888,7 +888,7 @@ pub async fn fetch_roster(roster_url: &str, pat_secret: &str, etag: Option<&str>
                         etag,
                     }
                 }
-                Err(e) => RosterFetch::Upstream(format!("decoding roster: {e}")),
+                Err(e) => RosterFetch::Upstream(format!("decoding roster: {}", e.without_url())),
             }
         }
         status => RosterFetch::Upstream(format!("roster returned HTTP {status}")),

@@ -3068,7 +3068,7 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
     restart_listeners_for_epoch(app, state, None).await
 }
 
-async fn restart_listeners_for_epoch<R: tauri::Runtime>(
+pub(crate) async fn restart_listeners_for_epoch<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
     expected_suspend_epoch: Option<u64>,
@@ -3259,6 +3259,9 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
         (Ok(()), Err(embedded)) => Err(embedded),
         (Err(proxy), Err(embedded)) => Err(format!("{proxy}; {embedded}")),
     }?;
+    if let Some(fabric) = proxy {
+        crate::proxy_cache::ensure(app, state, fabric, proof_epoch).await?;
+    }
     {
         let epoch = state.listener_proof_epoch.lock().unwrap();
         if *epoch != proof_epoch
@@ -3275,6 +3278,9 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
             .listeners_proved
             .store(true, std::sync::atomic::Ordering::Release);
         if let Some(fabric) = proxy {
+            fabric
+                .cache_ready
+                .store(true, std::sync::atomic::Ordering::Release);
             fabric.set_proxy_loopback_allowed(true);
         }
     }
@@ -3459,7 +3465,7 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
     Ok(())
 }
 
-fn park_for_listener_failure<R: tauri::Runtime>(
+pub(crate) fn park_for_listener_failure<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &crate::AppState,
     proxy_unsafe: bool,
@@ -4179,7 +4185,7 @@ mod tests {
         client
             .write_all(
                 format!(
-                    "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+                    "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {}\r\nConnection: close\r\n\r\n", fabric.proxy_client().authorization()
                 )
                 .as_bytes(),
             )
@@ -4336,8 +4342,9 @@ mod tests {
             connection
                 .write_all(
                     format!(
-                        "GET http://{}/ HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                        "GET http://{}/ HTTP/1.1\r\nProxy-Authorization: {}\r\nHost: {}\r\nConnection: close\r\n\r\n",
                         state.embedded().unwrap().addr(),
+                        fabric.proxy_client().authorization(),
                         state.embedded().unwrap().addr()
                     )
                     .as_bytes(),
@@ -7663,7 +7670,7 @@ mod tests {
         .unwrap();
 
         let synth_id = crate::gateway::synthesized_row_id(gateway_id, "alice", &ds64);
-        crate::devserver::with_test_wireguard_http(fabric.address(), async {
+        crate::devserver::with_test_wireguard_http(fabric.proxy_client(), async {
             crate::connect_devserver(app.handle().clone(), Arc::clone(&state), synth_id.clone())
                 .await
                 .expect("connect_devserver through WireGuard");

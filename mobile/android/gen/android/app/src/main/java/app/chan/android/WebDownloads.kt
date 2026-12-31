@@ -14,20 +14,18 @@ import android.widget.Toast
 import androidx.annotation.RequiresApi
 import java.io.IOException
 import java.io.InputStream
-import java.net.HttpURLConnection
 import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.URL
 import java.util.concurrent.Executors
+import okhttp3.Request
 
 /**
  * The main WebView's own downloads: an `<a download>` the page clicks for a
  * file of the server. Android's WebView hands it to a download listener and
  * fetches nothing itself, so the app fetches it as the WebView would: through
  * the WebView's own loopback proxy, which carries a gateway's origins over
- * WireGuard (directly when the WebView has no proxy), with the WebView's user
- * agent and cookies. Android 10 and later save it in the shared Downloads
- * collection; Android 9 in the app's own Downloads directory. The name is the
+ * WireGuard, with the WebView's user agent and cookies. Android 10 and later
+ * save it in the shared Downloads collection. Android 9 uses the app's own
+ * Downloads directory. The name is the
  * server's (see [DownloadRequest.fileName]). A redirect is not followed: the
  * cookies the app sets by hand would go to the host it names. A toast names
  * the file and the outcome, never the address: a loopback page's carries its
@@ -86,20 +84,17 @@ internal object WebDownloads {
 
     /** Fetch `request` and save its body under `name`; returns the saved name. */
     private fun fetch(app: Context, request: DownloadRequest, via: InetSocketAddress?, name: String): String {
-        val route = via?.let { Proxy(Proxy.Type.HTTP, it) } ?: Proxy.NO_PROXY
-        val connection = URL(request.url).openConnection(route) as HttpURLConnection
-        try {
-            connection.connectTimeout = 30_000
-            connection.readTimeout = 60_000
-            connection.instanceFollowRedirects = false
-            for ((key, value) in request.headers) connection.setRequestProperty(key, value)
-            val status = connection.responseCode
-            if (status !in 200..299) throw HttpStatus(status)
-            return connection.inputStream.use { body ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveShared(app, name, body) else saveOwn(app, name, body)
-            }
-        } finally {
-            connection.disconnect()
+        val client = downloadClient(
+            via,
+            ChanAndroidBridge::nativeDownloadGeneration,
+            ChanAndroidBridge::nativeDownloadAuthorization,
+        )
+        val get = Request.Builder().url(request.url)
+        for ((key, value) in request.headers) get.header(key, value)
+        return client.newCall(get.build()).execute().use { response ->
+            if (!response.isSuccessful) throw HttpStatus(response.code)
+            val body = response.body.byteStream()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveShared(app, name, body) else saveOwn(app, name, body)
         }
     }
 

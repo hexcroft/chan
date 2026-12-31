@@ -3403,7 +3403,7 @@ mod tests {
             fn build_id(&self) -> &'static str {
                 "fail-reads"
             }
-            fn install_webview_proxy(&self, _: std::net::SocketAddr) -> Result<(), String> {
+            fn install_webview_proxy(&self, _: &crate::ProxyClient) -> Result<(), String> {
                 unreachable!("the edit only changes a token")
             }
             fn install_cookies(

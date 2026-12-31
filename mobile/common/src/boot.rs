@@ -102,9 +102,13 @@ pub fn run(
             fabric.install_native_proxy().map_err(std::io::Error::other)?;
             let capability = state_for_setup
                 .platform()
-                .and_then(|platform| platform.install_webview_proxy(fabric.address()));
+                .and_then(|platform| platform.install_webview_proxy(fabric.proxy_client()));
             if let Err(reason) = &capability { tracing::warn!(%reason, "WireGuard WebView routing unavailable"); }
-            fabric.set_capability(capability);
+            // Android can retry installation from a worker during recovery.
+            // WebKit installation is confined to setup on the main thread.
+            if capability.is_ok() || !state_for_setup.platform().is_ok_and(|p| p.needs_proxy_cache()) {
+                fabric.set_capability(capability);
+            }
             for (gateway, prepared) in prepared {
                 fabric.reconcile(&gateway, prepared).map_err(std::io::Error::other)?;
             }
@@ -305,6 +309,7 @@ pub fn run(
             }
             let unavailable = !clear_cache && url.scheme() == "data";
             state_for_setup.init_boot_committed_document(url, unavailable);
+            crate::proxy_cache::watch(app.handle(), &state_for_setup);
             if unavailable {
                 crate::mobile_auth::schedule_listener_recovery(app.handle());
             }

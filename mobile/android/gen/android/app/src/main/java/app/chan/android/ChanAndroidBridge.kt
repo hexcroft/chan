@@ -176,6 +176,7 @@ object ChanAndroidBridge {
     /** No direct fallback, including for localhost; ConnectProxy also forwards plain HTTP. */
     @JvmStatic
     fun installProxy(host: String, port: Int) {
+        check(Looper.myLooper() != Looper.getMainLooper()) { "Cannot wait for proxy installation on the UI thread" }
         require(host == "127.0.0.1" && port in 1..65535) { "Proxy must use the IPv4 loopback listener" }
         check(WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             "This WebView does not support the required proxy override"
@@ -192,6 +193,11 @@ object ChanAndroidBridge {
         // The app's own fetch of a WebView download takes the same route.
         WebDownloads.useProxy(host, port)
     }
+
+    /** Rust owns the one-time URL and verifies the authenticated request after this returns. */
+    @JvmStatic
+    fun checkProxy(url: String, prime: Boolean, timeoutMs: Int): Boolean =
+        ProxyProbe.check(url, prime, timeoutMs, ::nativeProxyPassword)
 
     /** UI dispatch only; the Rust request retains its writer through nativeCookiesComplete. */
     @JvmStatic
@@ -325,6 +331,9 @@ object ChanAndroidBridge {
     }
 
     @JvmStatic private external fun nativeRunUi(id: Long)
+    @JvmStatic private external fun nativeProxyPassword(url: String): String?
+    @JvmStatic external fun nativeDownloadGeneration(port: Int): Long
+    @JvmStatic external fun nativeDownloadAuthorization(port: Int, generation: Long): String?
     @JvmStatic private external fun nativeResume(serial: Long)
     @JvmStatic private external fun nativeSuspend()
     @JvmStatic private external fun nativeAuthCallback(id: Long, raw: String)

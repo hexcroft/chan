@@ -1,6 +1,5 @@
 //! iOS native operations behind the shared mobile runtime's adapter.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,8 +27,8 @@ impl MobilePlatform for IosPlatform {
         env!("CHAN_IOS_BUILD_ID")
     }
 
-    fn install_webview_proxy(&self, addr: SocketAddr) -> Result<(), String> {
-        crate::webview_proxy::install(addr)
+    fn install_webview_proxy(&self, client: &chan_mobile::ProxyClient) -> Result<(), String> {
+        crate::webview_proxy::install(client.address(), client.username(), client.password())
     }
 
     fn install_cookies(

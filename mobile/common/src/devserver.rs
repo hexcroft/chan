@@ -14,19 +14,16 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::native_transfer::{reason_without_url, send_with_redirects};
+
 /// The TLS client builder every gateway HTTP call shares: chan-tls's
 /// trust decision with HTTP/1.1 ALPN and the process-wide routing decision.
 pub(crate) fn tls_client_builder() -> Result<reqwest::ClientBuilder, String> {
     let tls = chan_tls::client_config().map_err(|e| e.to_string())?;
     let builder = reqwest::Client::builder().use_preconfigured_tls(http1_tls(tls));
     #[cfg(test)]
-    if let Ok(proxy) = TEST_HTTP_PROXY.try_with(Clone::clone) {
-        return Ok(builder.no_proxy().proxy(reqwest::Proxy::custom(move |url| {
-            match url.host_str() {
-                Some("localhost" | "127.0.0.1" | "::1" | "[::1]") => None,
-                _ => Some(proxy.clone()),
-            }
-        })));
+    if let Some(proxy) = current_test_http_proxy() {
+        return crate::wireguard::client_builder_with_proxy(builder, &proxy);
     }
     #[cfg(test)]
     let builder = builder.dns_resolver(Arc::new(TestLocaltestResolver));
@@ -671,31 +668,31 @@ pub struct DevserverWorkspaceRow {
 
 #[cfg(test)]
 tokio::task_local! {
-    static TEST_HTTP_PROXY: url::Url;
+    static TEST_HTTP_PROXY: chan_wireguard::ProxyClient;
     static TEST_ALLOW_WIREGUARD_COOKIES: bool;
 }
 
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct TestWireguardScope {
-    proxy_url: url::Url,
+    proxy: chan_wireguard::ProxyClient,
     allow_cookies: bool,
 }
 
 #[cfg(test)]
 pub(crate) fn capture_test_wireguard_scope() -> Option<TestWireguardScope> {
-    let proxy_url = TEST_HTTP_PROXY.try_with(Clone::clone).ok()?;
+    let proxy = current_test_http_proxy()?;
     let allow_cookies = TEST_ALLOW_WIREGUARD_COOKIES
         .try_with(|v| *v)
         .unwrap_or(false);
     Some(TestWireguardScope {
-        proxy_url,
+        proxy,
         allow_cookies,
     })
 }
 
 #[cfg(test)]
-pub(crate) fn current_test_http_proxy() -> Option<url::Url> {
+pub(crate) fn current_test_http_proxy() -> Option<chan_wireguard::ProxyClient> {
     TEST_HTTP_PROXY.try_with(Clone::clone).ok()
 }
 
@@ -707,7 +704,7 @@ impl TestWireguardScope {
     {
         TEST_HTTP_PROXY
             .scope(
-                self.proxy_url,
+                self.proxy,
                 TEST_ALLOW_WIREGUARD_COOKIES.scope(self.allow_cookies, fut),
             )
             .await
@@ -717,72 +714,36 @@ impl TestWireguardScope {
 /// Scope a per-task WireGuard CONNECT proxy and test WebView cookie allowance
 /// without initializing process-global `NATIVE_PROXY` or HTTP client caches.
 #[cfg(test)]
-pub(crate) async fn with_test_wireguard_http<F, T>(proxy_addr: std::net::SocketAddr, fut: F) -> T
+pub(crate) async fn with_test_wireguard_http<F, T>(proxy: &chan_wireguard::ProxyClient, fut: F) -> T
 where
     F: std::future::Future<Output = T>,
 {
-    let proxy_url =
-        url::Url::parse(&format!("http://{proxy_addr}")).expect("valid proxy socket address");
     TEST_HTTP_PROXY
-        .scope(proxy_url, TEST_ALLOW_WIREGUARD_COOKIES.scope(true, fut))
+        .scope(proxy.clone(), TEST_ALLOW_WIREGUARD_COOKIES.scope(true, fut))
         .await
 }
 
-#[cfg(test)]
-fn build_test_wireguard_client(no_redirect: bool) -> Result<reqwest::Client, String> {
-    let mut builder = tls_client_builder()?.timeout(Duration::from_secs(HTTP_TIMEOUT_SECS));
-    if no_redirect {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
-    builder
-        .build()
-        .map_err(|e| format!("building test wireguard http client: {e}"))
-}
-
-/// Reuse one process-wide HTTP client so devserver polls and requests share keep-alive connection pools. Cloning the client shares its pool rather than opening an independent one. Memoize the build result, including TLS initialization failures, so every caller sees the same initialization outcome without repeated build attempts.
-///
-/// Mobile setup installs the stable proxy before any request. The builder refuses
-/// an earlier call, so initialization cannot silently cache a direct client.
-fn http_client() -> Result<reqwest::Client, String> {
-    #[cfg(test)]
-    if TEST_HTTP_PROXY.try_with(|_| ()).is_ok() {
-        return build_test_wireguard_client(false);
-    }
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            tls_client_builder()
-                .and_then(|builder| {
-                    builder
-                        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-                        .build()
-                        .map_err(|e| e.to_string())
-                })
-                .map_err(|e| format!("building devserver http client: {e}"))
+fn build_http_client() -> Result<reqwest::Client, String> {
+    tls_client_builder()
+        .and_then(|builder| {
+            builder
+                .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+                .build()
+                .map_err(reason_without_url)
         })
-        .clone()
+        .map_err(|e| format!("building devserver http client: {e}"))
 }
 
-/// The no-redirect twin of [`http_client`], under the same proxy order.
+/// Share the connection pool and memoize initialization failures. Mobile
+/// setup installs the stable proxy before any request. Only callers that
+/// opt in through [`send_with_redirects`] can follow a Location.
 fn http_client_no_redirect() -> Result<reqwest::Client, String> {
     #[cfg(test)]
     if TEST_HTTP_PROXY.try_with(|_| ()).is_ok() {
-        return build_test_wireguard_client(true);
+        return build_http_client();
     }
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            tls_client_builder()
-                .and_then(|builder| {
-                    builder
-                        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .map_err(|e| e.to_string())
-                })
-                .map_err(|e| format!("building devserver no-redirect http client: {e}"))
-        })
-        .clone()
+    CLIENT.get_or_init(build_http_client).clone()
 }
 
 /// The origin a connection's management API and tenant pages are served
@@ -940,9 +901,8 @@ pub async fn fetch_devserver_info(
     conn: &DevserverConn,
 ) -> Result<chan_server::devserver_api::DevserverInfo, String> {
     let origin = conn_base_origin(conn);
-    let resp = http_client()?
-        .get(format!("{origin}/api/devserver/info"))
-        .send()
+    let req = http_client_no_redirect()?.get(format!("{origin}/api/devserver/info"));
+    let resp = send_with_redirects(req, Duration::from_secs(HTTP_TIMEOUT_SECS))
         .await
         .map_err(|e| format!("reaching the devserver at {origin}: {e}"))?;
     let status = resp.status();
@@ -952,7 +912,10 @@ pub async fn fetch_devserver_info(
         ));
     }
     resp.json().await.map_err(|e| {
-        format!("the devserver at {origin} sent a health probe this app cannot read: {e}")
+        format!(
+            "the devserver at {origin} sent a health probe this app cannot read: {}",
+            e.without_url()
+        )
     })
 }
 
@@ -1217,7 +1180,7 @@ pub async fn discover_gateway(url: &str) -> Result<GatewayDiscovery, GatewayDisc
         .map_err(|e| {
             GatewayDiscoveryError::Transport(format!(
                 "checking chan-gateway discovery: {}",
-                crate::native_transfer::reason_without_url(e)
+                reason_without_url(e)
             ))
         })?;
     if !resp.status().is_success() {
@@ -1226,10 +1189,9 @@ pub async fn discover_gateway(url: &str) -> Result<GatewayDiscovery, GatewayDisc
             resp.status()
         )));
     }
-    let d = resp
-        .json::<RawGatewayDiscovery>()
-        .await
-        .map_err(|e| GatewayDiscoveryError::Other(format!("decoding gateway discovery: {e}")))?;
+    let d = resp.json::<RawGatewayDiscovery>().await.map_err(|e| {
+        GatewayDiscoveryError::Other(format!("decoding gateway discovery: {}", e.without_url()))
+    })?;
     validate_gateway_discovery(&normalized, d).map_err(Into::into)
 }
 
@@ -1521,7 +1483,7 @@ async fn request_gateway_entry(
     entry_target: Option<&GatewayEntryTarget>,
     path: &str,
 ) -> Result<GatewayEntryResponse, GatewayEntryError> {
-    let resp = http_client()
+    let resp = http_client_no_redirect()
         .map_err(GatewayEntryError::Other)?
         .post(mobile_entry_url)
         .bearer_auth(pat)
@@ -1533,15 +1495,20 @@ async fn request_gateway_entry(
         })
         .send()
         .await
-        .map_err(|e| GatewayEntryError::Other(format!("minting gateway entry URL: {e}")))?;
+        .map_err(|e| {
+            GatewayEntryError::Other(format!(
+                "minting gateway entry URL: {}",
+                reason_without_url(e)
+            ))
+        })?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.bytes().await.unwrap_or_default();
         return Err(classify_entry_error(status, &body));
     }
-    resp.json::<GatewayEntryResponse>()
-        .await
-        .map_err(|e| GatewayEntryError::Other(format!("decoding gateway entry: {e}")))
+    resp.json::<GatewayEntryResponse>().await.map_err(|e| {
+        GatewayEntryError::Other(format!("decoding gateway entry: {}", e.without_url()))
+    })
 }
 
 async fn gateway_entry(
@@ -1689,7 +1656,12 @@ async fn establish_gateway_session_from_entry(
         .form(&[("credential", entry.entry_credential.as_str())])
         .send()
         .await
-        .map_err(|e| format!("exchanging gateway entry credential: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "exchanging gateway entry credential: {}",
+                reason_without_url(e)
+            )
+        })?;
     gw.require_operation(epoch)?;
     if resp.status() != reqwest::StatusCode::SEE_OTHER {
         return Err(format!(
@@ -2135,7 +2107,7 @@ fn gateway_request_builder<T: Serialize + ?Sized>(
     session: &GatewaySession,
 ) -> Result<reqwest::RequestBuilder, String> {
     gw.require_access()?;
-    let builder = http_client()?
+    let builder = http_client_no_redirect()?
         .request(method.clone(), gateway_url(gw, path))
         .timeout(timeout);
     let builder = match body {
@@ -2156,8 +2128,8 @@ async fn gateway_request<T: Serialize + ?Sized>(
     let timeout = timeout.unwrap_or(Duration::from_secs(HTTP_TIMEOUT_SECS));
     let session = gateway_session(gw).await?;
     gw.require_operation(epoch)?;
-    let resp = gateway_request_builder(gw, &method, path, body, timeout, &session)?
-        .send()
+    let req = gateway_request_builder(gw, &method, path, body, timeout, &session)?;
+    let resp = send_with_redirects(req, timeout)
         .await
         .map_err(|e| format!("gateway {} {path}: {e}", method.as_str()))?;
     gw.require_operation(epoch)?;
@@ -2166,8 +2138,8 @@ async fn gateway_request<T: Serialize + ?Sized>(
     }
     let session = refresh_gateway_session_after(gw, &session.cookie_header).await?;
     gw.require_operation(epoch)?;
-    let response = gateway_request_builder(gw, &method, path, body, timeout, &session)?
-        .send()
+    let req = gateway_request_builder(gw, &method, path, body, timeout, &session)?;
+    let response = send_with_redirects(req, timeout)
         .await
         .map_err(|e| format!("gateway {} {path}: {e}", method.as_str()))?;
     gw.require_operation(epoch)?;
@@ -2182,19 +2154,19 @@ async fn raw_devserver_request<T: Serialize + ?Sized>(
     timeout: Option<Duration>,
     transport_label: &str,
 ) -> Result<reqwest::Response, String> {
-    let builder = http_client()?.request(method, url).bearer_auth(&conn.token);
+    let builder = http_client_no_redirect()?
+        .request(method, url)
+        .bearer_auth(&conn.token);
     let builder = match body {
         Some(body) => builder.json(body),
         None => builder,
     };
-    let builder = match timeout {
-        Some(timeout) => builder.timeout(timeout),
-        None => builder,
-    };
-    builder
-        .send()
-        .await
-        .map_err(|e| format!("{transport_label}: {e}"))
+    send_with_redirects(
+        builder,
+        timeout.unwrap_or(Duration::from_secs(HTTP_TIMEOUT_SECS)),
+    )
+    .await
+    .map_err(|e| format!("{transport_label}: {e}"))
 }
 
 async fn devserver_request<T: Serialize + ?Sized>(
@@ -2237,21 +2209,19 @@ pub(crate) async fn devserver_get_once(
             )?
             .send()
             .await
-            .map_err(|e| format!("gateway GET {path}: {e}"))?;
+            .map_err(|e| format!("gateway GET {path}: {}", reason_without_url(e)))?;
             gw.require_operation(epoch)?;
             Ok(response)
         }
         None => {
             let url = format!("{}{}", conn_base_origin(conn), path);
-            raw_devserver_request(
-                conn,
-                reqwest::Method::GET,
-                &url,
-                None::<&()>,
-                Some(timeout),
-                "devserver GET",
-            )
-            .await
+            http_client_no_redirect()?
+                .get(url)
+                .bearer_auth(&conn.token)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| format!("devserver GET: {}", reason_without_url(e)))
         }
     }
 }
@@ -2383,7 +2353,7 @@ pub async fn fetch_gateway_host_os(conn: &DevserverConn) -> Result<String, Strin
     let html = resp
         .text()
         .await
-        .map_err(|e| format!("reading gateway launcher shell: {e}"))?;
+        .map_err(|e| format!("reading gateway launcher shell: {}", e.without_url()))?;
     parse_host_os_meta(&html)
         .ok_or_else(|| "the launcher shell carries no host-os descriptor".to_string())
 }
@@ -2427,7 +2397,7 @@ pub async fn fetch_workspaces(conn: &DevserverConn) -> Result<Vec<DevserverWorks
         let entries = resp
             .json::<Vec<chan_server::LauncherWorkspace>>()
             .await
-            .map_err(|e| format!("decoding gateway workspaces: {e}"))?;
+            .map_err(|e| format!("decoding gateway workspaces: {}", e.without_url()))?;
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
             rows.push(row_from_launcher(conn, entry).await?);
@@ -2459,7 +2429,7 @@ pub async fn fetch_workspaces(conn: &DevserverConn) -> Result<Vec<DevserverWorks
     let entries = resp
         .json::<Vec<WorkspaceEntry>>()
         .await
-        .map_err(|e| format!("decoding devserver workspaces: {e}"))?;
+        .map_err(|e| format!("decoding devserver workspaces: {}", e.without_url()))?;
     entries
         .into_iter()
         .map(|e| row_from_entry(conn, e))
@@ -2492,7 +2462,7 @@ pub async fn fetch_local_color(conn: &DevserverConn) -> Result<Option<String>, S
     resp.json::<LocalColorResponse>()
         .await
         .map(|r| r.color)
-        .map_err(|e| format!("decoding {}: {e}", label.for_conn(conn)))
+        .map_err(|e| format!("decoding {}: {}", label.for_conn(conn), e.without_url()))
 }
 
 fn row_from_entry(
@@ -2635,7 +2605,7 @@ pub async fn fetch_library_windows(
     let rows = resp
         .json::<Vec<serde_json::Value>>()
         .await
-        .map_err(|e| format!("decoding {}: {e}", label.for_conn(conn)))?;
+        .map_err(|e| format!("decoding {}: {}", label.for_conn(conn), e.without_url()))?;
     Ok(decode_window_rows(
         devserver_id,
         "list",
@@ -2675,7 +2645,7 @@ pub async fn fetch_library_tmux(
     }
     resp.json::<Vec<chan_server::TmuxConnectionRecord>>()
         .await
-        .map_err(|e| format!("decoding {}: {e}", label.for_conn(conn)))
+        .map_err(|e| format!("decoding {}: {}", label.for_conn(conn), e.without_url()))
 }
 
 /// Mint a window on a connected devserver's library (`POST /api/library/windows`).
@@ -2723,9 +2693,13 @@ pub async fn mint_library_window_with_start(
     if !resp.status().is_success() {
         return Err(devserver_status_error(conn, resp, status_label).await);
     }
-    resp.json::<chan_server::WindowRecord>()
-        .await
-        .map_err(|e| format!("decoding {}: {e}", decode_label.for_conn(conn)))
+    resp.json::<chan_server::WindowRecord>().await.map_err(|e| {
+        format!(
+            "decoding {}: {}",
+            decode_label.for_conn(conn),
+            e.without_url()
+        )
+    })
 }
 
 fn library_window_path(window_id: &str, suffix: Option<&str>) -> Result<String, String> {
@@ -2871,7 +2845,13 @@ pub(crate) async fn discard_library_window_with_policy(
             let live = live_resp
                 .json::<LibraryWindowLiveTerminals>()
                 .await
-                .map_err(|e| format!("decoding {}: {e}", live_label.for_conn(conn)))?;
+                .map_err(|e| {
+                    format!(
+                        "decoding {}: {}",
+                        live_label.for_conn(conn),
+                        e.without_url()
+                    )
+                })?;
             match live.count {
                 Some(0) => format!(
                     "{}?if_no_live_terminals=true",
@@ -3192,10 +3172,12 @@ pub async fn set_workspace_on(
     if !on {
         return Ok(None);
     }
-    let entry = resp
-        .json::<WorkspaceEntry>()
-        .await
-        .map_err(|e| SetWorkspaceOnError::other(format!("decoding devserver workspace on: {e}")))?;
+    let entry = resp.json::<WorkspaceEntry>().await.map_err(|e| {
+        SetWorkspaceOnError::other(format!(
+            "decoding devserver workspace on: {}",
+            e.without_url()
+        ))
+    })?;
     let row = row_from_entry(conn, entry).map_err(SetWorkspaceOnError::other)?;
     Ok(Some(row))
 }
@@ -5404,6 +5386,113 @@ mod tests {
             name: "raw-box".into(),
             gateway: None,
         }
+    }
+
+    #[tokio::test]
+    async fn redirects_reselect_the_authenticated_proxy_but_single_gets_stop_at_the_first_hop() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::{any, post};
+
+        let (proxy, handle) = chan_wireguard::ConnectProxy::bind_authenticated(
+            Vec::new(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let sink = axum::Router::new().route(
+            "/finish",
+            post(|headers: HeaderMap, body: axum::body::Bytes| async move {
+                let leaked = [
+                    "authorization",
+                    "cookie",
+                    "x-chan-csrf",
+                    "proxy-authorization",
+                ]
+                .iter()
+                .any(|name| headers.contains_key(*name));
+                if leaked || body.as_ref() != b"{}" {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let (target, sink_task) = start_stub_server(sink).await;
+        // The absolute host with a trailing dot goes through the proxy.
+        let location = format!("http://localhost.:{}/finish", target.port());
+        let origin = axum::Router::new().route(
+            "/start",
+            any(move |headers: HeaderMap| {
+                let to = location.clone();
+                async move {
+                    assert!(!headers.contains_key("proxy-authorization"));
+                    assert!(
+                        headers.contains_key("authorization") || headers.contains_key("cookie")
+                    );
+                    axum::response::Redirect::temporary(&to)
+                }
+            }),
+        );
+        let (addr, origin_task) = start_stub_server(origin).await;
+        with_test_wireguard_http(&handle, async {
+            for conn in [
+                local_gateway_conn(addr, "csrf"),
+                local_raw_conn(addr, "raw"),
+            ] {
+                let first = devserver_get_once(&conn, "/start", Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                assert_eq!(first.status(), StatusCode::TEMPORARY_REDIRECT);
+                for (allow, expected) in [
+                    (false, StatusCode::FORBIDDEN),
+                    (true, StatusCode::NO_CONTENT),
+                ] {
+                    proxy.set_loopback_allowed(allow);
+                    let reply = devserver_request(
+                        &conn,
+                        reqwest::Method::POST,
+                        "/start",
+                        Some(&serde_json::json!({})),
+                        "redirect",
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(reply.status(), expected);
+                }
+            }
+        })
+        .await;
+        origin_task.abort();
+        sink_task.abort();
+    }
+
+    #[tokio::test]
+    async fn redirects_stop_after_ten_hops_without_exposing_the_request_url() {
+        use axum::http::{HeaderMap, StatusCode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if headers.contains_key("proxy-authorization") {
+                    return (StatusCode::BAD_REQUEST, [("location", "/")]);
+                }
+                (StatusCode::FOUND, [("location", "/next?redacted")])
+            }
+        });
+        let (addr, server) = start_stub_server(app).await;
+        let req = http_client_no_redirect()
+            .unwrap()
+            .get(format!("http://{addr}/?redacted"))
+            .header("proxy-authorization", "private");
+        let error = send_with_redirects(req, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "too many HTTP redirects");
+        assert_eq!(hits.load(Ordering::Relaxed), 11);
+        server.abort();
     }
 
     #[tokio::test]

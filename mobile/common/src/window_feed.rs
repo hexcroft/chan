@@ -161,7 +161,7 @@ async fn ws_connect_inner(
                 .map(|(ws, _)| ws)
         }
         Some(route) => {
-            let stream = crate::wireguard::connect_through(route.proxy, &route.host, route.port)
+            let stream = crate::wireguard::connect_through(route)
                 .await
                 .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
             tokio_tungstenite::client_async_tls_with_config(request, stream, None, Some(connector))
@@ -763,6 +763,46 @@ mod tests {
             next_reconnect_backoff(RECONNECT_BACKOFF_MAX),
             RECONNECT_BACKOFF_MAX
         );
+    }
+
+    #[tokio::test]
+    async fn watch_authenticates_only_the_outer_connect() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::response::IntoResponse;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/watch",
+            axum::routing::get(
+                |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| async move {
+                    if headers.contains_key(axum::http::header::PROXY_AUTHORIZATION) {
+                        return axum::http::StatusCode::BAD_REQUEST.into_response();
+                    }
+                    ws.on_upgrade(|_| async {})
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let fabric = crate::wireguard::Fabric::bind_for_mobile().await.unwrap();
+        let proxy = fabric.proxy_client();
+        let url = format!("ws://localhost.:{port}/watch");
+        crate::devserver::with_test_wireguard_http(proxy, async {
+            let error = ws_connect(url.as_str().into_client_request().unwrap())
+                .await
+                .expect_err("the listener has not been proved")
+                .to_string();
+            assert!(error.contains("answered 403"));
+            assert!(!error.contains(proxy.password()));
+            assert!(!error.contains(proxy.authorization()));
+            fabric.set_proxy_loopback_allowed(true);
+            ws_connect(url.as_str().into_client_request().unwrap())
+                .await
+                .expect("watch handshake through authenticated CONNECT");
+        })
+        .await;
+        server.abort();
     }
 
     #[tokio::test(start_paused = true)]

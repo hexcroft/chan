@@ -10,13 +10,16 @@ pub(crate) fn require_supported_version(major: isize) -> Result<(), String> {
 ///
 /// Older supported iOS versions cannot proxy WebKit traffic. They must refuse
 /// WireGuard connections rather than opening a protected origin directly.
-pub(crate) fn install(addr: SocketAddr) -> Result<(), String> {
+pub(crate) fn install(addr: SocketAddr, username: &str, password: &str) -> Result<(), String> {
     if !addr.ip().is_loopback() || addr.port() == 0 {
         return Err("the WebView proxy must use a loopback address and nonzero port".into());
     }
+    if username.is_empty() || password.is_empty() {
+        return Err("the WebView proxy requires credentials".into());
+    }
     #[cfg(target_os = "ios")]
     {
-        ios::install(addr)
+        ios::install(addr, username, password)
     }
     #[cfg(not(target_os = "ios"))]
     Err("the iOS WebView proxy is unavailable on this platform".into())
@@ -35,12 +38,14 @@ mod ios {
 
     type Endpoint = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut AnyObject;
     type Proxy = unsafe extern "C" fn(*mut AnyObject, *mut c_void) -> *mut AnyObject;
+    type Credentials = unsafe extern "C" fn(*mut AnyObject, *const c_char, *const c_char);
     type Failover = unsafe extern "C" fn(*mut AnyObject, bool);
 
     struct Network {
         endpoint: Endpoint,
         proxy: Proxy,
         failover: Failover,
+        credentials: Credentials,
     }
 
     unsafe extern "C" {
@@ -69,7 +74,17 @@ mod ios {
                     unsafe { dlsym(handle, c"nw_proxy_config_create_http_connect".as_ptr()) };
                 let failover =
                     unsafe { dlsym(handle, c"nw_proxy_config_set_failover_allowed".as_ptr()) };
-                if endpoint.is_null() || proxy.is_null() || failover.is_null() {
+                let credentials = unsafe {
+                    dlsym(
+                        handle,
+                        c"nw_proxy_config_set_username_and_password".as_ptr(),
+                    )
+                };
+                if endpoint.is_null()
+                    || proxy.is_null()
+                    || failover.is_null()
+                    || credentials.is_null()
+                {
                     return Err("the system lacks the WebView CONNECT proxy APIs".into());
                 }
                 // SAFETY: these public Network.framework symbols have the
@@ -78,6 +93,7 @@ mod ios {
                     Network {
                         endpoint: std::mem::transmute::<*mut c_void, Endpoint>(endpoint),
                         proxy: std::mem::transmute::<*mut c_void, Proxy>(proxy),
+                        credentials: std::mem::transmute::<*mut c_void, Credentials>(credentials),
                         failover: std::mem::transmute::<*mut c_void, Failover>(failover),
                     }
                 })
@@ -86,7 +102,7 @@ mod ios {
             .map_err(Clone::clone)
     }
 
-    pub(super) fn install(addr: SocketAddr) -> Result<(), String> {
+    pub(super) fn install(addr: SocketAddr, username: &str, password: &str) -> Result<(), String> {
         let _main = MainThreadMarker::new()
             .ok_or_else(|| "the WebView proxy must be installed on the main thread".to_string())?;
         super::require_supported_version(
@@ -119,7 +135,17 @@ mod ios {
             ))
         }
         .ok_or_else(|| "creating the WebView CONNECT proxy".to_string())?;
-        unsafe { (network.failover)(Retained::as_ptr(&proxy).cast_mut(), false) };
+        let username = CString::new(username).map_err(|_| "invalid proxy username")?;
+        let password = CString::new(password).map_err(|_| "invalid proxy password")?;
+        // SAFETY: the retained HTTP configuration owns copies of both strings.
+        unsafe {
+            (network.credentials)(
+                Retained::as_ptr(&proxy).cast_mut(),
+                username.as_ptr(),
+                password.as_ptr(),
+            );
+            (network.failover)(Retained::as_ptr(&proxy).cast_mut(), false);
+        }
         let proxies = NSArray::from_retained_slice(&[proxy]);
         // SAFETY: checked public setter, on the main thread, with an NSArray
         // of nw_proxy_config objects. Direct fallback remains disabled.
@@ -392,9 +418,18 @@ mod tests {
             "127.0.0.1:0",
             "[::1]:0",
         ] {
-            assert!(install(addr.parse().unwrap())
+            assert!(install(addr.parse().unwrap(), "chan", "fixture")
                 .unwrap_err()
                 .contains("loopback"));
+        }
+    }
+
+    #[test]
+    fn refuses_missing_proxy_credentials() {
+        for (user, password) in [("", "fixture"), ("chan", "")] {
+            assert!(install("127.0.0.1:8080".parse().unwrap(), user, password)
+                .unwrap_err()
+                .contains("credentials"));
         }
     }
 
@@ -402,7 +437,7 @@ mod tests {
     #[test]
     fn unsupported_platform_refuses_a_valid_proxy() {
         for addr in ["127.0.0.1:8080", "[::1]:8080"] {
-            assert!(install(addr.parse().unwrap())
+            assert!(install(addr.parse().unwrap(), "chan", "fixture")
                 .unwrap_err()
                 .contains("unavailable"));
         }

@@ -1616,7 +1616,7 @@ async fn revoke_inner(identity_origin: &str, secret: &str) -> Result<Revoked, St
             builder
                 .timeout(Duration::from_secs(REVOKE_TIMEOUT_SECS))
                 .build()
-                .map_err(|e| e.to_string())
+                .map_err(crate::native_transfer::reason_without_url)
         })
         .map_err(|e| format!("building revoke http client: {e}"))?;
     let resp = client
@@ -1624,7 +1624,12 @@ async fn revoke_inner(identity_origin: &str, secret: &str) -> Result<Revoked, St
         .bearer_auth(secret)
         .send()
         .await
-        .map_err(|e| format!("revoking the token: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "revoking the token: {}",
+                crate::native_transfer::reason_without_url(e)
+            )
+        })?;
     // Exactly the route's answer counts. An identity without the route
     // answers its SPA fallback (200 and a page) to any path, which revoked
     // nothing.
@@ -1737,15 +1742,15 @@ async fn redeem_inner(
             builder
                 .timeout(Duration::from_secs(REDEEM_TIMEOUT_SECS))
                 .build()
-                .map_err(|e| e.to_string())
+                .map_err(crate::native_transfer::reason_without_url)
         })
         .map_err(|e| format!("building redeem http client: {e}"))?;
-    let resp = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("redeeming sign-in code: {e}"))?;
+    let resp = client.post(&url).json(&body).send().await.map_err(|e| {
+        format!(
+            "redeeming sign-in code: {}",
+            crate::native_transfer::reason_without_url(e)
+        )
+    })?;
     let status = resp.status();
     if status == reqwest::StatusCode::GONE {
         return Err(
@@ -1757,10 +1762,12 @@ async fn redeem_inner(
     if !status.is_success() {
         return Err(format!("redeeming sign-in code: the gateway answered HTTP {status}").into());
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("reading redeemed token: {e}"))?;
+    let body = resp.bytes().await.map_err(|e| {
+        format!(
+            "reading redeemed token: {}",
+            crate::native_transfer::reason_without_url(e)
+        )
+    })?;
     decode_redeemed(&body)
 }
 
