@@ -305,14 +305,11 @@ async fn android_tunnel_proxy_routes_and_retirement_fail_closed() {
     });
     let client = Tunnel::start(client_config(&client_secret, &peer_public, endpoint))
         .expect("client tunnel");
-    let proxy = Arc::new(
-        ConnectProxy::bind_routed_with_loopback_bypass(
-            Vec::new(),
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-        )
-        .await
-        .expect("local CONNECT proxy"),
-    );
+    let (proxy, access) =
+        ConnectProxy::bind_authenticated(Vec::new(), SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("local CONNECT proxy");
+    let proxy = Arc::new(proxy);
     let protected = ProtectedDestinations {
         hosts: vec!["*.p1.wg-e2e.invalid".into()],
         networks: Vec::new(),
@@ -334,8 +331,13 @@ async fn android_tunnel_proxy_routes_and_retirement_fail_closed() {
         .unwrap()
         .wait()
         .await;
+    let endpoint = format!("http://{}", access.address());
+    let rule = reqwest::Proxy::custom(move |_| Some(endpoint.clone()))
+        .basic_auth(access.username(), access.password());
     let http = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://{}", proxy.local_addr())).unwrap())
+        .no_proxy()
+        .proxy(rule)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
