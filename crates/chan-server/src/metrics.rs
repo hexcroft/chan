@@ -544,12 +544,24 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Mete
     }
 }
 
+impl MeteredListener {
+    async fn accept_tcp(&mut self) -> (tokio::net::TcpStream, std::net::SocketAddr) {
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        // A document update and its acknowledgement are separate writes.
+        // Waiting for a delayed TCP ACK here stalls the next edit.
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::warn!(%error, "cannot disable Nagle on accepted TCP stream");
+        }
+        (stream, addr)
+    }
+}
+
 impl axum::serve::Listener for MeteredListener {
     type Io = chan_metrics::MeteredIo<tokio::net::TcpStream>;
     type Addr = std::net::SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (stream, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        let (stream, addr) = self.accept_tcp().await;
         (
             chan_metrics::MeteredIo::new(stream, &chan_metrics::NETWORK),
             addr,
@@ -564,6 +576,20 @@ impl axum::serve::Listener for MeteredListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn metered_tcp_sends_small_frames_without_delay() {
+        let mut listener = MeteredListener(
+            tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap(),
+        );
+        let _client = tokio::net::TcpStream::connect(listener.0.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept_tcp().await;
+        assert!(stream.nodelay().unwrap());
+    }
 
     #[test]
     fn rates_handle_warmup_resets_and_real_intervals() {
