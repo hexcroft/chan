@@ -615,8 +615,8 @@ function runCollect(
     writeFileSync(path.join(assetDir, name), body);
     const asset = {
       name,
-      url: `https://api.github.com/repos/fiorix/chan/releases/assets/${encodeURIComponent(name)}`,
-      browser_download_url: `https://github.com/fiorix/chan/releases/download/${releaseTag}/${encodeURIComponent(name)}`,
+      url: `https://api.github.com/repos/hexcroft/chan/releases/assets/${encodeURIComponent(name)}`,
+      browser_download_url: `https://github.com/hexcroft/chan/releases/download/${releaseTag}/${encodeURIComponent(name)}`,
     };
     if (digestNames.has(name)) asset.digest = `sha256:${digestFor(releaseTag, name)}`;
     release.assets.push(asset);
@@ -666,8 +666,8 @@ function buildReleaseObject({ releaseVersion, prerelease = false, draft = false,
     if (omitSet.has(name)) continue;
     const asset = {
       name,
-      url: `https://api.github.com/repos/fiorix/chan/releases/assets/${encodeURIComponent(name)}`,
-      browser_download_url: `https://github.com/fiorix/chan/releases/download/${releaseTag}/${encodeURIComponent(name)}`,
+      url: `https://api.github.com/repos/hexcroft/chan/releases/assets/${encodeURIComponent(name)}`,
+      browser_download_url: `https://github.com/hexcroft/chan/releases/download/${releaseTag}/${encodeURIComponent(name)}`,
     };
     if (name.endsWith(".sig")) {
       writeFileSync(path.join(assetDir, name), "fixture-updater-signature\n");

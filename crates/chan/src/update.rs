@@ -1635,19 +1635,19 @@ mod tests {
     {
       "target":"x86_64-unknown-linux-musl",
       "asset":"chan-x86_64-unknown-linux-musl.tar.gz",
-      "url":"https://github.com/fiorix/chan/releases/download/v0.97.0/chan-x86_64-unknown-linux-musl.tar.gz",
+      "url":"https://github.com/hexcroft/chan/releases/download/v0.97.0/chan-x86_64-unknown-linux-musl.tar.gz",
       "sha256":"DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF"
     },
     {
       "target":"aarch64-apple-darwin",
       "asset":"chan-aarch64-apple-darwin.tar.gz",
-      "url":"https://github.com/fiorix/chan/releases/download/v0.97.0/chan-aarch64-apple-darwin.tar.gz",
+      "url":"https://github.com/hexcroft/chan/releases/download/v0.97.0/chan-aarch64-apple-darwin.tar.gz",
       "sha256":"cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe"
     },
     {
       "target":"x86_64-pc-windows-msvc",
       "asset":"chan-x86_64-pc-windows-msvc.zip",
-      "url":"https://github.com/fiorix/chan/releases/download/v0.97.0/chan-x86_64-pc-windows-msvc.zip",
+      "url":"https://github.com/hexcroft/chan/releases/download/v0.97.0/chan-x86_64-pc-windows-msvc.zip",
       "sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     }
   ]
@@ -1792,7 +1792,7 @@ mod tests {
             CliTargetAsset {
                 target: "x86_64-unknown-linux-musl".into(),
                 asset: "chan-x86_64-unknown-linux-musl.tar.gz".into(),
-                url: "https://github.com/fiorix/chan/releases/download/v0.97.0/chan-x86_64-unknown-linux-musl.tar.gz".into(),
+                url: "https://github.com/hexcroft/chan/releases/download/v0.97.0/chan-x86_64-unknown-linux-musl.tar.gz".into(),
                 sha256: "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF".into(),
             }
         );

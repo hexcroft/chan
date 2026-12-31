@@ -1164,7 +1164,7 @@ def check_workflow_contract() -> None:
             f"\n          PACKAGE: {package}\n",
             f"POSTED_AT: ${{{{ needs.{trigger_name}.outputs.posted_at }}}}",
             f"WEBHOOK_PRESENT: ${{{{ needs.{trigger_name}.outputs.webhook_present }}}}",
-            "CANONICAL: ${{ contains(fromJSON('[\"fiorix/chan\",\"hexcroft/chan\"]'), github.repository) }}",
+            "CANONICAL: ${{ github.repository == 'hexcroft/chan' }}",
             "run: packaging/distros/copr/verify-copr-publication.sh",
         ):
             require(

@@ -1683,7 +1683,7 @@ mod tests {
                 report_schema_version: Some(1),
             },
             scm: Some(ScmIdentity {
-                remotes: vec!["github.com/fiorix/chan".into()],
+                remotes: vec!["github.com/hexcroft/chan".into()],
                 head: Some("abc".into()),
             }),
             included_subtrees: INCLUDED_SUBTREES.iter().map(|s| (*s).into()).collect(),
@@ -2388,16 +2388,16 @@ mod tests {
     #[test]
     fn git_remote_normalization_covers_github_forms() {
         assert_eq!(
-            normalize_git_remote("https://github.com/fiorix/chan.git").unwrap(),
-            "github.com/fiorix/chan",
+            normalize_git_remote("https://github.com/hexcroft/chan.git").unwrap(),
+            "github.com/hexcroft/chan",
         );
         assert_eq!(
-            normalize_git_remote("git@github.com:fiorix/chan.git").unwrap(),
-            "github.com/fiorix/chan",
+            normalize_git_remote("git@github.com:hexcroft/chan.git").unwrap(),
+            "github.com/hexcroft/chan",
         );
         assert_eq!(
-            normalize_git_remote("ssh://git@github.com/fiorix/chan.git").unwrap(),
-            "github.com/fiorix/chan",
+            normalize_git_remote("ssh://git@github.com/hexcroft/chan.git").unwrap(),
+            "github.com/hexcroft/chan",
         );
         assert_eq!(
             normalize_git_remote("https://example.com/acme/repo.git").unwrap(),
@@ -2416,16 +2416,16 @@ mod tests {
             git.join("config"),
             br#"
 [remote "origin"]
-    url = git@github.com:fiorix/chan.git
+    url = git@github.com:hexcroft/chan.git
 [remote "mirror"]
-    url = https://github.com/fiorix/chan.git
+    url = https://github.com/hexcroft/chan.git
 "#,
         )
         .unwrap();
 
         let scm = detect_scm_identity(root.path()).unwrap();
         assert_eq!(scm.head.as_deref(), Some("abc123"));
-        assert_eq!(scm.remotes, vec!["github.com/fiorix/chan"]);
+        assert_eq!(scm.remotes, vec!["github.com/hexcroft/chan"]);
     }
 
     /// An import without `rescan` leaves the sidecars on the archive's

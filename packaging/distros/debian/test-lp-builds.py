@@ -19,10 +19,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "lp-builds.sh"
 API = "https://api.launchpad.net/1.0"
-ARCHIVE = f"{API}/~fiorix/+archive/ubuntu/chan"
-PUBLICATION = f"{ARCHIVE}/+sourcepub/18924332"
 VERSION = "0.124.0-1~noble1"
 FIXTURE = json.loads((HERE / "lp-builds-fixture.json").read_text())
+ARCHIVE = FIXTURE["entries"][0]["archive_link"]
+PUBLICATION = FIXTURE["entries"][0]["current_source_publication_link"]
+RECORDED_OWNER = ARCHIVE.removeprefix(f"{API}/~").removesuffix("/+archive/ubuntu/chan")
 SOURCES = {"start": 0, "total_size": 1, "entries": [{
     "source_package_name": "chan", "source_package_version": VERSION,
     "distro_series_link": f"{API}/ubuntu/noble", "status": "Published", "self_link": PUBLICATION,
@@ -64,7 +65,7 @@ def build_request(response: object) -> dict:
 class LaunchpadBuildTests(unittest.TestCase):
     def run_reader(self, requests: list[dict], expected: int, stdout: str | None = None,
                    arguments: list[str] | None = None, *,
-                   ppa: str | None = "ppa:fiorix/chan") -> subprocess.CompletedProcess[str]:
+                   ppa: str | None = f"ppa:{RECORDED_OWNER}/chan") -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "curl").write_text(STUB)

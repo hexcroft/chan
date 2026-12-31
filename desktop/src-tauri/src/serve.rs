@@ -5123,7 +5123,7 @@ mod tests {
 
     #[test]
     fn a_local_window_title_names_this_machine_and_the_workspace_folder() {
-        let root = "/home/hacker/dev/github.com/fiorix/chan";
+        let root = "/home/hacker/dev/github.com/hexcroft/chan";
         let mut workspace = titled_record(WindowKind::Workspace, Some(root), 1);
         assert_eq!(
             watched_window_title(&workspace, None),
