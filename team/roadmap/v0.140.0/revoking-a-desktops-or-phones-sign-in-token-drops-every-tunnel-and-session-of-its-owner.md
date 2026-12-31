@@ -1,6 +1,6 @@
 # Revoking a desktop's or phone's sign-in token drops every tunnel and session of its owner
 
-Status: accepted for v0.140.0 by the owner on 2026-12-09, as a row of its own beside [revoking one access token drops every tunnel and browser session of its owner](../done/revoking-one-access-token-drops-every-tunnel-and-browser-session-of-its-owner.md), to keep v0.139.0 lean ("let's do b but let's then move this as an item to v0.140 and we keep v0.139 lean"); not started. It ships in a gateway release.
+Status: built and landed on local `main` at `d11261509` (merged from `010df0971`); accepted for v0.140.0 by the owner on 2026-12-09 as a row of its own beside [revoking one access token drops every tunnel and browser session of its owner](../done/revoking-one-access-token-drops-every-tunnel-and-browser-session-of-its-owner.md). It ships in a gateway release.
 
 ## What is there now
 
@@ -34,4 +34,13 @@ The rule the v0.139.0 row sets for devserver tokens, applied to sign-in tokens: 
 3. The durable cut alone, with the first cut failed or skipped, gives the same result once it settles.
 4. A session opened before the change survives a token revoke and ends at its expiry.
 
-Next: design.
+## Implementation and verification
+
+Landed across the gateway workspace (`gateway-common`, `devserver-control-proto`, `devserver-control`, `devserver-proxy`, `identity`, `profile`), SQLx migration `0021_token_revocation.sql`, and gateway packaging (`EXPECTED_SQLX_MIGRATION=21` across all 10 pin sites plus rolling-upgrade docs), with zero root-workspace or desktop/mobile client changes:
+
+- `devserver_gate::Claims` (v1) carries optional non-nil `token_id` on client entries (`None` on browser entries, keeping N-1 verification compatible); `devserver-control-proto::BrowserSessionRow` carries optional non-nil `token_id` while keeping it off public `BrowserSessionView`, and `SessionRevocation::Token` revokes by `(subject_user_id, token_id)` across all devserver owners under `AdminScope::{Operator, Identity, Profile}` with full-fleet confirmation.
+- `devserver-proxy` tracks `(principal, token_id)` across sessions and extension bindings, rechecks entry expiry under lock with uniform 404 on late expiry, retains undrained cancelled tombstones against LRU eviction and expiry cleanup, and leaves browser sessions, sibling tokens, and legacy `token_id: None` sessions untouched by token-only cuts.
+- Shared `classify_token_revocation` narrows only `{desktop.account, desktop.connect, mobile.account}` (and mixed `+ tunnel`) and fails closed on empty, null, unknown, or corrupt-hash inputs; `profile` reserves `kind = 'token'` jobs (41 s settlement, 150 s mixed settlement, account-delete deferral/wakeup), clears `api_tokens.give_back_pending` atomically across direct revokes and its 1 s rotating-cursor `SKIP LOCKED` sweeper, and gates the extended JSON cut response behind strict single-header `X-Chan-Token-Cut: 1`.
+- Verified with warnings-denied gateway fmt/clippy/doc/build/tests (649 passed, 0 failed, 1 existing ignored), 19 isolated mutations plus 12 independent security mutations killed by assertion, `make gateway-packaging-isolation-test`, Kubernetes/Compose manifest checks, `make shell-check`, PostgreSQL 18.6 `make gateway-database-roles-test` (68 privileges / 30 objects), live PostgreSQL 18.6 `0020 -> 0021` upgrade preserving legacy rows with 18 expected constraint rejections, and all 11 PostgreSQL 18.6 integration test targets (`317/317` passed, `0` failed, `0` ignored, including `profile-api` `106/106` with all 5 `token_revocation` cases and `identity-tokens` `22/22`). PostgreSQL 16 stays covered by Gateway CI.
+
+Next: landed.
