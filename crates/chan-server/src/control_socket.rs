@@ -51,7 +51,7 @@ pub use chan_shell::{ControlRequest, ControlResponse};
 use crate::routes::transfer::TransferRoot;
 use chan_shell::{
     submit_writes, PaneOp, PastePrefer, ServeKind, SubmitAgent, SurveyReply, SurveySpec,
-    TabDestination, TeamOp, MAX_CLIPBOARD_BYTES, MAX_CONTROL_REQUEST_BYTES,
+    TabDestination, TeamOp, VncTarget, MAX_CLIPBOARD_BYTES, MAX_CONTROL_REQUEST_BYTES,
     MAX_TERMINAL_WRITE_BYTES,
 };
 
@@ -111,6 +111,12 @@ pub(crate) enum WindowCommand {
     },
     OpenGraphLink {
         link: String,
+        focus: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        destination: Option<TabDestination>,
+    },
+    OpenVnc {
+        target: VncTarget,
         focus: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         destination: Option<TabDestination>,
@@ -1505,6 +1511,24 @@ where
                 }),
             )
             .await
+        }
+        ControlRequest::OpenVnc {
+            window_id,
+            target,
+            destination,
+            focus,
+        } => {
+            if let Err(message) = require_window_id(&window_id) {
+                return ControlResponse::Error { message };
+            }
+            into_response(open_vnc(
+                &window_id,
+                target,
+                destination,
+                focus,
+                session_registry,
+                events_tx,
+            ))
         }
         ControlRequest::OpenGraph {
             window_id,
@@ -5130,6 +5154,36 @@ pub(crate) fn open_graph_link(
         events_tx,
     )?;
     Ok("graph link request queued".into())
+}
+
+/// Queue a new VNC client tab in `window_id` for a validated `vnc://` or
+/// `vnc+unix://` target. Works on workspace and standalone terminal tenants
+/// alike.
+pub(crate) fn open_vnc(
+    window_id: &str,
+    target: VncTarget,
+    destination: Option<TabDestination>,
+    focus: bool,
+    session_registry: &SessionRegistry,
+    events_tx: &broadcast::Sender<String>,
+) -> Result<String, String> {
+    target.validate()?;
+    #[cfg(not(unix))]
+    if matches!(target, VncTarget::Unix { .. }) {
+        return Err("Unix domain socket VNC targets are only supported on Unix hosts".into());
+    }
+    let label = target.display_label();
+    send_window_command_if_live(
+        session_registry,
+        window_id,
+        WindowCommand::OpenVnc {
+            target,
+            focus,
+            destination,
+        },
+        events_tx,
+    )?;
+    Ok(format!("vnc request queued for {label}"))
 }
 
 /// The tab options of a `cs terminal new` request, shared by the workspace and
@@ -10507,6 +10561,41 @@ mod tests {
             .expect("window command json");
         assert_eq!(frame["command"], "open_graph_link");
         assert_eq!(frame["link"], link);
+        assert_eq!(frame["focus"], true);
+    }
+
+    #[test]
+    fn open_vnc_queues_tcp_target_and_runs_on_standalone_terminal() {
+        let (tx, mut rx) = broadcast::channel(4);
+        let (session_registry, _guard) = live_window("window-a");
+        let target = VncTarget::Tcp {
+            host: "127.0.0.1".into(),
+            port: 5901,
+        };
+        assert_eq!(
+            terminal_tenant_refusal(
+                &ControlRequest::OpenVnc {
+                    window_id: "window-a".into(),
+                    target: target.clone(),
+                    focus: true,
+                    destination: None,
+                },
+                ControlTenant::TerminalOnly,
+                false,
+            ),
+            None
+        );
+
+        let message =
+            open_vnc("window-a", target, None, true, &session_registry, &tx).expect("open vnc");
+
+        assert_eq!(message, "vnc request queued for 127.0.0.1:5901");
+        let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
+            .expect("window command json");
+        assert_eq!(frame["command"], "open_vnc");
+        assert_eq!(frame["target"]["kind"], "tcp");
+        assert_eq!(frame["target"]["host"], "127.0.0.1");
+        assert_eq!(frame["target"]["port"], 5901);
         assert_eq!(frame["focus"], true);
     }
 

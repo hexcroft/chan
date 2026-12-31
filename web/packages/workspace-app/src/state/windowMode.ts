@@ -22,6 +22,13 @@ export const TERMINAL_ONLY_COMMANDS: ReadonlySet<string> = new Set<string>([
   "app.pane.flip",
   "app.terminal.toggle",
   "app.dashboard.open",
+  "app.vnc.open",
+  "app.vnc.reconnect",
+  "app.vnc.ctrlAltDel",
+  "app.vnc.paste",
+  "app.vnc.keyBar",
+  "app.vnc.scale",
+  "app.vnc.viewOnly",
   "app.terminal.broadcastToggle",
   "app.pane.next",
   "app.pane.prev",
@@ -59,6 +66,7 @@ export const TERMINAL_ONLY_COMMANDS: ReadonlySet<string> = new Set<string>([
 export const CONTROL_TERMINAL_BLOCKED: ReadonlySet<string> = new Set<string>([
   "app.terminal.toggle",
   "app.dashboard.open",
+  "app.vnc.open",
   "app.pane.splitRight",
   "app.pane.splitDown",
 ]);

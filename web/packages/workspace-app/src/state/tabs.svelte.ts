@@ -62,6 +62,13 @@ import {
 } from "../terminal/keymap";
 import { isMobileTouchHost } from "../terminal/mobileKeyboard";
 import type { SubmitAgent } from "../terminal/submitMode";
+import {
+  DEFAULT_VNC_PORT,
+  validateVncTarget,
+  vncTabShortLabel,
+  vncTargetUri,
+  type VncTarget,
+} from "../vnc/target";
 import { notify, statusShows } from "./notify.svelte";
 import {
   isRichPromptToolbarOpen,
@@ -867,6 +874,27 @@ export type ExtensionTab = {
   extensionId: string;
 };
 
+/// VNC client tab backed by `chan-server`'s `/api/vnc/ws` bridge. Passwords
+/// are never stored on the tab or persisted to layouts.
+export type VncTab = {
+  kind: "vnc";
+  id: string;
+  title: string;
+  target: VncTarget;
+  scaleMode: "fit" | "actual";
+  viewOnly: boolean;
+  keyBarOpen: boolean;
+};
+
+export type OpenVncOptions = {
+  title?: string;
+  side?: PaneSide;
+  focus?: boolean;
+  scaleMode?: "fit" | "actual";
+  viewOnly?: boolean;
+  keyBarOpen?: boolean;
+};
+
 /// Stable slot ids are persisted in layouts and accepted by cs. Display order
 /// is separate so inserting a page does not reinterpret saved cursors.
 export const DASHBOARD_SLOT_LABELS = ["Workspace", "Search", "About", "Metrics"] as const;
@@ -927,7 +955,8 @@ export type Tab =
   | GraphTab
   | BrowserTab
   | DashboardTab
-  | ExtensionTab;
+  | ExtensionTab
+  | VncTab;
 
 type ClosedTab = {
   paneId: string;
@@ -1002,6 +1031,7 @@ export function tabLabel(t: Tab, ctx?: BrowserLabelCtx): string {
   if (t.kind === "browser") return browserTabLabel(t, ctx);
   if (t.kind === "dashboard") return t.title;
   if (t.kind === "extension") return t.title;
+  if (t.kind === "vnc") return privacy.enabled ? "VNC" : t.title;
   const p = t.path;
   if (!p) return p;
   return basename(p);
@@ -1119,6 +1149,7 @@ export function tabTooltip(t: Tab): string {
   }
   if (t.kind === "dashboard") return t.title;
   if (t.kind === "extension") return `${t.title} (${t.extensionId})`;
+  if (t.kind === "vnc") return privacy.enabled ? "VNC" : vncTargetUri(t.target);
   // A draft's tab is named as a person reads it, never by its client path.
   return displayPath(t.path);
 }
@@ -7114,6 +7145,7 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   indexingCollapsed: "carry",
   keyboardProtocol: "carry",
   keyboardProtocolGeneration: "carry",
+  keyBarOpen: "carry",
   kind: "carry",
   loading: "carry",
   mode: "carry",
@@ -7127,6 +7159,8 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   profile: "carry",
   queueDepth: "carry",
   programStatus: "carry",
+  scaleMode: "carry",
+  target: "carry",
   terminalProgram: "carry",
   tmuxConsent: "carry",
   tmuxPane: "carry",
@@ -7137,6 +7171,7 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   refusedUnwritten: "carry",
   unresolvedLivePush: "carry",
   unresolvedLiveSave: "carry",
+  viewOnly: "carry",
   richPromptCaret: "carry",
   richPromptDraftPath: "carry",
   richPromptHeight: "carry",
@@ -7268,6 +7303,10 @@ function cloneTab(src: Tab): Tab {
     return clone;
   }
   if (clone.kind === "extension") return clone;
+  if (clone.kind === "vnc") {
+    clone.target = { ...clone.target };
+    return clone;
+  }
   if (clone.fileMissing) clone.fileMissing = { ...clone.fileMissing };
   if (clone.slidePreview) clone.slidePreview = { ...clone.slidePreview };
   if (clone.caret) clone.caret = { ...clone.caret };
@@ -8006,6 +8045,41 @@ export function openDashboardInPane(
 
 export function openDashboardInActivePane(opts?: OpenDashboardOptions): boolean {
   return openDashboardInPane(layout.activePaneId, opts);
+}
+
+/// Open a new individual VNC client tab in `paneId`. Every call creates an
+/// independent tab (never reusing an existing tab for the same target) so tabs
+/// can be arranged and dragged independently. Refuses tmux panes, which draw no
+/// tab strip.
+export function openVncInPane(
+  paneId: string,
+  target: VncTarget,
+  opts?: OpenVncOptions,
+): VncTab | null {
+  const valid = validateVncTarget(target);
+  if (!valid) return null;
+  const node = layout.nodes[paneId];
+  if (!node || node.kind !== "leaf" || paneShowsTmux(node)) return null;
+  const side = opts?.side ?? paneSide(node);
+  const tab: VncTab = {
+    kind: "vnc",
+    id: id("vnc"),
+    title: opts?.title?.trim() || vncTabShortLabel(valid),
+    target: valid,
+    scaleMode: opts?.scaleMode === "actual" ? "actual" : "fit",
+    viewOnly: opts?.viewOnly === true,
+    keyBarOpen: opts?.keyBarOpen ?? true,
+  };
+  mutablePaneTabs(node, side).push(tab);
+  placeCreatedTab(node, side, tab.id, opts?.focus);
+  return tab;
+}
+
+export function openVncInActivePane(
+  target: VncTarget,
+  opts?: OpenVncOptions,
+): VncTab | null {
+  return openVncInPane(layout.activePaneId, target, opts);
 }
 
 /// Open a local extension inside the named pane. The caller passes only stable
@@ -11042,7 +11116,7 @@ export function dirtyPaths(): Set<string> {
 //   a: active tab in this pane (one per pane)
 //   f: focused pane (one per layout)
 export type SerTab = {
-  k?: "f" | "b" | "s" | "g" | "h" | "t" | "d" | "x";
+  k?: "f" | "b" | "s" | "g" | "h" | "t" | "d" | "x" | "v";
   p?: string;
   /// The lifetime id of the draft `p` is a path of. Present for a draft's
   /// file alone, whose `p` is then the server's draft path.
@@ -11186,6 +11260,13 @@ export type SerTab = {
   /// Stable extension id. The authenticated entry URL is intentionally never
   /// serialized; it is resolved from the process-local catalog after restore.
   xi?: string;
+  /// VNC tab target and view options. Credentials are never serialized.
+  vh?: string;
+  vp?: number;
+  vu?: string;
+  vs?: "a";
+  vo?: 1;
+  vk?: 0;
 };
 export type SerFocusColor = "b" | "o" | "g" | "p" | "y";
 export type SerHybridTheme = "d" | "l";
@@ -11258,6 +11339,7 @@ export const paneModeConflictFieldSets = {
     },
     d: { included: ["k", "a"], excluded: ["cs", "ds", "ar", "dsi", "de", "dc", "iw"] },
     x: { included: ["k", "a", "xi"], excluded: ["n"] },
+    v: { included: ["k", "a", "vh", "vp", "vu"], excluded: ["vs", "vo", "vk", "n"] },
   },
 } as const;
 
@@ -11285,6 +11367,15 @@ function paneModeIncludedTabFieldEqual(
   if (field === "di") return (baseline.di ?? "") === (incoming.di ?? "");
   if (field === "xi") {
     return (baseline.xi?.trim() ?? "") === (incoming.xi?.trim() ?? "");
+  }
+  if (field === "vh") {
+    return (baseline.vh?.trim() ?? "") === (incoming.vh?.trim() ?? "");
+  }
+  if (field === "vp") {
+    return (baseline.vp ?? 5900) === (incoming.vp ?? 5900);
+  }
+  if (field === "vu") {
+    return (baseline.vu?.trim() ?? "") === (incoming.vu?.trim() ?? "");
   }
   if (field === "n" && kind === "t") {
     return (
@@ -11743,6 +11834,23 @@ function serializeTab(
       ...active,
     };
   }
+  if (t.kind === "vnc") {
+    const defaultTitle = vncTabShortLabel(t.target);
+    return {
+      k: "v",
+      ...(t.target.kind === "tcp"
+        ? {
+            vh: t.target.host,
+            ...(t.target.port !== DEFAULT_VNC_PORT ? { vp: t.target.port } : {}),
+          }
+        : { vu: t.target.path }),
+      ...(t.title !== defaultTitle ? { n: t.title } : {}),
+      ...(t.scaleMode === "actual" ? { vs: "a" as const } : {}),
+      ...(t.viewOnly ? { vo: 1 as const } : {}),
+      ...(t.keyBarOpen ? {} : { vk: 0 as const }),
+      ...active,
+    };
+  }
   // Only file tabs left; omit `k:"f"` since `"f"` is the default.
   // Skip the caret field when it sits at the doc start. New tabs
   // (and never-focused restored tabs) have caret==undefined; only
@@ -12064,6 +12172,26 @@ function restoreExtensionTabFromSer(sertab: SerTab): ExtensionTab | null {
     id: id("extension"),
     title: sertab.n?.trim() || extensionId,
     extensionId,
+  };
+}
+
+function restoreVncTabFromSer(sertab: SerTab): VncTab | null {
+  const raw =
+    typeof sertab.vu === "string"
+      ? { kind: "unix", path: sertab.vu }
+      : typeof sertab.vh === "string"
+        ? { kind: "tcp", host: sertab.vh, port: sertab.vp ?? DEFAULT_VNC_PORT }
+        : null;
+  const target = validateVncTarget(raw);
+  if (!target) return null;
+  return {
+    kind: "vnc",
+    id: id("vnc"),
+    title: sertab.n?.trim() || vncTabShortLabel(target),
+    target,
+    scaleMode: sertab.vs === "a" ? "actual" : "fit",
+    viewOnly: sertab.vo === 1,
+    keyBarOpen: sertab.vk !== 0,
   };
 }
 
@@ -12764,6 +12892,12 @@ export function adoptCrossWindowTab(paneId: string, sertab: SerTab): Tab | null 
     case "d":
       tab = restoreDashboardTabFromSer(sertab);
       break;
+    case "v": {
+      const restored = restoreVncTabFromSer(sertab);
+      if (!restored) return null;
+      tab = restored;
+      break;
+    }
     default:
       return null;
   }
@@ -12971,7 +13105,7 @@ export async function restoreLayout(
             if (sertab.rpt ?? savedTerm?.rpt) setRichPromptToolbarOpen(tab.id, true);
             continue;
           }
-          if (kind === "g" || kind === "b" || kind === "d" || kind === "x") {
+          if (kind === "g" || kind === "b" || kind === "d" || kind === "x" || kind === "v") {
             const tab =
               kind === "g"
                 ? restoreGraphTabFromSer(sertab)
@@ -12979,7 +13113,9 @@ export async function restoreLayout(
                   ? restoreBrowserTabFromSer(sertab)
                   : kind === "d"
                     ? restoreDashboardTabFromSer(sertab)
-                    : restoreExtensionTabFromSer(sertab);
+                    : kind === "x"
+                      ? restoreExtensionTabFromSer(sertab)
+                      : restoreVncTabFromSer(sertab);
             if (!tab) continue;
             targetTabs.push(tab);
             if (sertab.a) setPaneActiveTabId(p, tab.id, side);
@@ -13214,7 +13350,9 @@ function matchRemoteTabs(remote: SerNode): TabMatch {
             ? "b"
             : t.kind === "dashboard"
               ? "d"
-              : `x:${t.extensionId}`;
+              : t.kind === "vnc"
+                ? `v:${t.target.kind === "unix" ? `u:${t.target.path}` : `t:${t.target.host}:${t.target.port}`}`
+                : `x:${t.extensionId}`;
       const q = kindQueues.get(key);
       if (q) q.push(t);
       else kindQueues.set(key, [t]);
@@ -13241,8 +13379,13 @@ function matchRemoteTabs(remote: SerNode): TabMatch {
       if (hit) byRemote.set(st, hit);
       continue;
     }
-    if (kind === "g" || kind === "b" || kind === "d" || kind === "x") {
-      const key = kind === "x" ? `x:${st.xi ?? ""}` : kind;
+    if (kind === "g" || kind === "b" || kind === "d" || kind === "x" || kind === "v") {
+      const key =
+        kind === "x"
+          ? `x:${st.xi ?? ""}`
+          : kind === "v"
+            ? `v:${st.vu ? `u:${st.vu}` : `t:${st.vh ?? ""}:${st.vp ?? 5900}`}`
+            : kind;
       const hit = take(kindQueues.get(key));
       if (hit) byRemote.set(st, hit);
     }
@@ -13427,7 +13570,9 @@ function materializeSide(
             ? restoreDashboardTabFromSer(sertab)
             : kind === "x"
               ? restoreExtensionTabFromSer(sertab)
-              : restoreFileTabFromSer(sertab);
+              : kind === "v"
+                ? restoreVncTabFromSer(sertab)
+                : restoreFileTabFromSer(sertab);
     if (!tab) continue;
     ctx.materialized.set(sertab, tab);
     out.push(tab);

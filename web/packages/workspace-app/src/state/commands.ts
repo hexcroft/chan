@@ -40,7 +40,8 @@ export type CommandCategory =
   | "File Browser"
   | "Terminal"
   | "Dashboard"
-  | "Graph";
+  | "Graph"
+  | "VNC";
 
 /// The active surface is the kind of the focused pane's active tab, or
 /// null when the pane is empty. Surface commands (Editor / Terminal /
@@ -52,7 +53,8 @@ export type CommandSurface =
   | "graph"
   | "browser"
   | "dashboard"
-  | "extension";
+  | "extension"
+  | "vnc";
 
 /// Where a command acts, which is also the launcher scope that lists it:
 /// the focused tab's content (`app`), the pane and its tabs, the window, the
@@ -90,6 +92,7 @@ export const SURFACE_LABELS: Record<CommandSurface, string> = {
   graph: "Graph",
   dashboard: "Dashboard",
   extension: "Extension",
+  vnc: "VNC",
 };
 
 /// The capability a command needs before it may appear or dispatch:
@@ -368,6 +371,7 @@ const SURFACE_NOUNS: Record<CommandSurface, string> = {
   graph: "a graph",
   dashboard: "a dashboard",
   extension: "an extension",
+  vnc: "a VNC",
 };
 
 /// Why a command that is not available in `ctx` cannot run: the capability

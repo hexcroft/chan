@@ -778,6 +778,9 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         standalone_files,
         tenant_stop: Arc::clone(&tenant_stop),
         editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
+        vnc_permits: Arc::new(tokio::sync::Semaphore::new(
+            crate::routes::vnc::MAX_VNC_CONNECTIONS_PER_TENANT,
+        )),
         #[cfg(test)]
         test_fixture: Default::default(),
     });

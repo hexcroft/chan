@@ -130,8 +130,8 @@ static SPINE: &[Section] = &[
     },
     Section {
         slug: "cs-open",
-        aliases: &["edit"],
-        title: "Open a file, directory, or graph link in the window",
+        aliases: &["edit", "vnc"],
+        title: "Open a file, directory, graph link, or VNC target in the window",
         root: Root::Cs,
         path: &["open"],
     },

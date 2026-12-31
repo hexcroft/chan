@@ -2,6 +2,7 @@ import { tick } from "svelte";
 
 import { openExternalUrl } from "../editor/external_links";
 import { copyTextToClipboard, setTransientStatus, ui } from "../state/store.svelte";
+import { openVncInActivePane } from "../state/tabs.svelte";
 import { editorRefusalForWindow, openTerminalFileInEditor, serverHostName } from "./linkActions";
 import { classifyTerminalLink, resolveTerminalPath, type TerminalLinkTarget } from "./linkTarget";
 
@@ -90,18 +91,32 @@ export class TerminalLinkMenu {
   /// A link click: open the menu, or with Ctrl or Cmd run its first entry.
   async onLink(target: string, range: LinkRange, event: MouseEvent): Promise<void> {
     if (this.host.blocked()) return;
-    const link = await classifyTerminalLink(target, serverHostName);
+    const classified = await classifyTerminalLink(target, serverHostName);
+    const link: TerminalLinkTarget =
+      classified.kind === "vnc" && !classified.refusal && ui.terminalControl
+        ? { ...classified, refusal: "this window opens no VNC tabs" }
+        : classified;
     const cwdSince = this.#cwdReplies;
     // Only a relative path reads the shell's directory.
     if (link.kind === "file" && link.relative) this.host.requestCwd();
     const editorRefusal = link.kind === "file" ? (link.refusal ?? editorRefusalForWindow()) : null;
     if (event.ctrlKey || event.metaKey) {
-      const refusal = link.kind === "web" ? link.refusal : (editorRefusal ?? (await this.#openFile(link, cwdSince)));
+      const refusal =
+        link.kind === "web"
+          ? link.refusal
+          : link.kind === "vnc"
+            ? link.refusal
+            : (editorRefusal ?? (await this.#openFile(link, cwdSince)));
       if (refusal) {
         ui.status = `open failed: ${refusal}`;
         ui.statusKind = "persistent";
       } else if (link.kind === "web") {
         void openExternalUrl(link.url);
+      } else if (link.kind === "vnc" && link.target) {
+        if (!openVncInActivePane(link.target, { focus: true })) {
+          ui.status = "open failed: cannot open VNC tab in this pane";
+          ui.statusKind = "persistent";
+        }
       }
       return;
     }
@@ -147,6 +162,19 @@ export class TerminalLinkMenu {
     if (menu?.link.kind === "web" && !menu.link.refusal) void openExternalUrl(menu.link.url);
   }
 
+  openInVnc(): void {
+    const menu = this.menu;
+    if (!menu || menu.link.kind !== "vnc" || menu.link.refusal || !menu.link.target) {
+      this.close(true);
+      return;
+    }
+    this.close(false);
+    if (!openVncInActivePane(menu.link.target, { focus: true })) {
+      ui.status = "open failed: cannot open VNC tab in this pane";
+      ui.statusKind = "persistent";
+    }
+  }
+
   async openInEditor(): Promise<void> {
     const menu = this.menu;
     if (!menu || menu.link.kind !== "file" || menu.editorBusy || menu.editorRefusal) return;
@@ -174,9 +202,10 @@ export class TerminalLinkMenu {
     const menu = this.menu;
     if (!menu) return;
     this.close(true);
-    const web = menu.link.kind === "web";
-    await copyTextToClipboard(menu.link.kind === "web" ? menu.link.url : menu.link.path, {
-      onSuccess: () => setTransientStatus(web ? "Copied link" : "Copied path"),
+    const isLink = menu.link.kind === "web" || menu.link.kind === "vnc";
+    const text = menu.link.kind === "file" ? menu.link.path : menu.link.url;
+    await copyTextToClipboard(text, {
+      onSuccess: () => setTransientStatus(isLink ? "Copied link" : "Copied path"),
       onError: (msg) => {
         ui.status = `copy failed: ${msg}`;
         ui.statusKind = "persistent";
