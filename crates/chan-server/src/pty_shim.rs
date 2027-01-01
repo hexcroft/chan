@@ -53,6 +53,101 @@ const MAX_STATUS_REPLIES_PER_SECOND: usize = 8;
 const NATURAL_EXIT_EOF_WAIT: Duration = Duration::from_millis(200);
 const FINAL_EOF_DRAIN_WAIT: Duration = Duration::from_millis(500);
 const CLIENT_EVENT_QUEUE_CAP: usize = 256;
+const DSR_CURSOR_QUERY: &[u8] = b"\x1b[6n";
+const DSR_CURSOR_REPORT: &[u8] = b"\x1b[1;1R";
+const DSR_ANSWER_GRACE: Duration = Duration::from_millis(150);
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// True when `data` contains a CSI cursor-position report (`ESC [ <row> ; <col> R`).
+fn contains_cursor_position_report(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 5 < data.len() {
+        if data[i] == 0x1b && data[i + 1] == b'[' {
+            let mut j = i + 2;
+            let row_start = j;
+            while j < data.len() && data[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > row_start && j < data.len() && data[j] == b';' {
+                j += 1;
+                let col_start = j;
+                while j < data.len() && data[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > col_start && j < data.len() && data[j] == b'R' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Single-owner DSR (`ESC [ 6 n`) fallback tracker hosted inside `__pty-shim`.
+///
+/// Windows ConPTY emits `ESC [ 6 n` on startup and stalls child output until
+/// answered. Carrying up to 3 trailing bytes handles queries split across PTY
+/// reads; an attached frontend CPR (`ESC [ row ; col R`) cancels the fallback,
+/// while detached or headless sessions receive `ESC [ 1 ; 1 R` after 150 ms.
+#[derive(Debug, Default)]
+struct DsrFallbackTracker {
+    tail: Vec<u8>,
+    query_at: Option<Instant>,
+    reply_at: Option<Instant>,
+}
+
+impl DsrFallbackTracker {
+    fn observe_output(&mut self, bytes: &[u8], now: Instant) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut scan = Vec::with_capacity(self.tail.len() + bytes.len());
+        scan.extend_from_slice(&self.tail);
+        scan.extend_from_slice(bytes);
+        self.tail.clear();
+        let armed = contains_subslice(&scan, DSR_CURSOR_QUERY);
+        if armed {
+            self.query_at = Some(now);
+        }
+        let keep = scan.len().min(DSR_CURSOR_QUERY.len() - 1);
+        self.tail.extend_from_slice(&scan[scan.len() - keep..]);
+        armed
+    }
+
+    fn observe_input(&mut self, data: &[u8], now: Instant) {
+        if contains_cursor_position_report(data) {
+            self.reply_at = Some(now);
+            if self.query_at.is_some_and(|q| now >= q) {
+                self.query_at = None;
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let q = self.query_at?;
+        if self.reply_at.is_some_and(|r| r >= q) {
+            return None;
+        }
+        Some(q + DSR_ANSWER_GRACE)
+    }
+
+    fn take_due(&mut self, now: Instant) -> Option<&'static [u8]> {
+        let q = self.query_at?;
+        if self.reply_at.is_some_and(|r| r >= q) {
+            self.query_at = None;
+            return None;
+        }
+        if now >= q + DSR_ANSWER_GRACE {
+            self.query_at = None;
+            return Some(DSR_CURSOR_REPORT);
+        }
+        None
+    }
+}
 
 /// Synchronous pre-tokio / pre-GUI dispatch entrypoint for `chan __pty-shim`.
 ///
@@ -243,6 +338,7 @@ struct ShimRingState {
     px_h: u16,
     fg_pgrp: Option<u32>,
     echo: Option<bool>,
+    dsr: DsrFallbackTracker,
     exited: Option<ShimExit>,
     exited_at: Option<Instant>,
     reader_eof: bool,
@@ -265,6 +361,7 @@ impl ShimRingState {
             px_h: spec.px_h,
             fg_pgrp: None,
             echo: None,
+            dsr: DsrFallbackTracker::default(),
             exited: None,
             exited_at: None,
             reader_eof: false,
@@ -415,6 +512,7 @@ enum PtyWriteJob {
         parts: Vec<Vec<u8>>,
     },
     ProgramStatusReply(Vec<u8>),
+    DsrReport(&'static [u8]),
     Resize {
         size: PtySize,
         ack: oneshot::Sender<std::result::Result<PtySize, String>>,
@@ -427,7 +525,7 @@ impl PtyWriteJob {
         match self {
             Self::Input(data) | Self::ProgramStatusReply(data) => data.len(),
             Self::InputSequence { parts, .. } => parts.iter().map(Vec::len).sum(),
-            Self::Resize { .. } | Self::Redraw => 0,
+            Self::DsrReport(_) | Self::Resize { .. } | Self::Redraw => 0,
         }
     }
 }
@@ -481,7 +579,10 @@ impl PtyWriteQueue {
             }
         }
         let payload_bytes = job.byte_len();
-        let is_control = matches!(job, PtyWriteJob::Resize { .. } | PtyWriteJob::Redraw);
+        let is_control = matches!(
+            job,
+            PtyWriteJob::DsrReport(_) | PtyWriteJob::Resize { .. } | PtyWriteJob::Redraw
+        );
         let prev_jobs = self.budget.jobs.fetch_add(1, Ordering::AcqRel);
         let prev_bytes = self.budget.bytes.fetch_add(payload_bytes, Ordering::AcqRel);
         let over_limit = if is_control {
@@ -578,6 +679,7 @@ struct ShimRuntime {
     state: Arc<Mutex<ShimRingState>>,
     ring_notify: Arc<Notify>,
     meta_notify: Arc<Notify>,
+    dsr_notify: Arc<Notify>,
     exit_notify: Arc<Notify>,
     eof_notify: Arc<Notify>,
     active_epoch: Arc<AtomicU64>,
@@ -695,6 +797,7 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
     let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
     let ring_notify = Arc::new(Notify::new());
     let meta_notify = Arc::new(Notify::new());
+    let dsr_notify = Arc::new(Notify::new());
     let exit_notify = Arc::new(Notify::new());
     let eof_notify = Arc::new(Notify::new());
     let active_epoch = Arc::new(AtomicU64::new(0));
@@ -705,6 +808,7 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
         let state = state.clone();
         let ring_notify = ring_notify.clone();
         let meta_notify = meta_notify.clone();
+        let dsr_notify = dsr_notify.clone();
         let eof_notify = eof_notify.clone();
         #[cfg(unix)]
         let master_fd_reader = master_fd.clone();
@@ -717,6 +821,7 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
                         Ok(0) => break,
                         Ok(n) => {
                             let mut meta_changed = false;
+                            let dsr_armed;
                             #[cfg(unix)]
                             let sampled = master_fd_reader.as_deref().map(|fd| {
                                 use std::os::fd::AsFd;
@@ -738,6 +843,7 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
                             {
                                 let mut guard = state.lock().expect("shim state poisoned");
                                 guard.append(&buf[..n]);
+                                dsr_armed = guard.dsr.observe_output(&buf[..n], Instant::now());
                                 if let Some((fg, echo)) = sampled {
                                     if guard.fg_pgrp != fg || guard.echo != echo {
                                         guard.fg_pgrp = fg;
@@ -749,6 +855,9 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
                             ring_notify.notify_waiters();
                             if meta_changed {
                                 meta_notify.notify_waiters();
+                            }
+                            if dsr_armed {
+                                dsr_notify.notify_waiters();
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -782,6 +891,18 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
                     write_budget
                         .bytes
                         .fetch_sub(payload_bytes, Ordering::AcqRel);
+                    // Shim-owned DSR fallback answers run regardless of
+                    // controller epoch (including while spawning or detached),
+                    // gated only by the destructive input fence.
+                    if let PtyWriteJob::DsrReport(report) = job {
+                        if !state.lock().expect("shim state poisoned").input_fenced {
+                            if let Err(err) = writer.write_all(report).and_then(|()| writer.flush())
+                            {
+                                tracing::debug!(%err, "__pty-shim DSR report write failed");
+                            }
+                        }
+                        continue;
+                    }
                     // Discard stale queued work belonging to a superseded controller.
                     if job_epoch != active_epoch_writer.load(Ordering::Acquire) {
                         if is_status_reply {
@@ -790,6 +911,7 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
                         continue;
                     }
                     match job {
+                        PtyWriteJob::DsrReport(_) => unreachable!(),
                         PtyWriteJob::Input(data) => {
                             if state.lock().expect("shim state poisoned").input_fenced {
                                 continue;
@@ -993,6 +1115,7 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
         state,
         ring_notify,
         meta_notify,
+        dsr_notify,
         exit_notify,
         eof_notify,
         active_epoch,
@@ -1127,11 +1250,21 @@ fn trigger_independent_close(
                     .exited
                     .is_none()
                 {
-                    if let Some(mut killer) =
-                        child_killer.lock().expect("child killer poisoned").take()
-                    {
-                        let _ = killer.kill();
+                    let killed = child_killer
+                        .lock()
+                        .expect("child killer poisoned")
+                        .take()
+                        .is_some_and(|mut killer| killer.kill().is_ok());
+                    #[cfg(windows)]
+                    if !killed {
+                        if let Some(pid) = child_pid {
+                            if still_live_target(pid) {
+                                let _ = chan_workspace::daemon_lock::signal_terminate(pid);
+                            }
+                        }
                     }
+                    #[cfg(not(windows))]
+                    let _ = killed;
                 }
             })
             .ok();
@@ -1187,7 +1320,18 @@ async fn accept_next_listener(listener: &mut ShimListener) -> io::Result<Accepte
         #[cfg(windows)]
         ShimListener::Windows { pipe_name, next } => {
             use tokio::net::windows::named_pipe::ServerOptions;
-            next.connect().await?;
+            if let Err(err) = next.connect().await {
+                // Disconnect and replace the broken instance so a failed or
+                // aborted client connect never wedges the accept loop until
+                // orphan TTL expires.
+                let _ = next.disconnect();
+                let mut opts = ServerOptions::new();
+                opts.first_pipe_instance(false).reject_remote_clients(true);
+                if let Ok(fresh) = chan_winpipe::create_owner_only(&opts, pipe_name.as_str()) {
+                    *next = fresh;
+                }
+                return Err(err);
+            }
             // Re-arm standby instance immediately so a superseding Attach
             // never hits ERROR_PIPE_BUSY.
             let mut opts = ServerOptions::new();
@@ -1220,10 +1364,11 @@ impl ShimRuntime {
         let shutdown_tx = Arc::new(Mutex::new(Some(shutdown_tx)));
 
         loop {
-            // Register exit_notify BEFORE inspecting state.exited_at so an
-            // exit racing between unlock and select! can never be missed.
+            // Register notifications BEFORE inspecting state so an exit or DSR
+            // query racing between unlock and select! can never be missed.
             let exit_wait = self.exit_notify.notified();
-            let sleep_until = {
+            let dsr_wait = self.dsr_notify.notified();
+            let (sleep_until, dsr_deadline) = {
                 let guard = self.state.lock().expect("shim state poisoned");
                 let mut soonest: Option<Instant> = None;
                 if active.is_none() {
@@ -1238,11 +1383,19 @@ impl ShimRuntime {
                         });
                     }
                 }
-                soonest
+                (soonest, guard.dsr.next_deadline())
             };
 
             let timer = async {
                 match sleep_until {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let dsr_timer = async {
+                match dsr_deadline {
                     Some(deadline) => {
                         tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                     }
@@ -1262,6 +1415,20 @@ impl ShimRuntime {
                 }
                 _ = exit_wait => {
                     // Re-evaluate detached exit grace timer on next loop tick.
+                }
+                _ = dsr_wait => {
+                    // Re-evaluate DSR fallback deadline on next loop tick.
+                }
+                _ = dsr_timer => {
+                    let due = self
+                        .state
+                        .lock()
+                        .expect("shim state poisoned")
+                        .dsr
+                        .take_due(Instant::now());
+                    if let Some(report) = due {
+                        let _ = self.write_tx.enqueue(0, PtyWriteJob::DsrReport(report));
+                    }
                 }
                 _ = timer => {
                     // Orphan TTL or detached-exit grace expired while detached.
@@ -1622,11 +1789,23 @@ where
             };
             match incoming {
                 Ok(SidecarFrame::Input(data)) => {
+                    read_state
+                        .lock()
+                        .expect("shim state poisoned")
+                        .dsr
+                        .observe_input(&data, Instant::now());
                     if !read_write_tx.enqueue(epoch, PtyWriteJob::Input(data)) {
                         tracing::warn!("__pty-shim PTY write queue saturated; dropping Input");
                     }
                 }
                 Ok(SidecarFrame::InputSequence { gap_ms, parts }) => {
+                    {
+                        let now = Instant::now();
+                        let mut guard = read_state.lock().expect("shim state poisoned");
+                        for part in &parts {
+                            guard.dsr.observe_input(part, now);
+                        }
+                    }
                     if !read_write_tx.enqueue(epoch, PtyWriteJob::InputSequence { gap_ms, parts }) {
                         tracing::warn!(
                             "__pty-shim PTY write queue saturated; dropping InputSequence"
@@ -3345,5 +3524,273 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("detached child pid {pid} was not reaped (zombie leaked)");
+    }
+
+    #[test]
+    fn dsr_fallback_tracker_handles_grace_frontend_cancel_stale_reply_and_split_reads() {
+        let t0 = Instant::now();
+        let mut dsr = DsrFallbackTracker::default();
+        assert_eq!(dsr.next_deadline(), None);
+        assert_eq!(dsr.take_due(t0), None);
+
+        // Split across two reads: ESC[ then 6n must arm.
+        assert!(!dsr.observe_output(b"prompt\x1b[", t0));
+        assert_eq!(dsr.next_deadline(), None);
+        assert!(dsr.observe_output(b"6n", t0));
+        assert_eq!(dsr.next_deadline(), Some(t0 + DSR_ANSWER_GRACE));
+        assert_eq!(dsr.take_due(t0 + Duration::from_millis(149)), None);
+        assert_eq!(dsr.take_due(t0 + DSR_ANSWER_GRACE), Some(DSR_CURSOR_REPORT));
+        // Consumed once.
+        assert_eq!(dsr.take_due(t0 + Duration::from_secs(1)), None);
+
+        // Attached frontend CPR cancels pending fallback.
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(dsr.observe_output(DSR_CURSOR_QUERY, t1));
+        dsr.observe_input(b"\x1b[12;34R", t1 + Duration::from_millis(10));
+        assert_eq!(dsr.next_deadline(), None);
+        assert_eq!(dsr.take_due(t1 + Duration::from_secs(1)), None);
+
+        // An older CPR never suppresses a later query.
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(dsr.observe_output(DSR_CURSOR_QUERY, t2));
+        assert_eq!(dsr.take_due(t2 + DSR_ANSWER_GRACE), Some(DSR_CURSOR_REPORT));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn neutral_shim_cwd_resolves_to_system_root() {
+        let cwd = neutral_shim_cwd();
+        assert!(
+            cwd.is_dir(),
+            "neutral shim cwd must exist: {}",
+            cwd.display()
+        );
+        if let Some(sysroot) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+            assert_eq!(cwd, PathBuf::from(sysroot));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_locator_enumeration_conpty_dsr_and_blocked_write_supersede() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inc1, ep1) = allocate_incarnation_endpoint(dir.path()).unwrap();
+        let (inc2, ep2) = allocate_incarnation_endpoint(dir.path()).unwrap();
+        assert_ne!(inc1, inc2);
+        assert_ne!(ep1, ep2);
+        assert!(ep1.starts_with(r"\\.\pipe\chan-pty-"));
+
+        let mut spec = test_spec(256 * 1024);
+        spec.argv = vec![
+            "powershell.exe".into(),
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            "[Console]::WriteLine('WIN_SHIM_READY'); while ($true) { [Console]::WriteLine('WIN_TICK'); Start-Sleep -Milliseconds 100 }".into(),
+        ];
+        spec.cwd = dir.path().to_path_buf();
+        spec.endpoint = ep1.clone();
+        spec.incarnation = inc1.clone();
+        for (k, v) in std::env::vars() {
+            spec.env.insert(k, v);
+        }
+
+        let (ready, runtime) = setup_shim_runtime(spec)
+            .await
+            .expect("spawn Windows ConPTY shim");
+        assert!(matches!(
+            ready,
+            ShimReady::Ok {
+                child_pid: Some(_),
+                ..
+            }
+        ));
+
+        let rt_task = tokio::spawn(async move {
+            runtime.run().await;
+        });
+
+        // Verify Windows named-pipe enumeration discovers the live shim pipe.
+        let discovered = enumerate_live_endpoints(dir.path());
+        assert!(
+            discovered.contains(&ep1),
+            "enumerate_live_endpoints missed {ep1}: {discovered:?}"
+        );
+
+        let expected = SidecarExpectedIdentity {
+            library_id: "lib-test".into(),
+            tenant_id: Some("/api/ws".into()),
+            session_id: Some("sid-test".into()),
+            incarnation: Some(inc1.clone()),
+        };
+
+        // Epoch 1 attaches and receives WIN_SHIM_READY (proving single-owner
+        // 150ms ConPTY DSR answered ConPTY's startup ESC[6n without a frontend).
+        let (mut conn1, _hello1) =
+            connect_and_attach_blocking(&tokio::runtime::Handle::current(), &ep1, &expected, 1, 0)
+                .expect("epoch 1 attach");
+        let mut seen1 = String::new();
+        let got_ready = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = conn1.event_rx.recv().await {
+                if let SidecarEvent::Output { bytes, .. }
+                | SidecarEvent::ReplayChunk { bytes, .. } = ev
+                {
+                    seen1.push_str(&String::from_utf8_lossy(&bytes));
+                    if seen1.contains("WIN_SHIM_READY") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            matches!(got_ready, Ok(true)),
+            "expected WIN_SHIM_READY via ConPTY DSR fallback, got: {seen1:?}"
+        );
+
+        // Leave conn1 open WITHOUT draining conn1.event_rx (stalled epoch 1),
+        // then attach epoch 2 on the standby named-pipe instance to verify
+        // clean supersession + explicit disconnect() of epoch 1.
+        let (mut conn2, _hello2) =
+            connect_and_attach_blocking(&tokio::runtime::Handle::current(), &ep1, &expected, 2, 0)
+                .expect("epoch 2 supersede attach");
+
+        let mut seen2 = String::new();
+        let got_tick = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = conn2.event_rx.recv().await {
+                if let SidecarEvent::Output { bytes, .. }
+                | SidecarEvent::ReplayChunk { bytes, .. } = ev
+                {
+                    seen2.push_str(&String::from_utf8_lossy(&bytes));
+                    if seen2.contains("WIN_TICK") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            matches!(got_tick, Ok(true)),
+            "epoch 2 did not receive live WIN_TICK after superseding epoch 1: {seen2:?}"
+        );
+
+        // Close via priority control lane and verify real Exit + shim shutdown.
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        conn2
+            .ctrl_tx
+            .send(SidecarControl::Close {
+                grace_ms: 1500,
+                done: done_tx,
+            })
+            .expect("send Close on epoch 2");
+        let exit = tokio::task::spawn_blocking(move || {
+            done_rx.recv_timeout(Duration::from_secs(8)).ok().flatten()
+        })
+        .await
+        .unwrap();
+        assert!(exit.is_some(), "expected real Exit on Windows Close");
+        drop(conn1);
+        drop(conn2);
+        tokio::time::timeout(Duration::from_secs(8), rt_task)
+            .await
+            .expect("Windows shim runtime exits after Close")
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_accept_loop_recovers_after_failed_connect() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_inc, endpoint) = allocate_incarnation_endpoint(dir.path()).unwrap();
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(true).reject_remote_clients(true);
+        let first = chan_winpipe::create_owner_only(&opts, &endpoint).unwrap();
+        // Force the initial pipe handle into a disconnected/error state so
+        // `next.connect()` fails on the first accept_next_listener call.
+        let _ = first.disconnect();
+        let mut listener = ShimListener::Windows {
+            pipe_name: endpoint.clone(),
+            next: first,
+        };
+
+        // Trigger a quick client open+drop race and verify a subsequent real
+        // client connects cleanly after accept_next_listener re-arms standby.
+        let ep_for_client = endpoint.clone();
+        let client_task = tokio::spawn(async move {
+            let mut stream = connect_verified_client(&ep_for_client).await.unwrap();
+            let (tag, _payload) = read_client_raw(&mut stream).await.unwrap();
+            assert_eq!(tag, TAG_HELLO);
+        });
+
+        let mut accepted = None;
+        for _ in 0..4 {
+            match tokio::time::timeout(Duration::from_secs(3), accept_next_listener(&mut listener))
+                .await
+            {
+                Ok(Ok(stream)) => {
+                    accepted = Some(stream);
+                    break;
+                }
+                Ok(Err(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        let mut stream = accepted.expect("accept_next_listener should recover and accept client");
+        let spec = test_spec(MAX_DATA_CHUNK_BYTES);
+        let ring = ShimRingState::new(&spec);
+        let prefix = HelloPrefix {
+            version: SIDECAR_PROTOCOL_VERSION,
+            library_id: "lib-test".into(),
+            tenant_id: "/api/ws".into(),
+            session_id: "sid-test".into(),
+            incarnation: "0123456789abcdef".into(),
+            shim_pid: std::process::id(),
+            shim_creation_time: 0,
+        };
+        let hello = ring.hello_frame(&prefix, None, 0);
+        write_accepted_frame(&mut stream, &SidecarFrame::Hello(Box::new(hello)))
+            .await
+            .unwrap();
+        client_task.await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_non_inheritable_listener_is_not_held_by_spawned_child() {
+        let listener = crate::devserver::bind_non_inheritable_tcp_listener(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Spawn a live child with piped stdio (forcing Rust's `CreateProcessW`
+        // `bInheritHandles = TRUE` path, identical to `spawn_shim_process`)
+        // while the listener is bound, then drop the listener and verify the
+        // exact same address can be rebound immediately while the child lives.
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "findstr ."])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = chan_workspace::daemon_lock::spawn_without_inheriting_stdio(&mut cmd)
+            .expect("spawn child with piped stdio");
+        let child_stdin = child.stdin.take().expect("child stdin");
+
+        drop(listener);
+        let rebound = crate::devserver::bind_non_inheritable_tcp_listener(addr).await;
+        drop(child_stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            rebound.is_ok(),
+            "spawned child must not inherit devserver TcpListener handle on {addr}: {:?}",
+            rebound.err()
+        );
     }
 }

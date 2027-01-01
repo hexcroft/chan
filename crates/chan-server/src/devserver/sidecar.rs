@@ -1442,6 +1442,99 @@ pub async fn sweep_orphaned_sidecars_for_stop(
     Ok(closed)
 }
 
+/// Return PIDs of live `__pty-shim` processes belonging to `chan_home` (from
+/// `sidecar-restart.json` plus any live endpoints discovered in the runtime
+/// namespace whose authenticated `Hello` matches this home's `library_id`).
+///
+/// Used by Windows desktop self-update and `chan upgrade` to refuse replacing
+/// `chan.exe` / `chan-desktop.exe` while live sidecars map the image.
+pub fn live_sidecar_shim_pids(chan_home: &Path) -> Vec<u32> {
+    live_sidecar_shim_pids_in(chan_home, None)
+}
+
+fn live_sidecar_shim_pids_in(chan_home: &Path, runtime_dir_override: Option<&Path>) -> Vec<u32> {
+    let Some(library_id) = read_library_id_for_sweep(chan_home) else {
+        return Vec::new();
+    };
+    let manifest_path = manifest_path_in(chan_home);
+    let mut pids: Vec<u32> = Vec::new();
+    let mut seen_endpoints: HashSet<String> = HashSet::new();
+
+    if let Some(manifest) = std::fs::read(&manifest_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SidecarRestartManifest>(&bytes).ok())
+        .filter(|m| m.library_id == library_id)
+    {
+        for rec in manifest.sessions {
+            seen_endpoints.insert(rec.endpoint);
+            if rec.shim_pid != 0
+                && !chan_workspace::daemon_lock::process_exit_confirmed(
+                    rec.shim_pid,
+                    rec.shim_creation_time,
+                )
+            {
+                pids.push(rec.shim_pid);
+            }
+        }
+    }
+
+    let runtime_dir = runtime_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_runtime_dir);
+    let extra_endpoints: Vec<String> = enumerate_live_endpoints(&runtime_dir)
+        .into_iter()
+        .filter(|ep| !seen_endpoints.contains(ep))
+        .collect();
+    if !extra_endpoints.is_empty() {
+        let expected_lib = library_id;
+        let probed = std::thread::Builder::new()
+            .name("chan-sidecar-pid-probe".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return Vec::new();
+                };
+                rt.block_on(async move {
+                    let mut found = Vec::new();
+                    for endpoint in extra_endpoints {
+                        let Ok(Ok(probe)) = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            probe_endpoint_hello(&endpoint),
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        let prefix = match probe {
+                            HelloProbe::Compatible(hello) => hello.prefix,
+                            HelloProbe::VersionSkew(prefix) => prefix,
+                        };
+                        if prefix.library_id == expected_lib
+                            && prefix.shim_pid != 0
+                            && !chan_workspace::daemon_lock::process_exit_confirmed(
+                                prefix.shim_pid,
+                                prefix.shim_creation_time,
+                            )
+                        {
+                            found.push(prefix.shim_pid);
+                        }
+                    }
+                    found
+                })
+            })
+            .ok()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        pids.extend(probed);
+    }
+
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1641,5 +1734,68 @@ mod tests {
             manifest_path.exists(),
             "fenced stop sweep must not delete newer generation manifest"
         );
+    }
+
+    #[test]
+    fn live_sidecar_shim_pids_reports_live_manifest_shims_and_skips_dead_or_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tempfile::tempdir().unwrap();
+        let manifest_path = manifest_path_in(dir.path());
+        std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+
+        let my_pid = std::process::id();
+        let my_ct = chan_workspace::daemon_lock::process_creation_time(my_pid).unwrap_or(0);
+        let mut live_cand = sample_candidate("s-live", "0000000000000011", true, true, 1, my_ct);
+        live_cand.record.shim_pid = my_pid;
+        live_cand.record.shim_creation_time = my_ct;
+
+        // Spawn and reap a short-lived child so its PID is provably dead on
+        // every OS (Unix treats PIDs > i32::MAX as indeterminate rather than
+        // dead).
+        #[cfg(windows)]
+        let mut dead_child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut dead_child = std::process::Command::new("sh")
+            .args(["-c", "true"])
+            .spawn()
+            .unwrap();
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait().unwrap();
+
+        let mut stale_cand = sample_candidate("s-stale", "0000000000000022", true, true, 1, 1);
+        stale_cand.record.shim_pid = dead_pid;
+        stale_cand.record.shim_creation_time = 1;
+
+        let mut sessions = vec![live_cand.record, stale_cand.record];
+        if my_ct != 0 {
+            let mut reused_cand = sample_candidate(
+                "s-reused",
+                "0000000000000033",
+                true,
+                true,
+                1,
+                my_ct.wrapping_add(1),
+            );
+            reused_cand.record.shim_pid = my_pid;
+            reused_cand.record.shim_creation_time = my_ct.wrapping_add(1);
+            sessions.push(reused_cand.record);
+        }
+
+        let manifest = SidecarRestartManifest {
+            version: MANIFEST_VERSION,
+            library_id: "lib-test".into(),
+            boot_id: None,
+            controller_epoch: 1,
+            sealed: false,
+            committed_incarnations: BTreeMap::new(),
+            sessions,
+        };
+        write_json_atomic(&manifest_path, &manifest).unwrap();
+
+        let found = live_sidecar_shim_pids_in(dir.path(), Some(rt.path()));
+        assert_eq!(found, vec![my_pid]);
     }
 }

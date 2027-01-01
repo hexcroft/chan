@@ -2181,9 +2181,10 @@ impl<R: tauri::Runtime> Drop for LauncherReplyGuard<R> {
 fn check_update_restart_preconditions(app: &AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
-        if let Some(message) =
-            crate::windows_devserver_daemon_refusal(chan::self_managed_devserver_pid())
-        {
+        if let Some(message) = crate::windows_devserver_daemon_refusal(
+            chan::self_managed_devserver_pid(),
+            &chan::self_managed_live_shim_pids(),
+        ) {
             return Err(message);
         }
         let state = app.state::<Arc<AppState>>();

@@ -342,6 +342,15 @@ pub fn self_managed_devserver_pid() -> Option<u32> {
     live_record(&daemon_lock_path(), &record).then_some(record.pid)
 }
 
+/// PIDs of live detached `__pty-shim` sidecar processes under this `CHAN_HOME`
+/// (from `sidecar-restart.json` plus any discovered live endpoints matching
+/// this home's `library_id`). Windows self-update checks these alongside
+/// [`self_managed_devserver_pid`] because surviving sidecars also map
+/// `chan.exe` / `chan-desktop.exe`.
+pub fn self_managed_live_shim_pids() -> Vec<u32> {
+    chan_server::live_sidecar_shim_pids(&chan_workspace::paths::config_dir())
+}
+
 /// The address the running (or last crashed) self-managed daemon recorded.
 pub fn persisted_devserver_addr_chan() -> Option<SocketAddr> {
     read_daemon_record(&daemon_record_path())?.addr.parse().ok()

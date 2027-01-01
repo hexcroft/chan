@@ -956,6 +956,14 @@ async fn run_upgrade_inner(opts: UpgradeOptions) -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(windows)]
+    if let Some(message) = windows_cli_upgrade_devserver_refusal(
+        crate::self_managed_devserver_pid(),
+        &crate::self_managed_live_shim_pids(),
+    ) {
+        bail!(message);
+    }
+
     let exe_path = env::current_exe().context("resolving current executable")?;
     let exe_path = exe_path.canonicalize().unwrap_or(exe_path);
     let binary_dir = exe_path
@@ -1623,6 +1631,45 @@ fn confirm(prompt: &str, default_yes: bool) -> Result<bool> {
         return Ok(default_yes);
     }
     Ok(matches!(answer.as_str(), "y" | "yes"))
+}
+
+#[cfg(any(windows, test))]
+fn windows_cli_upgrade_devserver_refusal(
+    daemon_pid: Option<u32>,
+    live_shim_pids: &[u32],
+) -> Option<String> {
+    if let Some(pid) = daemon_pid {
+        if live_shim_pids.is_empty() {
+            return Some(format!(
+                "a self-managed devserver (pid {pid}) is running and holds chan.exe; \
+                 stop it with `chan devserver stop`, then retry `chan upgrade`"
+            ));
+        }
+        let shims = live_shim_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "a self-managed devserver (pid {pid}) and {} live terminal sidecar(s) \
+             (pid {shims}) are running and hold chan.exe; stop them with \
+             `chan devserver stop`, then retry `chan upgrade`",
+            live_shim_pids.len()
+        ));
+    }
+    if !live_shim_pids.is_empty() {
+        let shims = live_shim_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "{} live devserver terminal sidecar(s) (pid {shims}) are running and hold \
+             chan.exe; stop them with `chan devserver stop`, then retry `chan upgrade`",
+            live_shim_pids.len()
+        ));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2528,5 +2575,26 @@ mod program_status_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn windows_cli_upgrade_refuses_when_devserver_or_live_shims_run() {
+        assert_eq!(windows_cli_upgrade_devserver_refusal(None, &[]), None);
+
+        let daemon_only = windows_cli_upgrade_devserver_refusal(Some(4242), &[])
+            .expect("live daemon must refuse");
+        assert!(daemon_only.contains("4242"), "{daemon_only}");
+        assert!(daemon_only.contains("chan devserver stop"), "{daemon_only}");
+
+        let shims_only = windows_cli_upgrade_devserver_refusal(None, &[7001, 7002])
+            .expect("live shims alone must refuse");
+        assert!(shims_only.contains("7001, 7002"), "{shims_only}");
+        assert!(shims_only.contains("chan devserver stop"), "{shims_only}");
+
+        let both = windows_cli_upgrade_devserver_refusal(Some(4242), &[7001])
+            .expect("live daemon + shims must refuse");
+        assert!(both.contains("4242"), "{both}");
+        assert!(both.contains("7001"), "{both}");
+        assert!(both.contains("chan devserver stop"), "{both}");
     }
 }

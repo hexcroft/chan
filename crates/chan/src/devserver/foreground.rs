@@ -315,11 +315,19 @@ pub(super) fn resolve_devserver_port(
     }
 }
 
+#[cfg(any(windows, test))]
+fn is_valid_windows_sidecar_exe(exe: &Path) -> bool {
+    exe.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
 /// Resolve an explicit [`chan_server::SidecarConfig`] for supervised
 /// non-systemd devserver backends (`__devserver-daemon` and `launchd`
 /// `devserver run --sidecar`). Returns `None` on Linux AppImage (ephemeral
 /// mount; falls back to direct PTYs) or when no real executable binary can be
-/// resolved (never returns a Windows `.cmd`/`.bat` wrapper).
+/// resolved (on Windows, requires a real `.exe` and refuses `.cmd`/`.bat`/`.ps1`
+/// wrappers).
 pub(crate) fn sidecar_config_for_supervised() -> Option<chan_server::SidecarConfig> {
     if chan_server::own_appimage().is_some() {
         eprintln!(
@@ -336,18 +344,12 @@ pub(crate) fn sidecar_config_for_supervised() -> Option<chan_server::SidecarConf
         }
     };
     #[cfg(windows)]
-    {
-        let ext = exe
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if matches!(ext.as_deref(), Some("cmd" | "bat" | "ps1")) {
-            tracing::warn!(
-                exe = %exe.display(),
-                "refusing script wrapper as pty-shim executable; sidecar disabled"
-            );
-            return None;
-        }
+    if !is_valid_windows_sidecar_exe(&exe) {
+        tracing::warn!(
+            exe = %exe.display(),
+            "refusing non-.exe path as Windows pty-shim executable; sidecar disabled"
+        );
+        return None;
     }
     Some(chan_server::SidecarConfig {
         exe,
@@ -731,5 +733,26 @@ mod tests {
             absolutize_wireguard_path(Path::new("/etc/chan/wg.conf"), cwd),
             Path::new("/etc/chan/wg.conf")
         );
+    }
+
+    #[test]
+    fn windows_sidecar_exe_accepts_only_real_exe_binaries() {
+        assert!(is_valid_windows_sidecar_exe(Path::new(
+            r"C:\Users\u\AppData\Local\chan\chan.exe"
+        )));
+        assert!(is_valid_windows_sidecar_exe(Path::new(
+            r"C:\Program Files\Chan\chan-desktop.EXE"
+        )));
+        for rejected in [
+            r"C:\Users\u\AppData\Local\chan\bin\chan.cmd",
+            r"C:\Users\u\AppData\Local\chan\bin\chan.bat",
+            r"C:\Users\u\AppData\Local\chan\bin\chan.ps1",
+            r"C:\Users\u\AppData\Local\chan\bin\chan",
+        ] {
+            assert!(
+                !is_valid_windows_sidecar_exe(Path::new(rejected)),
+                "must reject {rejected} as Windows pty-shim exe"
+            );
+        }
     }
 }
