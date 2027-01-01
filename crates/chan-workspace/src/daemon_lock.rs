@@ -497,6 +497,85 @@ pub fn signal_terminate(_pid: u32) -> bool {
     false
 }
 
+/// Spawn a detached background child without leaking this process's
+/// inherited `stdin`/`stdout`/`stderr` handles into it.
+///
+/// Rust's `Command::spawn` on Windows passes `bInheritHandles = TRUE`
+/// whenever stdio is redirected (for example to `devserver.log`) without a
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, so any inheritable pipe handle on
+/// the caller's own standard streams gets duplicated into the long-lived
+/// daemon and leaves callers such as `Command::output()`, PowerShell
+/// pipelines, or `ssh` hanging waiting for pipe EOF.
+///
+/// Temporarily clears `HANDLE_FLAG_INHERIT` on this process's standard
+/// handles across `cmd.spawn()` (serialized by a mutex and restored on
+/// drop) so only the child's explicitly configured stdio handles are
+/// inherited.
+#[cfg(windows)]
+pub fn spawn_without_inheriting_stdio(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE,
+    };
+
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+    let _lock = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    struct RestoreGuard {
+        handles: Vec<HANDLE>,
+    }
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            for &handle in &self.handles {
+                // SAFETY: `handle` is one of this process's own standard
+                // handles whose `HANDLE_FLAG_INHERIT` bit we just cleared.
+                unsafe {
+                    let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+            }
+        }
+    }
+
+    let std_handles: [HANDLE; 3] = [
+        std::io::stdin().as_raw_handle() as HANDLE,
+        std::io::stdout().as_raw_handle() as HANDLE,
+        std::io::stderr().as_raw_handle() as HANDLE,
+    ];
+    let mut cleared = Vec::with_capacity(3);
+    for handle in std_handles {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE || cleared.contains(&handle) {
+            continue;
+        }
+        let mut flags: u32 = 0;
+        // SAFETY: `handle` is a non-null, non-invalid standard handle of this
+        // process and `flags` is writable.
+        let ok = unsafe { GetHandleInformation(handle, &mut flags) };
+        if ok != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
+            // SAFETY: clearing `HANDLE_FLAG_INHERIT` on this process's own
+            // standard handle while `SPAWN_LOCK` serializes spawns;
+            // `RestoreGuard` restores it before returning.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0 {
+                cleared.push(handle);
+            }
+        }
+    }
+    let _restore = RestoreGuard { handles: cleared };
+    cmd.spawn()
+}
+
+/// Spawn a detached background child; Unix stdio redirection via `Stdio::from`
+/// / `Stdio::null` does not leak the caller's redirected descriptors.
+#[cfg(not(windows))]
+pub fn spawn_without_inheriting_stdio(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    cmd.spawn()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,5 +902,44 @@ mod tests {
         };
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(r, serde_json::from_str::<DaemonRecord>(&json).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_without_inheriting_stdio_preserves_caller_inherit_flags() {
+        use std::os::windows::io::AsRawHandle;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        };
+
+        let read_inherit = |handle: HANDLE| -> Option<bool> {
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut flags = 0;
+            // SAFETY: querying handle metadata on this process's own stdio handle.
+            (unsafe { GetHandleInformation(handle, &mut flags) } != 0)
+                .then_some((flags & HANDLE_FLAG_INHERIT) != 0)
+        };
+
+        let handles = [
+            std::io::stdin().as_raw_handle() as HANDLE,
+            std::io::stdout().as_raw_handle() as HANDLE,
+            std::io::stderr().as_raw_handle() as HANDLE,
+        ];
+        let before: Vec<Option<bool>> = handles.iter().map(|&h| read_inherit(h)).collect();
+
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_without_inheriting_stdio(&mut cmd).expect("spawn child");
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
+
+        let after: Vec<Option<bool>> = handles.iter().map(|&h| read_inherit(h)).collect();
+        assert_eq!(before, after, "caller stdio inherit flags must be restored");
     }
 }

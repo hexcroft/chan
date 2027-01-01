@@ -396,7 +396,7 @@ fn spawn_daemon_child(
     cmd.stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
     detach_command(&mut cmd);
     drop(writer);
-    cmd.spawn()
+    chan_workspace::daemon_lock::spawn_without_inheriting_stdio(&mut cmd)
         .with_context(|| format!("spawning `{}` __devserver-daemon", exe.display()))
 }
 
@@ -427,7 +427,7 @@ fn spawn_restart_child(
     cmd.stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
     detach_command(&mut cmd);
     drop(writer);
-    cmd.spawn()
+    chan_workspace::daemon_lock::spawn_without_inheriting_stdio(&mut cmd)
         .with_context(|| format!("spawning `{}` __restart-devserver", exe.display()))
 }
 
