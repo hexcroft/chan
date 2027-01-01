@@ -224,7 +224,7 @@ enum ClientFrame {
     /// queue -- the SAME FIFO the control socket's `cs terminal write` feeds
     /// -- so bubble prompts and CLI pokes serialize through one drain and
     /// submit one after another when the agent is idle. The server resolves
-    /// the submit template for `agent` (agy / claude / codex / gemini /
+    /// the submit template for `agent` (agy / claude / codex / grok /
     /// kimi / muse / opencode)
     /// and the queue applies it at drain time; `agent` is optional and
     /// DEFAULTS to claude when the SPA does not know the terminal's launch
@@ -369,9 +369,8 @@ enum ServerFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         ack_window: Option<u64>,
         bytes_since_focus: u64,
-        /// MESSAGE depth of the shared write queue at attach time (a gemini
-        /// text+chord pair counts once), so every (re)attach re-syncs the
-        /// SPA's queue badge.
+        /// Number of queued messages at attach time, so every (re)attach
+        /// re-syncs the SPA's queue badge.
         queue_depth: usize,
         /// The `prompt_id`s of Rich Prompt messages still in this session's
         /// write queue, in FIFO order (one per message; `cs terminal write`

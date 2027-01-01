@@ -1582,8 +1582,8 @@ env = { CHAN_AGENT = "codex" }
         )
         .expect("the team's config");
 
-        // The prompt as the workspace's own root renders it, and the writes
-        // that deliver it to the member's agent.
+        // The prompt as the workspace's own root renders it, and the write
+        // that delivers it to the member's agent.
         let workspace_root = ctx
             .adapter
             .tenant
@@ -1601,9 +1601,7 @@ env = { CHAN_AGENT = "codex" }
             &lead.command,
             lead.env.get("CHAN_AGENT").map(String::as_str),
         );
-        let expected = chan_shell::submit_writes(prompt.clone(), agent)
-            .concat()
-            .into_bytes();
+        let expected = chan_shell::apply_submit_chord(prompt.clone(), agent).into_bytes();
 
         let response = test_request(team_load("squad"), &ctx).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);

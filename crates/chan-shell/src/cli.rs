@@ -1041,7 +1041,7 @@ pub enum TerminalAction {
         /// to exactly one trailing newline before its chord; an empty body
         /// stays chord-only. ONE chord is encoded per command, so target a
         /// mixed-agent group per session rather than by group. Values:
-        /// agy | claude | codex | gemini | kimi | muse | opencode.
+        /// agy | claude | codex | grok | kimi | muse | opencode.
         /// Omit the flag to write pure bytes: the input parks in the agent's
         /// compose box unsubmitted (a bare newline is a newline to an agent,
         /// not a submit).
@@ -4737,77 +4737,40 @@ mod tests {
 
     #[test]
     fn terminal_write_accepts_named_submit_agents_and_rejects_unknown_agents() {
-        let cli = CsCli::parse_from([
-            "cs",
-            "terminal",
-            "write",
-            "hello",
-            "--submit=opencode",
-            "--tab-name=@@Lead",
-        ]);
-        match cli.action {
-            ShellAction::Terminal {
-                action: TerminalAction::Write { submit, .. },
-            } => assert_eq!(submit, Some(SubmitAgent::OpenCode)),
-            other => panic!("unexpected parse: {other:?}"),
+        let parse_submit = |option| {
+            CsCli::try_parse_from([
+                "cs",
+                "terminal",
+                "write",
+                "hello",
+                option,
+                "--tab-name=@@Lead",
+            ])
+            .map(|cli| match cli.action {
+                ShellAction::Terminal {
+                    action: TerminalAction::Write { submit, .. },
+                } => submit,
+                other => panic!("unexpected parse: {other:?}"),
+            })
+            .map_err(|err| err.kind())
+        };
+        for (option, agent) in [
+            ("--submit=agy", SubmitAgent::Agy),
+            ("--submit=claude", SubmitAgent::Claude),
+            ("--submit=codex", SubmitAgent::Codex),
+            ("--submit=grok", SubmitAgent::Grok),
+            ("--submit=kimi", SubmitAgent::Kimi),
+            ("--submit=muse", SubmitAgent::Muse),
+            ("--submit=opencode", SubmitAgent::OpenCode),
+        ] {
+            assert_eq!(parse_submit(option), Ok(Some(agent)), "{option}");
         }
-        let cli = CsCli::parse_from([
-            "cs",
-            "terminal",
-            "write",
-            "hello",
-            "--submit=kimi",
-            "--tab-name=@@Lead",
-        ]);
-        match cli.action {
-            ShellAction::Terminal {
-                action: TerminalAction::Write { submit, .. },
-            } => assert_eq!(submit.map(SubmitAgent::name), Some("kimi")),
-            other => panic!("unexpected parse: {other:?}"),
+        for option in ["--submit=gemini", "--submit=unknown"] {
+            assert_eq!(
+                parse_submit(option),
+                Err(clap::error::ErrorKind::InvalidValue)
+            );
         }
-        let cli = CsCli::parse_from([
-            "cs",
-            "terminal",
-            "write",
-            "hello",
-            "--submit=agy",
-            "--tab-name=@@Lead",
-        ]);
-        match cli.action {
-            ShellAction::Terminal {
-                action: TerminalAction::Write { submit, .. },
-            } => assert_eq!(submit.map(SubmitAgent::name), Some("agy")),
-            other => panic!("unexpected parse: {other:?}"),
-        }
-        assert!(CsCli::try_parse_from([
-            "cs",
-            "terminal",
-            "write",
-            "hello",
-            "--submit=unknown",
-            "--tab-name=@@Lead",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn terminal_write_accepts_muse_as_a_submit_agent() {
-        let submit = CsCli::try_parse_from([
-            "cs",
-            "terminal",
-            "write",
-            "hello",
-            "--submit=muse",
-            "--tab-name=@@Lead",
-        ])
-        .map(|cli| match cli.action {
-            ShellAction::Terminal {
-                action: TerminalAction::Write { submit, .. },
-            } => submit.map(SubmitAgent::name),
-            other => panic!("unexpected parse: {other:?}"),
-        })
-        .map_err(|err| err.kind());
-        assert_eq!(submit, Ok(Some("muse")));
     }
 
     #[test]
