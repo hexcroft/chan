@@ -58,7 +58,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [livetail]: done/a-live-sockets-lossy-recovery-past-a-lost-alternate-screen-exit-drops-the-retained-tail.md
 [trackris]: done/the-servers-screen-and-mode-tracker-misses-a-reset-and-control-bytes-inside-a-switch.md
 [invrange]: done/a-find-match-whose-end-precedes-its-start-paints-a-band-across-the-rows-between.md
-[resume7577]: v0.141.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
+[resume7577]: v0.143.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md
 [phonerefresh]: done/a-page-on-the-phone-apps-cannot-be-refreshed.md
 [phonetunnel]: done/cs-tunnel-does-not-reach-the-phone-apps.md
 [phonetunnelgw]: done/cs-tunnel-through-a-gateway-on-the-phones.md
@@ -89,7 +89,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [savepaths]: done/a-tab-whose-live-session-fails-can-be-left-unsavable-or-shown-saved-before-its-text-is-written.md
 [remountresume]: done/a-remounted-editor-can-push-old-text-over-a-peers-edit-and-a-dead-socket-keeps-edits-unsent.md
 [classicorder]: done/a-classic-save-whose-answer-was-lost-can-land-after-the-pages-later-requests.md
-[drawepoch]: v0.141.0/a-drawings-version-does-not-identify-which-session-issued-it.md
+[drawepoch]: v0.143.0/a-drawings-version-does-not-identify-which-session-issued-it.md
 [filesafety]: done/a-draft-promotion-or-an-upload-can-replace-a-file-that-appeared-after-its-check.md
 [lineage]: done/a-documents-version-and-id-end-with-its-server-object.md
 [settlement]: done/a-lost-answer-to-a-live-push-is-settled-by-inference.md
@@ -113,9 +113,9 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [aurkill]: done/the-aur-desktop-recipes-build-is-killed-on-githubs-runners.md
 [ipadkeys]: done/ipad-hardware-keyboard-shortcuts-do-not-work.md
 
-### v0.141.0
+### v0.143.0
 
-Opened on 2026-12-31 per the owner's 2026-12-16 scope decision moving program resume through OSC 7577 ([resume7577]) and drawings on the envelope ([drawepoch]) out of v0.140.0 with their states unchanged.
+On 2027-01-01, program resume through OSC 7577 ([resume7577]) and drawings on the envelope ([drawepoch]) moved from v0.141.0 to v0.143.0 with their states unchanged.
 
 | Item | State | Next |
 | --- | --- | --- |
@@ -201,7 +201,7 @@ Shipped 2026-12-09; see [release-v0.138.0](../release/release-v0.138.0.md). A no
 Shipped 2026-12-02; see [release-v0.137.0](../release/release-v0.137.0.md). A no-rc release by the owner's word ("Straight to GA"), built by two teams from 2026-11-30 to 2026-12-02 over the owner's baseline `f0dba0b10`, which sits on the v0.136.0 release commit `943464231`. Team B built the restart, terminal-write, `cs` focus and WireGuard test rows on `v0137/b-int`, with its live-document and last-window fixes, reviewed them and delivered each merge to team A over the round's message bus. Team A built the packaging rows, read the three tauri-cli rows the owner's baseline built, ported the AppImage environment fix, read the FUSE and Windows rows, and built Chan for Android with the mobile core it shares with iOS; it merged everything `--no-ff` into its integration branch `v0137/a-int` with its own reviews and gates. Under thirteen rows. Ten shipped and are in [`done/`](done/): the restart's keyboard modes and lossy restore, the terminal's write scaffolding, `cs` keeping the caller's focus, the WireGuard resolution tests, the Makefile's tauri-cli version check, the iOS targets' pinned tauri-cli, the contract over the pin's copies, the shipped AppImages' entries check, the pinned AppImage plugin and the AUR desktop recipe. The AppImage's FUSE reading was read and closed apart from its updater arms and is in [`done/`](done/) too. Two moved to v0.138.0: the Windows claim's readings, read in part, under the owner's plan B, and program resume through OSC 7577, not started. Shipped without a row: Chan for Android, the phone apps' recovery after sleep and their disconnect screen, iOS trust of a certificate authority installed on the device, the Windows second start bringing the running window forward, the AppImage children's environment revived from its unmerged v0.132.0 branch (owner D5), team B's live-document, last-window and WireGuard gateway fixes, and the owner's baseline changes to touch taps in Files, a window's last pane and the iOS link health.
 
 - [a-cs-command-run-from-a-terminal-takes-the-focus-from-it](done/a-cs-command-run-from-a-terminal-takes-the-focus-from-it.md) - A cs command run from a terminal takes the focus from it (shipped: `cs` creators and openers keep the caller's focus unless `--focus`; read on WebKitGTK and Linux X11, the Wayland, macOS and Windows window-manager readings not recorded).
-- [a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577](v0.141.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md) - A program in a chan terminal cannot register how to resume itself (OSC 7577) (not started; moved to v0.138.0 by the owner on 2026-12-02).
+- [a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577](v0.143.0/a-program-in-a-chan-terminal-cannot-register-how-to-resume-itself-osc-7577.md) - A program in a chan terminal cannot register how to resume itself (OSC 7577) (not started; moved to v0.138.0 by the owner on 2026-12-02).
 - [a-terminal-across-a-restart-keeps-a-dead-programs-keyboard-protocol-and-a-lossy-restore-draws-its-ring-over-the-kept-screen](done/a-terminal-across-a-restart-keeps-a-dead-programs-keyboard-protocol-and-a-lossy-restore-draws-its-ring-over-the-kept-screen.md) - A terminal across a restart keeps a dead program's keyboard protocol, and a lossy restore draws its ring over the kept screen (shipped; read on a real systemd fd-store restore at the base and the tip).
 - [a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release](done/a-wireguard-resolution-test-times-out-on-the-macos-runner-at-a-tagged-release.md) - A WireGuard resolution test times out on the macOS runner at a tagged release (shipped: bounded by driver progress; read under load in guests and on the macOS runner).
 - [nothing-holds-the-tauri-cli-pins-copies-equal-or-to-the-locked-tauri-runtime](done/nothing-holds-the-tauri-cli-pins-copies-equal-or-to-the-locked-tauri-runtime.md) - Nothing holds the tauri-cli pin's copies equal or to the locked tauri runtime (shipped: the build-matrix contract holds the pin's copies and the locked runtime in lockstep).
