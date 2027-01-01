@@ -28,7 +28,7 @@
 
 use std::io::{self, BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -232,8 +232,7 @@ fn say(line: &str) {
     let _ = write!(out, "\n{line}\n").and_then(|()| out.flush());
 }
 
-/// Wait until the parent closes its end of this process's standard input,
-/// which it does only by ending, and end this process then.
+/// Exit on EOF so a parked child cannot outlive a lost parent.
 fn park() -> ! {
     let mut stdin = io::stdin().lock();
     let mut byte = [0u8; 1];
@@ -248,10 +247,12 @@ fn park() -> ! {
     std::process::exit(PARENT_GONE)
 }
 
-/// A child process, with the parent's end of its standard input. Dropping
-/// it kills the child, where it still runs, and waits for it.
+/// Kill and reap the child on drop. Hold the pipe separately because
+/// `Child::wait` closes its stdin before waiting. EOF could otherwise
+/// let the parked child exit before the kernel delivers SIGKILL.
 struct Reaper {
     child: std::process::Child,
+    stdin: Option<ChildStdin>,
     status: Option<ExitStatus>,
 }
 
@@ -261,10 +262,13 @@ impl Reaper {
         if let Some(status) = self.status {
             return Ok(status);
         }
-        // A child that has ended refuses the kill; the wait answers for
-        // both, and closes the child's standard input before it waits.
-        let _ = self.child.kill();
-        let status = self.child.wait()?;
+        if self.child.kill().is_err() {
+            // A still-live parked child needs EOF if the kill failed.
+            drop(self.stdin.take());
+        }
+        let status = self.child.wait();
+        drop(self.stdin.take());
+        let status = status?;
         self.status = Some(status);
         Ok(status)
     }
@@ -337,8 +341,10 @@ fn start(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
     let mut reaper = Reaper {
-        child: command.spawn()?,
+        stdin: child.stdin.take(),
+        child,
         status: None,
     };
     SPAWNED.with(|spawned| spawned.set(spawned.get() + 1));
@@ -844,7 +850,16 @@ fn a_child_that_misses_its_point_is_killed_and_reported() {
     );
     // The parent's end of the child's standard input closes, and nothing
     // kills the child.
-    drop(parked.reaper.child.stdin.take());
+    assert!(
+        parked.reaper.child.stdin.is_none(),
+        "wait must not own the pipe"
+    );
+    let stdin = parked
+        .reaper
+        .stdin
+        .take()
+        .expect("the reaper holds the pipe");
+    drop(stdin);
     assert!(
         parked.drain(),
         "the child ends by itself within {DRAIN_BOUND:?}: {}",
