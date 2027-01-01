@@ -27,7 +27,8 @@ use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 
 use chan_shell::{
-    plan_submitted_input, PaneSide, ResolvedSubmit, SubmitAgent, MAX_TERMINAL_WRITE_BYTES,
+    plan_submitted_input, PaneSide, PtyInputPlan, ResolvedSubmit, SubmitAgent,
+    MAX_TERMINAL_WRITE_BYTES,
 };
 
 use crate::config::{TerminalConfig, TerminalProfile, TerminalTmuxConfig};
@@ -2301,13 +2302,9 @@ impl AttachHandle {
         }
     }
 
-    /// Enqueue a Rich Prompt message onto this session's `cs terminal write`
-    /// FIFO instead of writing it straight to the PTY, so bubble prompts and
-    /// CLI pokes share ONE queue + one drain. The logical text and resolved
-    /// submit spec stay intact until delivery. The whole message is
-    /// all-or-nothing at the cap. Returns the message depth
-    /// after the push (the message's 1-based position), or `None` when the
-    /// message does not fit.
+    /// Queue a Rich Prompt alongside `cs terminal write` messages. The text
+    /// and resolved submit template stay intact until delivery. Returns the
+    /// 1-based position, or `None` for oversized input or a full queue.
     pub fn enqueue_prompt(
         &self,
         data: String,
@@ -2315,6 +2312,18 @@ impl AttachHandle {
         prompt_id: Option<String>,
     ) -> Option<usize> {
         self.session.enqueue_prompt(data, submit, prompt_id)
+    }
+
+    /// Queue a Rich Prompt for a terminal without bracketed paste. The body
+    /// keeps its original bytes for the size limit and preview. At delivery
+    /// trailing line endings become one Enter, even for an empty prompt.
+    pub fn enqueue_plain_prompt(&self, data: String, prompt_id: Option<String>) -> Option<usize> {
+        self.session.enqueue(
+            data,
+            QueuedSubmit::PlainEnter,
+            QueueSource::RichPrompt,
+            prompt_id,
+        )
     }
 
     /// Subscribe to the retained current status, even after output events lag.
@@ -3972,6 +3981,19 @@ impl Registry {
         pane: u32,
         size: PtySize,
     ) -> Result<AttachHandle, CreateError> {
+        self.create_tmux_pane_with_input_for_test(connection, pane, size)
+            .map(|(handle, _)| handle)
+    }
+
+    /// A process-free session and a reader for the next single input write.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn create_tmux_pane_with_input_for_test(
+        &self,
+        connection: u64,
+        pane: u32,
+        size: PtySize,
+    ) -> Result<(AttachHandle, impl Fn() -> Vec<u8>), CreateError> {
         let spec = TmuxPaneSpec {
             pane: TmuxPaneRef {
                 connection: TmuxConnectionId(connection),
@@ -3983,9 +4005,13 @@ impl Registry {
             window_id: Some("stream-window".into()),
             size,
         };
-        let (sink, _commands) = std::sync::mpsc::channel();
-        self.add_tmux_pane(spec, sink)
-            .map(|session| session.attach(None))
+        let (sink, commands) = std::sync::mpsc::channel();
+        let handle = self.add_tmux_pane(spec, sink)?.attach(None);
+        let read = move || match commands.try_recv().expect("pane command").command {
+            PtyCommand::Input(bytes) => bytes,
+            _ => panic!("expected a single input write"),
+        };
+        Ok((handle, read))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -5821,13 +5847,32 @@ impl QueueSource {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum QueuedSubmit {
+    Raw,
+    PlainEnter,
+    Agent(ResolvedSubmit),
+}
+
+impl From<Option<ResolvedSubmit>> for QueuedSubmit {
+    fn from(submit: Option<ResolvedSubmit>) -> Self {
+        submit.map_or(Self::Raw, Self::Agent)
+    }
+}
+
+fn plain_enter_bytes(mut text: String) -> Vec<u8> {
+    text.truncate(text.trim_end_matches(['\r', '\n']).len());
+    text.push('\r');
+    text.into_bytes()
+}
+
 /// One entry of the per-session FIFO. Submit bytes stay unresolved until
 /// drain so consecutive compatible `cs terminal write` notifications can be
 /// framed once without embedded submit chords.
 #[derive(Debug)]
 struct QueuedMessage {
     data: String,
-    submit: Option<ResolvedSubmit>,
+    submit: QueuedSubmit,
     source: QueueSource,
     /// Rich Prompt message id, absent for control-socket writes.
     prompt_id: Option<String>,
@@ -5849,7 +5894,7 @@ fn fresh_queue_state() -> (Mutex<VecDeque<QueuedMessage>>, AtomicI64, AtomicBool
 fn push_message(
     queue: &mut VecDeque<QueuedMessage>,
     data: String,
-    submit: Option<ResolvedSubmit>,
+    submit: QueuedSubmit,
     source: QueueSource,
     prompt_id: Option<String>,
 ) -> Option<()> {
@@ -5898,7 +5943,7 @@ fn batch_boundary(message: &QueuedMessage) -> Option<BatchStopReason> {
     if message.source != QueueSource::CsWrite {
         return Some(BatchStopReason::RichPrompt);
     }
-    let Some(submit) = message.submit.as_ref() else {
+    let QueuedSubmit::Agent(submit) = &message.submit else {
         return Some(BatchStopReason::NoSubmit);
     };
     if submit.source == chan_shell::SubmitTemplateSource::Override {
@@ -5926,7 +5971,6 @@ fn select_batch_prefix(queue: &VecDeque<QueuedMessage>, max_bytes: usize) -> Bat
         return BatchSelection { count: 1, stop };
     }
 
-    let head_submit = head.submit.as_ref().expect("batchable head has submit");
     let mut content = framed_content_len(head);
     let mut count = 1;
     let mut stop = BatchStopReason::End;
@@ -5935,7 +5979,7 @@ fn select_batch_prefix(queue: &VecDeque<QueuedMessage>, max_bytes: usize) -> Bat
             stop = reason;
             break;
         }
-        if message.submit.as_ref() != Some(head_submit) {
+        if message.submit != head.submit {
             stop = BatchStopReason::DifferentSubmit;
             break;
         }
@@ -7556,20 +7600,28 @@ impl Session {
         if let Some((mut messages, depth, stop)) = next {
             let count = messages.len();
             let batched = count > 1;
-            let source = messages[0].source.as_str();
-            let submit = messages[0].submit.clone();
-            let agent = submit
-                .as_ref()
-                .map(|resolved| resolved.agent.name())
-                .unwrap_or("none");
-            let prompt_id = (!batched).then(|| messages[0].prompt_id.clone()).flatten();
             let text = if batched {
                 let refs: Vec<&QueuedMessage> = messages.iter().collect();
                 format_notification_batch(&refs)
             } else {
-                messages.pop().expect("non-empty selected batch").data
+                std::mem::take(&mut messages[0].data)
             };
-            let plan = plan_submitted_input(text, submit.as_ref(), batched);
+            let head = &mut messages[0];
+            let source = head.source.as_str();
+            let prompt_id = head.prompt_id.take();
+            let (agent, plan) = match &head.submit {
+                QueuedSubmit::Raw => ("none", plan_submitted_input(text, None, false)),
+                QueuedSubmit::PlainEnter => (
+                    "plain",
+                    PtyInputPlan {
+                        parts: vec![plain_enter_bytes(text)],
+                    },
+                ),
+                QueuedSubmit::Agent(submit) => (
+                    submit.agent.name(),
+                    plan_submitted_input(text, Some(submit), batched),
+                ),
+            };
             let bytes = plan.parts.iter().map(Vec::len).sum::<usize>();
             tracing::trace!(
                 event = "terminal_write_drain",
@@ -7608,26 +7660,24 @@ impl Session {
 
     /// The returned 1-based position matches the SPA badge and terminal list.
     fn enqueue_cs_write(&self, data: String, submit: Option<ResolvedSubmit>) -> Option<usize> {
-        self.enqueue(data, submit, QueueSource::CsWrite, None)
+        self.enqueue(data, submit.into(), QueueSource::CsWrite, None)
     }
 
-    /// Push a Rich Prompt as one logical message, all-or-nothing at the byte
-    /// and entry caps. Returns the message depth after the push, its 1-based
-    /// queue position.
+    /// A Rich Prompt always takes its own turn, even without a prompt id.
     fn enqueue_prompt(
         &self,
         data: String,
         submit: Option<ResolvedSubmit>,
         prompt_id: Option<String>,
     ) -> Option<usize> {
-        self.enqueue(data, submit, QueueSource::RichPrompt, prompt_id)
+        self.enqueue(data, submit.into(), QueueSource::RichPrompt, prompt_id)
     }
 
     /// Push one message from `source` and announce the new depth.
     fn enqueue(
         &self,
         data: String,
-        submit: Option<ResolvedSubmit>,
+        submit: QueuedSubmit,
         source: QueueSource,
         prompt_id: Option<String>,
     ) -> Option<usize> {
@@ -9920,7 +9970,7 @@ mod tests {
     ) -> QueuedMessage {
         QueuedMessage {
             data: data.to_string(),
-            submit,
+            submit: submit.into(),
             source,
             prompt_id: None,
         }
@@ -10262,7 +10312,9 @@ mod tests {
         for agent in [
             SubmitAgent::Agy,
             SubmitAgent::Codex,
+            SubmitAgent::Grok,
             SubmitAgent::Kimi,
+            SubmitAgent::Muse,
             SubmitAgent::OpenCode,
         ] {
             let registry = Registry::new(test_config(1024, 4, 10));
@@ -11678,8 +11730,7 @@ mod tests {
         assert!(events.try_recv().is_err(), "no intermediate badge churn");
     }
 
-    /// Five submitted Muse messages queue as five whole entries and select as
-    /// one batch, which pops whole and leaves nothing behind.
+    /// A single batch consumes all five submitted Muse messages.
     #[test]
     fn a_muse_run_of_submitted_messages_selects_as_one_batch() {
         let session = test_session_with_ring(1024);
@@ -12211,6 +12262,71 @@ mod tests {
         // Membership tracks cancellation: after recalling m1, only m2 remains.
         assert!(session.cancel_prompt("m1"));
         assert_eq!(session.queued_prompt_ids(), vec!["m2".to_string()]);
+    }
+
+    #[test]
+    fn plain_prompt_submits_one_enter_in_one_write_and_reports_delivery() {
+        for (body, expected) in [
+            ("PROMPT292", "PROMPT292\r"),
+            ("/abs/img.png", "/abs/img.png\r"),
+            ("text\r\n\n\r", "text\r"),
+            ("a\nb", "a\nb\r"),
+            ("", "\r"),
+        ] {
+            let (session, commands) = test_session_with_commands(1024);
+            let handle = session.clone().attach(None);
+            assert_eq!(
+                handle.enqueue_plain_prompt(body.into(), Some("p".into())),
+                Some(1)
+            );
+            assert_eq!(handle.queued_message_previews()[0].text, body);
+            let mut events = session.output_tx.subscribe();
+            drain_now(&session);
+            assert_eq!(delivered_input(&commands), expected.as_bytes());
+            assert!(commands.try_recv().is_err());
+            assert!(matches!(
+                events.try_recv(),
+                Ok(SessionEvent::PromptDelivered { id, depth: 0 }) if id == "p"
+            ));
+            assert!(matches!(events.try_recv(), Ok(SessionEvent::QueueDepth(0))));
+        }
+    }
+
+    #[test]
+    fn plain_prompt_counts_only_the_original_bytes_at_enqueue() {
+        let (session, commands) = test_session_with_commands(1024);
+        let handle = session.clone().attach(None);
+        let body = "x".repeat(4096);
+        assert_eq!(handle.enqueue_plain_prompt(format!("{body}\n"), None), None);
+        assert_eq!(handle.enqueue_plain_prompt(body.clone(), None), Some(1));
+        let previews = handle.queued_message_previews();
+        assert_eq!(previews[0].text, body);
+        assert_eq!(previews[0].source, "rich_prompt");
+        drain_now(&session);
+        assert_eq!(delivered_input(&commands), format!("{body}\r").as_bytes());
+    }
+
+    #[test]
+    fn plain_prompt_separates_compatible_cs_writes() {
+        let (session, commands) = test_session_with_commands(1024);
+        let handle = session.clone().attach(None);
+        let submit = built_in_submit(SubmitAgent::Grok);
+        session.enqueue_cs_write("first".into(), Some(submit.clone()));
+        handle.enqueue_plain_prompt("second".into(), None);
+        session.enqueue_cs_write("third".into(), Some(submit));
+
+        let mut now = now_unix_millis() + WRITE_QUEUE_QUIET_MS + 1;
+        for expected in [
+            "\x1b[200~first\n\x1b[201~\r",
+            "second\r",
+            "\x1b[200~third\n\x1b[201~\r",
+        ] {
+            session.try_drain_batch(now);
+            assert_eq!(delivered_input(&commands), expected.as_bytes());
+            assert!(commands.try_recv().is_err());
+            now += WRITE_QUEUE_GEN_START_CAP_MS;
+        }
+        assert_eq!(handle.queue_depth(), 0);
     }
 
     #[test]

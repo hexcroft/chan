@@ -62,7 +62,9 @@ pub enum SubmitAgent {
     // codex-cli 0.136.0.
     /// OpenAI codex: bracketed paste, then CR
     Codex,
-    /// Grok Build accepts bracketed paste followed by CR in the same write.
+    // Accepts bracketed paste followed by CR in the same write, including
+    // a 65536-byte framed batch. Live-probed 2027-01-01 against grok 2.0.31.
+    /// Grok Build: bracketed paste, then CR
     Grok,
     // Kimi treats a plain CR as an editor newline. Bracketed paste followed
     // by CR submits the compose buffer, including multiline input. Keep this
@@ -75,9 +77,8 @@ pub enum SubmitAgent {
     // framed batch of up to 63896 bytes arrived as exactly one turn with the
     // CR in the body's write, 50 or 200 ms after it, after 800 ms of quiet
     // output, and after bracketed paste in the same write or 50 ms later.
-    // The bracketed form is the
-    // default because it keeps a body's control bytes from acting as keys,
-    // and its one write lets the queue batch muse as it batches opencode.
+    // The bracketed form keeps a body's control bytes from acting as keys
+    // and lets the queue batch muse in one write as it batches opencode.
     // Live-probed 2026-11-20 against Muse Code 1.4.24.
     /// Muse: bracketed paste and CR in one write
     Muse,

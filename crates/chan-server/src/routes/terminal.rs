@@ -224,12 +224,10 @@ enum ClientFrame {
     /// queue -- the SAME FIFO the control socket's `cs terminal write` feeds
     /// -- so bubble prompts and CLI pokes serialize through one drain and
     /// submit one after another when the agent is idle. The server resolves
-    /// the submit template for `agent` (agy / claude / codex / grok /
-    /// kimi / muse / opencode)
-    /// and the queue applies it at drain time; `agent` is optional and
-    /// DEFAULTS to claude when the SPA does not know the terminal's launch
-    /// command. A Rich Prompt is always its own agent turn: it is a boundary
-    /// the notification batcher never crosses.
+    /// a known agent's template at enqueue and applies it at drain. Omitting
+    /// `agent` selects Claude. `plain` ends the text with one Enter, while
+    /// `none` and unknown names send the bytes verbatim. A Rich Prompt always
+    /// takes its own turn, separate from notification batches.
     #[serde(rename = "prompt")]
     Prompt {
         data: String,
