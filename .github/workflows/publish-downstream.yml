@@ -30,7 +30,7 @@
 #   AUR_SSH_PRIVATE_KEY           private half of the key registered
 #                                 on the maintainer's AUR account
 #   CACHIX_AUTH_TOKEN             write token for the public `chan` cache
-#   HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64  base64 (single line) of the
+#   HOMEBREW_TAP_DEPLOY_KEY_BASE64  base64 (single line) of the
 #                                 private half of the write deploy key on
 #                                 the tap repository; base64 because a
 #                                 multiline key does not survive every
@@ -1066,11 +1066,11 @@ jobs:
       - name: Probe the tap deploy key
         id: probe
         env:
-          TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 }}
+          TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY_BASE64 }}
         run: |
           set -euo pipefail
           if [ -z "$TAP_SSH_KEY_B64" ]; then
-            echo "::warning::HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 not set; the tap push will be skipped."
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY_BASE64 not set; the tap push will be skipped."
             echo "credential=absent" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -1096,7 +1096,7 @@ jobs:
               ;;
             *)
               echo "$greeting"
-              echo "::error::github.com did not accept HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 as the $HOMEBREW_TAP_OWNER/homebrew-tap deploy key; register its public half as a write deploy key on that repository and store the private half base64-encoded"
+              echo "::error::github.com did not accept HOMEBREW_TAP_DEPLOY_KEY_BASE64 as the $HOMEBREW_TAP_OWNER/homebrew-tap deploy key; register its public half as a write deploy key on that repository and store the private half base64-encoded"
               exit 1
               ;;
           esac
@@ -1212,7 +1212,7 @@ jobs:
           echo "publish=$PUBLISH credential-usable=$PUSHABLE"
           cat /tmp/generated/Casks/chan-desktop.rb /tmp/generated/Formula/chan.rb
           if [ "$PUBLISH" != "true" ] && [ "$PUSHABLE" != "true" ] && [ "$CANONICAL" = "true" ]; then
-            echo "::error::HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 is absent on the canonical repository; the definitions validated but the tap credential is unproven."
+            echo "::error::HOMEBREW_TAP_DEPLOY_KEY_BASE64 is absent on the canonical repository; the definitions validated but the tap credential is unproven."
             exit 1
           fi
 
@@ -1220,7 +1220,7 @@ jobs:
       - name: Push to the tap
         if: env.PUBLISH == 'true' && env.PUSHABLE == 'true'
         env:
-          TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 }}
+          TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY_BASE64 }}
         run: packaging/distros/homebrew/publish-homebrew.sh push /tmp/generated
 
       - name: Verify the tap content
