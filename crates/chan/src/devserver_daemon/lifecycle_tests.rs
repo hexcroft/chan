@@ -808,6 +808,7 @@ mod linux_identity {
     struct FlockHolderChild {
         child: Child,
         stdin: Option<std::process::ChildStdin>,
+        stdout: Option<std::process::ChildStdout>,
     }
 
     impl FlockHolderChild {
@@ -838,7 +839,11 @@ mod linux_identity {
                     "flock holder child exited before READY"
                 );
             }
-            Self { child, stdin }
+            Self {
+                child,
+                stdin,
+                stdout: Some(reader.into_inner()),
+            }
         }
     }
 
@@ -846,6 +851,7 @@ mod linux_identity {
         fn drop(&mut self) {
             drop(self.stdin.take());
             let status = self.child.wait().expect("reap flock holder child");
+            drop(self.stdout.take());
             if !std::thread::panicking() {
                 assert!(status.success(), "flock holder child failed: {status:?}");
             }
