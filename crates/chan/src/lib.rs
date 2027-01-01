@@ -358,6 +358,7 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
             tunnel_wireguard,
             tunnel_gateway,
         } => {
+            let writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()?;
             let addr = SocketAddr::new(bind, port);
             let tunnel = build_devserver_tunnel_from_env(
                 tunnel_url,
@@ -366,7 +367,7 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
                 tunnel_gateway,
             )
             .await?;
-            devserver_daemon::run_devserver_daemon_child(addr, tunnel).await
+            devserver_daemon::run_devserver_daemon_child(writer, addr, tunnel).await
         }
         Command::Config { action } => cmd_config(action),
         Command::Upgrade {

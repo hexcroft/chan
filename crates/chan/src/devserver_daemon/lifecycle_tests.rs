@@ -95,6 +95,7 @@ async fn start_proceeds_after_unrecorded_lock_is_released() {
     std::fs::remove_file(daemon_record_path()).unwrap();
     assert!(daemon_lock_held(&daemon_lock_path()));
     let mut start = Box::pin(start_devserver_chan(
+        HomeWriterGuard::acquire_shared().unwrap(),
         "127.0.0.1:8787".parse().unwrap(),
         false,
         false,
@@ -142,6 +143,35 @@ fn known_stop_fixture() -> (Rc<Cell<usize>>, Rc<RefCell<Vec<u32>>>) {
     (waits, signals)
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn inspection_and_stop_preserve_stale_records_in_an_incompatible_home() {
+    let env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let dir = env.home().join("devserver");
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = br#"{"pid":999999999,"creation_time":0,"addr":"127.0.0.1:8787","started_at":"2026-01-01T00:00:00Z"}"#;
+    std::fs::write(daemon_record_path(), record).unwrap();
+    assert!(read_daemon_record(&daemon_record_path()).is_some());
+    let anchor = dir.join("instance.lock");
+    for exclusive in [false, true] {
+        let marker = dir.join("writer-version.json");
+        let _owner = if exclusive {
+            std::fs::remove_file(marker).unwrap();
+            let file = File::create(&anchor).unwrap();
+            file.try_lock().unwrap();
+            Some(file)
+        } else {
+            std::fs::write(marker, br#"{"schema":1,"min_writer_version":2}"#).unwrap();
+            None
+        };
+        status_devserver_chan(false, false).unwrap();
+        stop_devserver_chan(false).await.unwrap();
+        assert_eq!(std::fs::read(daemon_record_path()).unwrap(), record);
+        assert_eq!(anchor.exists(), exclusive);
+        assert!(!daemon_lock_path().exists());
+    }
+}
+
 #[test]
 fn stop_live_daemon_waits_after_signalled_record_disappears() {
     let _env = crate::test_env::ChanTestEnv::new();
@@ -162,6 +192,11 @@ async fn stop_command_waits_after_signalled_record_disappears() {
     let _env = crate::test_env::ChanTestEnv::new();
     let _hooks = Hooks::new();
     let (waits, signals) = known_stop_fixture();
+    std::fs::write(
+        _env.home().join("devserver/writer-version.json"),
+        br#"{"schema":1,"min_writer_version":2}"#,
+    )
+    .unwrap();
     stop_devserver_chan(false).await.unwrap();
     assert_eq!(
         waits.get(),
@@ -226,9 +261,15 @@ async fn unrecorded_holder_keeps_the_start_refusal() {
     let _holder = held("127.0.0.1:8787");
     std::fs::remove_file(daemon_record_path()).unwrap();
     TIMEOUT.with(|hook| hook.set(Some(Duration::ZERO)));
-    let error = start_devserver_chan("127.0.0.1:8787".parse().unwrap(), false, false, None)
-        .await
-        .unwrap_err();
+    let error = start_devserver_chan(
+        HomeWriterGuard::acquire_shared().unwrap(),
+        "127.0.0.1:8787".parse().unwrap(),
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.to_string(), START_REFUSAL);
     assert_spawn_untouched();
     assert!(daemon_lock_held(&daemon_lock_path()));
@@ -242,7 +283,13 @@ async fn record_appearing_during_start_keeps_the_rebind_refusal() {
     let record = std::fs::read(daemon_record_path()).unwrap();
     std::fs::remove_file(daemon_record_path()).unwrap();
     let requested: SocketAddr = "127.0.0.1:9898".parse().unwrap();
-    let mut start = Box::pin(start_devserver_chan(requested, false, false, None));
+    let mut start = Box::pin(start_devserver_chan(
+        HomeWriterGuard::acquire_shared().unwrap(),
+        requested,
+        false,
+        false,
+        None,
+    ));
     assert!(futures::poll!(start.as_mut()).is_pending());
     std::fs::write(daemon_record_path(), record).unwrap();
     let pid = std::process::id();
@@ -257,9 +304,15 @@ async fn zero_budget_start_probes_a_free_lock_before_refusing() {
     let _hooks = Hooks::new();
     TIMEOUT.with(|hook| hook.set(Some(Duration::ZERO)));
     assert!(!daemon_lock_held(&daemon_lock_path()));
-    let error = start_devserver_chan("127.0.0.1:8787".parse().unwrap(), false, false, None)
-        .await
-        .unwrap_err();
+    let error = start_devserver_chan(
+        HomeWriterGuard::acquire_shared().unwrap(),
+        "127.0.0.1:8787".parse().unwrap(),
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.to_string(), SPAWN_REACHED);
 }
 
@@ -272,13 +325,25 @@ async fn unrecorded_holder_stop_and_force_name_the_lock_without_signalling() {
     TIMEOUT.with(|hook| hook.set(Some(Duration::ZERO)));
     let error = stop_devserver_chan(false).await.unwrap_err();
     assert_eq!(error.to_string(), unknown_holder_message());
-    let error = start_devserver_chan("127.0.0.1:8787".parse().unwrap(), true, false, None)
-        .await
-        .unwrap_err();
+    let error = start_devserver_chan(
+        HomeWriterGuard::acquire_shared().unwrap(),
+        "127.0.0.1:8787".parse().unwrap(),
+        true,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.to_string(), unknown_holder_message());
-    let error = restart_devserver_chan("127.0.0.1:8787".parse().unwrap(), false, false, None)
-        .await
-        .unwrap_err();
+    let error = restart_devserver_chan(
+        HomeWriterGuard::acquire_shared().unwrap(),
+        "127.0.0.1:8787".parse().unwrap(),
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.to_string(), unknown_holder_message());
     assert_spawn_untouched();
     assert!(daemon_lock_held(&daemon_lock_path()));

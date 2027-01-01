@@ -47,6 +47,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
+use chan_workspace::home_writer_guard::HomeWriterGuard;
 use chan_workspace::library::WorkspaceAdmission;
 use chan_workspace::{KnownWorkspace, Library};
 use chrono::{DateTime, Utc};
@@ -448,6 +449,12 @@ pub fn rotate_persisted_devserver_token() -> std::io::Result<Option<String>> {
 /// first, so a failure leaves the devserver token as it was and the caller
 /// reports a rotation that did not happen.
 fn rotate_persisted_devserver_token_in(store: &DevserverStore) -> std::io::Result<Option<String>> {
+    let home = store
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| std::io::Error::other("missing devserver home"))?;
+    let _writer = HomeWriterGuard::acquire_shared_in(home).map_err(std::io::Error::other)?;
     let mut cfg = store.load();
     if cfg.devserver_token.is_empty() {
         return Ok(None);
@@ -3350,7 +3357,17 @@ impl ServeLifetimeTasks {
 /// Loads (or mints) the persisted token, re-mounts the enabled workspaces,
 /// echoes the bind+token line, binds the management + discovery surfaces,
 /// and serves.
-pub async fn run_devserver(library: Library, config: DevserverConfig) -> anyhow::Result<()> {
+/// The caller holds the home guard across startup, serving and host release.
+pub async fn run_devserver(
+    writer: &HomeWriterGuard,
+    library: Library,
+    config: DevserverConfig,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        writer.chan_home() == library.chan_home()
+            && writer.chan_home() == chan_workspace::paths::config_dir(),
+        "devserver writer guard must cover both the registry and devserver store"
+    );
     let supervision =
         chan_systemd::ProcessSupervision::for_appimage(crate::own_appimage().as_deref())
             .arm_startup_parent_death()?;
@@ -5321,8 +5338,10 @@ mod tests {
     async fn supervision_ready_child() {
         assert_eq!(std::env::var("CHAN_TEST_READY_CHILD").as_deref(), Ok("1"));
         let home = PathBuf::from(std::env::var_os("CHAN_HOME").expect("private home"));
+        let writer = HomeWriterGuard::acquire_shared_in(&home).expect("private writer lock");
         let library = Library::open_at(home.join("config.toml")).expect("private library");
         run_devserver(
+            &writer,
             library,
             DevserverConfig {
                 addr: ([127, 0, 0, 1], 0).into(),
@@ -10559,6 +10578,26 @@ mod tests {
             minted,
             "the 30-day rotation covers the terminal token"
         );
+    }
+
+    #[test]
+    fn offline_rotation_checks_the_store_home_before_reading_a_token() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("devserver");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("writer-version.json"),
+            br#"{"schema":1,"min_writer_version":2}"#,
+        )
+        .unwrap();
+        let store = DevserverStore::at(dir.join("config.json"));
+        let error = rotate_persisted_devserver_token_in(&store).unwrap_err();
+        assert!(
+            error.to_string().contains("requires writer format v2"),
+            "{error}"
+        );
+        assert!(!store.path.exists());
+        assert!(!store.terminal_token_path().exists());
     }
 
     /// `rotate-token` with no devserver running replaces the terminal token

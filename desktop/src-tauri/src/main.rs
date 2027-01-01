@@ -34,6 +34,7 @@ mod revtunnel;
 mod runtime_capability;
 mod serve;
 mod single_instance;
+mod startup_notice;
 mod terminal_mode;
 mod terminal_opacity;
 mod titlebar_tabs;
@@ -9362,6 +9363,13 @@ fn main() {
     // fabric or any window. The claim it returns is the endpoint the
     // listener serves once setup runs.
     let endpoint_claim = single_instance::guard(&launch_paths, boot_terminal.as_deref());
+    // The GUI can write even when the embedded server is disabled.
+    let _writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()
+        .unwrap_or_else(|error| {
+            eprintln!("chan-desktop: {error}");
+            startup_notice::show("Chan cannot start", &error.to_string());
+            std::process::exit(1);
+        });
     // Best-effort on boot: own the `~/.local/bin` shims so a desktop install
     // also provides the `chan` + `cs` CLI (and on unix `chan-files`,
     // `chan-edit` and `chan-term`) without a separate download. Real

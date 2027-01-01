@@ -338,6 +338,13 @@ disconnect and reconnect while terminals and their agents keep
 running -- that is the point of running one on a remote box, a VM,
 or beside your desktop.
 
+If another process owns the chan home exclusively, or the home
+requires a newer writer, startup exits with status 1 before opening
+stores. With automatic restarts, systemd retries up to its start
+limit and marks the unit failed. launchd throttles repeated starts
+to one every 10 seconds. Run `chan devserver stop` to stop the
+retries, then upgrade chan and Chan Desktop before starting again.
+
 Install chan on the target machine, then `chan devserver start`.
 `chan devserver run` runs in the FOREGROUND on 127.0.0.1:8787 until
 Ctrl-C. The management verbs -- start, stop, restart, status, join,

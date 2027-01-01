@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use crate::registry::library;
+use crate::registry::writer_library;
 
 /// Run chan-llm's MCP server on stdio against `path`. Spawned by
 /// external MCP clients through config files; not user-facing.
@@ -14,7 +14,8 @@ use crate::registry::library;
 /// agent invokes the subcommand, that's a wiring bug worth
 /// surfacing rather than silently fixing.
 pub(super) async fn cmd_mcp(path: PathBuf) -> Result<()> {
-    let workspace = library()?
+    let (_writer, lib) = writer_library()?;
+    let workspace = lib
         .open_workspace(&path)
         .with_context(|| format!("opening workspace {}", path.display()))?;
     chan_llm::mcp::Server::new(workspace)

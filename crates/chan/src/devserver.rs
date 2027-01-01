@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use chan_workspace::home_writer_guard::HomeWriterGuard;
 
 use crate::cli::{DevserverAction, DevserverServeArgs};
 use crate::devserver::enroll::{
@@ -314,6 +315,24 @@ async fn cmd_devserver(
     let plan =
         plan_devserver(service, action).map_err(|msg| anyhow::anyhow!("chan devserver: {msg}"))?;
 
+    // Inspection and recovery don't need tunnel credentials or a writable
+    // home. In particular, a newer owner must still be stoppable.
+    match action {
+        Some(DevAction::Status) => return run_devserver_status(service, verbose, show_url).await,
+        Some(DevAction::Stop) => {
+            require_service_platform(service)?;
+            return match service {
+                ServiceKind::Chan => devserver_daemon::stop_devserver_chan(verbose).await,
+                ServiceKind::Systemd => stop_devserver_under_systemd().await,
+                ServiceKind::Launchd => stop_devserver_under_launchd().await,
+                ServiceKind::None | ServiceKind::Auto => {
+                    unreachable!("stop requires a resolved service")
+                }
+            };
+        }
+        _ => {}
+    }
+    let writer = HomeWriterGuard::acquire_shared()?;
     match plan {
         DevPlan::Foreground(ServiceKind::None) => {
             let tunnel = build_devserver_tunnel(
@@ -345,7 +364,7 @@ async fn cmd_devserver(
                 resolve_devserver_port(port, tunnel.is_some(), listen),
             );
             warn_non_loopback_bind(requested);
-            run_devserver_foreground(requested, tunnel, listen).await
+            run_devserver_foreground(&writer, requested, tunnel, listen).await
         }
         DevPlan::Foreground(kind) => {
             unreachable!("plan_devserver only routes none to Foreground, got {kind:?}")
@@ -353,44 +372,30 @@ async fn cmd_devserver(
         DevPlan::ChanVerb(action) => {
             // Preserve the daemon's bound address when --bind/--port are omitted.
             let addr = service_target_addr(ServiceKind::Chan, bind, port);
+            warn_non_loopback_bind(addr);
+            let tunnel = build_devserver_tunnel(
+                tunnel_token,
+                tunnel_url,
+                tunnel_devserver_name.as_deref(),
+                tunnel_wireguard.as_deref(),
+                tunnel_gateway,
+            )
+            .await?;
             match action {
-                DevAction::Stop => devserver_daemon::stop_devserver_chan(verbose).await,
-                DevAction::Restart => {
-                    warn_non_loopback_bind(addr);
-                    let tunnel = build_devserver_tunnel(
-                        tunnel_token,
-                        tunnel_url,
-                        tunnel_devserver_name.as_deref(),
-                        tunnel_wireguard.as_deref(),
-                        tunnel_gateway,
-                    )
-                    .await?;
-                    devserver_daemon::restart_devserver_chan(addr, force, verbose, tunnel).await
-                }
-                DevAction::Status => devserver_daemon::status_devserver_chan(verbose, show_url),
                 DevAction::Start => {
-                    warn_non_loopback_bind(addr);
-                    let tunnel = build_devserver_tunnel(
-                        tunnel_token,
-                        tunnel_url,
-                        tunnel_devserver_name.as_deref(),
-                        tunnel_wireguard.as_deref(),
-                        tunnel_gateway,
-                    )
-                    .await?;
-                    devserver_daemon::run_devserver_as_chan(addr, force, verbose, tunnel).await
+                    devserver_daemon::run_devserver_as_chan(writer, addr, force, verbose, tunnel)
+                        .await
+                }
+                DevAction::Restart => {
+                    devserver_daemon::restart_devserver_chan(writer, addr, force, verbose, tunnel)
+                        .await
                 }
                 DevAction::Join => {
-                    warn_non_loopback_bind(addr);
-                    let tunnel = build_devserver_tunnel(
-                        tunnel_token,
-                        tunnel_url,
-                        tunnel_devserver_name.as_deref(),
-                        tunnel_wireguard.as_deref(),
-                        tunnel_gateway,
-                    )
-                    .await?;
-                    devserver_daemon::join_devserver_chan(addr, force, verbose, tunnel).await
+                    devserver_daemon::join_devserver_chan(writer, addr, force, verbose, tunnel)
+                        .await
+                }
+                DevAction::Stop | DevAction::Status => {
+                    unreachable!("handled before writer acquisition")
                 }
             }
         }
@@ -451,25 +456,20 @@ async fn cmd_devserver(
             // Validate manual WireGuard files or complete gateway enrollment
             // here so auth/config errors fail immediately in the caller's shell
             // instead of in a systemd restart loop.
-            if matches!(
-                action,
-                DevAction::Start | DevAction::Restart | DevAction::Join
-            ) {
-                if let Some(t) = tunnel.as_mut() {
-                    if let Some(path) = t.wireguard_file() {
-                        read_wireguard_config(path)?;
-                    }
-                    if let Some(gateway) = t.gateway().map(str::to_owned) {
-                        let resolved =
-                            resolve_gateway_tunnel(&gateway, t.token(), t.url().map(str::to_owned))
-                                .await?;
-                        if resolved.wireguard.is_none() {
-                            t.set_url_if_unset(resolved.tunnel_url);
-                        }
+            if let Some(t) = tunnel.as_mut() {
+                if let Some(path) = t.wireguard_file() {
+                    read_wireguard_config(path)?;
+                }
+                if let Some(gateway) = t.gateway().map(str::to_owned) {
+                    let resolved =
+                        resolve_gateway_tunnel(&gateway, t.token(), t.url().map(str::to_owned))
+                            .await?;
+                    if resolved.wireguard.is_none() {
+                        t.set_url_if_unset(resolved.tunnel_url);
                     }
                 }
             }
-            run_supervised_devserver(kind, action, addr, force, verbose, show_url, tunnel).await
+            run_supervised_devserver(writer, kind, action, addr, force, tunnel).await
         }
     }
 }
@@ -494,49 +494,48 @@ fn tunnel_inputs_unless_no_tunnel(
     }
 }
 
-/// Dispatch a `systemd`/`launchd` action verb: `start` (create + enable +
-/// start, then return), `stop` (stop + disable), `restart` (rewrite + bounce,
-/// then return), `status`, or `join` (ensure running, then attach + block).
-/// Both backends compile on every target and are gated at runtime via `cfg!`, so
-/// a wrong-OS request errors clearly rather than silently doing nothing.
+/// Both supervised backends compile on every target.
+fn require_service_platform(kind: ServiceKind) -> Result<()> {
+    match kind {
+        ServiceKind::Systemd if !cfg!(target_os = "linux") => {
+            anyhow::bail!("chan devserver: the systemd backend is Linux-only; use --service=chan.")
+        }
+        ServiceKind::Launchd if !cfg!(target_os = "macos") => {
+            anyhow::bail!("chan devserver: the launchd backend is macOS-only; use --service=chan.")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Dispatch a supervised start, restart or join after tunnel resolution.
 async fn run_supervised_devserver(
+    writer: HomeWriterGuard,
     kind: ServiceKind,
     action: DevAction,
     addr: SocketAddr,
     force: bool,
-    verbose: bool,
-    show_url: bool,
     tunnel: Option<SystemdTunnel>,
 ) -> Result<()> {
+    require_service_platform(kind)?;
     match kind {
-        ServiceKind::Systemd => {
-            if !cfg!(target_os = "linux") {
-                anyhow::bail!(
-                    "chan devserver: the systemd backend is Linux-only; use --service=chan."
-                );
+        ServiceKind::Systemd => match action {
+            DevAction::Start => start_devserver_under_systemd(writer, addr, tunnel).await,
+            DevAction::Restart => {
+                restart_devserver_under_systemd(writer, addr, force, tunnel).await
             }
-            match action {
-                DevAction::Start => start_devserver_under_systemd(addr, tunnel).await,
-                DevAction::Stop => stop_devserver_under_systemd().await,
-                DevAction::Restart => restart_devserver_under_systemd(addr, force, tunnel).await,
-                DevAction::Status => run_devserver_status(kind, verbose, show_url).await,
-                DevAction::Join => join_devserver_under_systemd(addr, tunnel).await,
+            DevAction::Status | DevAction::Stop => {
+                unreachable!("handled before writer acquisition")
             }
-        }
-        ServiceKind::Launchd => {
-            if !cfg!(target_os = "macos") {
-                anyhow::bail!(
-                    "chan devserver: the launchd backend is macOS-only; use --service=chan."
-                );
+            DevAction::Join => join_devserver_under_systemd(writer, addr, tunnel).await,
+        },
+        ServiceKind::Launchd => match action {
+            DevAction::Start => start_devserver_under_launchd(writer, addr).await,
+            DevAction::Restart => restart_devserver_under_launchd(writer, addr).await,
+            DevAction::Status | DevAction::Stop => {
+                unreachable!("handled before writer acquisition")
             }
-            match action {
-                DevAction::Start => start_devserver_under_launchd(addr).await,
-                DevAction::Stop => stop_devserver_under_launchd().await,
-                DevAction::Restart => restart_devserver_under_launchd(addr).await,
-                DevAction::Status => run_devserver_status(kind, verbose, show_url).await,
-                DevAction::Join => join_devserver_under_launchd(addr).await,
-            }
-        }
+            DevAction::Join => join_devserver_under_launchd(writer, addr).await,
+        },
         ServiceKind::Auto | ServiceKind::None | ServiceKind::Chan => {
             unreachable!("plan_devserver only routes systemd/launchd to Supervised")
         }
@@ -971,6 +970,50 @@ mod tests {
             matches!(*client_side, DevserverAction::Ls { json: true }),
             "{client_side:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn incompatible_home_refuses_before_tunnel_or_service_setup() {
+        use chan_workspace::home_writer_guard::HomeWriterGuardError;
+        let env = test_env::ChanTestEnv::new();
+        let dir = env.home().join("devserver");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("writer-version.json"),
+            br#"{"schema":1,"min_writer_version":2}"#,
+        )
+        .unwrap();
+        // Without the guard, the invalid tunnel inputs must still stop
+        // these commands before they can reach a real service manager.
+        for (verb, service) in [
+            ("run", "none"),
+            ("start", "chan"),
+            ("restart", "systemd"),
+            ("join", "launchd"),
+        ] {
+            let cli = Cli::try_parse_from([
+                "chan",
+                "devserver",
+                verb,
+                &format!("--service={service}"),
+                "--tunnel-wireguard=missing.conf",
+            ])
+            .unwrap();
+            let Command::Devserver { action } = cli.command else {
+                unreachable!()
+            };
+            let error = cmd_devserver_action(action, false).await.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<HomeWriterGuardError>(),
+                    Some(HomeWriterGuardError::NewerVersion { required: 2, .. })
+                ),
+                "{verb} {service}: {error}"
+            );
+        }
+        assert!(!dir.join("gateway.json").exists());
+        assert!(!dir.join("wireguard.key").exists());
+        assert!(!dir.join("daemon.lock").exists());
     }
 
     /// launchd refuses tunnel mode whole: a WireGuard file with no token

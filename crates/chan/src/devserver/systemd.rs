@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chan_workspace::home_writer_guard::HomeWriterGuard;
 
 use crate::devserver::foreground::{
     normalize_tunnel_devserver_name, GATEWAY_CONFLICTS_WITH_WIREGUARD, GATEWAY_NEEDS_TOKEN,
@@ -325,6 +326,7 @@ const DEVSERVER_SYSTEMD_START_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// unit so it also comes back on boot. Idempotent: a no-op (beyond re-providing
 /// the token) when the service is already active.
 pub(super) async fn start_devserver_under_systemd(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     tunnel: Option<SystemdTunnel>,
 ) -> Result<()> {
@@ -336,7 +338,7 @@ pub(super) async fn start_devserver_under_systemd(
         );
         return Ok(());
     }
-    bootstrap_systemd_unit(addr, false, false, tunnel).await?;
+    bootstrap_systemd_unit(writer, addr, false, false, tunnel).await?;
     // Report the address the service actually bound: a tunnel unit with no
     // pinned port is on an OS-assigned one, not the requested default.
     eprintln!(
@@ -352,12 +354,14 @@ pub(super) async fn start_devserver_under_systemd(
 /// scripts use; unlike `start` it does not return until the service stops or
 /// the user detaches.
 pub(super) async fn join_devserver_under_systemd(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     tunnel: Option<SystemdTunnel>,
 ) -> Result<()> {
     ensure_systemd_linger().await?;
 
     if unit_is_active().await {
+        drop(writer);
         // Re-attaching to a unit that is already running. A journal follow
         // won't re-emit the unit's original start line, so the supervisor
         // re-provides the launch URL and token marker itself when the running
@@ -368,7 +372,7 @@ pub(super) async fn join_devserver_under_systemd(
              {DEVSERVER_SYSTEMD_UNIT}"
         );
     } else {
-        bootstrap_systemd_unit(addr, false, false, tunnel).await?;
+        bootstrap_systemd_unit(writer, addr, false, false, tunnel).await?;
         eprintln!(
             "chan devserver: started the systemd user service \
              {DEVSERVER_SYSTEMD_UNIT} (bind={})",
@@ -405,6 +409,7 @@ impl DevserverSystemdControl for LiveDevserverSystemdControl {
 }
 
 async fn activate_devserver_unit(
+    home: &Path,
     update: &DevserverUnitUpdate,
     restart: bool,
     restore_active: bool,
@@ -443,10 +448,17 @@ async fn activate_devserver_unit(
         return Err(error);
     }
 
+    // Activation runs without the setup lock. A newer owner may have
+    // taken over meanwhile, in which case even rollback must leave its
+    // unit and running service alone.
+    let writer = HomeWriterGuard::acquire_shared_in(home).map_err(|refusal| {
+        anyhow::anyhow!("{error:#}. Cannot restore the previous unit: {refusal}")
+    })?;
     let mut rollback_errors = Vec::new();
     if let Err(rollback_error) = update.rollback_file() {
         rollback_errors.push(format!("unit restore failed: {rollback_error:#}"));
     }
+    drop(writer);
     if let Err(rollback_error) = control.command(&["daemon-reload"]).await {
         rollback_errors.push(format!("rollback daemon-reload failed: {rollback_error:#}"));
     }
@@ -500,6 +512,7 @@ fn fresh_systemd_marker_addr(
 /// and [`restart_devserver_under_systemd`]; the caller owns linger + the
 /// started/restarted log line + watching the service.
 async fn bootstrap_systemd_unit(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     restart: bool,
     restore_active: bool,
@@ -512,9 +525,11 @@ async fn bootstrap_systemd_unit(
     if update.changed {
         eprintln!("chan devserver: wrote {}", update.path.display());
     }
+    let home = writer.chan_home().to_owned();
+    drop(writer);
     let mut control = LiveDevserverSystemdControl;
     if let Err(error) =
-        activate_devserver_unit(&update, restart, restore_active, &mut control).await
+        activate_devserver_unit(&home, &update, restart, restore_active, &mut control).await
     {
         anyhow::bail!("{error:#}\n{}", recent_unit_journal().await);
     }
@@ -540,6 +555,7 @@ async fn bootstrap_systemd_unit(
 /// wedged devserver still restarts WITHOUT resurrecting its terminals).
 /// Use `join` to stay attached.
 pub(super) async fn restart_devserver_under_systemd(
+    writer: HomeWriterGuard,
     addr: SocketAddr,
     force: bool,
     tunnel: Option<SystemdTunnel>,
@@ -558,7 +574,7 @@ pub(super) async fn restart_devserver_under_systemd(
         was_running =
             force_teardown_before_restart(drain, &mut LiveDevserverSystemdControl).await?;
     }
-    bootstrap_systemd_unit(addr, true, was_running, tunnel).await?;
+    bootstrap_systemd_unit(writer, addr, true, was_running, tunnel).await?;
     eprintln!(
         "chan devserver: {} the systemd user service {DEVSERVER_SYSTEMD_UNIT} (bind={})",
         if was_running { "restarted" } else { "started" },
@@ -1626,7 +1642,7 @@ mod tests {
             active: true,
             ..Default::default()
         };
-        activate_devserver_unit(&update, true, true, &mut control)
+        activate_devserver_unit(dir.path(), &update, true, true, &mut control)
             .await
             .expect("activate migrated unit");
         assert_eq!(
@@ -1662,7 +1678,7 @@ mod tests {
             active: true,
             ..Default::default()
         };
-        activate_devserver_unit(&update, true, true, &mut control)
+        activate_devserver_unit(dir.path(), &update, true, true, &mut control)
             .await
             .expect("activate migrated unit");
         assert_eq!(
@@ -1682,7 +1698,7 @@ mod tests {
             active: true,
             ..Default::default()
         };
-        activate_devserver_unit(&repeat, true, true, &mut repeat_control)
+        activate_devserver_unit(dir.path(), &repeat, true, true, &mut repeat_control)
             .await
             .expect("repeat activation");
         assert_eq!(
@@ -1692,6 +1708,34 @@ mod tests {
                 "restart chan-devserver.service",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn failed_activation_skips_rollback_after_a_writer_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DEVSERVER_SYSTEMD_UNIT);
+        let desired = chan_systemd::DevserverUnit::new("/usr/bin/chan devserver run");
+        let update = write_rendered_devserver_unit(&path, &desired, false).unwrap();
+        std::fs::create_dir(dir.path().join("devserver")).unwrap();
+        std::fs::write(
+            dir.path().join("devserver/writer-version.json"),
+            br#"{"schema":1,"min_writer_version":2}"#,
+        )
+        .unwrap();
+        std::fs::write(&path, "new owner").unwrap();
+        let mut control = FakeDevserverSystemdControl {
+            fail_command: Some(1),
+            ..Default::default()
+        };
+        let error = activate_devserver_unit(dir.path(), &update, true, true, &mut control)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("requires writer format v2"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new owner");
+        assert_eq!(systemd_commands(&control), ["daemon-reload"]);
     }
 
     #[tokio::test]
@@ -1711,7 +1755,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = activate_devserver_unit(&update, true, true, &mut control)
+        let error = activate_devserver_unit(dir.path(), &update, true, true, &mut control)
             .await
             .expect_err("restart failure rolls back");
         assert!(error.to_string().contains("restored"), "{error:#}");
@@ -1750,7 +1794,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = activate_devserver_unit(&update, true, true, &mut control)
+        let error = activate_devserver_unit(dir.path(), &update, true, true, &mut control)
             .await
             .expect_err("readiness failure rolls back");
         let message = format!("{error:#}");
@@ -1788,7 +1832,7 @@ mod tests {
             ..Default::default()
         };
 
-        activate_devserver_unit(&update, true, true, &mut control)
+        activate_devserver_unit(dir.path(), &update, true, true, &mut control)
             .await
             .expect_err("daemon-reload failure rolls back");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);

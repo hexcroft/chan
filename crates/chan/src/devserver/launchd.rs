@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chan_workspace::home_writer_guard::HomeWriterGuard;
 
 use crate::devserver::management::{emit_devserver_token_marker, DEVSERVER_TOKEN_WAIT};
 use crate::devserver::persisted::{
@@ -36,7 +37,10 @@ fn installed_launch_agent_addr() -> Option<SocketAddr> {
 /// GUI login session (it does NOT survive a full logout; that would need a root
 /// LaunchDaemon). Idempotent: a no-op (beyond re-providing the token) when it is
 /// already active.
-pub(super) async fn start_devserver_under_launchd(addr: SocketAddr) -> Result<()> {
+pub(super) async fn start_devserver_under_launchd(
+    writer: HomeWriterGuard,
+    addr: SocketAddr,
+) -> Result<()> {
     let uid = current_uid().await?;
     if launchd_is_active(uid).await {
         emit_devserver_token_marker(installed_launch_agent_addr(), DEVSERVER_TOKEN_WAIT).await?;
@@ -45,7 +49,7 @@ pub(super) async fn start_devserver_under_launchd(addr: SocketAddr) -> Result<()
         );
         return Ok(());
     }
-    bootstrap_launch_agent(uid, addr).await?;
+    bootstrap_launch_agent(writer, uid, addr).await?;
     eprintln!("chan devserver: started the launchd agent {DEVSERVER_LAUNCHD_LABEL} (bind={addr}).");
     Ok(())
 }
@@ -54,10 +58,14 @@ pub(super) async fn start_devserver_under_launchd(addr: SocketAddr) -> Result<()
 /// it if down, re-attach if up), then stay attached and follow its log until
 /// Ctrl-C. Unlike `start` it does not return until the agent stops or the user
 /// detaches.
-pub(super) async fn join_devserver_under_launchd(addr: SocketAddr) -> Result<()> {
+pub(super) async fn join_devserver_under_launchd(
+    writer: HomeWriterGuard,
+    addr: SocketAddr,
+) -> Result<()> {
     let uid = current_uid().await?;
 
     if launchd_is_active(uid).await {
+        drop(writer);
         // Re-attaching to a running agent. Its stdout (with the launch URL and marker)
         // goes to the log file, not this terminal, so the supervisor re-provides
         // the token contract itself (see emit_devserver_token_marker).
@@ -67,7 +75,7 @@ pub(super) async fn join_devserver_under_launchd(addr: SocketAddr) -> Result<()>
              {DEVSERVER_LAUNCHD_LABEL}"
         );
     } else {
-        bootstrap_launch_agent(uid, addr).await?;
+        bootstrap_launch_agent(writer, uid, addr).await?;
         eprintln!(
             "chan devserver: started the launchd agent {DEVSERVER_LAUNCHD_LABEL} \
              (bind={addr})"
@@ -89,13 +97,14 @@ pub(super) async fn join_devserver_under_launchd(addr: SocketAddr) -> Result<()>
 /// bearer token. Shared by the first-start path and
 /// [`restart_devserver_under_launchd`]; the caller owns the started/restarted
 /// log line + watching the agent.
-async fn bootstrap_launch_agent(uid: u32, addr: SocketAddr) -> Result<()> {
+async fn bootstrap_launch_agent(writer: HomeWriterGuard, uid: u32, addr: SocketAddr) -> Result<()> {
     let service = launchd_service_target(uid);
     let plist = write_devserver_launch_agent(addr)?;
     eprintln!("chan devserver: wrote {}", plist.display());
     // Clear any stale (loaded-but-dead, or running) registration so the freshly
     // written plist takes effect; best-effort, it errors when nothing is loaded.
     let _ = run_tool("launchctl", &["bootout", service.as_str()]).await;
+    drop(writer);
     launchctl(&["enable", service.as_str()]).await?;
     let plist_arg = plist.to_string_lossy();
     launchctl(&["bootstrap", &launchd_domain_target(uid), plist_arg.as_ref()]).await?;
@@ -117,10 +126,13 @@ async fn bootstrap_launch_agent(uid: u32, addr: SocketAddr) -> Result<()> {
 /// `chan devserver restart --service=launchd`: rewrite + re-register the agent
 /// (current binary + `addr`) so it bounces (or starts if stopped), then return.
 /// Use `join` to stay attached.
-pub(super) async fn restart_devserver_under_launchd(addr: SocketAddr) -> Result<()> {
+pub(super) async fn restart_devserver_under_launchd(
+    writer: HomeWriterGuard,
+    addr: SocketAddr,
+) -> Result<()> {
     let uid = current_uid().await?;
     let was_running = launchd_is_active(uid).await;
-    bootstrap_launch_agent(uid, addr).await?;
+    bootstrap_launch_agent(writer, uid, addr).await?;
     eprintln!(
         "chan devserver: {} the launchd agent {DEVSERVER_LAUNCHD_LABEL} (bind={addr})",
         if was_running { "restarted" } else { "started" }

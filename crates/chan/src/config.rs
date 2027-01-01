@@ -357,6 +357,7 @@ fn config_command(action: ConfigAction, out: &mut impl std::io::Write) -> Result
             Ok(())
         }
         ConfigAction::Set { key, value } => {
+            let _writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()?;
             let (key, raw_value) = split_assignment(&key, value.as_deref())?;
             if key.starts_with("server.") {
                 let mut cfg = ServerConfig::load().context("loading server config")?;

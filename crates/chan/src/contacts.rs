@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use crate::registry::{ensure_workspace_registered, library, missing_workspace_path};
+use crate::registry::{ensure_workspace_registered, missing_workspace_path, writer_library};
 
 pub(super) fn cmd_contacts_import_csv(
     file: PathBuf,
@@ -35,7 +35,7 @@ pub(super) fn cmd_contacts_import_csv(
         return Ok(());
     }
 
-    let lib = library()?;
+    let (_writer, lib) = writer_library()?;
     let root = workspace.ok_or_else(|| {
         missing_workspace_path(
             "contacts import csv",

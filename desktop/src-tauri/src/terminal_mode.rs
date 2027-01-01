@@ -218,6 +218,12 @@ fn run_window(launch: TerminalLaunch, cwd: PathBuf) -> Result<(), String> {
             fatal(127, &e);
         }
     }
+    let _writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()
+        .unwrap_or_else(|error| {
+            let message = error.to_string();
+            crate::startup_notice::show("Chan cannot start", &message);
+            fatal(126, &message)
+        });
     let store = ConfigStore::new().map_err(|e| format!("initializing the config store: {e}"))?;
     let state = Arc::new(AppState::with_store(Arc::new(Mutex::new(store))));
     let mode = Arc::new(TerminalMode {

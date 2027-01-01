@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::control_socket_for_pid;
 use crate::devserver::persisted::local_devserver_dial_addr;
-use crate::registry::{library, missing_workspace_path, not_a_chan_workspace_hint};
+use crate::registry::{missing_workspace_path, not_a_chan_workspace_hint, read_only_library};
 
 /// The process serving a workspace, behind its writer-lock holder.
 /// Produced by `serving_kind`'s `Identify` round-trip; serializes to
@@ -344,7 +344,7 @@ async fn ps_get<T: serde::de::DeserializeOwned>(
 /// is decided by a live writer-lock holder (`lock::is_free` is false);
 /// the holder's pid + start time come from the `writer.lock` record.
 pub(super) async fn cmd_ps(json: bool) -> Result<()> {
-    let lib = library()?;
+    let lib = read_only_library()?;
     let mut rows = Vec::new();
     for ws in lib.list_workspaces() {
         // By the row's metadata key, so one root that has stopped answering
@@ -532,6 +532,8 @@ async fn workspace_status_for(lib: &Library, root: &Path) -> Result<StatusOutput
             chan_workspace::lock::ForeignHolder::Absent => {}
         }
     }
+    let _writer =
+        chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared_in(lib.chan_home())?;
     match lib.open_workspace(root) {
         Ok(workspace) => workspace_status_output(&workspace, Some(known.metadata_key)),
         Err(
@@ -582,7 +584,7 @@ async fn served_workspace_status(known: &KnownWorkspace, lock_dir: &Path) -> Sta
 }
 
 pub(super) async fn cmd_status(path: Option<PathBuf>, json: bool) -> Result<()> {
-    let lib = library()?;
+    let lib = read_only_library()?;
     let root = path.ok_or_else(|| missing_workspace_path("status", "chan workspace status ."))?;
     let out = workspace_status_for(&lib, &root).await?;
     if json {

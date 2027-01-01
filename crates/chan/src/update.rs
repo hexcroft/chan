@@ -1088,7 +1088,10 @@ async fn run_upgrade_inner(opts: UpgradeOptions) -> Result<()> {
 
     drop(archive_guard);
 
-    let _ = write_state(&state_path(), &post_upgrade_state(&target_version));
+    let home = chan_workspace::paths::config_dir();
+    chan_workspace::home_writer_guard::HomeWriterGuard::with_compatible_home_in(&home, || {
+        let _ = write_state(&home.join(STATE_FILE), &post_upgrade_state(&target_version));
+    });
 
     println!("chan: {participle} to {target_version}");
     Ok(())

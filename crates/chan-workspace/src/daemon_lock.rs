@@ -265,7 +265,7 @@ enum LockProbe {
 }
 
 fn probe_daemon_lock(lock_path: &Path) -> LockProbe {
-    let Ok(file) = open_lock_file(lock_path) else {
+    let Ok(file) = crate::lock::regular_file(lock_path, false) else {
         return LockProbe::NotHeld;
     };
     // try_exclusive consumes and closes its file on contention. Keep the same
@@ -694,6 +694,7 @@ mod tests {
         let (lock, record) = paths(&tmp);
         // Nothing holds it yet.
         assert!(!daemon_lock_held(&lock));
+        assert!(!lock.exists());
         let guard = match DaemonLock::acquire(&lock, &record, "127.0.0.1:8787", false).unwrap() {
             DaemonAcquire::Daemon(g) => g,
             DaemonAcquire::Running(_) => panic!("first acquire must win"),
@@ -710,6 +711,7 @@ mod tests {
     fn daemon_probe_releases_a_duplicated_lock() {
         let tmp = TempDir::new().unwrap();
         let (lock, record) = paths(&tmp);
+        File::create(&lock).unwrap();
         let (held, duplicate) = crate::lock::with_lock_duplicate(|| daemon_lock_held(&lock));
         assert!(!held);
         let next = DaemonLock::acquire(&lock, &record, "127.0.0.1:8787", false);

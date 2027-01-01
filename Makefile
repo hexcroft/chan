@@ -217,7 +217,11 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	rooted_fs::change_time_query_tests::a_look_whose_change_time_query_fails_cannot_be_read \
 	rooted_fs::change_time_query_tests::a_look_whose_change_time_moved_between_queries_that_succeed_is_no_look \
 	rooted_fs::change_time_query_tests::a_chunked_read_whose_change_time_query_fails_fails \
-	rooted_fs::change_time_query_tests::a_chunked_read_whose_change_time_moved_between_queries_that_succeed_fails
+	rooted_fs::change_time_query_tests::a_chunked_read_whose_change_time_moved_between_queries_that_succeed_fails \
+	home_writer_guard::tests::shared_locks_coexist_and_exclusive_ownership_blocks \
+	home_writer_guard::tests::lock_does_not_survive_exec \
+	home_writer_guard::tests::marker_is_bounded_strict_and_never_rewritten \
+	home_writer_guard::tests::special_files_are_refused_at_both_names
 
 # Linux chan-desktop build (AppImage/.deb) runs inside an sdme container so a
 # macOS workstation can produce Linux bundles. DISTRO selects the rootfs +

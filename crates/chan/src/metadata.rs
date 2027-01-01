@@ -1,22 +1,25 @@
 use anyhow::{Context, Result};
+use chan_workspace::home_writer_guard::HomeWriterGuard;
 use chan_workspace::{MetadataExportOptions, MetadataImportOptions};
 
 use crate::cli::MetadataAction;
-use crate::registry::{ensure_workspace_registered, library};
+use crate::registry::{ensure_workspace_registered, read_only_library, writer_library};
 
 pub(super) fn cmd_metadata(action: MetadataAction) -> Result<()> {
     match action {
         MetadataAction::Export { path, archive } => {
-            let lib = library()?;
-            let report = lib
-                .export_metadata_archive(
+            let lib = read_only_library()?;
+            // Export stages snapshots alongside the workspace metadata.
+            let report = HomeWriterGuard::try_with_compatible_home_in(lib.chan_home(), || {
+                lib.export_metadata_archive(
                     &path,
                     &archive,
                     MetadataExportOptions {
                         chan_version: env!("CARGO_PKG_VERSION").to_string(),
                     },
                 )
-                .context("exporting metadata archive")?;
+            })?
+            .context("exporting metadata archive")?;
             println!(
                 "exported {} files ({} bytes) to {}",
                 report.files,
@@ -32,7 +35,7 @@ pub(super) fn cmd_metadata(action: MetadataAction) -> Result<()> {
             rescan,
             force_scm,
         } => {
-            let lib = library()?;
+            let (_writer, lib) = writer_library()?;
             ensure_workspace_registered(&lib, &path)?;
             let report = lib
                 .import_metadata_archive(
@@ -54,7 +57,7 @@ pub(super) fn cmd_metadata(action: MetadataAction) -> Result<()> {
             Ok(())
         }
         MetadataAction::Inspect { archive, json } => {
-            let lib = library()?;
+            let lib = read_only_library()?;
             let manifest = lib
                 .inspect_metadata_archive(&archive)
                 .context("inspecting metadata archive")?;
