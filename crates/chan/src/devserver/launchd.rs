@@ -98,9 +98,26 @@ pub(super) async fn join_devserver_under_launchd(
 /// [`restart_devserver_under_launchd`]; the caller owns the started/restarted
 /// log line + watching the agent.
 async fn bootstrap_launch_agent(writer: HomeWriterGuard, uid: u32, addr: SocketAddr) -> Result<()> {
-    let service = launchd_service_target(uid);
     let plist = write_devserver_launch_agent(addr)?;
     eprintln!("chan devserver: wrote {}", plist.display());
+    activate_launch_agent(Some(writer), uid, &plist).await?;
+    // Same direct-emit contract as the systemd path: the service logs its
+    // launch URL and marker to the log file, invisible to this terminal, so
+    // surface the persisted token marker and a URL for the requested fixed
+    // address; fail loud if the token never lands.
+    emit_devserver_token_marker(Some(addr), DEVSERVER_TOKEN_WAIT).await?;
+    Ok(())
+}
+
+/// Bootout any stale launchd registration, drop any held `writer` guard so the
+/// bootstrapped agent can take its own shared guard, enable and bootstrap the
+/// already written `plist`, and wait until the agent reports active.
+async fn activate_launch_agent(
+    writer: Option<HomeWriterGuard>,
+    uid: u32,
+    plist: &Path,
+) -> Result<()> {
+    let service = launchd_service_target(uid);
     // Clear any stale (loaded-but-dead, or running) registration so the freshly
     // written plist takes effect; best-effort, it errors when nothing is loaded.
     let _ = run_tool("launchctl", &["bootout", service.as_str()]).await;
@@ -115,11 +132,18 @@ async fn bootstrap_launch_agent(writer: HomeWriterGuard, uid: u32, addr: SocketA
             recent_launchd_log().await
         );
     }
-    // Same direct-emit contract as the systemd path: the service logs its
-    // launch URL and marker to the log file, invisible to this terminal, so
-    // surface the persisted token marker and a URL for the requested fixed
-    // address; fail loud if the token never lands.
-    emit_devserver_token_marker(Some(addr), DEVSERVER_TOKEN_WAIT).await?;
+    Ok(())
+}
+
+/// Hidden detached child command (`chan __restart-devserver --backend=launchd`):
+/// reloads the LaunchAgent plist written by the parent process so a restart
+/// invoked from inside a chan-hosted terminal completes even if `bootout`
+/// terminates the caller's PTY.
+pub(crate) async fn run_launchd_restart_child() -> Result<()> {
+    let uid = current_uid().await?;
+    let plist = launch_agent_path()?;
+    activate_launch_agent(None, uid, &plist).await?;
+    eprintln!("chan devserver: reloaded the launchd agent {DEVSERVER_LAUNCHD_LABEL}.");
     Ok(())
 }
 
@@ -132,7 +156,18 @@ pub(super) async fn restart_devserver_under_launchd(
 ) -> Result<()> {
     let uid = current_uid().await?;
     let was_running = launchd_is_active(uid).await;
-    bootstrap_launch_agent(writer, uid, addr).await?;
+    if was_running {
+        // Write the plist in the caller before detaching so PATH harvesting
+        // observes the caller's real environment and TTY state; run the
+        // bootout + bootstrap sequence in a detached helper so a caller inside
+        // a chan-hosted terminal is not killed before bootstrap runs.
+        let plist = write_devserver_launch_agent(addr)?;
+        eprintln!("chan devserver: wrote {}", plist.display());
+        crate::devserver_daemon::run_detached_launchd_restart(writer, addr).await?;
+        emit_devserver_token_marker(Some(addr), DEVSERVER_TOKEN_WAIT).await?;
+    } else {
+        bootstrap_launch_agent(writer, uid, addr).await?;
+    }
     eprintln!(
         "chan devserver: {} the launchd agent {DEVSERVER_LAUNCHD_LABEL} (bind={addr})",
         if was_running { "restarted" } else { "started" }

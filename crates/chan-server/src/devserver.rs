@@ -1297,6 +1297,10 @@ struct DevserverState {
     /// then on a save does not read a mount missing from the host as a close
     /// made out of band: see [`persist_state`](Self::persist_state).
     shutting_down: AtomicBool,
+    /// Process-wide shutdown trigger shared with the serve loop so local
+    /// bearer-authenticated `POST /api/devserver/shutdown` initiates the same
+    /// graceful teardown as SIGTERM/Ctrl-C.
+    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Makes startup tracking cancellation-safe for request-owned mount futures.
@@ -3463,6 +3467,7 @@ async fn run_devserver_body(
             tracing::warn!(error = %e, "devserver registry reload watcher disabled");
         }
     }
+    let signal_tx = Arc::new(tokio::sync::watch::channel(false).0);
     let state = Arc::new(DevserverState {
         host: host.clone(),
         addr: config.addr,
@@ -3478,6 +3483,7 @@ async fn run_devserver_body(
         persist_serial: Mutex::new(()),
         bound_port: AtomicU16::new(0),
         shutting_down: AtomicBool::new(false),
+        shutdown_tx: signal_tx.clone(),
     });
 
     // Mount the per-library SHARED terminal tenant before serving, so
@@ -3549,7 +3555,6 @@ async fn run_devserver_body(
     }
     // Shutdown wiring is installed before route exposure; the owned restore
     // task uses another receiver and joins before this function returns.
-    let signal_tx = Arc::new(tokio::sync::watch::channel(false).0);
     let serve_tasks = ServeLifetimeTasks::spawn(&state, &signal_tx);
 
     state
@@ -4076,6 +4081,10 @@ fn devserver_app_over(
                 "/api/devserver/terminal-sessions/drain",
                 post(handle_terminal_sessions_drain),
             ),
+        )
+        .route(
+            "/api/devserver/shutdown",
+            row(Verb::Post, "/api/devserver/shutdown", post(handle_shutdown)),
         )
         // Before the gate, so the bearer check answers a wrong method first.
         .method_not_allowed_fallback(crate::error::method_not_allowed)
@@ -4773,6 +4782,18 @@ async fn handle_terminal_sessions_drain(State(state): State<Arc<DevserverState>>
         closed: outcome.closed,
         dead: outcome.dead,
         lingering: outcome.lingering,
+    })
+    .into_response()
+}
+
+/// Request graceful shutdown of the devserver process. Fires the same
+/// shutdown watch channel as SIGTERM/Ctrl-C so platforms without a graceful
+/// process-terminate signal (Windows) can drain cleanly before exit.
+async fn handle_shutdown(State(state): State<Arc<DevserverState>>) -> Response {
+    tracing::info!("devserver graceful shutdown requested via management API");
+    state.shutdown_tx.send_replace(true);
+    Json(crate::devserver_api::ShutdownAccepted {
+        shutting_down: true,
     })
     .into_response()
 }
@@ -11735,6 +11756,79 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn shutdown_endpoint_requires_bearer_and_triggers_shutdown_signal() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().expect("home");
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let mut shutdown_rx = state.shutdown_tx.subscribe();
+        let host = state.host.clone();
+        let (app, _serve_addr) = build_devserver_app(state.clone(), host);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/devserver/shutdown")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            !*state.shutdown_tx.borrow(),
+            "unauthorized request must not trigger shutdown"
+        );
+
+        let wrong_method = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("GET")
+                    .uri("/api/devserver/shutdown")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(
+            !*state.shutdown_tx.borrow(),
+            "wrong method must not trigger shutdown"
+        );
+
+        let ok = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/devserver/shutdown")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: crate::devserver_api::ShutdownAccepted =
+            serde_json::from_slice(&body).expect("shutdown response json");
+        assert!(parsed.shutting_down);
+        assert!(
+            *state.shutdown_tx.borrow(),
+            "authorized shutdown request must flip shutdown_tx"
+        );
+        assert!(
+            *shutdown_rx.borrow_and_update(),
+            "shutdown subscribers must observe true"
+        );
+    }
+
     /// The host's dispatch, into the tenants and the launcher, is the
     /// devserver's fallback only while the fallback row of the devserver's
     /// table says so. With that row left out, or restated as another effect,
@@ -12333,6 +12427,7 @@ mod tests {
                 persist_serial: Mutex::new(()),
                 bound_port: AtomicU16::new(0),
                 shutting_down: AtomicBool::new(false),
+                shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
             });
             complete_test_startup(&state).await;
 
@@ -12558,6 +12653,7 @@ mod tests {
             persist_serial: Mutex::new(()),
             bound_port: AtomicU16::new(0),
             shutting_down: AtomicBool::new(false),
+            shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
         })
     }
 
@@ -24302,6 +24398,7 @@ mod tests {
             persist_serial: Mutex::new(()),
             bound_port: AtomicU16::new(0),
             shutting_down: AtomicBool::new(false),
+            shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
         });
         complete_test_startup(&state).await;
 

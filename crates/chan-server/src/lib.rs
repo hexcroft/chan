@@ -98,7 +98,6 @@ pub use chan_library::desktop_window_ops::{
     CloseOpPolicy, CloseOutcome, DesktopBridge, DesktopWindowOp, DesktopWindowSender,
     NewWindowKind, SetWorkspaceOnOutcome, WireguardKeyOutcome, NO_DESKTOP,
 };
-pub use chan_library::terminal_sessions::TerminalExit;
 /// AppImage environment policy for CLI and desktop child commands: host
 /// programs get the terminal scrub; new AppImage launches get the hand-down.
 pub use chan_library::terminal_sessions::{
@@ -106,6 +105,7 @@ pub use chan_library::terminal_sessions::{
     own_apprun_value, without_apprun_blocks, without_foreign_apprun_blocks, APPRUN_SEARCH_PATHS,
     CLI_REEXEC_MARKER, GUI_STACK_REEXEC_LIBRARY, GUI_STACK_REEXEC_MARKER, GUI_STACK_REEXEC_MARKERS,
 };
+pub use chan_library::terminal_sessions::{TerminalExit, CHAN_SPAWN_ENV_KEYS};
 pub use chan_library::terminal_sessions::{
     TmuxOrigin, TmuxRequest, TmuxRequestError, TmuxSessionStatus, TmuxWindowStatus,
 };

@@ -40,7 +40,7 @@ use crate::{devserver_daemon, ServiceKind, DEFAULT_DEVSERVER_BIND};
 
 mod enroll;
 pub(crate) mod foreground;
-mod launchd;
+pub(crate) mod launchd;
 pub(crate) mod management;
 pub(crate) mod persisted;
 pub(crate) mod relaunch;

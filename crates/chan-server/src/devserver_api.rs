@@ -134,6 +134,13 @@ pub struct DrainedTerminals {
     pub lingering: Vec<u32>,
 }
 
+/// Response of `POST /api/devserver/shutdown`: the running devserver accepted
+/// the local graceful shutdown request and triggered its shutdown signal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShutdownAccepted {
+    pub shutting_down: bool,
+}
+
 /// Body of `POST /api/devserver/workspaces`: mount the workspace rooted at
 /// `path`. The call is idempotent, so an already-mounted root returns its
 /// existing prefix with 200 rather than an error.
@@ -364,6 +371,16 @@ mod tests {
                 "active_terminals": 3,
             })
         );
+    }
+
+    #[test]
+    fn shutdown_accepted_wire() {
+        let accepted = ShutdownAccepted {
+            shutting_down: true,
+        };
+        let v = serde_json::to_value(&accepted).unwrap();
+        assert_eq!(v, json!({ "shutting_down": true }));
+        assert_eq!(accepted, serde_json::from_value(v).unwrap());
     }
 
     #[test]

@@ -3,15 +3,20 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type SignalHook = Box<dyn FnMut(u32)>;
+type GracefulShutdownHook = Box<dyn FnMut(u32, SocketAddr) -> bool>;
 
 thread_local! {
     static SPAWN: RefCell<Option<Result<Child>>> = const { RefCell::new(None) };
+    static SPAWN_RESTART: RefCell<Option<Result<Child>>> = const { RefCell::new(None) };
+    static GRACEFUL_SHUTDOWN: RefCell<Option<GracefulShutdownHook>> = const { RefCell::new(None) };
     static SIGNAL: RefCell<Option<SignalHook>> = const { RefCell::new(None) };
     static WAIT: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     static TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
+    static GRACEFUL_TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
 const SPAWN_REACHED: &str = "test-only daemon spawn boundary reached";
+const RESTART_SPAWN_REACHED: &str = "test-only restart helper spawn boundary reached";
 const START_REFUSAL: &str = "chan devserver: a self-managed daemon is starting but has not written its pidfile yet. Retry shortly, or use --force if it is wedged.";
 
 struct Hooks;
@@ -19,6 +24,11 @@ struct Hooks;
 impl Hooks {
     fn new() -> Self {
         SPAWN.with(|hook| *hook.borrow_mut() = Some(Err(anyhow::anyhow!(SPAWN_REACHED))));
+        SPAWN_RESTART
+            .with(|hook| *hook.borrow_mut() = Some(Err(anyhow::anyhow!(RESTART_SPAWN_REACHED))));
+        // Default to declining graceful HTTP shutdown in offline unit tests so
+        // signal-path tests stay deterministic and never dial loopback.
+        GRACEFUL_SHUTDOWN.with(|hook| *hook.borrow_mut() = Some(Box::new(|_, _| false)));
         // A missing signal expectation must never terminate the test process.
         SIGNAL.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(|pid| panic!("unexpected signal to {pid}")))
@@ -30,14 +40,25 @@ impl Hooks {
 impl Drop for Hooks {
     fn drop(&mut self) {
         SPAWN.with(|hook| hook.borrow_mut().take());
+        SPAWN_RESTART.with(|hook| hook.borrow_mut().take());
+        GRACEFUL_SHUTDOWN.with(|hook| hook.borrow_mut().take());
         SIGNAL.with(|hook| hook.borrow_mut().take());
         WAIT.with(|hook| hook.borrow_mut().take());
         TIMEOUT.with(|hook| hook.set(None));
+        GRACEFUL_TIMEOUT.with(|hook| hook.set(None));
     }
 }
 
 pub(super) fn spawn() -> Option<Result<Child>> {
     SPAWN.with(|hook| hook.borrow_mut().take())
+}
+
+pub(super) fn spawn_restart() -> Option<Result<Child>> {
+    SPAWN_RESTART.with(|hook| hook.borrow_mut().take())
+}
+
+pub(super) fn graceful_shutdown(pid: u32, addr: SocketAddr) -> Option<bool> {
+    GRACEFUL_SHUTDOWN.with(|hook| hook.borrow_mut().as_mut().map(|cb| cb(pid, addr)))
 }
 
 pub(super) fn signal(pid: u32) -> bool {
@@ -64,6 +85,10 @@ pub(super) fn wait() -> bool {
 
 pub(super) fn timeout(default: Duration) -> Duration {
     TIMEOUT.with(|hook| hook.get().unwrap_or(default))
+}
+
+pub(super) fn graceful_timeout(default: Duration) -> Duration {
+    GRACEFUL_TIMEOUT.with(|hook| hook.get().unwrap_or(default))
 }
 
 fn held(addr: &str) -> DaemonLock {
@@ -172,12 +197,14 @@ async fn inspection_and_stop_preserve_stale_records_in_an_incompatible_home() {
     }
 }
 
-#[test]
-fn stop_live_daemon_waits_after_signalled_record_disappears() {
+#[tokio::test(flavor = "current_thread")]
+async fn stop_live_daemon_waits_after_signalled_record_disappears() {
     let _env = crate::test_env::ChanTestEnv::new();
     let _hooks = Hooks::new();
     let (waits, signals) = known_stop_fixture();
-    stop_live_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT).unwrap();
+    stop_live_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT)
+        .await
+        .unwrap();
     assert_eq!(
         waits.get(),
         2,
@@ -207,8 +234,8 @@ async fn stop_command_waits_after_signalled_record_disappears() {
     assert!(!daemon_lock_held(&daemon_lock_path()));
 }
 
-#[test]
-fn stop_signals_a_record_published_during_its_wait_once() {
+#[tokio::test(flavor = "current_thread")]
+async fn stop_signals_a_record_published_during_its_wait_once() {
     let _env = crate::test_env::ChanTestEnv::new();
     let _hooks = Hooks::new();
     let holder = held("127.0.0.1:8787");
@@ -244,7 +271,9 @@ fn stop_signals_a_record_published_during_its_wait_once() {
             }
         }))
     });
-    stop_live_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT).unwrap();
+    stop_live_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT)
+        .await
+        .unwrap();
     assert_eq!(
         waits.get(),
         3,
@@ -252,6 +281,101 @@ fn stop_signals_a_record_published_during_its_wait_once() {
     );
     assert_eq!(*signals.borrow(), [std::process::id()]);
     assert!(!daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_prefers_graceful_shutdown_without_signalling() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let holder = held("127.0.0.1:8787");
+    let mut holder = Some(holder);
+    let graceful = Rc::new(RefCell::new(Vec::new()));
+    let recorded = graceful.clone();
+    GRACEFUL_SHUTDOWN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |pid, addr| {
+            recorded.borrow_mut().push((pid, addr));
+            true
+        }))
+    });
+    let waits = Rc::new(Cell::new(0));
+    let observed = waits.clone();
+    WAIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            observed.set(observed.get() + 1);
+            if observed.get() == 1 {
+                drop(holder.take().expect("graceful release"));
+            }
+        }))
+    });
+    let stopped = stop_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
+    assert_eq!(
+        *graceful.borrow(),
+        [(std::process::id(), "127.0.0.1:8787".parse().unwrap())]
+    );
+    assert_eq!(waits.get(), 1);
+    assert!(!daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_escalates_to_signal_after_graceful_shutdown_times_out() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let holder = held("127.0.0.1:8787");
+    let mut holder = Some(holder);
+    let graceful = Rc::new(Cell::new(0usize));
+    let graceful_seen = graceful.clone();
+    GRACEFUL_SHUTDOWN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+            graceful_seen.set(graceful_seen.get() + 1);
+            true
+        }))
+    });
+    GRACEFUL_TIMEOUT.with(|hook| hook.set(Some(Duration::ZERO)));
+    let signals = Rc::new(RefCell::new(Vec::new()));
+    let recorded = signals.clone();
+    SIGNAL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |pid| {
+            recorded.borrow_mut().push(pid);
+            drop(holder.take().expect("signal release"));
+        }))
+    });
+    WAIT.with(|hook| *hook.borrow_mut() = Some(Box::new(|| {})));
+    let stopped = stop_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
+    assert_eq!(graceful.get(), 1);
+    assert_eq!(*signals.borrow(), [std::process::id()]);
+    assert!(!daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restart_spawns_detached_helper_before_stopping_live_daemon() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let _holder = held("127.0.0.1:8787");
+    // Fail loudly if the caller attempts graceful shutdown or signalling before
+    // spawning the detached restart helper.
+    GRACEFUL_SHUTDOWN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|pid, addr| {
+            panic!("restart caller sent shutdown to {pid} ({addr}) before detaching")
+        }))
+    });
+    let error = restart_devserver_chan(
+        HomeWriterGuard::acquire_shared().unwrap(),
+        "127.0.0.1:8787".parse().unwrap(),
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), RESTART_SPAWN_REACHED);
+    assert_spawn_untouched();
+    assert!(daemon_lock_held(&daemon_lock_path()));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -335,10 +459,9 @@ async fn unrecorded_holder_stop_and_force_name_the_lock_without_signalling() {
     .await
     .unwrap_err();
     assert_eq!(error.to_string(), unknown_holder_message());
-    let error = restart_devserver_chan(
+    let error = run_devserver_restart_child(
         HomeWriterGuard::acquire_shared().unwrap(),
         "127.0.0.1:8787".parse().unwrap(),
-        false,
         false,
         None,
     )
@@ -490,8 +613,8 @@ mod linux_identity {
         rewritten_record_is_not_the_holder(dir.path());
     }
 
-    #[test]
-    fn mismatched_record_is_not_signalled_and_keeps_the_bounded_wait() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn mismatched_record_is_not_signalled_and_keeps_the_bounded_wait() {
         let _hooks = Hooks::new();
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("daemon.lock");
@@ -510,6 +633,7 @@ mod linux_identity {
             *hook.borrow_mut() = Some(Box::new(move |pid| observed.borrow_mut().push(pid)))
         });
         let error = stop_daemon(&lock, &path, Duration::ZERO)
+            .await
             .unwrap_err()
             .to_string();
         assert!(
@@ -533,7 +657,7 @@ mod linux_identity {
                 drop(holder.take().expect("one wait releases the holder"));
             }))
         });
-        assert_eq!(stop_daemon(&lock, &path, STOP_TIMEOUT).unwrap(), None);
+        assert_eq!(stop_daemon(&lock, &path, STOP_TIMEOUT).await.unwrap(), None);
         assert_eq!(waits.get(), 1, "stop waits for the actual holder's release");
         assert!(
             signals.borrow().is_empty(),
