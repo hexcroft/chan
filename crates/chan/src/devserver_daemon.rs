@@ -37,8 +37,8 @@ const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// `daemon.lock` release instead of bailing on the same tick.
 const SIGNAL_STOP_GRACE: Duration = Duration::from_secs(5);
 /// Upper bound the caller waits for a detached `__restart-devserver` helper
-/// (stop budget + post-signal grace + start budget + headroom).
-const RESTART_TIMEOUT: Duration = Duration::from_secs(45);
+/// (stop or launchd unload budget + post-signal grace + start/health + headroom).
+const RESTART_TIMEOUT: Duration = Duration::from_secs(50);
 /// Bound on bytes read from the tail of `devserver.log` when surfacing failure
 /// diagnostics.
 const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
@@ -905,7 +905,8 @@ async fn stop_daemon(
     #[cfg(not(test))]
     let signal_grace = SIGNAL_STOP_GRACE;
 
-    let initial_deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let initial_deadline = started + timeout;
     let mut attempt = StopAttempt::Pending;
     loop {
         if !daemon_lock_held(lock_path) {
@@ -1023,8 +1024,9 @@ async fn stop_daemon(
                 }
                 StopAttempt::Signalled { record, .. } => {
                     anyhow::bail!(
-                        "chan devserver: the self-managed daemon (pid {}) did not stop within 15s.",
-                        record.pid
+                        "chan devserver: the self-managed daemon (pid {}) did not stop after {}s.",
+                        record.pid,
+                        started.elapsed().as_secs()
                     );
                 }
             }
@@ -1119,10 +1121,12 @@ pub(crate) fn recent_log_tail(path: &Path) -> String {
     }
     let text = String::from_utf8_lossy(&buf);
     // Drop the leading partial line when we sought into the middle of the file.
+    // If the seeked tail contains no newline at all, return empty rather than
+    // emitting a mid-line fragment that could begin after a token marker.
     let body = if start > 0 {
         match text.find('\n') {
             Some(idx) => &text[idx + 1..],
-            None => text.as_ref(),
+            None => "",
         }
     } else {
         text.as_ref()
@@ -1594,11 +1598,12 @@ mod command_tests {
     fn recent_log_tail_redacts_bearer_tokens_and_bounds_read() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("devserver.log");
+        // Keep total line count well under the 30-line tail cap (5 lines total)
+        // so omitting EARLY_SENTINEL_BEFORE_TAIL proves the 64 KiB byte bound
+        // rather than the 30-line cap.
         let mut content = String::from("EARLY_SENTINEL_BEFORE_TAIL\n");
-        let filler = "padding-line-for-log-tail-bound-check-0123456789\n";
-        while content.len() < (MAX_LOG_TAIL_BYTES as usize) + 4096 {
-            content.push_str(filler);
-        }
+        content.push_str(&"x".repeat((MAX_LOG_TAIL_BYTES as usize) + 4096));
+        content.push('\n');
         content.push_str(
             "chan devserver: listening on http://127.0.0.1:8787/?t=secret_tok_123&foo=bar\n",
         );
@@ -1626,6 +1631,18 @@ mod command_tests {
         assert!(
             tail.contains("chan devserver: failed to bind address"),
             "failure line missing from tail:\n{tail}"
+        );
+
+        // A >64 KiB file with no newlines in the seeked tail must return empty
+        // instead of emitting a mid-line fragment that might start after `?t=`.
+        let newline_free = dir.path().join("newline-free.log");
+        let mut one_line = "CHAN_DEVSERVER_TOKEN=".to_string();
+        one_line.push_str(&"a".repeat((MAX_LOG_TAIL_BYTES as usize) + 1024));
+        std::fs::write(&newline_free, one_line).unwrap();
+        assert_eq!(
+            recent_log_tail(&newline_free),
+            "",
+            "seeked newline-free tail must not emit a mid-line fragment"
         );
     }
 }

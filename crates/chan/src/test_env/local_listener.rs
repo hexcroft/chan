@@ -41,6 +41,30 @@ pub(crate) fn check<F: Future<Output = ()>>(
     routes: Vec<Route>,
     run: impl FnOnce(SocketAddr) -> F,
 ) {
+    let expected = if matches!(case, Case::Owned | Case::Fallback) {
+        routes.len()
+    } else {
+        0
+    };
+    check_with_expected(name, case, routes, expected, run);
+}
+
+pub(crate) fn check_without_fallback<F: Future<Output = ()>>(
+    name: &str,
+    case: Case,
+    routes: Vec<Route>,
+    run: impl FnOnce(SocketAddr) -> F,
+) {
+    check_with_expected(name, case, routes, 0, run);
+}
+
+fn check_with_expected<F: Future<Output = ()>>(
+    name: &str,
+    case: Case,
+    routes: Vec<Route>,
+    expected: usize,
+    run: impl FnOnce(SocketAddr) -> F,
+) {
     const CHILD: &str = "LOCAL_LISTENER_TEST_CHILD";
     if std::env::var(CHILD).as_deref() != Ok(name) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -136,11 +160,6 @@ pub(crate) fn check<F: Future<Output = ()>>(
         .unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
         let seen = connections.clone();
-        let expected = if matches!(case, Case::Owned | Case::Fallback) {
-            routes.len()
-        } else {
-            0
-        };
         let peer = tokio::spawn(async move {
             for route in routes {
                 let (mut socket, _) = server.accept().await.unwrap();
