@@ -391,7 +391,10 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
                 .await?;
                 devserver_daemon::run_devserver_restart_child(writer, addr, force, tunnel).await
             }
-            cli::RestartBackend::Launchd => devserver::launchd::run_launchd_restart_child().await,
+            cli::RestartBackend::Launchd => {
+                let addr = SocketAddr::new(bind, port);
+                devserver::launchd::run_launchd_restart_child(addr).await
+            }
         },
         Command::Config { action } => cmd_config(action),
         Command::Upgrade {

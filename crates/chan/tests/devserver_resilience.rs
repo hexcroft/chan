@@ -1496,6 +1496,130 @@ async fn chan_service_join_survives_stall_and_restart() {
     assert_output_ok(out, "chan service stop");
 }
 
+/// Restarting `--service=chan` detaches `__restart-devserver` before stopping
+/// the live daemon, so killing the caller mid-stop still brings up a healthy
+/// replacement daemon and does not require signal escalation on normal stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chan_service_restart_survives_caller_death() {
+    let sandbox = Sandbox::new();
+    let client = http();
+
+    let (port, out) = start_chan_service_on_free_port(&sandbox, None, "start chan service");
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    assert_output_ok(out, "chan service start");
+    wait_devserver_up(&client, addr).await;
+    let first_pid = daemon_pid(&sandbox);
+
+    // Phase 1: normal restart completes via graceful HTTP shutdown with zero
+    // terminate-signal escalation, even with leaked terminal env vars set.
+    let out = sandbox
+        .command()
+        .env("CHAN", "1")
+        .env("CHAN_TAB_NAME", "LeakedTab")
+        .env("CHAN_CONTROL_SOCKET", "/tmp/leaked.sock")
+        .env("CHAN_AGENT", "agy")
+        .env("CHAN_DESKTOP_HANDOFF", "/tmp/leaked-handoff")
+        .env("CHAN_TUNNEL_URL", "https://stale.example/v1/tunnel")
+        .arg("devserver")
+        .arg("restart")
+        .arg("--service=chan")
+        .args(["--bind", "127.0.0.1"])
+        .args(["--port", &port.to_string()])
+        .output()
+        .expect("restart chan service");
+    assert_output_ok(out, "chan service restart");
+    wait_devserver_up(&client, addr).await;
+    let second_pid = daemon_pid(&sandbox);
+    assert_ne!(first_pid, second_pid, "restart must replace the daemon pid");
+    let log_path = sandbox.chan_home.path().join("devserver/devserver.log");
+    let log_after_graceful = std::fs::read_to_string(&log_path).expect("read devserver.log");
+    assert!(
+        !log_after_graceful.contains("sending terminate signal"),
+        "normal restart should stop via graceful HTTP shutdown:\n{log_after_graceful}"
+    );
+
+    // Phase 2: pause the live daemon, launch `restart`, wait until the detached
+    // helper has begun stopping `second_pid`, hard-kill the caller process
+    // (simulating caller PTY teardown), then resume `second_pid` and prove the
+    // detached helper finishes bringing up a fresh healthy `third_pid`.
+    send_signal(second_pid, "STOP");
+    let mut restart_caller = sandbox
+        .command()
+        .env("CHAN", "1")
+        .arg("devserver")
+        .arg("restart")
+        .arg("--service=chan")
+        .args(["--bind", "127.0.0.1"])
+        .args(["--port", &port.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn restart caller");
+
+    let stop_marker = format!("stopping the running daemon (pid {second_pid})");
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let mut helper_started = false;
+    while Instant::now() < wait_deadline {
+        if std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .contains(&stop_marker)
+        {
+            helper_started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !helper_started {
+        send_signal(second_pid, "CONT");
+        let _ = restart_caller.kill();
+        let _ = restart_caller.wait();
+        panic!(
+            "detached restart helper never logged {stop_marker:?}:\n{}",
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
+    }
+
+    // Kill the caller mid-stop, then resume the old daemon so the detached
+    // helper completes the bounce on its own.
+    let _ = restart_caller.kill();
+    let _ = restart_caller.wait();
+    send_signal(second_pid, "CONT");
+
+    let replace_deadline = Instant::now() + Duration::from_secs(25);
+    let mut third_pid = None;
+    let record_path = daemon_record_path(&sandbox);
+    while Instant::now() < replace_deadline {
+        if let Ok(text) = std::fs::read_to_string(&record_path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(pid) = value["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
+                    if pid != second_pid && pid_alive(pid) {
+                        third_pid = Some(pid);
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let third_pid = third_pid.unwrap_or_else(|| {
+        panic!(
+            "detached helper did not bring up a replacement daemon after caller death:\n{}",
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        )
+    });
+    wait_devserver_up(&client, addr).await;
+    assert_ne!(third_pid, second_pid);
+
+    let out = sandbox
+        .command()
+        .arg("devserver")
+        .arg("stop")
+        .arg("--service=chan")
+        .output()
+        .expect("stop chan service");
+    assert_output_ok(out, "chan service stop");
+}
+
 /// Re-running start against the same bind returns successfully and leaves the
 /// original daemon in place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

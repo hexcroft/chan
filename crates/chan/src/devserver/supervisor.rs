@@ -149,7 +149,7 @@ pub(super) async fn launchd_is_active(uid: u32) -> bool {
 }
 
 /// Whether the agent is loaded, not running, and last exited non-zero.
-async fn launchd_is_failed(uid: u32) -> bool {
+pub(super) async fn launchd_is_failed(uid: u32) -> bool {
     let service = launchd_service_target(uid);
     matches!(
         run_tool("launchctl", &["print", service.as_str()]).await,
@@ -174,6 +174,25 @@ fn launchd_print_failed(out: &str) -> bool {
             .and_then(|v| v.parse::<i32>().ok())
     });
     not_running && matches!(bad_exit, Some(code) if code != 0)
+}
+
+/// Whether the agent is still loaded in the user's GUI launchd domain.
+async fn launchd_is_loaded(uid: u32) -> bool {
+    let service = launchd_service_target(uid);
+    matches!(
+        run_tool("launchctl", &["print", service.as_str()]).await,
+        Ok(output) if output.status.success()
+    )
+}
+
+/// Poll until the agent is no longer loaded or the deadline passes, avoiding
+/// an immediate `bootstrap` race (EIO=5) while `bootout` is still draining and
+/// unloading the old job.
+pub(super) async fn wait_until_launchd_stopped(uid: u32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while launchd_is_loaded(uid).await && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Poll until the agent is active, a failure is reported, or the deadline

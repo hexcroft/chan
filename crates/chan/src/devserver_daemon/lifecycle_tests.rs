@@ -13,6 +13,7 @@ thread_local! {
     static WAIT: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     static TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
     static GRACEFUL_TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
+    static SIGNAL_GRACE: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
 const SPAWN_REACHED: &str = "test-only daemon spawn boundary reached";
@@ -46,6 +47,7 @@ impl Drop for Hooks {
         WAIT.with(|hook| hook.borrow_mut().take());
         TIMEOUT.with(|hook| hook.set(None));
         GRACEFUL_TIMEOUT.with(|hook| hook.set(None));
+        SIGNAL_GRACE.with(|hook| hook.set(None));
     }
 }
 
@@ -89,6 +91,10 @@ pub(super) fn timeout(default: Duration) -> Duration {
 
 pub(super) fn graceful_timeout(default: Duration) -> Duration {
     GRACEFUL_TIMEOUT.with(|hook| hook.get().unwrap_or(default))
+}
+
+pub(super) fn signal_grace(default: Duration) -> Duration {
+    SIGNAL_GRACE.with(|hook| hook.get().unwrap_or(default))
 }
 
 fn held(addr: &str) -> DaemonLock {
@@ -350,6 +356,117 @@ async fn stop_escalates_to_signal_after_graceful_shutdown_times_out() {
     assert_eq!(graceful.get(), 1);
     assert_eq!(*signals.borrow(), [std::process::id()]);
     assert!(!daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_continues_polling_after_escalation_when_timeout_matches_graceful_timeout() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let holder = held("127.0.0.1:8787");
+    let mut holder = Some(holder);
+    GRACEFUL_SHUTDOWN.with(|hook| *hook.borrow_mut() = Some(Box::new(|_, _| true)));
+    // Simulate HTTP taking the full initial budget (or timeout <= graceful_timeout):
+    // escalation must still grant the dedicated post-signal wait instead of bailing
+    // on the same tick.
+    TIMEOUT.with(|hook| hook.set(Some(Duration::ZERO)));
+    GRACEFUL_TIMEOUT.with(|hook| hook.set(Some(Duration::ZERO)));
+    SIGNAL_GRACE.with(|hook| hook.set(Some(Duration::from_secs(5))));
+    let signals = Rc::new(RefCell::new(Vec::new()));
+    let recorded = signals.clone();
+    SIGNAL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |pid| recorded.borrow_mut().push(pid)))
+    });
+    let waits = Rc::new(Cell::new(0usize));
+    let observed = waits.clone();
+    WAIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            observed.set(observed.get() + 1);
+            if observed.get() == 2 {
+                drop(holder.take().expect("post-signal wait releases holder"));
+            }
+        }))
+    });
+    let stopped = stop_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
+    assert_eq!(*signals.borrow(), [std::process::id()]);
+    assert_eq!(
+        waits.get(),
+        2,
+        "polling must continue across the post-signal release window"
+    );
+    assert!(!daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_skips_signal_when_daemon_exits_during_http_shutdown_failure() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let mut holder = Some(held("127.0.0.1:8787"));
+    GRACEFUL_SHUTDOWN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+            drop(holder.take().expect("daemon exits while HTTP fails"));
+            false
+        }))
+    });
+    // Default SIGNAL hook panics if called.
+    let stopped = stop_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
+    assert!(!daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_skips_signal_when_daemon_is_replaced_during_http_failure() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let _holder = held("127.0.0.1:8787");
+    let mut replacement = read_daemon_record(&daemon_record_path()).unwrap();
+    replacement.started_at = "2099-01-01T00:00:00+00:00".into();
+    let replacement_bytes = serde_json::to_vec(&replacement).unwrap();
+    GRACEFUL_SHUTDOWN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_, _| {
+            std::fs::write(daemon_record_path(), &replacement_bytes).unwrap();
+            false
+        }))
+    });
+    // Default SIGNAL hook panics if called.
+    let stopped = stop_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
+    assert!(daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_skips_signal_when_daemon_is_replaced_during_graceful_wait() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let _holder = held("127.0.0.1:8787");
+    let mut replacement = read_daemon_record(&daemon_record_path()).unwrap();
+    replacement.started_at = "2099-01-01T00:00:00+00:00".into();
+    let replacement_bytes = serde_json::to_vec(&replacement).unwrap();
+    GRACEFUL_SHUTDOWN.with(|hook| *hook.borrow_mut() = Some(Box::new(|_, _| true)));
+    GRACEFUL_TIMEOUT.with(|hook| hook.set(Some(Duration::from_secs(5))));
+    // Replace the daemon record on the first graceful wait tick; the default
+    // SIGNAL hook panics if stop_daemon ever signals the replacement.
+    let written = Rc::new(Cell::new(false));
+    let written_flag = written.clone();
+    WAIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if !written_flag.replace(true) {
+                std::fs::write(daemon_record_path(), &replacement_bytes).unwrap();
+            }
+        }))
+    });
+    let stopped = stop_daemon(&daemon_lock_path(), &daemon_record_path(), STOP_TIMEOUT)
+        .await
+        .unwrap();
+    assert!(written.get(), "replacement happened during graceful wait");
+    assert_eq!(stopped, Some(std::process::id()));
+    assert!(daemon_lock_held(&daemon_lock_path()));
 }
 
 #[tokio::test(flavor = "current_thread")]

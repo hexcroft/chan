@@ -11043,7 +11043,7 @@ mod tests {
 
         /// The routes the devserver's app mounts itself, each with a method
         /// it does not serve, one it does, and its `Allow`.
-        const MANAGEMENT_ROUTES: [(&str, &str, &str, &str); 4] = [
+        const MANAGEMENT_ROUTES: [(&str, &str, &str, &str); 5] = [
             ("PUT", "GET", "/api/devserver/workspaces", "GET,HEAD,POST"),
             (
                 "PUT",
@@ -11058,6 +11058,7 @@ mod tests {
                 "/api/devserver/terminal-sessions/drain",
                 "POST",
             ),
+            ("GET", "POST", "/api/devserver/shutdown", "POST"),
         ];
 
         /// Without the bearer, a wrong method on each management route

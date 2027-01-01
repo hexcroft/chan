@@ -98,7 +98,7 @@ async fn request_devserver_shutdown_with_token(
     addr: SocketAddr,
     token: &str,
 ) -> std::result::Result<(), String> {
-    let addr = crate::local_listener::resolve(addr).map_err(|error| error.to_string())?;
+    let addr = crate::local_listener::resolve_exact(addr).map_err(|error| error.to_string())?;
     let url = format!("http://{addr}/api/devserver/shutdown");
     let client = crate::http_client::local_devserver(Duration::from_secs(3))
         .map_err(|error| error.to_string())?;
