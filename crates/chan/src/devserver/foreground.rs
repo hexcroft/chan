@@ -328,10 +328,10 @@ pub(crate) fn sidecar_config_for_supervised() -> Option<chan_server::SidecarConf
         );
         return None;
     }
-    let exe = match std::env::current_exe() {
+    let exe = match crate::devserver::relaunch::resolve_relaunchable_exe() {
         Ok(exe) => exe,
         Err(err) => {
-            tracing::warn!(%err, "could not resolve current_exe for pty-shim; sidecar disabled");
+            tracing::warn!(%err, "could not resolve relaunchable exe for pty-shim; sidecar disabled");
             return None;
         }
     };

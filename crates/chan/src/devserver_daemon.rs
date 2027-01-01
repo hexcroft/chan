@@ -173,7 +173,7 @@ pub async fn restart_devserver_chan(
 /// stops any live daemon and starts a fresh background daemon. Runs detached
 /// from the caller's terminal and logs to `devserver.log`.
 ///
-/// Consumes `force` ONCE during the stop phase (H1): `start_devserver_chan`
+/// Consumes `force` ONCE during the stop phase: `start_devserver_chan`
 /// is always called with `force = false` afterwards so a newly-raced
 /// replacement daemon cannot be double-stopped.
 pub async fn run_devserver_restart_child(
@@ -191,7 +191,7 @@ pub async fn run_devserver_restart_child(
         StopMode::WarmRestart { force }
     };
     stop_daemon_with_mode(&lock_path, &record_path, STOP_TIMEOUT, mode).await?;
-    // H1: `--force` was already consumed by `stop_daemon_with_mode` above.
+    // `--force` was already consumed by `stop_daemon_with_mode` above.
     let record = start_devserver_chan(writer, addr, false, false, tunnel).await?;
     eprintln!(
         "chan devserver: restarted the self-managed daemon (pid {}) on {}.",
@@ -924,11 +924,11 @@ impl StopAttempt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopMode {
-    /// Warm restart (H1): sends `POST /api/devserver/shutdown` with
+    /// Warm restart: sends `POST /api/devserver/shutdown` with
     /// `{"preserve_sessions": true}`. If unacknowledged and `force == false`,
-    /// fails safely without sending a destructive signal; if `force == true`,
-    /// escalates to terminate so the replacement devserver can adopt live
-    /// sidecars on crash-grade recovery.
+    /// fails safely without sending an OS signal; if `force == true`,
+    /// escalates to crash-grade kill (`SIGKILL` / `TerminateProcess`) so the
+    /// replacement devserver can adopt live sidecars.
     WarmRestart { force: bool },
     /// Destructive stop or `--kill-sessions` restart: drains terminals via
     /// exact address, requests destructive shutdown, escalates if needed, and
@@ -974,6 +974,11 @@ async fn stop_daemon_with_mode(
     let initial_deadline = started + timeout;
     let mut attempt = StopAttempt::Pending;
     let mut drained_via_api = false;
+    let mut replaced_during_stop = false;
+    let target_sidecar_epoch = record_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(chan_server::read_sidecar_owner_epoch);
     let stopped_pid = loop {
         if !daemon_lock_held(lock_path) {
             clear_stale_record(lock_path, record_path);
@@ -985,6 +990,7 @@ async fn stop_daemon_with_mode(
             &attempt
         {
             if replaced_by_other_daemon(record_path, record) {
+                replaced_during_stop = true;
                 break Some(record.pid);
             }
         }
@@ -999,6 +1005,20 @@ async fn stop_daemon_with_mode(
                         if let Some(addr) = recorded_daemon_addr(&record) {
                             if request_daemon_drain(addr).await {
                                 drained_via_api = true;
+                            }
+                            // Revalidate lock and daemon identity immediately
+                            // after the bounded drain wait (up to 10s) so a
+                            // replacement daemon taking the same address never
+                            // receives the previous daemon's shutdown request.
+                            if !daemon_lock_held(lock_path) {
+                                clear_stale_record(lock_path, record_path);
+                                break Some(record.pid);
+                            }
+                            if replaced_by_other_daemon(record_path, &record)
+                                || !live_record(lock_path, &record)
+                            {
+                                replaced_during_stop = true;
+                                break Some(record.pid);
                             }
                         }
                     }
@@ -1017,6 +1037,7 @@ async fn stop_daemon_with_mode(
                         break Some(record.pid);
                     }
                     if replaced_by_other_daemon(record_path, &record) {
+                        replaced_during_stop = true;
                         break Some(record.pid);
                     }
                     if graceful_ok {
@@ -1027,9 +1048,9 @@ async fn stop_daemon_with_mode(
                         };
                         continue;
                     }
-                    // H1: On warm restart without `--force`, NEVER silently
-                    // fall back to a destructive OS signal if the daemon did
-                    // not acknowledge `preserve_sessions: true`.
+                    // On warm restart without `--force`, never silently fall
+                    // back to an OS signal if the daemon did not acknowledge
+                    // `preserve_sessions: true`.
                     if matches!(mode, StopMode::WarmRestart { force: false }) {
                         anyhow::bail!(
                             "chan devserver: could not confirm warm shutdown with the running \
@@ -1042,9 +1063,14 @@ async fn stop_daemon_with_mode(
                     // Re-corroborate the original record before falling back to
                     // an OS signal so a recycled PID is never signalled.
                     if !live_record(lock_path, &record) {
+                        replaced_during_stop = true;
                         break Some(record.pid);
                     }
-                    signal_daemon(record.pid);
+                    // On `--force` warm takeover after an unacknowledged warm
+                    // POST, Unix sends SIGKILL (matching Windows
+                    // TerminateProcess) rather than SIGTERM, which would run
+                    // destructive `drain_terminal_sessions` and kill live shims.
+                    signal_daemon_for_mode(record.pid, mode);
                     let signal_deadline = initial_deadline.max(Instant::now() + signal_grace);
                     attempt = StopAttempt::Signalled {
                         record,
@@ -1070,16 +1096,16 @@ async fn stop_daemon_with_mode(
                     {
                         break Some(record.pid);
                     }
-                    // On Windows, `signal_terminate` calls `TerminateProcess`
-                    // to force-stop a wedged daemon. On Unix it sends SIGTERM
-                    // as a best-effort fallback (an already-draining tokio
-                    // server keeps its latched warm intent and ignores a
-                    // second SIGTERM).
+                    // On warm restart escalation, send SIGKILL on Unix
+                    // (TerminateProcess on Windows) so a wedged daemon dies
+                    // crash-grade without running destructive session drain.
+                    // On destructive stop, send SIGTERM (TerminateProcess on
+                    // Windows).
                     eprintln!(
                         "chan devserver: daemon (pid {}) did not exit after graceful shutdown request; sending terminate signal.",
                         record.pid
                     );
-                    signal_daemon(record.pid);
+                    signal_daemon_for_mode(record.pid, mode);
                     let signal_deadline = Instant::now() + signal_grace;
                     attempt = StopAttempt::Signalled {
                         record,
@@ -1128,24 +1154,29 @@ async fn stop_daemon_with_mode(
     };
 
     // On destructive stop / `--kill-sessions`, if the daemon was absent or
-    // could not confirm terminal drain via HTTP, sweep any orphaned live
-    // sidecars belonging to this CHAN_HOME (serialized on existing
-    // sidecar-owner.lock without creating it, H2).
-    if matches!(mode, StopMode::Destructive) && !drained_via_api && !daemon_lock_held(lock_path) {
+    // could not confirm terminal drain via HTTP (and was not replaced by a
+    // newer daemon during stop), sweep any orphaned live sidecars belonging to
+    // this CHAN_HOME (serialized on existing sidecar-owner.lock without
+    // creating it).
+    if matches!(mode, StopMode::Destructive)
+        && !drained_via_api
+        && !replaced_during_stop
+        && !daemon_lock_held(lock_path)
+    {
         if let Some(chan_home) = record_path.parent().and_then(Path::parent) {
-            sweep_orphaned_sidecars_best_effort(chan_home).await;
+            sweep_orphaned_sidecars_best_effort(chan_home, target_sidecar_epoch).await;
         }
     }
     Ok(stopped_pid)
 }
 
-async fn sweep_orphaned_sidecars_best_effort(chan_home: &Path) {
+async fn sweep_orphaned_sidecars_best_effort(chan_home: &Path, expected_epoch: Option<u64>) {
     #[cfg(test)]
     {
-        let _ = chan_home;
+        let _ = (chan_home, expected_epoch);
     }
     #[cfg(not(test))]
-    match chan_server::sweep_orphaned_sidecars_for_stop(chan_home, None).await {
+    match chan_server::sweep_orphaned_sidecars_for_stop(chan_home, None, expected_epoch).await {
         Ok(0) => {}
         Ok(closed) => eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s)."),
         Err(err) => tracing::warn!(%err, "skipping sidecar fallback sweep"),
@@ -1155,7 +1186,9 @@ async fn sweep_orphaned_sidecars_best_effort(chan_home: &Path) {
 async fn request_daemon_drain(addr: SocketAddr) -> bool {
     #[cfg(test)]
     {
-        let _ = addr;
+        if let Some(res) = lifecycle_tests::drain(addr) {
+            return res;
+        }
         true
     }
     #[cfg(not(test))]
@@ -1197,12 +1230,17 @@ async fn request_daemon_shutdown(pid: u32, addr: SocketAddr, preserve_sessions: 
     }
 }
 
-fn signal_daemon(pid: u32) {
+fn signal_daemon_for_mode(pid: u32, mode: StopMode) {
+    let force_kill = mode.preserve_sessions();
     #[cfg(test)]
-    if lifecycle_tests::signal(pid) {
+    if lifecycle_tests::signal_with_kind(pid, force_kill) {
         return;
     }
-    chan_workspace::daemon_lock::signal_terminate(pid);
+    if force_kill {
+        chan_workspace::daemon_lock::signal_kill(pid);
+    } else {
+        chan_workspace::daemon_lock::signal_terminate(pid);
+    }
 }
 
 async fn pause_stop(duration: Duration) {

@@ -85,12 +85,12 @@ pub use request_status::{ChanRequestStatus, ChanStatusLease};
 use ring::{RingBuffer, ScreenMark};
 #[cfg(target_os = "linux")]
 use ring::{RingFile, TerminalState};
-use sidecar::SidecarSessionState;
 pub use sidecar::{
-    ParkedSessionMeta, SidecarCommand, SidecarConnection, SidecarEvent, SidecarExpectedIdentity,
-    SidecarLauncher, SidecarRestoreReport, SidecarSessionImport, SidecarSessionRecord,
-    SidecarSkippedSession, SidecarSpawnRequest, VtModeTracker,
+    ParkedSessionMeta, SidecarCommand, SidecarConnection, SidecarControl, SidecarEvent,
+    SidecarExpectedIdentity, SidecarLauncher, SidecarRestoreReport, SidecarSessionImport,
+    SidecarSessionRecord, SidecarSkippedSession, SidecarSpawnRequest, VtModeTracker,
 };
+use sidecar::{SidecarProcessHandle, SidecarSessionState};
 pub use terminal_program::ProgramReading;
 use terminal_program::{Foreground, TerminalProgram};
 pub use tmux_connection::{TmuxConnectionStatus, TmuxOrigin, TmuxSessionStatus, TmuxWindowStatus};
@@ -323,6 +323,34 @@ struct Params {
 impl OpenSequence {
     fn is_open(&self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub(super) fn pending_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Escape => vec![0x1b],
+            Self::Csi => vec![0x1b, b'['],
+            Self::Params(params) => {
+                let mut out = Vec::from(&b"\x1b[?"[..]);
+                let count = usize::from(params.count).min(CSI_MAX_PARAMS);
+                for &val in &params.finished[..count] {
+                    out.extend_from_slice(val.to_string().as_bytes());
+                    out.push(b';');
+                }
+                if params.digits {
+                    out.extend_from_slice(params.value.to_string().as_bytes());
+                }
+                out
+            }
+        }
+    }
+
+    pub(super) fn from_pending_bytes(bytes: &[u8]) -> Self {
+        let mut seq = Self::None;
+        for &b in bytes {
+            seq.step(b, &mut |_| {});
+        }
+        seq
     }
 
     /// Read `byte` as the terminal core reads it here, passing each change
@@ -925,6 +953,11 @@ pub struct Registry {
     /// Set during destructive devserver drain/stop to fence late session
     /// creates, replacements, and imports until shutdown finishes.
     drain_fenced: AtomicBool,
+    /// Number of in-flight terminal spawns / replacements currently executing
+    /// outside the `sessions` mutex, so destructive shutdown can wait for them
+    /// to settle before closing all sessions.
+    in_flight_spawns: AtomicUsize,
+    in_flight_notify: (Mutex<()>, std::sync::Condvar),
     /// The stop descriptor every PTY reader this registry starts polls.
     reader_wake: Arc<ReaderWake>,
     /// Per-PTY-life epoch source. Each spawn (create OR restart) takes the next
@@ -932,11 +965,30 @@ pub struct Registry {
     /// cursor was counted in the SAME incarnation: a restart reuses the session
     /// id but resets `seq` to 0, so without the bumped generation a stale client
     /// `since` cursor would desync silently (empty replay, no warning).
-    generation_counter: AtomicU64,
+    generation_counter: Arc<AtomicU64>,
     /// Unit-test seam that pins multiple creators after reservation but before
     /// PTY spawn, proving overlap without scheduler timing assumptions.
     #[cfg(test)]
     spawn_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
+}
+
+struct InFlightSpawnGuard<'a> {
+    registry: &'a Registry,
+}
+
+impl Drop for InFlightSpawnGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .registry
+            .in_flight_spawns
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            let (lock, cv) = &self.registry.in_flight_notify;
+            let _guard = lock.lock().expect("in-flight spawn notify poisoned");
+            cv.notify_all();
+        }
+    }
 }
 
 /// Holds terminal admission while a caller checks live sessions and updates
@@ -1903,6 +1955,10 @@ pub enum SessionEvent {
         id: String,
         depth: usize,
     },
+    /// The session's generation bumped live (for example after a sidecar ring
+    /// lap): attached WebSocket readers should run the live recovery prelude
+    /// without tearing down the session or closing the socket.
+    Resync,
 }
 
 /// A terminal outcome retained independently of the bounded output channel.
@@ -2528,8 +2584,10 @@ impl Registry {
             fd_parker: Mutex::new(None),
             sidecar_launcher: Mutex::new(None),
             drain_fenced: AtomicBool::new(false),
+            in_flight_spawns: AtomicUsize::new(0),
+            in_flight_notify: (Mutex::new(()), std::sync::Condvar::new()),
             reader_wake: Arc::new(ReaderWake::new()),
-            generation_counter: AtomicU64::new(0),
+            generation_counter: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             spawn_barrier: Mutex::new(None),
         }
@@ -3229,21 +3287,53 @@ impl Registry {
         self.drain_fenced.store(true, Ordering::Release);
     }
 
+    /// Release a temporary drain fence after a standalone (non-shutdown) drain
+    /// completes so a still-running server can continue admitting terminals.
+    pub fn unfence_drain(&self) {
+        self.drain_fenced.store(false, Ordering::Release);
+    }
+
+    /// Wait up to `timeout` for any in-flight `create` / `replace` spawns that
+    /// passed admission before `fence_drain` to finish registering or aborting.
+    pub fn wait_in_flight_spawns(&self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let (lock, cv) = &self.in_flight_notify;
+        let mut guard = lock.lock().expect("in-flight spawn notify poisoned");
+        while self.in_flight_spawns.load(Ordering::Acquire) > 0 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (g, _) = cv
+                .wait_timeout(guard, remaining)
+                .expect("in-flight spawn condvar poisoned");
+            guard = g;
+        }
+    }
+
+    fn begin_in_flight_spawn(&self) -> InFlightSpawnGuard<'_> {
+        self.in_flight_spawns.fetch_add(1, Ordering::AcqRel);
+        InFlightSpawnGuard { registry: self }
+    }
+
     /// Publish a newly committed (or newly windowed) sidecar session to the
     /// durable manifest and push its initial metadata snapshot into the shim.
-    fn commit_sidecar_session(&self, session: &Arc<Session>) {
+    /// Propagates manifest persistence errors so replacement never retires the
+    /// previous winner without a durable commit.
+    fn commit_sidecar_session(&self, session: &Arc<Session>) -> anyhow::Result<()> {
         if session.window_id().is_none() {
-            return;
+            return Ok(());
         }
         let Some((prefix, launcher)) = self.sidecar_launcher() else {
-            return;
+            return Ok(());
         };
         if let Some(record) =
             session.sidecar_manifest_record(&prefix, &self.config.workspace_root, false)
         {
             session.push_sidecar_meta(&record.meta);
-            launcher.on_session_committed(record);
+            launcher.on_session_committed(record)?;
         }
+        Ok(())
     }
 
     /// Snapshot all live windowed sidecar sessions for `sidecar-restart.json`.
@@ -3267,22 +3357,39 @@ impl Registry {
             .collect()
     }
 
-    /// Snapshot live sidecar sessions' shim process identities and retirement
-    /// flags so destructive drain can verify actual `Exit` + shim retirement.
-    pub(crate) fn live_sidecar_handles(&self) -> Vec<(u32, u64, Arc<AtomicBool>)> {
+    /// Return whether any live session in this registry still belongs to `window_id`.
+    pub(crate) fn has_live_session_for_window(&self, window_id: &str) -> bool {
+        let sessions = self.sessions.lock().expect("terminal registry poisoned");
+        sessions.values().any(|session| {
+            !session.closed.load(Ordering::Acquire)
+                && session.window_id().as_deref() == Some(window_id)
+        })
+    }
+
+    /// Snapshot live sidecar sessions' shim and child process identities and
+    /// retirement flags so destructive drain can verify actual `Exit` plus
+    /// both child and shim retirement.
+    pub(crate) fn live_sidecar_handles(&self) -> Vec<SidecarProcessHandle> {
         self.sessions
             .lock()
             .expect("terminal registry poisoned")
             .values()
             .filter_map(|session| {
                 let sc = session.sidecar.as_ref()?;
-                Some((sc.shim_pid, sc.shim_creation_time, sc.retired.clone()))
+                Some(SidecarProcessHandle {
+                    shim_pid: sc.shim_pid,
+                    shim_creation_time: sc.shim_creation_time,
+                    child_pid: session.child_pid,
+                    child_creation_time: sc.child_creation_time,
+                    retired: sc.retired.clone(),
+                })
             })
             .collect()
     }
 
-    /// Remove and cleanly detach every live windowed sidecar session for a warm
-    /// devserver handover, returning their final sealed manifest records.
+    /// Remove and cleanly detach every live windowed sidecar session in
+    /// parallel for a warm devserver handover, returning their final
+    /// post-detach manifest records.
     pub fn detach_sidecar_sessions(
         &self,
         tenant_prefix: &str,
@@ -3297,12 +3404,25 @@ impl Registry {
                 .collect();
             ids.iter().filter_map(|id| sessions.remove(id)).collect()
         };
-        let mut records = Vec::with_capacity(sidecar_sessions.len());
-        for session in &sidecar_sessions {
-            if let Some(record) = session.detach_for_sidecar_restart(tenant_prefix, root) {
-                records.push(record);
-            }
-        }
+        let records: Vec<SidecarSessionRecord> = if sidecar_sessions.len() <= 1 {
+            sidecar_sessions
+                .iter()
+                .filter_map(|session| session.detach_for_sidecar_restart(tenant_prefix, root))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = sidecar_sessions
+                    .iter()
+                    .map(|session| {
+                        scope.spawn(move || session.detach_for_sidecar_restart(tenant_prefix, root))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok().flatten())
+                    .collect()
+            })
+        };
         if !sidecar_sessions.is_empty() {
             self.notify_roster_change();
         }
@@ -3367,6 +3487,7 @@ impl Registry {
                 import,
                 launcher.clone(),
                 self.last_exit.clone(),
+                self.generation_counter.clone(),
                 || {
                     let minted = mint_lossy_generation(meta.generation);
                     self.generation_counter
@@ -3883,7 +4004,6 @@ impl Registry {
         // settlement and publication are one uniqueness critical section.
         drop(reservations);
         drop(sessions);
-        #[cfg(target_os = "linux")]
         session.parked_changed();
         self.notify_roster_change();
         Some(settled)
@@ -4036,6 +4156,7 @@ impl Registry {
         mut opts: CreateOptions,
         flow: Option<OutputFlow>,
     ) -> Result<AttachHandle, CreateError> {
+        let _in_flight = self.begin_in_flight_spawn();
         if self.drain_fenced.load(Ordering::Acquire) {
             return Err(CreateError::Closed);
         }
@@ -4099,6 +4220,7 @@ impl Registry {
             opts,
             program,
             self.generation_counter.fetch_add(1, Ordering::Relaxed),
+            self.generation_counter.clone(),
             self.last_exit.clone(),
             self.reader_wake.clone(),
         )
@@ -4145,10 +4267,21 @@ impl Registry {
         drop(lifecycle);
         // Park after the insert so the park commit's host snapshot sees the
         // session; a windowed create only reports success once its fd name
-        // is durably in the restart manifest.
+        // or sidecar record is durably in the restart manifest.
         #[cfg(target_os = "linux")]
         self.park_if_windowed(&session);
-        self.commit_sidecar_session(&session);
+        if let Err(err) = self.commit_sidecar_session(&session) {
+            let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
+            if sessions
+                .get(&id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &session))
+            {
+                sessions.remove(&id);
+            }
+            drop(sessions);
+            session.close(CloseReason::Shutdown);
+            return Err(CreateError::Spawn(err));
+        }
         self.notify_roster_change();
         Ok(session.attach_resuming_with_progress(Resume::Since(Some(0)), flow))
     }
@@ -4493,6 +4626,7 @@ impl Registry {
             Some(argv) if opts.command.is_none() => SpawnProgram::Exec(argv),
             _ => SpawnProgram::Shell { announce: false },
         };
+        let _in_flight = self.begin_in_flight_spawn();
         let config = self.spawn_config();
         if self.drain_fenced.load(Ordering::Acquire) {
             return Err(CreateError::Closed);
@@ -4503,6 +4637,7 @@ impl Registry {
             opts,
             program,
             self.generation_counter.fetch_add(1, Ordering::Relaxed),
+            self.generation_counter.clone(),
             self.last_exit.clone(),
             self.reader_wake.clone(),
         )
@@ -4532,12 +4667,23 @@ impl Registry {
                 // Restart transaction order: park the NEW incarnation (store +
                 // durable manifest commit) BEFORE the old entry is removed and
                 // its child killed, so no crash instant leaves the terminal
-                // absent from both the store and the manifest. The names never
-                // collide (the child pid differs). `close_for_restart` unparks
-                // the old incarnation on its way to the kill.
+                // absent from both the store and the manifest. If committing
+                // the replacement sidecar fails, roll back to the previous
+                // winner so it is never retired without a durable successor.
                 #[cfg(target_os = "linux")]
                 self.park_if_windowed(&session);
-                self.commit_sidecar_session(&session);
+                if let Err(err) = self.commit_sidecar_session(&session) {
+                    let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
+                    if sessions
+                        .get(id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &session))
+                    {
+                        sessions.insert(id.to_string(), old.clone());
+                    }
+                    drop(sessions);
+                    session.close(CloseReason::Shutdown);
+                    return Err(CreateError::Spawn(err));
+                }
                 // Signal an in-place restart (not a close) on the old channel so
                 // an attached `/ws` reader re-attaches to the relaunched session
                 // under the same id instead of dropping the tab.
@@ -4809,7 +4955,13 @@ impl Registry {
         }
         if session.is_sidecar() {
             if previous.is_none() && window_id.is_some() {
-                self.commit_sidecar_session(&session);
+                if let Err(err) = self.commit_sidecar_session(&session) {
+                    tracing::warn!(
+                        session_id = %id,
+                        error = %err,
+                        "failed to persist sidecar manifest after binding terminal window"
+                    );
+                }
             } else if previous != window_id {
                 session.parked_changed();
             }
@@ -4860,7 +5012,6 @@ impl Registry {
         // Placement rides the restart manifest; republish so a crash restore
         // does not resurrect an arbitrarily old pane placement (a Hybrid-side
         // move without a reconnect changes it too).
-        #[cfg(target_os = "linux")]
         session.parked_changed();
         true
     }
@@ -6355,6 +6506,9 @@ struct SessionOutput {
     program_dirty: bool,
     program_ended: bool,
     replies: program_status_query::ReplySlots,
+    /// Raw sidecar PTY cursor committed atomically alongside `ring`, `status`,
+    /// and VT modes under the `self.output` lock.
+    pty_seq_committed: u64,
 }
 
 impl SessionOutput {
@@ -6369,6 +6523,7 @@ impl SessionOutput {
             program_dirty: true,
             program_ended: false,
             replies: program_status_query::ReplySlots::default(),
+            pty_seq_committed: 0,
         }
     }
 }
@@ -6555,12 +6710,14 @@ impl Session {
             .clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         id: String,
         spawn_config: SessionSpawnConfig,
         opts: CreateOptions,
         program: SpawnProgram,
         generation: u64,
+        generation_counter: Arc<AtomicU64>,
         registry_last_exit: Arc<Mutex<Option<TerminalExit>>>,
         // Only a Linux reader polls the registry's stop descriptor.
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] reader_wake: Arc<ReaderWake>,
@@ -6800,7 +6957,7 @@ impl Session {
             };
             let initial_meta_json = serde_json::to_string(&initial_meta).unwrap_or_default();
             let conn = launcher.spawn_and_attach(SidecarSpawnRequest {
-                tenant_id: tenant_prefix,
+                tenant_id: tenant_prefix.clone(),
                 session_id: id.clone(),
                 argv,
                 cwd: cwd.clone(),
@@ -6812,9 +6969,11 @@ impl Session {
             let (command_tx, command_rx) = std::sync::mpsc::channel::<PtyCommand>();
             let (output_tx, _) = broadcast::channel::<SessionEvent>(BROADCAST_CAP);
             let (write_queue, last_deliver_at, awaiting_gen) = fresh_queue_state();
-            let sidecar_cmd_tx = conn.cmd_tx.clone();
+            let sidecar_cmd_tx = conn.cmd_tx;
+            let sidecar_ctrl_tx = conn.ctrl_tx.clone();
             let sidecar_event_rx = conn.event_rx;
             let sidecar_state = SidecarSessionState {
+                tenant_prefix,
                 incarnation: conn.incarnation,
                 endpoint: conn.endpoint,
                 shim_pid: conn.shim_pid,
@@ -6826,8 +6985,9 @@ impl Session {
                 cached_echo: AtomicBool::new(conn.initial_echo.unwrap_or(false)),
                 detached: AtomicBool::new(false),
                 retired: conn.retired,
-                cmd_tx: conn.cmd_tx,
+                ctrl_tx: conn.ctrl_tx,
                 launcher,
+                reader_stopped: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             };
             let session = Arc::new(Self {
                 id,
@@ -6925,7 +7085,10 @@ impl Session {
                 sidecar_event_rx,
                 command_rx,
                 sidecar_cmd_tx,
+                sidecar_ctrl_tx,
+                generation_counter,
                 registry_last_exit,
+                true,
             )?;
             return Ok(session);
         }
@@ -7221,48 +7384,65 @@ impl Session {
         self.sidecar.is_some()
     }
 
-    fn sidecar_replay_tail(&self, seal: bool) -> (u64, Vec<u8>, StoredProgramStatus) {
-        let (seq, chunks, status) = {
-            let mut output = self.output.lock().expect("terminal output poisoned");
-            if seal {
-                output.status.seal();
-            }
-            let status = output.status.stored();
-            let ring = &output.ring;
-            (ring.end_seq(), ring.snapshot_since(None).0, status)
-        };
-        let replay = chunks.concat();
-        if replay.len() <= FDSTORE_REPLAY_BYTES {
-            return (seq, replay, status);
-        }
-        (
-            seq,
-            replay[replay.len() - FDSTORE_REPLAY_BYTES..].to_vec(),
-            status,
-        )
-    }
-
     fn sidecar_manifest_record(
         &self,
         tenant_prefix: &str,
         root: &std::path::Path,
         seal: bool,
     ) -> Option<SidecarSessionRecord> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.closed.load(Ordering::Acquire) {
             return None;
         }
+        self.sidecar_manifest_record_inner(tenant_prefix, root, seal)
+    }
+
+    /// Snapshot the sidecar's raw cursor, displayed ring cursor/tail, program
+    /// status, generation, and VT modes under ONE serialized `self.output` lock
+    /// boundary so a checkpoint can never pair a later `pty_seq` with an
+    /// earlier displayed ring tail.
+    fn sidecar_manifest_record_inner(
+        &self,
+        tenant_prefix: &str,
+        root: &std::path::Path,
+        seal: bool,
+    ) -> Option<SidecarSessionRecord> {
         let sc = self.sidecar.as_ref()?;
         let size = *self.winsize.lock().expect("terminal winsize poisoned");
-        let private_modes = self
-            .private_modes
-            .lock()
-            .expect("terminal private modes poisoned")
-            .iter()
-            .copied()
-            .collect();
         let live_metadata = self.live_metadata();
-        let (ring_seq, replay, program_status) = self.sidecar_replay_tail(seal);
-        let pty_seq = sc.pty_seq.load(Ordering::Acquire);
+        let (pty_seq, ring_seq, replay, program_status, generation, alt_screen, private_modes) = {
+            let mut output = self.output.lock().expect("terminal output poisoned");
+            if seal {
+                output.status.seal();
+            }
+            let status = output.status.stored();
+            let ring_seq = output.ring.end_seq();
+            let chunks = output.ring.snapshot_since(None).0;
+            let pty_seq = output.pty_seq_committed;
+            let generation = self.generation.load(Ordering::Acquire);
+            let alt_screen = self.in_alt_screen.load(Ordering::Acquire);
+            let private_modes: Vec<u16> = self
+                .private_modes
+                .lock()
+                .expect("terminal private modes poisoned")
+                .iter()
+                .copied()
+                .collect();
+            let replay_all = chunks.concat();
+            let replay = if replay_all.len() <= FDSTORE_REPLAY_BYTES {
+                replay_all
+            } else {
+                replay_all[replay_all.len() - FDSTORE_REPLAY_BYTES..].to_vec()
+            };
+            (
+                pty_seq,
+                ring_seq,
+                replay,
+                status,
+                generation,
+                alt_screen,
+                private_modes,
+            )
+        };
         let cwd = self
             .child_pid
             .and_then(process_cwd)
@@ -7294,8 +7474,8 @@ impl Session {
             size: size.into(),
             pty_seq,
             ring_seq,
-            generation: self.generation(),
-            alt_screen: self.in_alt_screen.load(Ordering::Relaxed),
+            generation,
+            alt_screen,
             private_modes,
             program_status: Some(program_status),
             displayed_replay_b64,
@@ -7322,7 +7502,7 @@ impl Session {
         compact.displayed_replay_b64.clear();
         if let Ok(json) = serde_json::to_string(&compact) {
             if json.len() <= sidecar_proto::MAX_META_JSON_BYTES {
-                let _ = sc.cmd_tx.try_send(SidecarCommand::UpdateMeta(json));
+                let _ = sc.ctrl_tx.send(SidecarControl::UpdateMeta(json));
             }
         }
     }
@@ -7333,15 +7513,39 @@ impl Session {
         root: &std::path::Path,
     ) -> Option<SidecarSessionRecord> {
         let sc = self.sidecar.as_ref()?;
-        let record = self.sidecar_manifest_record(tenant_prefix, root, true);
-        if let Some(ref rec) = record {
-            self.push_sidecar_meta(&rec.meta);
+        if let Some(pre) = self.sidecar_manifest_record(tenant_prefix, root, false) {
+            self.push_sidecar_meta(&pre.meta);
         }
+        // Release any pacing wait so `chan-sidecar-reader` can finish draining
+        // events already received prior to DetachAck.
+        self.pacing.bypass();
         sc.detached.store(true, Ordering::Release);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        if sc.cmd_tx.send(SidecarCommand::Detach(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
-        }
+        let detach_acked = sc.ctrl_tx.send(SidecarControl::Detach(ack_tx)).is_ok()
+            && matches!(ack_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+
+        // Reader-side detach barrier: wait bounded for `chan-sidecar-reader`
+        // to apply every buffered Output chunk received before DetachAck, THEN
+        // snapshot the sealed manifest record at one atomic output boundary.
+        let reader_drained = {
+            let (lock, cv) = &*sc.reader_stopped;
+            let mut stopped = lock.lock().expect("reader stopped mutex poisoned");
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while !*stopped {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (g, _) = cv
+                    .wait_timeout(stopped, remaining)
+                    .expect("reader stopped condvar poisoned");
+                stopped = g;
+            }
+            *stopped
+        };
+
+        let sealed = detach_acked && reader_drained;
+        let record = self.sidecar_manifest_record_inner(tenant_prefix, root, sealed);
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.pacing.bypass();
             self.output
@@ -7358,6 +7562,7 @@ impl Session {
         import: SidecarSessionImport,
         launcher: Arc<dyn SidecarLauncher>,
         registry_last_exit: Arc<Mutex<Option<TerminalExit>>>,
+        generation_counter: Arc<AtomicU64>,
         mut next_generation: impl FnMut() -> u64,
     ) -> anyhow::Result<Arc<Self>> {
         use base64::Engine as _;
@@ -7387,6 +7592,7 @@ impl Session {
             OpenSequence::None
         };
         let mut output = SessionOutput::new(ring, config.terminal.program_status);
+        output.pty_seq_committed = meta.pty_seq;
         if sealed_manifest && config.terminal.program_status {
             if let Some(stored) = meta.program_status {
                 output.status = ProgramStatus::restored(stored);
@@ -7405,9 +7611,11 @@ impl Session {
         let (command_tx, command_rx) = std::sync::mpsc::channel::<PtyCommand>();
         let (output_tx, _) = broadcast::channel::<SessionEvent>(BROADCAST_CAP);
         let (write_queue, last_deliver_at, awaiting_gen) = fresh_queue_state();
-        let sidecar_cmd_tx = connection.cmd_tx.clone();
-        let sidecar_event_rx = connection.event_rx;
+        let sidecar_cmd_tx = connection.cmd_tx;
+        let sidecar_ctrl_tx = connection.ctrl_tx.clone();
+        let mut sidecar_event_rx = connection.event_rx;
         let sidecar_state = SidecarSessionState {
+            tenant_prefix: meta.tenant_prefix.clone(),
             incarnation: connection.incarnation,
             endpoint: connection.endpoint,
             shim_pid: connection.shim_pid,
@@ -7419,8 +7627,9 @@ impl Session {
             cached_echo: AtomicBool::new(hello.body.echo.unwrap_or(false)),
             detached: AtomicBool::new(false),
             retired: connection.retired,
-            cmd_tx: connection.cmd_tx,
+            ctrl_tx: connection.ctrl_tx,
             launcher,
+            reader_stopped: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
         };
         let initial_modes: BTreeSet<u16> = meta
             .private_modes
@@ -7521,77 +7730,83 @@ impl Session {
         let mut replay_done = false;
         let replay_deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !replay_done {
-            let remaining = replay_deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                anyhow::bail!("timed out waiting for sidecar ReplayEnd");
-            }
-            match sidecar_event_rx.recv_timeout(remaining) {
-                Ok(SidecarEvent::ReplayChunk {
+            let ev = match sidecar_event_rx.try_recv() {
+                Ok(ev) => ev,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= replay_deadline {
+                        anyhow::bail!("timed out waiting for sidecar ReplayEnd");
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    anyhow::bail!("sidecar channel closed before ReplayEnd");
+                }
+            };
+            match ev {
+                SidecarEvent::ReplayChunk {
                     pty_seq_start,
                     bytes,
-                }) => {
-                    if let Some(sc) = session.sidecar.as_ref() {
-                        sc.pty_seq.store(
-                            pty_seq_start.saturating_add(bytes.len() as u64),
-                            Ordering::Release,
-                        );
-                    }
-                    session.record_replay_output(&bytes);
+                } => {
+                    let end_seq = pty_seq_start.saturating_add(bytes.len() as u64);
+                    session.record_output_with_sidecar_seq(&bytes, Some(end_seq), true);
                 }
-                Ok(SidecarEvent::ReplayEnd {
+                SidecarEvent::ReplayEnd {
                     pty_seq_end,
                     lossy,
                     alt_screen,
                     private_modes,
-                }) => {
-                    if let Some(sc) = session.sidecar.as_ref() {
-                        sc.pty_seq.store(pty_seq_end, Ordering::Release);
-                    }
+                    vt_tail,
+                } => {
                     let behind = lossy || !sealed_manifest;
+                    {
+                        let mut output = session.output.lock().expect("terminal output poisoned");
+                        output.pty_seq_committed = pty_seq_end;
+                        if let Some(sc) = session.sidecar.as_ref() {
+                            sc.pty_seq.store(pty_seq_end, Ordering::Release);
+                        }
+                        if behind {
+                            let minted = next_generation();
+                            let restored_seq = output.ring.end_seq();
+                            session.generation.store(minted, Ordering::Release);
+                            *session
+                                .lossy_restore
+                                .lock()
+                                .expect("terminal lossy restore poisoned") = Some(LossyRestore {
+                                generation: meta.generation,
+                                seq: restored_seq,
+                            });
+                            session.in_alt_screen.store(alt_screen, Ordering::Release);
+                            *session
+                                .private_modes
+                                .lock()
+                                .expect("terminal private modes poisoned") = private_modes
+                                .into_iter()
+                                .filter(|mode| TRACKED_PRIVATE_MODES.contains(mode))
+                                .collect();
+                            *session
+                                .output_tail
+                                .lock()
+                                .expect("terminal output tail poisoned") =
+                                OpenSequence::from_pending_bytes(&vt_tail);
+                        }
+                    }
                     if behind {
-                        let minted = next_generation();
-                        let restored_seq = session
-                            .output
-                            .lock()
-                            .expect("terminal output poisoned")
-                            .ring
-                            .end_seq();
-                        session.generation.store(minted, Ordering::Release);
-                        *session
-                            .lossy_restore
-                            .lock()
-                            .expect("terminal lossy restore poisoned") = Some(LossyRestore {
-                            generation: meta.generation,
-                            seq: restored_seq,
-                        });
-                        session.in_alt_screen.store(alt_screen, Ordering::Relaxed);
-                        *session
-                            .private_modes
-                            .lock()
-                            .expect("terminal private modes poisoned") = private_modes
-                            .into_iter()
-                            .filter(|mode| TRACKED_PRIVATE_MODES.contains(mode))
-                            .collect();
-                        *session
-                            .output_tail
-                            .lock()
-                            .expect("terminal output tail poisoned") = OpenSequence::None;
                         let _ = sidecar_cmd_tx.try_send(SidecarCommand::Redraw);
                     }
                     replay_done = true;
                 }
-                Ok(SidecarEvent::PtyMeta { fg_pgrp, echo }) => {
+                SidecarEvent::PtyMeta { fg_pgrp, echo } => {
                     session.apply_sidecar_pty_meta(fg_pgrp, echo);
                 }
-                Ok(SidecarEvent::Exit(exit)) => {
+                SidecarEvent::Exit(exit) => {
                     session.record_sidecar_exit(exit, &registry_last_exit);
                     replay_done = true;
                 }
-                Ok(SidecarEvent::Disconnected(reason)) => {
+                SidecarEvent::Disconnected(reason) => {
                     anyhow::bail!("sidecar disconnected during replay: {reason}");
                 }
-                Ok(_) => {}
-                Err(_) => anyhow::bail!("sidecar channel closed before ReplayEnd"),
+                _ => {}
             }
         }
 
@@ -7600,7 +7815,10 @@ impl Session {
             sidecar_event_rx,
             command_rx,
             sidecar_cmd_tx,
+            sidecar_ctrl_tx,
+            generation_counter,
             registry_last_exit,
+            false,
         )?;
         Ok(session)
     }
@@ -7632,100 +7850,198 @@ impl Session {
         if let Some(sc) = self.sidecar.as_ref() {
             sc.launcher.on_session_closed(&sc.incarnation);
         }
-        let terminal_exit = if let Some(signal) = exit.signal {
+        let terminal_exit = if let Some(signal) = exit.signal_name {
+            TerminalExit::Signal { signal }
+        } else if let Some(signal) = exit.signal {
             TerminalExit::Signal {
                 signal: signal.to_string(),
             }
+        } else if let Some(code) = exit.code {
+            TerminalExit::Code { code: code as u32 }
         } else {
-            TerminalExit::Code {
-                code: exit.code.unwrap_or(0) as u32,
-            }
+            TerminalExit::Unknown
         };
         self.record_terminal_exit(terminal_exit, registry_last_exit);
     }
 
+    fn apply_sidecar_live_loss(
+        &self,
+        pty_seq_end: u64,
+        alt_screen: Option<bool>,
+        private_modes: Option<Vec<u16>>,
+        vt_tail: Option<&[u8]>,
+        generation_counter: &AtomicU64,
+    ) {
+        {
+            let mut output = self.output.lock().expect("terminal output poisoned");
+            output.pty_seq_committed = pty_seq_end;
+            if let Some(sc) = self.sidecar.as_ref() {
+                sc.pty_seq.store(pty_seq_end, Ordering::Release);
+            }
+            let old_gen = self.generation.load(Ordering::Acquire);
+            let minted = mint_lossy_generation(old_gen);
+            generation_counter.fetch_max(minted.saturating_add(1), Ordering::Relaxed);
+            let restored_seq = output.ring.end_seq();
+            self.generation.store(minted, Ordering::Release);
+            *self
+                .lossy_restore
+                .lock()
+                .expect("terminal lossy restore poisoned") = Some(LossyRestore {
+                generation: old_gen,
+                seq: restored_seq,
+            });
+            if let Some(alt) = alt_screen {
+                self.in_alt_screen.store(alt, Ordering::Release);
+            }
+            if let Some(modes) = private_modes {
+                *self
+                    .private_modes
+                    .lock()
+                    .expect("terminal private modes poisoned") = modes
+                    .into_iter()
+                    .filter(|mode| TRACKED_PRIVATE_MODES.contains(mode))
+                    .collect();
+            }
+            if let Some(tail) = vt_tail {
+                *self
+                    .output_tail
+                    .lock()
+                    .expect("terminal output tail poisoned") =
+                    OpenSequence::from_pending_bytes(tail);
+            }
+        }
+        if let Some(sc) = self.sidecar.as_ref() {
+            sc.launcher.on_session_metadata_changed(&sc.incarnation);
+        }
+        self.broadcast(SessionEvent::Resync);
+        self.command_tx.send(PtyCommand::Redraw);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn spawn_sidecar_loops(
         session: Arc<Self>,
-        event_rx: std::sync::mpsc::Receiver<SidecarEvent>,
+        mut event_rx: tokio::sync::mpsc::Receiver<SidecarEvent>,
         command_rx: std::sync::mpsc::Receiver<PtyCommand>,
-        cmd_tx: std::sync::mpsc::SyncSender<SidecarCommand>,
+        cmd_tx: tokio::sync::mpsc::Sender<SidecarCommand>,
+        ctrl_tx: tokio::sync::mpsc::UnboundedSender<SidecarControl>,
+        generation_counter: Arc<AtomicU64>,
         registry_last_exit: Arc<Mutex<Option<TerminalExit>>>,
+        fresh_spawn: bool,
     ) -> anyhow::Result<()> {
         {
             let session = session.clone();
             let registry_last_exit = registry_last_exit.clone();
+            let generation_counter = generation_counter.clone();
             std::thread::Builder::new()
                 .name("chan-sidecar-reader".into())
                 .spawn(move || {
-                    for event in event_rx {
+                    struct SignalReaderStopped(Arc<Session>);
+                    impl Drop for SignalReaderStopped {
+                        fn drop(&mut self) {
+                            if let Some(sc) = self.0.sidecar.as_ref() {
+                                let (lock, cv) = &*sc.reader_stopped;
+                                *lock.lock().expect("reader stopped mutex poisoned") = true;
+                                cv.notify_all();
+                            }
+                        }
+                    }
+                    let _stopped_guard = SignalReaderStopped(session.clone());
+                    let on_wait = || {
+                        #[cfg(any(test, feature = "test-util"))]
+                        fire_attach_seam(&session.id, AttachSeam::ReaderWaitingForProgress);
+                    };
+
+                    while let Some(event) = event_rx.blocking_recv() {
                         match event {
                             SidecarEvent::ReplayChunk {
                                 pty_seq_start,
                                 bytes,
                             } => {
-                                if let Some(sc) = session.sidecar.as_ref() {
-                                    sc.pty_seq.store(
-                                        pty_seq_start.saturating_add(bytes.len() as u64),
-                                        Ordering::Release,
-                                    );
-                                }
-                                session.record_replay_output(&bytes);
+                                // On a fresh spawn, initial ReplayChunk bytes are brand-new
+                                // live output (not historical replay), so run full tmux
+                                // negotiation and fresh status-query handling.
+                                let end_seq = pty_seq_start.saturating_add(bytes.len() as u64);
+                                session.record_output_with_sidecar_seq(
+                                    &bytes,
+                                    Some(end_seq),
+                                    !fresh_spawn,
+                                );
                             }
-                            SidecarEvent::ReplayEnd { pty_seq_end, .. } => {
-                                if let Some(sc) = session.sidecar.as_ref() {
-                                    sc.pty_seq.store(pty_seq_end, Ordering::Release);
+                            SidecarEvent::ReplayEnd {
+                                pty_seq_end,
+                                lossy,
+                                alt_screen,
+                                private_modes,
+                                vt_tail,
+                            } => {
+                                if lossy {
+                                    session.apply_sidecar_live_loss(
+                                        pty_seq_end,
+                                        Some(alt_screen),
+                                        Some(private_modes),
+                                        Some(&vt_tail),
+                                        &generation_counter,
+                                    );
+                                } else {
+                                    let mut output =
+                                        session.output.lock().expect("terminal output poisoned");
+                                    output.pty_seq_committed = pty_seq_end;
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        sc.pty_seq.store(pty_seq_end, Ordering::Release);
+                                    }
                                 }
                             }
                             SidecarEvent::Output {
                                 pty_seq_start,
                                 bytes,
                             } => {
-                                if let Some(sc) = session.sidecar.as_ref() {
-                                    sc.pty_seq.store(
-                                        pty_seq_start.saturating_add(bytes.len() as u64),
-                                        Ordering::Release,
+                                if !bytes.is_empty() {
+                                    // Respect subscriber output pacing so slow views apply
+                                    // real backpressure through the bounded event channel
+                                    // and live Lapped recovery stays reachable.
+                                    let mut remaining = bytes.len();
+                                    while remaining > 0 {
+                                        let taken = session.pacing.credit(remaining, on_wait);
+                                        if taken == 0 {
+                                            break;
+                                        }
+                                        remaining = remaining.saturating_sub(taken);
+                                    }
+                                }
+                                let expected = session
+                                    .sidecar
+                                    .as_ref()
+                                    .map(|sc| sc.pty_seq.load(Ordering::Acquire))
+                                    .unwrap_or(pty_seq_start);
+                                if pty_seq_start != expected {
+                                    session.apply_sidecar_live_loss(
+                                        pty_seq_start,
+                                        None,
+                                        None,
+                                        None,
+                                        &generation_counter,
                                     );
                                 }
-                                session.record_output(&bytes);
+                                let end_seq = pty_seq_start.saturating_add(bytes.len() as u64);
+                                session.record_output_with_sidecar_seq(
+                                    &bytes,
+                                    Some(end_seq),
+                                    false,
+                                );
                             }
                             SidecarEvent::Lapped {
                                 pty_seq_end,
                                 alt_screen,
                                 private_modes,
+                                vt_tail,
                             } => {
-                                if let Some(sc) = session.sidecar.as_ref() {
-                                    sc.pty_seq.store(pty_seq_end, Ordering::Release);
-                                }
-                                let old_gen = session.generation();
-                                let minted = mint_lossy_generation(old_gen);
-                                let restored_seq = session
-                                    .output
-                                    .lock()
-                                    .expect("terminal output poisoned")
-                                    .ring
-                                    .end_seq();
-                                session.generation.store(minted, Ordering::Release);
-                                *session
-                                    .lossy_restore
-                                    .lock()
-                                    .expect("terminal lossy restore poisoned") =
-                                    Some(LossyRestore {
-                                        generation: old_gen,
-                                        seq: restored_seq,
-                                    });
-                                session.in_alt_screen.store(alt_screen, Ordering::Relaxed);
-                                *session
-                                    .private_modes
-                                    .lock()
-                                    .expect("terminal private modes poisoned") = private_modes
-                                    .into_iter()
-                                    .filter(|mode| TRACKED_PRIVATE_MODES.contains(mode))
-                                    .collect();
-                                *session
-                                    .output_tail
-                                    .lock()
-                                    .expect("terminal output tail poisoned") = OpenSequence::None;
-                                session.command_tx.send(PtyCommand::Redraw);
+                                session.apply_sidecar_live_loss(
+                                    pty_seq_end,
+                                    Some(alt_screen),
+                                    Some(private_modes),
+                                    Some(&vt_tail),
+                                    &generation_counter,
+                                );
                             }
                             SidecarEvent::PtyMeta { fg_pgrp, echo } => {
                                 session.apply_sidecar_pty_meta(fg_pgrp, echo);
@@ -7752,12 +8068,16 @@ impl Session {
                                 if !expected {
                                     if let Some(sc) = session.sidecar.as_ref() {
                                         sc.launcher.on_session_closed(&sc.incarnation);
+                                        // Best-effort incarnation-pinned close so a live shim
+                                        // whose IPC dropped unexpectedly does not orphan its shell.
+                                        sc.launcher
+                                            .close_orphaned_endpoint(&sc.endpoint, &sc.incarnation);
                                     }
                                     session.broadcast(SessionEvent::Error(format!(
                                         "terminal sidecar disconnected: {reason}"
                                     )));
                                     session.record_terminal_exit(
-                                        TerminalExit::Code { code: 1 },
+                                        TerminalExit::Unknown,
                                         &registry_last_exit,
                                     );
                                 }
@@ -7776,26 +8096,29 @@ impl Session {
                     for cmd in command_rx {
                         match cmd {
                             PtyCommand::ProgramStatusReply(reply) => {
-                                let _ = cmd_tx.send(SidecarCommand::ProgramStatusReply(
+                                let _ = cmd_tx.blocking_send(SidecarCommand::ProgramStatusReply(
                                     reply.query_bytes().to_vec(),
                                 ));
                             }
                             PtyCommand::Input(data) => {
-                                let _ = cmd_tx.send(SidecarCommand::Input(data));
+                                let _ = cmd_tx.blocking_send(SidecarCommand::Input(data));
                             }
                             PtyCommand::InputSequence { parts, gap } => {
-                                let _ = cmd_tx.send(SidecarCommand::InputSequence { parts, gap });
+                                let _ = cmd_tx
+                                    .blocking_send(SidecarCommand::InputSequence { parts, gap });
                             }
                             PtyCommand::Resize(size) => {
-                                let _ = cmd_tx.send(SidecarCommand::Resize(size));
+                                let _ = cmd_tx.blocking_send(SidecarCommand::Resize(size));
                             }
                             PtyCommand::Redraw => {
-                                let _ = cmd_tx.send(SidecarCommand::Redraw);
+                                let _ = cmd_tx.blocking_send(SidecarCommand::Redraw);
                             }
                             PtyCommand::Kill => {
                                 let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-                                if cmd_tx
-                                    .send(SidecarCommand::Close {
+                                // Send Close over the priority control channel so it
+                                // never waits behind queued data-plane Input frames.
+                                if ctrl_tx
+                                    .send(SidecarControl::Close {
                                         grace_ms: 2_000,
                                         done: done_tx,
                                     })
@@ -9382,7 +9705,9 @@ impl Session {
             .is_some()
     }
 
-    /// Republish parked metadata after a manifest-relevant change.
+    /// Republish parked metadata after a manifest-relevant change (tab rename,
+    /// group move, or Hybrid-side layout change) to both the restart manifest
+    /// and the live sidecar shim's compact Hello metadata.
     fn parked_changed(&self) {
         #[cfg(target_os = "linux")]
         {
@@ -9397,6 +9722,11 @@ impl Session {
             }
         }
         if let Some(sc) = self.sidecar.as_ref() {
+            if let Some(rec) =
+                self.sidecar_manifest_record(&sc.tenant_prefix, &self.workspace_root, false)
+            {
+                self.push_sidecar_meta(&rec.meta);
+            }
             sc.launcher.on_session_metadata_changed(&sc.incarnation);
         }
     }
@@ -9720,7 +10050,28 @@ impl Session {
     /// mode the bytes go on to the ring as they are; inside it they are the
     /// protocol, which never draws.
     fn record_output(&self, bytes: &[u8]) {
+        self.record_output_with_sidecar_seq(bytes, None, false);
+    }
+
+    /// Output path shared by direct PTYs and sidecar live/replay chunks. Runs
+    /// the tmux gate on both live and replayed chunks, and commits
+    /// `new_pty_seq` atomically under `self.output` lock (including filtered-only
+    /// tmux chunks where `fed.passthrough` is empty) so checkpoints can never
+    /// advance the raw cursor ahead of processed output.
+    fn record_output_with_sidecar_seq(
+        &self,
+        bytes: &[u8],
+        new_pty_seq: Option<u64>,
+        is_replay: bool,
+    ) {
         if bytes.is_empty() {
+            if let Some(seq) = new_pty_seq {
+                let mut output = self.output.lock().expect("terminal output poisoned");
+                output.pty_seq_committed = seq;
+                if let Some(sc) = self.sidecar.as_ref() {
+                    sc.pty_seq.store(seq, Ordering::Release);
+                }
+            }
             return;
         }
         let mut gate = self.tmux.lock().expect("terminal tmux gate poisoned");
@@ -9730,17 +10081,19 @@ impl Session {
         });
         self.perform_tmux_actions(gate, ended.into_iter().chain(fed.actions));
         if !fed.passthrough.is_empty() {
-            self.record_plain_output(&fed.passthrough);
+            self.record_plain_output_inner(
+                &fed.passthrough,
+                || self.program_foreground(),
+                is_replay,
+                new_pty_seq,
+            );
+        } else if let Some(seq) = new_pty_seq {
+            let mut output = self.output.lock().expect("terminal output poisoned");
+            output.pty_seq_committed = seq;
+            if let Some(sc) = self.sidecar.as_ref() {
+                sc.pty_seq.store(seq, Ordering::Release);
+            }
         }
-    }
-
-    /// Output replayed from a sidecar on restore: feeds the ring and trackers
-    /// once without arming DSR fallback or re-issuing status-query replies.
-    fn record_replay_output(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        self.record_plain_output_inner(bytes, || self.program_foreground(), true);
     }
 
     /// Output as the terminal shows it: counted, scanned, pushed to the ring
@@ -9754,7 +10107,7 @@ impl Session {
         bytes: &[u8],
         foreground: impl FnOnce() -> Foreground,
     ) {
-        self.record_plain_output_inner(bytes, foreground, false);
+        self.record_plain_output_inner(bytes, foreground, false, None);
     }
 
     fn record_plain_output_inner(
@@ -9762,6 +10115,7 @@ impl Session {
         bytes: &[u8],
         foreground: impl FnOnce() -> Foreground,
         is_replay: bool,
+        new_pty_seq: Option<u64>,
     ) {
         self.last_activity
             .store(now_unix_secs() as i64, Ordering::Relaxed);
@@ -9828,6 +10182,12 @@ impl Session {
         {
             let _ = state_changed;
             ring.push(bytes, screen);
+        }
+        if let Some(seq) = new_pty_seq {
+            output.pty_seq_committed = seq;
+            if let Some(sc) = self.sidecar.as_ref() {
+                sc.pty_seq.store(seq, Ordering::Release);
+            }
         }
         // The tab activity dot trips on the same visible text, for the same
         // reason.
@@ -10138,6 +10498,12 @@ impl Session {
                 .master_fd
                 .as_ref()
                 .and_then(|master| foreground_group_of(master.as_fd()))
+                .or_else(|| {
+                    self.sidecar
+                        .as_ref()
+                        .map(|sc| sc.cached_fg_pgrp.load(Ordering::Relaxed))
+                        .filter(|&group| group != 0)
+                })
             else {
                 return tmux_gate::Foreground::default();
             };
@@ -12139,6 +12505,21 @@ mod tests {
             52,
             "the open sequence's size, which its doc and the crate's design notes state"
         );
+    }
+
+    #[test]
+    fn open_sequence_round_trips_split_decset_bytes() {
+        let mut open = OpenSequence::None;
+        let mut seen = Vec::new();
+        scan_private_modes(&mut open, b"hello\x1b[?20", |c| seen.push(c));
+        assert!(seen.is_empty());
+        let tail = open.pending_bytes();
+        assert_eq!(tail, b"\x1b[?20");
+
+        let mut restored = OpenSequence::from_pending_bytes(&tail);
+        scan_private_modes(&mut restored, b"04hworld", |c| seen.push(c));
+        assert_eq!(seen, vec![ModeChange::Mode(2004, true)]);
+        assert!(restored.pending_bytes().is_empty());
     }
 
     /// The start of a switch to the normal screen of 24 parameters,

@@ -17,8 +17,8 @@ use crate::devserver::persisted::{
 use crate::devserver::relaunch::resolve_relaunchable_exe;
 use crate::devserver::supervisor::{
     current_uid, launchctl, launchd_domain_target, launchd_is_active, launchd_is_failed,
-    launchd_service_target, run_tool, wait_until_launchd_active, wait_until_launchd_stopped,
-    DEVSERVER_LAUNCHD_LABEL,
+    launchd_service_target, probe_launchd_activity, run_tool, wait_until_launchd_active,
+    wait_until_launchd_stopped, LaunchdActivity, DEVSERVER_LAUNCHD_LABEL,
 };
 use crate::devserver::watchdog::{run_health_watchdog, DaemonLiveness};
 
@@ -198,43 +198,110 @@ pub(crate) async fn run_launchd_restart_child(
     let writer = HomeWriterGuard::acquire_shared()?;
     let uid = current_uid().await?;
     let plist = launch_agent_path()?;
-    let active = launchd_is_active(uid).await;
-    let target_addr = old_addr.or(Some(addr));
+    let staged_plist = staged_launch_agent_path(&plist);
+    let chan_home_for_epoch = chan_workspace::paths::config_dir();
+    let target_sidecar_epoch = chan_server::read_sidecar_owner_epoch(&chan_home_for_epoch);
+    let activity = probe_launchd_activity(uid).await;
     let mut drained_via_api = false;
+    let mut needs_force_kill = false;
 
     if kill_sessions {
-        if active {
-            if let Some(a) = target_addr {
+        if !matches!(activity, LaunchdActivity::Inactive) {
+            if let Some(a) = old_addr {
                 drained_via_api = drain_devserver_terminals_exact(a).await.is_ok();
             }
         }
-    } else if active {
-        if let Some(a) = target_addr {
-            match request_devserver_shutdown(a, true).await {
-                Ok(()) => {
-                    // Wait briefly for the warm-draining agent to finish
-                    // sealing/detaching sidecars and release sidecar-owner.lock
-                    // before bootout clears the registration.
-                    wait_until_launchd_warm_exit(a, Duration::from_secs(10)).await;
-                }
-                Err(reason) if !force => {
-                    // H1: Never silently fall back to destructive `bootout`
-                    // when warm shutdown was not acknowledged.
+    } else {
+        match activity {
+            LaunchdActivity::Active => {
+                if let Some(a) = old_addr {
+                    match request_devserver_shutdown(a, true).await {
+                        Ok(()) => {
+                            // Wait briefly for the warm-draining agent to finish
+                            // sealing/detaching sidecars and release sidecar-owner.lock
+                            // before bootout clears the registration.
+                            if !wait_until_launchd_warm_exit(a, Duration::from_secs(10)).await {
+                                if !force {
+                                    let _ = std::fs::remove_file(&staged_plist);
+                                    anyhow::bail!(
+                                        "chan devserver: launchd agent on {a} acknowledged warm shutdown \
+                                         but did not exit within 10s; live terminal sessions were left \
+                                         untouched. Retry with --force for a crash-grade bounce or \
+                                         --kill-sessions to close terminals."
+                                    );
+                                }
+                                eprintln!(
+                                    "chan devserver: launchd agent on {a} did not exit after warm shutdown; \
+                                     proceeding with --force crash-grade takeover."
+                                );
+                                needs_force_kill = true;
+                            }
+                        }
+                        Err(reason) if !force => {
+                            let _ = std::fs::remove_file(&staged_plist);
+                            anyhow::bail!(
+                                "chan devserver: could not confirm warm shutdown with the launchd \
+                                 agent on {a}: {reason}. Live terminal sessions were left untouched; \
+                                 retry with --force for a crash-grade bounce or --kill-sessions to \
+                                 close terminals."
+                            );
+                        }
+                        Err(reason) => {
+                            eprintln!(
+                                "chan devserver: warm shutdown probe to {a} failed ({reason}); \
+                                 proceeding with --force crash-grade takeover."
+                            );
+                            needs_force_kill = true;
+                        }
+                    }
+                } else if !force {
+                    let _ = std::fs::remove_file(&staged_plist);
                     anyhow::bail!(
-                        "chan devserver: could not confirm warm shutdown with the launchd \
-                         agent on {a}: {reason}. Live terminal sessions were left untouched; \
-                         retry with --force for a crash-grade bounce or --kill-sessions to \
+                        "chan devserver: launchd agent is running but its previously bound \
+                         address could not be read; live terminal sessions were left untouched. \
+                         Retry with --force for a crash-grade bounce or --kill-sessions to \
                          close terminals."
                     );
-                }
-                Err(reason) => {
+                } else {
                     eprintln!(
-                        "chan devserver: warm shutdown probe to {a} failed ({reason}); \
-                         proceeding with --force bounce."
+                        "chan devserver: launchd agent address unknown; proceeding with --force \
+                         crash-grade takeover."
                     );
+                    needs_force_kill = true;
                 }
             }
+            LaunchdActivity::Indeterminate(reason) => {
+                if !force {
+                    let _ = std::fs::remove_file(&staged_plist);
+                    anyhow::bail!(
+                        "chan devserver: could not determine whether the launchd agent is running \
+                         ({reason}); live terminal sessions were left untouched. Retry with \
+                         --force for a crash-grade bounce or --kill-sessions to close terminals."
+                    );
+                }
+                eprintln!(
+                    "chan devserver: launchd probe indeterminate ({reason}); proceeding with \
+                     --force crash-grade takeover."
+                );
+                needs_force_kill = true;
+            }
+            LaunchdActivity::Inactive => {}
         }
+    }
+
+    // Only promote the staged replacement plist once warm handover (or forced
+    // / cold takeover) is committed, so a failed warm rebind leaves the live
+    // plist recording the running agent's original address for retry or stop.
+    if staged_plist.exists() {
+        std::fs::rename(&staged_plist, &plist).with_context(|| {
+            format!(
+                "promoting staged plist {} -> {}",
+                staged_plist.display(),
+                plist.display()
+            )
+        })?;
+    } else if !plist.exists() {
+        write_devserver_launch_agent(addr)?;
     }
 
     if kill_sessions {
@@ -249,8 +316,13 @@ pub(crate) async fn run_launchd_restart_child(
             );
         }
         if !drained_via_api {
-            let chan_home = chan_workspace::paths::config_dir();
-            match chan_server::sweep_orphaned_sidecars_for_stop(&chan_home, None).await {
+            match chan_server::sweep_orphaned_sidecars_for_stop(
+                &chan_home_for_epoch,
+                None,
+                target_sidecar_epoch,
+            )
+            .await
+            {
                 Ok(0) => {}
                 Ok(closed) => {
                     eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s).")
@@ -271,23 +343,32 @@ pub(crate) async fn run_launchd_restart_child(
         }
         wait_until_launchd_healthy(uid, addr, Duration::from_secs(10)).await?;
     } else {
+        // On `--force` warm takeover after an unacknowledged or stalled warm
+        // POST, send SIGKILL directly before `bootout` so launchd does not
+        // deliver SIGTERM (which would run destructive session teardown and
+        // kill live PTY sidecars).
+        if needs_force_kill {
+            let service = launchd_service_target(uid);
+            let _ = run_tool("launchctl", &["kill", "SIGKILL", service.as_str()]).await;
+        }
         activate_launch_agent(writer, uid, &plist, addr).await?;
     }
     eprintln!("chan devserver: reloaded the launchd agent {DEVSERVER_LAUNCHD_LABEL}.");
     Ok(())
 }
 
-/// Wait briefly after a warm `POST /api/devserver/shutdown` until `/api/health`
-/// stops answering so `seal_flush_detach()` completes cleanly before `bootout`.
-async fn wait_until_launchd_warm_exit(addr: SocketAddr, timeout: Duration) {
+/// Wait until `/api/health` stops answering on `addr` after a warm shutdown
+/// request so `seal_flush_detach()` completes before `bootout`.
+/// Returns `true` when the agent stopped answering before `timeout`.
+async fn wait_until_launchd_warm_exit(addr: SocketAddr, timeout: Duration) -> bool {
     if addr.port() == 0 {
-        return;
+        return true;
     }
     let Ok(dial) = crate::local_listener::resolve_exact(addr) else {
-        return;
+        return true;
     };
     let Ok(client) = crate::http_client::local_devserver(Duration::from_secs(1)) else {
-        return;
+        return true;
     };
     let url = format!("http://{dial}/api/health");
     let deadline = Instant::now() + timeout;
@@ -295,22 +376,28 @@ async fn wait_until_launchd_warm_exit(addr: SocketAddr, timeout: Duration) {
         if !health_ok(&client, &url, Duration::from_millis(500)).await {
             // Give the process a short moment to flush manifest + drop lock.
             tokio::time::sleep(Duration::from_millis(200)).await;
-            return;
+            return true;
         }
         tokio::time::sleep(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
         )
         .await;
     }
+    false
 }
 
-/// `chan devserver restart --service=launchd`: rewrite + re-register the agent
-/// (current binary + `addr`) so it bounces (or starts if stopped), then return.
-/// Captures `old_addr` BEFORE overwriting the plist so rebind restarts still
-/// reach the running agent's management API. Always runs `bootout` +
-/// `bootstrap` through the detached helper so a transient `launchctl print`
-/// probe miss can never fall back to an inline `bootout` that self-kills a
-/// caller inside a chan-hosted terminal.
+fn staged_launch_agent_path(plist: &Path) -> PathBuf {
+    let mut name = plist.as_os_str().to_os_string();
+    name.push(".staged");
+    PathBuf::from(name)
+}
+
+/// `chan devserver restart --service=launchd`: stage the updated LaunchAgent
+/// plist (preserving the caller's environment and TTY state) without
+/// overwriting the installed plist yet, then run warm handover / reload inside
+/// the detached helper. Only after warm handover succeeds does the helper
+/// promote the staged plist, so a failed rebind leaves the live agent's
+/// original address readable for retry or stop.
 pub(super) async fn restart_devserver_under_launchd(
     writer: HomeWriterGuard,
     addr: SocketAddr,
@@ -319,12 +406,15 @@ pub(super) async fn restart_devserver_under_launchd(
 ) -> Result<()> {
     let uid = current_uid().await?;
     let was_running = launchd_is_active(uid).await;
-    // Capture the running agent's bound address BEFORE rewriting the plist.
+    // Capture the running agent's bound address BEFORE staging any rewrite.
     let old_addr = installed_launch_agent_addr();
-    // Write the plist in the caller before detaching so PATH harvesting
-    // observes the caller's real environment and TTY state.
-    let plist = write_devserver_launch_agent(addr)?;
-    eprintln!("chan devserver: wrote {}", plist.display());
+    // Stage the replacement plist beside the live one so PATH harvesting sees
+    // the caller's real environment while keeping the live plist intact if the
+    // warm handover fails.
+    let plist = launch_agent_path()?;
+    let staged = staged_launch_agent_path(&plist);
+    write_devserver_launch_agent_to(&staged, &plist, addr)?;
+    eprintln!("chan devserver: staged {}", plist.display());
     crate::devserver_daemon::run_detached_launchd_restart(
         writer,
         addr,
@@ -352,7 +442,10 @@ pub(super) async fn stop_devserver_under_launchd() -> Result<()> {
     let uid = current_uid().await?;
     let service = launchd_service_target(uid);
     let old_addr = installed_launch_agent_addr();
-    let was_active = launchd_is_active(uid).await;
+    let chan_home = chan_workspace::paths::config_dir();
+    let target_sidecar_epoch = chan_server::read_sidecar_owner_epoch(&chan_home);
+    let activity = probe_launchd_activity(uid).await;
+    let was_active = !matches!(activity, LaunchdActivity::Inactive);
     let drained_via_api = if was_active {
         match old_addr {
             Some(addr) => drain_devserver_terminals_exact(addr).await.is_ok(),
@@ -369,8 +462,9 @@ pub(super) async fn stop_devserver_under_launchd() -> Result<()> {
     // a no-op when it was never enabled, and it must not fail the stop.
     let _ = run_tool("launchctl", &["disable", service.as_str()]).await;
     if !drained_via_api {
-        let chan_home = chan_workspace::paths::config_dir();
-        match chan_server::sweep_orphaned_sidecars_for_stop(&chan_home, None).await {
+        match chan_server::sweep_orphaned_sidecars_for_stop(&chan_home, None, target_sidecar_epoch)
+            .await
+        {
             Ok(0) => {}
             Ok(closed) => {
                 eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s).")
@@ -393,6 +487,16 @@ pub(super) async fn stop_devserver_under_launchd() -> Result<()> {
 /// Write the LaunchAgent plist whose `ProgramArguments` run the resolved `chan`
 /// CLI's foreground devserver on `addr`. Returns the plist path.
 fn write_devserver_launch_agent(addr: SocketAddr) -> Result<PathBuf> {
+    let plist_path = launch_agent_path()?;
+    write_devserver_launch_agent_to(&plist_path, &plist_path, addr)?;
+    Ok(plist_path)
+}
+
+fn write_devserver_launch_agent_to(
+    dest_path: &Path,
+    installed_path: &Path,
+    addr: SocketAddr,
+) -> Result<()> {
     use std::io::IsTerminal;
     let exe = resolve_relaunchable_exe()?;
     let log = devserver_log_path()?;
@@ -400,15 +504,14 @@ fn write_devserver_launch_agent(addr: SocketAddr) -> Result<PathBuf> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let plist_path = launch_agent_path()?;
-    if let Some(parent) = plist_path.parent() {
+    if let Some(parent) = dest_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     // launchd starts the agent with its own environment, so the plist
     // records a PATH for the same reason the systemd unit does, chosen by
     // the same rule.
-    let installed = std::fs::read_to_string(&plist_path).ok();
+    let installed = std::fs::read_to_string(installed_path).ok();
     let search_path = launch_agent_search_path(
         &std::env::var_os("PATH").unwrap_or_default(),
         installed.as_deref(),
@@ -421,9 +524,8 @@ fn write_devserver_launch_agent(addr: SocketAddr) -> Result<PathBuf> {
         devserver_chan_home().as_deref(),
         search_path.as_deref(),
     );
-    std::fs::write(&plist_path, plist)
-        .with_context(|| format!("writing {}", plist_path.display()))?;
-    Ok(plist_path)
+    std::fs::write(dest_path, plist).with_context(|| format!("writing {}", dest_path.display()))?;
+    Ok(())
 }
 
 /// The `PATH` the LaunchAgent plist records when it replaces `installed`:

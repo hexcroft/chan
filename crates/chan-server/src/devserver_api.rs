@@ -134,10 +134,11 @@ pub struct DrainedTerminals {
     pub lingering: Vec<u32>,
 }
 
-/// Optional body of `POST /api/devserver/shutdown`. An empty body defaults to
-/// `preserve_sessions: false` (destructive stop). Only warm restarts pass
-/// `{"preserve_sessions": true}`.
+/// Optional body of `POST /api/devserver/shutdown`. Only a zero-byte body
+/// defaults to `preserve_sessions: false` (destructive stop); unknown fields
+/// are rejected so a misspelled key never silently triggers a destructive stop.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ShutdownRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_sessions: bool,

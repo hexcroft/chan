@@ -137,15 +137,49 @@ pub(super) async fn launchctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Three-valued result of probing whether the launchd agent is running.
+///
+/// Unlike [`launchd_is_active`], transient `launchctl print` failures or
+/// non-definitive exit codes are reported as [`LaunchdActivity::Indeterminate`]
+/// so warm restarts never skip the preserve-sessions shutdown request and fall
+/// through to destructive `bootout`.
+pub(super) enum LaunchdActivity {
+    Active,
+    Inactive,
+    Indeterminate(String),
+}
+
+/// Probe launchd agent state, distinguishing a confirmed inactive/unloaded
+/// agent from a transient or unknown `launchctl print` failure.
+pub(super) async fn probe_launchd_activity(uid: u32) -> LaunchdActivity {
+    let service = launchd_service_target(uid);
+    match run_tool("launchctl", &["print", service.as_str()]).await {
+        Ok(output) if output.status.success() => {
+            if launchd_print_running(&String::from_utf8_lossy(&output.stdout)) {
+                LaunchdActivity::Active
+            } else {
+                LaunchdActivity::Inactive
+            }
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if launchd_print_is_unloaded(output.status.code(), &stderr) {
+                LaunchdActivity::Inactive
+            } else {
+                LaunchdActivity::Indeterminate(format!(
+                    "launchctl print exited {:?}: {}",
+                    output.status.code(),
+                    stderr.trim()
+                ))
+            }
+        }
+        Err(err) => LaunchdActivity::Indeterminate(format!("running launchctl print: {err}")),
+    }
+}
+
 /// Whether the agent is loaded AND running.
 pub(super) async fn launchd_is_active(uid: u32) -> bool {
-    let service = launchd_service_target(uid);
-    matches!(
-        run_tool("launchctl", &["print", service.as_str()]).await,
-        Ok(output)
-            if output.status.success()
-                && launchd_print_running(&String::from_utf8_lossy(&output.stdout))
-    )
+    matches!(probe_launchd_activity(uid).await, LaunchdActivity::Active)
 }
 
 /// Whether the agent is loaded, not running, and last exited non-zero.
