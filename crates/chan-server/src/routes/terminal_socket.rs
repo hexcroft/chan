@@ -421,9 +421,14 @@ impl InputState {
                     .close(session.id(), CloseReason::Explicit);
             }
             Ok(ClientFrame::Prompt { data, agent, id }) => {
-                let submit = SubmitAgent::from_agent_name(agent.as_deref().unwrap_or("claude"))
-                    .map(ResolvedSubmit::resolve);
-                let outcome = session.enqueue_prompt(data, submit, id.clone());
+                let outcome = match agent.as_deref().unwrap_or("claude") {
+                    "plain" => session.enqueue_plain_prompt(data, id.clone()),
+                    name => {
+                        let submit =
+                            SubmitAgent::from_agent_name(name).map(ResolvedSubmit::resolve);
+                        session.enqueue_prompt(data, submit, id.clone())
+                    }
+                };
                 if let Some(id) = id {
                     self.reply(ServerFrame::PromptAck {
                         id,

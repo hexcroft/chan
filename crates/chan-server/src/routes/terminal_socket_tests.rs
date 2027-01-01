@@ -133,6 +133,46 @@ fn a_single_oversized_reply_preserves_the_pending_batch() {
     assert_eq!(frame["type"], "pong");
 }
 
+#[tokio::test]
+async fn prompt_frame_selects_plain_enter_raw_or_agent_input() {
+    let state = crate::state::test_support::make_test_state(false);
+    let (session, read) = state
+        .terminal_sessions
+        .create_tmux_pane_with_input_for_test(1, 1, pty_size(Some(80), Some(24)))
+        .expect("process-free terminal queue");
+    let mut input = input_state();
+    let mut now = now_unix_secs() as i64 * 1000;
+    let mut submit = |agent: Option<&str>| {
+        let mut frame = serde_json::json!({"type": "prompt", "data": "PROMPT292", "id": "p"});
+        if let Some(agent) = agent {
+            frame["agent"] = agent.into();
+        }
+        input.apply(&state, &session, &frame.to_string()).unwrap();
+        assert_eq!(session.queued_prompt_ids(), ["p"]);
+        now += 60_000;
+        session.drain_queue_for_test(now);
+        read()
+    };
+    assert_eq!(submit(Some("plain")), b"PROMPT292\r");
+    assert_eq!(submit(Some("none")), b"PROMPT292");
+    assert_eq!(submit(None), submit(Some("claude")));
+    for agent in [
+        SubmitAgent::Agy,
+        SubmitAgent::Claude,
+        SubmitAgent::Codex,
+        SubmitAgent::Grok,
+        SubmitAgent::Kimi,
+        SubmitAgent::Muse,
+        SubmitAgent::OpenCode,
+    ] {
+        assert_eq!(
+            submit(Some(agent.name())),
+            chan_shell::apply_submit_chord("PROMPT292".into(), Some(agent)).as_bytes(),
+            "{agent:?}"
+        );
+    }
+}
+
 #[test]
 fn a_full_queue_with_maximum_escaped_bodies_fits_one_reply() {
     use crate::terminal_sessions::{ControlSocketEnv, Registry, RegistryConfig};

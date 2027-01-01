@@ -50,7 +50,7 @@ pub use chan_shell::{ControlRequest, ControlResponse};
 // TeamOp tags the `cs terminal team` op (new | load).
 use crate::routes::transfer::TransferRoot;
 use chan_shell::{
-    submit_writes, PaneOp, PastePrefer, ServeKind, SubmitAgent, SurveyReply, SurveySpec,
+    apply_submit_chord, PaneOp, PastePrefer, ServeKind, SubmitAgent, SurveyReply, SurveySpec,
     TabDestination, TeamOp, VncTarget, MAX_CLIPBOARD_BYTES, MAX_CONTROL_REQUEST_BYTES,
     MAX_TERMINAL_WRITE_BYTES,
 };
@@ -2669,19 +2669,11 @@ async fn require_single_pane_window(window_id: &str, deps: ControlDeps<'_>) -> R
 /// supported agent emits DECSET 2004 when its TUI takes control of the PTY.
 const TEAM_SPAWN_POKE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Gap between the body write and the submit-chord write of a multi-write
-/// poke (gemini: the prompt, then the bare CR as a distinct keypress). The gap lets the agent render + settle on the body before the
-/// CR arrives, so the CR is read as Enter rather than coalesced into the
-/// body's read. The queue-based poke paths (cs / Rich Prompt) get this
-/// separation for free from the drainer's idle-gating; this direct-write
-/// spawn path needs an explicit gap.
-const SUBMIT_SPLIT_GAP: std::time::Duration = std::time::Duration::from_millis(400);
-
 #[derive(Debug)]
 struct TeamPoke {
     member: String,
     terminal: AttachHandle,
-    writes: Vec<String>,
+    write: String,
 }
 
 #[derive(Debug, Default)]
@@ -2697,9 +2689,7 @@ struct TeamSpawn {
     group: String,
     spawned: Vec<String>,
     failed: Vec<(String, String)>,
-    /// One exact session handle per AGENT member plus the ordered PTY writes
-    /// that deliver and submit its identity prompt. Most agents use one write;
-    /// gemini uses two with a gap so the CR remains a distinct keypress.
+    /// Pending identity prompt and exact session handle for each agent.
     pokes: Vec<TeamPoke>,
     /// Each spawned member's tab name + live `session_id`, for the
     /// SPA-surfacing push (`WindowCommand::TeamSpawned`).
@@ -2815,8 +2805,10 @@ fn spawn_team(
                 if let Some(agent) =
                     SubmitAgent::derive(&m.command, m.env.get("CHAN_AGENT").map(String::as_str))
                 {
-                    let writes =
-                        submit_writes(identity_prompt(config, workspace_root, dir, m), Some(agent));
+                    let write = apply_submit_chord(
+                        identity_prompt(config, workspace_root, dir, m),
+                        Some(agent),
+                    );
                     pokes.push(TeamPoke {
                         member: m.handle.clone(),
                         // `opts.command` created this PTY with the member's
@@ -2825,7 +2817,7 @@ fn spawn_team(
                         // this handle cannot observe readiness from a preceding
                         // shell life.
                         terminal: handle,
-                        writes,
+                        write,
                     });
                 }
             }
@@ -2916,14 +2908,7 @@ async fn deliver_team_pokes(pokes: &mut [TeamPoke]) -> TeamPokeResult {
         .await
         {
             Ok(true) => {
-                // Most agents have a single write; gemini has two (prompt,
-                // then the bare CR), which must arrive as distinct keypresses.
-                for (index, write) in poke.writes.iter().enumerate() {
-                    if index > 0 {
-                        tokio::time::sleep(SUBMIT_SPLIT_GAP).await;
-                    }
-                    poke.terminal.send_input(write.as_bytes());
-                }
+                poke.terminal.send_input(poke.write.as_bytes());
                 Ok(())
             }
             Ok(false) => Err((
@@ -13926,26 +13911,22 @@ is_lead = false
         // worker's carries codex's CR.
         assert_eq!(spawn.pokes.len(), 2, "agents only: {:?}", spawn.pokes);
         assert_eq!(spawn.pokes[0].member, "@@Lead");
-        // claude is a SINGLE write ending in its modifyOtherKeys chord.
-        assert_eq!(spawn.pokes[0].writes.len(), 1, "claude poke is one write");
         assert!(
-            spawn.pokes[0].writes[0].ends_with("\n\x1b[27;9;13~"),
+            spawn.pokes[0].write.ends_with("\n\x1b[27;9;13~"),
             "lead poke ends with claude chord: {:?}",
-            spawn.pokes[0].writes
+            spawn.pokes[0].write
         );
         assert!(
-            spawn.pokes[0].writes[0].contains("You are @@Lead"),
+            spawn.pokes[0].write.contains("You are @@Lead"),
             "lead poke names the lead: {:?}",
-            spawn.pokes[0].writes
+            spawn.pokes[0].write
         );
         assert_eq!(spawn.pokes[1].member, "@@Alice");
-        // codex is a SINGLE write (bracketed-paste wrap) ending in CR.
-        assert_eq!(spawn.pokes[1].writes.len(), 1, "codex poke is one write");
         assert!(
-            spawn.pokes[1].writes[0].ends_with("\n\x1b[201~\r")
-                && !spawn.pokes[1].writes[0].ends_with("\x1b[27;9;13~"),
+            spawn.pokes[1].write.ends_with("\n\x1b[201~\r")
+                && !spawn.pokes[1].write.ends_with("\x1b[27;9;13~"),
             "worker poke ends with codex CR: {:?}",
-            spawn.pokes[1].writes
+            spawn.pokes[1].write
         );
 
         // All three sessions live in the resolved group.
@@ -13988,7 +13969,7 @@ is_lead = false
             spawn.pokes
         );
         for poke in &spawn.pokes {
-            let text = poke.writes.concat();
+            let text = &poke.write;
             assert!(
                 text.contains(&format!("Read the team process at {bootstrap},")),
                 "{} poke names the absolute bootstrap.md: {text:?}",
@@ -14003,32 +13984,30 @@ is_lead = false
     }
 
     #[test]
-    fn spawn_team_opencode_lead_uses_one_bracketed_paste_write() {
-        let (root, registry) = empty_registry();
-        let mut config = spawnable_config();
-        let lead = config
-            .members
-            .iter_mut()
-            .find(|member| member.is_lead)
-            .expect("lead member");
-        lead.env.insert("CHAN_AGENT".into(), "opencode".into());
+    fn spawn_team_brackets_the_lead_identity_for_paste_agents() {
+        for agent in ["grok", "muse", "opencode"] {
+            let (root, registry) = empty_registry();
+            let mut config = spawnable_config();
+            let lead = config
+                .members
+                .iter_mut()
+                .find(|m| m.is_lead)
+                .expect("lead member");
+            lead.env.insert("CHAN_AGENT".into(), agent.into());
 
-        let spawn = spawn_team(&registry, root.path(), "new-team-1", &config, false, None);
-        let poke = spawn
-            .pokes
-            .iter()
-            .find(|poke| poke.member == "@@Lead")
-            .expect("lead identity poke");
-        let writes = &poke.writes;
-        assert_eq!(writes.len(), 1, "opencode has raw-write cost one");
-        assert!(
-            writes[0].starts_with("\x1b[200~# Team work") && writes[0].contains("You are @@Lead"),
-            "opencode lead body starts inside bracketed paste: {writes:?}"
-        );
-        assert!(
-            writes[0].ends_with("\n\x1b[201~\r"),
-            "opencode lead submits after bracketed paste: {writes:?}"
-        );
+            let spawn = spawn_team(&registry, root.path(), "new-team-1", &config, false, None);
+            let poke = spawn
+                .pokes
+                .iter()
+                .find(|p| p.member == "@@Lead")
+                .expect("lead identity poke");
+            let write = &poke.write;
+            assert!(
+                write.starts_with("\x1b[200~# Team work") && write.contains("You are @@Lead"),
+                "{agent} identity must start inside bracketed paste: {write:?}"
+            );
+            assert!(write.ends_with("\n\x1b[201~\r"), "{agent} chord: {write:?}");
+        }
     }
 
     #[test]
@@ -14045,8 +14024,7 @@ is_lead = false
             .iter()
             .find(|poke| poke.member == "@@Alice")
             .expect("the codex worker's identity poke");
-        assert_eq!(poke.writes.len(), 1, "{:?}", poke.writes);
-        let write = &poke.writes[0];
+        let write = &poke.write;
         assert!(
             write.starts_with("\x1b[200~# Team work") && write.ends_with("\n\x1b[201~\r"),
             "one bracketed paste, then the submit: {write:?}"
@@ -14059,39 +14037,6 @@ is_lead = false
         assert!(
             write.contains("evil [201~ dir"),
             "the path's control bytes are spaces: {write:?}"
-        );
-    }
-
-    #[test]
-    fn spawn_team_muse_lead_gets_one_bracketed_write() {
-        let (root, registry) = empty_registry();
-        let mut config = spawnable_config();
-        let lead = config
-            .members
-            .iter_mut()
-            .find(|member| member.is_lead)
-            .expect("lead member");
-        lead.env.insert("CHAN_AGENT".into(), "muse".into());
-
-        let spawn = spawn_team(&registry, root.path(), "new-team-1", &config, false, None);
-        let writes: Vec<&str> = spawn
-            .pokes
-            .iter()
-            .filter(|poke| poke.member == "@@Lead")
-            .flat_map(|poke| poke.writes.iter().map(String::as_str))
-            .collect();
-        assert_eq!(
-            writes.len(),
-            1,
-            "a muse lead's identity poke is one write: {writes:?}"
-        );
-        assert!(
-            writes[0].starts_with("\x1b[200~# Team work") && writes[0].contains("You are @@Lead"),
-            "the muse lead body starts inside bracketed paste: {writes:?}"
-        );
-        assert!(
-            writes[0].ends_with("\n\x1b[201~\r"),
-            "the muse lead submits after the bracketed paste: {writes:?}"
         );
     }
 

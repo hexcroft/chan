@@ -967,7 +967,7 @@ group.
 The markdown table carries one row per session: name, spawn, agent,
 session id, window, pane, side, tab, window kind, window status,
 program, queue and cwd. `agent` is the server-derived submit agent (agy /
-claude / codex / gemini / kimi / muse / opencode, `-` for a shell
+claude / codex / grok / kimi / muse / opencode, `-` for a shell
 session), derived from the session's spawn command and CHAN_AGENT
 spawn env.
 It is the best default for a `cs terminal write --submit` value, but
@@ -1360,7 +1360,7 @@ The config carries team_name, host_name, host_handle, tab_group and 1
 to 9 [[members]], exactly one of them is_lead. Each member has a handle
 (it becomes the tab's $CHAN_TAB_NAME), a command and optional env. The
 submit-encoding agent is DERIVED from the command by loose whole-word
-match (agy / claude / codex / gemini / kimi / muse / opencode); set
+match (agy / claude / codex / grok / kimi / muse / opencode); set
 CHAN_AGENT in a member's env to force it for an unorthodox launcher.
 A command matching none is a plain shell member: it spawns, but gets
 no identity poke and no chord of its own, though a later
@@ -1401,12 +1401,12 @@ graphed like any other workspace content.
 pub(crate) const CS_TERMINAL_TEAM_AFTER: &str = r#"EXAMPLES:
 A team is one config.toml (the on-disk `{dir}/config.toml` shape).
 Members are 1..=9, exactly one `is_lead = true`. The submit-encoding
-agent (agy / claude / codex / gemini / kimi / muse / opencode) is
+agent (agy / claude / codex / grok / kimi / muse / opencode) is
 DERIVED from each member's `command`: a loose whole-word match, so
 `claude --resume` or `/usr/local/bin/codex-cli` resolve. A command
 that matches none is a plain shell member (no submit chord). To force
 the agent for an unorthodox launcher, set `CHAN_AGENT` in the
-member's env (agy / claude / codex / gemini / kimi / muse / opencode,
+member's env (agy / claude / codex / grok / kimi / muse / opencode,
 or none / shell to force a shell).
 `created_at` is optional: the server stamps the current time when it is
 omitted.
@@ -1430,7 +1430,7 @@ omitted.
   [[members]]
   handle  = "@@Bob"
   command = "./my-agent.sh"
-  env     = { CHAN_AGENT = "gemini" }
+  env     = { CHAN_AGENT = "grok" }
 
 Write the team (config.toml + the server-regenerated bootstrap.md + the
 tasks/journals/followups tree) inside the workspace at `alpha/`, then
@@ -1719,17 +1719,14 @@ longest run of consecutive submitted messages sharing the
 target's proven built-in encoding is framed as a single
 chronological prompt, so a burst of notifications costs one agent
 turn instead of one turn each and the agent can reconcile them
-before acting. agy, claude, codex, kimi, muse and opencode take
-such a batch; gemini takes one message per turn. A write with no
---submit, a gemini target, a Rich Prompt turn and a runtime submit
-override each end that run and are delivered on their own. The
+before acting. All built-in agents support batching. A write
+without --submit, a Rich Prompt turn and a runtime submit override
+each end that run and are delivered on their own. The
 command prints the message's position among the target's pending
 messages and returns at once; it never waits for the agent's reply.
 
-The queue holds 100 entries per target, where a gemini message
-costs two entries and every other message, muse's included, costs
-one. The queue is dropped when the session is recycled
-(restarted). "Idle" is detected from the quiescence of visible
+The queue holds 100 messages per target. Recycling (restarting)
+a session drops its queue. "Idle" means a pause in visible
 output (a repaint that is escape sequences alone does not count),
 so a target sitting at its prompt with a PAUSED, half-typed buffer
 reads as idle; that rare case is not detected.
@@ -1751,10 +1748,9 @@ wrong agent therefore delivers the wrong chord rather than being
 corrected, so read the ack. ONE chord is encoded per command, so
 target a mixed-agent group per session rather than by group.
 
-The applied encodings: claude appends a chord, agy, codex, kimi,
-muse and opencode wrap the text in bracketed paste plus a CR in one
-write, gemini takes the CR as its own later queue entry, one idle
-gate after the body. Inside a bracketed paste, built in or overridden, the
+Claude appends the Cmd+Enter chord. agy, codex, grok, kimi, muse
+and opencode wrap the text in bracketed paste and send it with a
+CR in one write. Inside a built-in or overridden bracketed paste, the
 text's ESC, NUL, ENQ, EOT, BS, DEL and tty control characters
 (Ctrl+C, Ctrl+U, Ctrl+Z and the like) are sent as spaces, as a
 terminal's paste sends them, so the text cannot end the bracket
@@ -1799,12 +1795,6 @@ SIDE EFFECTS:
   appends the disagreement (e.g. "; @@B was spawned as codex: the
   claude chord was applied as requested"). Your chord still wins;
   the note exists so a wrong target is visible rather than silent.
-
-  --submit gemini is one logical queued message and one ack, but it
-  occupies TWO entries: text, then a bare CR after a full idle gate.
-  A 0.51 live sweep found no fixed sub-idle gap safe at 64 KiB.
-  --submit muse costs one entry: bracketed paste and its CR in one
-  write, as agy, codex, kimi and opencode take it.
 
 CAUTIONS:
   Message cap: 4096 UTF-8 bytes before any submit newline or chord.

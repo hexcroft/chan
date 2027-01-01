@@ -8,6 +8,11 @@ set -euo pipefail
 # directory and never print their ready pattern, so a probe over a fresh
 # random path fails every run on the ready-pattern timeout instead.
 #
+# Grok Build 2.0.31 shows its welcome banner in a fresh workspace without
+# a trust prompt. Plan mode can still read files on a team identity poke,
+# so tell it to acknowledge that first message without using tools.
+# The inline UI keeps the model's output in the terminal scrollback.
+#
 # The muse arm assumes Muse Code 1.4.24 or later on PATH, signed in to a model
 # that can follow the batch instruction: the load-bearing sentinels are built
 # by the model, so Muse's echo provider, which repeats each accepted turn,
@@ -24,9 +29,8 @@ set -euo pipefail
 # or waiting on an approval. Its ready pattern is the `Muse Code` banner,
 # because the prompt's placeholder text appears only later.
 # Each probe agent is spawned directly through a one-member team config so
-# the target session is born with the server-derived agent identity that
-# `--submit` requires. The hidden team materialization is owned by this run
-# and removed on exit.
+# the server can check the requested chord against the spawn command.
+# The hidden team directory belongs to this run and is removed on exit.
 # Diagnostics go to stderr; one result row per run goes to stdout.
 #
 # Every run gets its OWN tab inside one probe group, so every scrollback read
@@ -50,13 +54,10 @@ set -euo pipefail
 #
 # What each case proves:
 #
-#   batch       Five notifications enqueued while the agent is provably
-#               generating drain as ONE turn. Depth is 5 with nothing reaching
-#               the busy compose box, then reaches 0 without the poller ever
-#               seeing an intermediate 1..4, and the agent answers ONCE for all
-#               five: it emits `QUEUE_DRAIN_BATCH_5` followed by the five tail
-#               tokens in order, and never a `QUEUE_DRAIN_BATCH_0..4` (which is
-#               what a per-message drain would produce).
+#   batch       Notifications enqueued while the agent is generating drain
+#               as ONE turn. With N messages queued, depth reaches 0 with no
+#               samples in 1..N-1. The agent emits QUEUE_DRAIN_BATCH_N and
+#               all N tokens in order, never a smaller block count.
 #   boundaries  Raw no-submit writes END the batch prefix. Five alternating
 #               submitted/raw messages must drain ONE AT A TIME, so the poller
 #               has to observe EVERY intermediate depth 4, 3, 2 and 1, the
@@ -93,6 +94,7 @@ set -euo pipefail
 
 agent="codex"
 size_kib=16
+messages=5
 runs=3
 timeout_secs=180
 case_name="batch"
@@ -102,7 +104,7 @@ max_message_bytes=4096
 # crates/chan-library/src/terminal_sessions.rs. The payload is sized against
 # THIS number rather than a hand-picked headroom, and a framing change that
 # pushes the last notification past the ceiling shows up as the agent counting
-# four blocks instead of five.
+# one fewer block than expected.
 max_batch_bytes=$((64 * 1024))
 cs_bin=${CS_BIN:-cs}
 # Mirrors `WRITE_QUEUE_QUIET_MS` and `WRITE_QUEUE_INPUT_GAP` in
@@ -115,8 +117,8 @@ default_gap_ms=50
 
 usage() {
   cat >&2 <<'EOF'
-usage: terminal-queue-drain.sh [--agent codex|claude|gemini|muse|opencode] [--case gap|batch|boundaries|late|cap|all]
-                               [--size-kib N] [--runs N] [--timeout-secs N]
+usage: terminal-queue-drain.sh [--agent claude|codex|grok|muse|opencode] [--case batch|boundaries|late|cap|all]
+                               [--messages N] [--size-kib N] [--runs N] [--timeout-secs N]
                                [--gap MS] [--max-batch-bytes N]
 
 Environment:
@@ -131,17 +133,15 @@ Environment:
                               outside 1..799 ms and runs its built-in 50 ms, so
                               --gap takes the same range and the env value is
                               put through the same clamp before it is compared.
-  CHAN_GEMINI_ATOMIC_PROBE    Must be 1 for --case gap. It acknowledges that
-                              the server is a scratch candidate where built-in
-                              Gemini bypasses message_parts' Body/Chord split
-                              and drains as one atomic InputSequence. The final
-                              boundary build deliberately does not do this.
+  CHAN_WINDOW_ID              Optional window for the probe tabs. Leave unset
+                              for a headless server.
   CHAN_WORKSPACE_PATH         Workspace served by the test server. The harness
                               creates one hidden team directory there and
                               removes that exact owned directory on exit.
 
---size-kib targets the whole five-message batch. Every logical message remains
-at or below the production 4096-byte cap.
+--messages sets the batch case count (default 5). --size-kib targets the framed
+batch, limited by the 4096-byte cap per message. The result reports the actual
+framed bytes. Use --messages 16 --size-kib 64 to exercise the full 64 KiB.
 EOF
 }
 
@@ -153,6 +153,10 @@ while (($#)); do
       ;;
     --case)
       case_name=$2
+      shift 2
+      ;;
+    --messages)
+      messages=$2
       shift 2
       ;;
     --size-kib)
@@ -196,9 +200,9 @@ case "$agent" in
     launch='claude --permission-mode plan --tools ""'
     ready_pattern='plan mode on'
     ;;
-  gemini)
-    launch='gemini --approval-mode plan'
-    ready_pattern='Type your message'
+  grok)
+    launch='grok --permission-mode plan --tools "" --disable-web-search --no-memory --no-subagents --no-alt-screen --rules "This is a terminal input test. Use no tools. Reply READY to the initial team assignment. For later messages follow the requested output format exactly, with no Markdown."'
+    ready_pattern='Grok Build'
     ;;
   muse)
     launch='muse --trust-workspace --no-session-log --disable-write --approval-mode never -c reasoning_effort=\"low\"'
@@ -215,18 +219,15 @@ case "$agent" in
 esac
 
 case "$case_name" in
-  gap | batch | boundaries | late | cap | all) ;;
+  batch | boundaries | late | cap | all) ;;
   *)
     echo "unsupported case: $case_name" >&2
     exit 2
     ;;
 esac
 
-if [[ $case_name == gap && ${CHAN_GEMINI_ATOMIC_PROBE:-} != 1 ]]; then
-  echo "--case gap requires CHAN_GEMINI_ATOMIC_PROBE=1 and a scratch atomic-Gemini server build" >&2
-  exit 2
-fi
-
+[[ $messages =~ ^[1-9][0-9]{0,2}$ ]] && ((messages >= 2 && messages <= 100)) \
+  || { echo "--messages must be in 2..100" >&2; exit 2; }
 [[ $size_kib =~ ^[1-9][0-9]*$ ]] || { echo "--size-kib must be positive" >&2; exit 2; }
 [[ $runs =~ ^[1-9][0-9]*$ ]] || { echo "--runs must be positive" >&2; exit 2; }
 [[ $timeout_secs =~ ^[1-9][0-9]*$ ]] || { echo "--timeout-secs must be positive" >&2; exit 2; }
@@ -234,7 +235,6 @@ fi
   || { echo "--gap must be in 1..$((write_queue_quiet_ms - 1))ms; the server ignores anything else" >&2; exit 2; }
 [[ $max_batch_bytes =~ ^[1-9][0-9]*$ ]] || { echo "--max-batch-bytes must be positive" >&2; exit 2; }
 : "${CHAN_CONTROL_SOCKET:?run from a chan terminal or export the test server control socket}"
-: "${CHAN_WINDOW_ID:?run from a chan terminal or export the test browser window id}"
 : "${CHAN_WORKSPACE_PATH:?run from a chan terminal or export the test server workspace path}"
 
 # The gap `parse_input_gap` derives from this env value: trimmed digits inside
@@ -336,15 +336,6 @@ wait_for_flat() {
     if ((SECONDS >= deadline)); then
       fail "timed out waiting for '$needle' in $tab"
     fi
-    sleep 0.1
-  done
-}
-
-wait_for_flat_for() {
-  local needle=$1 seconds=$2
-  local deadline=$((SECONDS + seconds))
-  until flat_contains "$needle"; do
-    ((SECONDS < deadline)) || return 1
     sleep 0.1
   done
 }
@@ -529,7 +520,7 @@ emit_message() {
       exit 2
     }
     if (preamble != "") print preamble
-    c = sprintf("%c", 64 + message_index)
+    c = sprintf("%c", 65 + (message_index - 1) % 26)
     for (i = 0; i < fill; i++) printf "%s", c
     printf "\ntoken: %s\n", token
   }'
@@ -568,10 +559,11 @@ wait_for_tokens_in_order() {
 # fail: a regression that batches differently makes the agent count
 # differently.
 forbid_batch_counts() {
-  local why=$1 count
-  shift
-  for count in "$@"; do
-    if flat_contains "QUEUE_DRAIN_BATCH_${count}"; then
+  local why=$1 first=$2 last=$3 count flat
+  flat=$(flat_scrollback) || fail "cannot read the scrollback for $tab"
+  # Match complete counts so a valid 16-block answer never trips the 1 check.
+  for ((count = first; count <= last; count++)); do
+    if [[ $flat =~ QUEUE_DRAIN_BATCH_${count}([^0-9]|$) ]]; then
       fail "the agent answered a ${count}-block turn: $why"
     fi
   done
@@ -580,6 +572,10 @@ forbid_batch_counts() {
 # A fresh tab per run keeps every scrollback assertion scoped to its own run.
 start_terminal() {
   local run=$1 probe_case=$2
+  local window=()
+  if [[ -n ${CHAN_WINDOW_ID:-} ]]; then
+    window=(--window "$CHAN_WINDOW_ID")
+  fi
   local probe_group="${group}-${probe_case}-${run}"
   local team_dir="${probe_root}/${probe_case}-${run}"
   tab="QueueDrain-${agent}-${stamp}-${probe_case}-${run}"
@@ -597,7 +593,7 @@ start_terminal() {
     "handle = \"$tab\"" \
     "command = '$launch'" \
     'is_lead = true' \
-    | "$cs_bin" terminal team new "$team_dir" --stdin --window "$CHAN_WINDOW_ID" >/dev/null
+    | "$cs_bin" terminal team new "$team_dir" --stdin "${window[@]}" >/dev/null
   wait_for_session
   wait_for_flat "$ready_pattern"
 }
@@ -616,96 +612,64 @@ instruction=$(batch_instruction)
 agent_version=$("$agent" --version 2>&1)
 echo "starting $agent probe version=$agent_version group=$group case=$case_name size=${size_kib}KiB gap=${gap_ms}ms runs=$runs" >&2
 
-# Every byte of the framed batch is accounted for: the measured envelope, the
-# instruction the first message carries, one "token: <token>" line per message,
-# and a small rounding margin. Nothing here is a guessed headroom, so a wording
-# change moves the filler instead of silently pushing a notification out.
-target_bytes=$((size_kib * 1024))
-((target_bytes <= max_batch_bytes)) || target_bytes=$max_batch_bytes
-overhead=$(envelope_overhead 5)
-instruction_bytes=$(( ${#instruction} + 1 ))
-token_line_bytes=$((5 * 48))
-margin=64
-budget=$((target_bytes - overhead - instruction_bytes - token_line_bytes - margin))
-((budget > 0)) || fail "size ${size_kib}KiB leaves no room for five bodies (envelope ${overhead}B)"
-filler_bytes=$((budget / 5))
-first_message_filler_cap=$((max_message_bytes - instruction_bytes - 48))
-((first_message_filler_cap > 0)) || fail "batch instruction leaves no room under the ${max_message_bytes}B message cap"
-((filler_bytes <= first_message_filler_cap)) || filler_bytes=$first_message_filler_cap
-((filler_bytes > 0)) || filler_bytes=1
-echo "payload: batch_ceiling=${max_batch_bytes}B message_cap=${max_message_bytes}B target=${target_bytes}B envelope=${overhead}B instruction=${instruction_bytes}B filler=${filler_bytes}B/message" >&2
-
 run_batch_case() {
   local run=$1
-  local tokens=("a${run}x$$" "b${run}x$$" "c${run}x$$" "d${run}x$$" "e${run}x$$")
-  local index token preamble trace placeholder=no
-
-  start_terminal "$run" batch
-  warmup_until_busy "$run"
-  for ((index = 1; index <= 5; index++)); do
-    token=${tokens[index - 1]}
+  local tokens=() bodies=()
+  local index token preamble body trace placeholder=no
+  local overhead budget remaining bytes fill framed_bytes
+  local target_bytes=$((size_kib * 1024))
+  ((target_bytes <= max_batch_bytes)) || target_bytes=$max_batch_bytes
+  overhead=$(envelope_overhead "$messages")
+  # emit_message ends with LF. The server trims that byte and adds its
+  # own framing newline, already counted in envelope_overhead.
+  budget=$((target_bytes - overhead))
+  ((budget > 0)) || fail "batch too small for the ${overhead}B envelope"
+  framed_bytes=$overhead
+  for ((index = 1; index <= messages; index++)); do
+    token="t${index}x${run}x$$"
+    tokens+=("$token")
     preamble=""
     if ((index == 1)); then
       preamble=$instruction
     fi
-    emit_message "$index" "$filler_bytes" "$token" "$preamble" \
+    # Give each remaining message an equal share. The instruction can
+    # take more than one share in small batches, so measure before padding.
+    remaining=$((messages - index + 1))
+    bytes=$((budget / remaining))
+    ((bytes < max_message_bytes)) || bytes=$((max_message_bytes - 1))
+    body=$(emit_message "$index" 0 "$token" "$preamble")
+    fill=$((bytes - ${#body}))
+    if ((fill > 0)); then
+      body=$(emit_message "$index" "$fill" "$token" "$preamble")
+    fi
+    bodies+=("$body")
+    budget=$((budget - ${#body}))
+    ((budget >= 0)) || fail "batch too small for message $index"
+    framed_bytes=$((framed_bytes + ${#body}))
+  done
+  echo "payload: messages=$messages target=${target_bytes}B envelope=${overhead}B framed=${framed_bytes}B" >&2
+
+  start_terminal "$run" batch
+  warmup_until_busy "$run"
+  for body in "${bodies[@]}"; do
+    printf '%s\n' "$body" \
       | "$cs_bin" terminal write --stdin --submit="$agent" --tab-name="$tab" >/dev/null
   done
-  # Nothing may reach a busy compose box: all five must still be pending.
-  require_depth 5
-
-  # Depth was 5 one call ago, so ANY later sample in 1..4 proves the five
-  # drained per message rather than as one prefix.
+  require_depth "$messages"
   trace=$(sample_depth_to_zero)
-  if (($(intermediate_samples 5 "$trace") > 0)); then
-    fail "depth stepped through 1..4 ($(printf '%s\n' "$trace" | compact_trace)); the batch drained per message"
+  if (($(intermediate_samples "$messages" "$trace") > 0)); then
+    fail "batch drained in steps ($(printf '%s\n' "$trace" | compact_trace))"
   fi
 
-  # The agent counted 5 notification blocks and answered all five in one line.
-  wait_for_tokens_in_order 'QUEUE_DRAIN_BATCH_5' "${tokens[@]}"
-  forbid_batch_counts "the five notifications did not arrive as one batch" 0 1 2 3 4
+  wait_for_tokens_in_order "QUEUE_DRAIN_BATCH_${messages}([^0-9]|$)" "${tokens[@]}"
+  forbid_batch_counts "notifications did not arrive as one batch" 0 "$((messages - 1))"
 
   if (($(paste_placeholder_count) > 0)); then
     placeholder=yes
   fi
-  printf 'agent=%s case=batch run=%d size_kib=%d gap_ms=%d sentinel=QUEUE_DRAIN_BATCH_5 tokens=ok depth_trace=%s envelope=%s paste_placeholder=%s\n' \
-    "$agent" "$run" "$size_kib" "$gap_ms" \
-    "$(printf '%s\n' "$trace" | compact_trace)" "$(envelope_visibility 5)" "$placeholder"
-}
-
-# Measure whether the first CR in a Gemini body/chord sequence submits or is
-# converted into Shift+Enter. On a miss, a later bare CR is the control: if it
-# produces the requested sentinel, the first CR retained the body as a draft
-# rather than submitting it. A fresh server process is required for each
-# --gap value because the controller reads the gap once at startup.
-run_gap_case() {
-  local run=$1
-  local sentinel="GAP_OK_${run}_$$"
-  local probe_instruction probe_bytes probe_filler probe_target_bytes
-  [[ $agent == gemini ]] || fail "the gap case is specific to gemini"
-
-  start_terminal "$run" gap
-  probe_instruction="Reply with exactly one line built by joining GAP, OK, $run, and $$ with underscores. Use exactly three underscores, including one immediately before $run. Do not use tools."
-  probe_bytes=${#probe_instruction}
-  probe_target_bytes=$target_bytes
-  ((probe_target_bytes <= max_message_bytes)) || probe_target_bytes=$max_message_bytes
-  probe_filler=$((probe_target_bytes - probe_bytes - 1))
-  ((probe_filler >= 0)) || fail "size ${size_kib}KiB is too small for the gap instruction"
-  awk -v instruction="$probe_instruction" -v fill="$probe_filler" 'BEGIN {
-    print instruction
-    for (i = 0; i < fill; i++) printf "G"
-  }' | "$cs_bin" terminal write --stdin --submit="$agent" --tab-name="$tab" >/dev/null
-  if wait_for_flat_for "$sentinel" 15; then
-    printf 'agent=%s case=gap run=%d size_kib=%d gap_ms=%d first_cr=submitted recovery=not_needed\n' \
-      "$agent" "$run" "$size_kib" "$gap_ms"
-    return
-  fi
-
-  "$cs_bin" terminal write --tab-name="$tab" $'\r' >/dev/null
-  wait_for_flat "$sentinel" \
-    || fail "the delayed recovery CR did not submit the retained draft"
-  printf 'agent=%s case=gap run=%d size_kib=%d gap_ms=%d first_cr=shift_enter recovery=separate_cr\n' \
-    "$agent" "$run" "$size_kib" "$gap_ms"
+  printf 'agent=%s case=batch run=%d size_kib=%d framed_bytes=%d gap_ms=%d sentinel=QUEUE_DRAIN_BATCH_%d tokens=ok depth_trace=%s envelope=%s paste_placeholder=%s\n' \
+    "$agent" "$run" "$size_kib" "$framed_bytes" "$gap_ms" "$messages" \
+    "$(printf '%s\n' "$trace" | compact_trace)" "$(envelope_visibility "$messages")" "$placeholder"
 }
 
 run_boundaries_case() {
@@ -742,14 +706,13 @@ run_boundaries_case() {
   missing=$(missing_depth_levels 5 "$trace")
   [[ -z $missing ]] \
     || fail "depth never reached $missing ($(printf '%s\n' "$trace" | compact_trace)); messages were batched across a boundary"
-  # These bodies are 32 bytes, small enough that both agents render them
-  # inline, so the ordered tokens read the echoed input: a delivery-order
-  # check, not a batching oracle. Waiting for it first also means every
+  # Short filler keeps the tokens visible in the echoed input. This is a
+  # delivery-order check. Waiting for it first also means every
   # message has landed before the batch-count check below reads scrollback.
   wait_for_tokens_in_order "${tokens[@]}"
   # A wrongly batched prefix makes the agent count blocks and answer
   # QUEUE_DRAIN_BATCH_2..5; correct behavior gives it one message at a time.
-  forbid_batch_counts "messages separated by boundaries were framed together" 2 3 4 5
+  forbid_batch_counts "messages separated by boundaries were framed together" 2 5
 
   printf 'agent=%s case=boundaries run=%d order=ok depth_trace=%s envelope=%s\n' \
     "$agent" "$run" "$(printf '%s\n' "$trace" | compact_trace)" "$(envelope_visibility 5)"
@@ -827,7 +790,6 @@ run_cap_case() {
 
 for ((run = 1; run <= runs; run++)); do
   case "$case_name" in
-    gap) run_gap_case "$run" ;;
     batch) run_batch_case "$run" ;;
     boundaries) run_boundaries_case "$run" ;;
     late) run_late_case "$run" ;;

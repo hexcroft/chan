@@ -2,7 +2,7 @@
 //! bytes live in chan-shell (`SubmitAgent::default_template`); this module
 //! lets a user override them without a rebuild by editing `submit.toml` in
 //! the chan home (`$CHAN_HOME`, default `~/.chan`), so a client
-//! (agy/claude/codex/gemini/kimi/muse/opencode) changing its submit behavior
+//! (agy/claude/codex/grok/kimi/muse/opencode) changing its submit behavior
 //! is a config edit, not a release. Env
 //! `CHAN_SUBMIT_<AGENT>` still takes precedence over the file (resolved in
 //! chan-shell at chord-application time).
@@ -16,8 +16,8 @@
 //! template = '{}\e[27;9;13~'      # {} is the text; \e \xHH \r \n \t escapes
 //! [codex]
 //! template = '\e[200~{}\e[201~\r'
-//! [gemini]
-//! template = '{}\r'
+//! [grok]
+//! template = '\e[200~{}\e[201~\r'
 //! [kimi]
 //! template = '\e[200~{}\e[201~\r'
 //! [muse]
@@ -38,7 +38,7 @@ struct SubmitOverridesFile {
     agy: Option<AgentChord>,
     claude: Option<AgentChord>,
     codex: Option<AgentChord>,
-    gemini: Option<AgentChord>,
+    grok: Option<AgentChord>,
     kimi: Option<AgentChord>,
     muse: Option<AgentChord>,
     opencode: Option<AgentChord>,
@@ -56,7 +56,7 @@ impl SubmitOverridesFile {
             ("agy", self.agy),
             ("claude", self.claude),
             ("codex", self.codex),
-            ("gemini", self.gemini),
+            ("grok", self.grok),
             ("kimi", self.kimi),
             ("muse", self.muse),
             ("opencode", self.opencode),
@@ -93,6 +93,33 @@ pub fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_table_deserializes() {
+        let file: SubmitOverridesFile =
+            toml::from_str("[grok]\ntemplate = '{}\\r'").expect("valid submit config");
+        assert_eq!(
+            file.into_map().get("grok").map(String::as_str),
+            Some(r"{}\r")
+        );
+    }
+
+    #[test]
+    fn legacy_gemini_table_does_not_discard_other_overrides() {
+        let legacy = "[gemini]\ntemplate = '{}\\r'\n";
+        let file: SubmitOverridesFile = toml::from_str(legacy).expect("legacy table");
+        assert!(file.into_map().is_empty());
+
+        let mixed = format!("{legacy}[codex]\ntemplate = 'a{{}}'\n[grok]\ntemplate = 'b{{}}'");
+        let file: SubmitOverridesFile = toml::from_str(&mixed).expect("mixed tables");
+        assert_eq!(
+            file.into_map(),
+            HashMap::from([
+                ("codex".into(), "a{}".into()),
+                ("grok".into(), "b{}".into()),
+            ])
+        );
+    }
 
     #[test]
     fn opencode_table_deserializes() {

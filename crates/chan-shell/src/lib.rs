@@ -77,8 +77,7 @@ pub use control::{
     absolutize, send_control_request, socket_identity, stable_control_socket_candidates, OpenEnv,
 };
 pub use submit::{
-    apply_submit_chord, plan_submitted_input, set_chord_overrides, splits_submit_chord,
-    submit_chord_bytes, submit_writes, submitted_body_bytes, PtyInputPlan, ResolvedSubmit,
+    apply_submit_chord, plan_submitted_input, set_chord_overrides, PtyInputPlan, ResolvedSubmit,
     SubmitAgent, SubmitTemplateSource,
 };
 

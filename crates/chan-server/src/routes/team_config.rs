@@ -240,16 +240,14 @@ pub(crate) fn member_agent(m: &Member) -> Option<&'static str> {
 /// human-readable escape literal for the bootstrap poke note. Mirrors the
 /// shared submit map (`chan_shell::apply_submit_chord` / submitMode.ts;
 /// the chord is the agent's DEFAULT template, overridable at runtime):
-/// claude uses the xterm
-/// modifyOtherKeys Cmd+Enter CSI; gemini submits on a bare CR; agy, codex,
-/// kimi, muse, and opencode use bracketed paste followed by CR in one write
+/// Claude uses the xterm modifyOtherKeys Cmd+Enter CSI. The other agents
+/// use bracketed paste followed by CR in one write
 /// (codex coalesces a single `text + CR` write into a paste burst whose
 /// trailing CR never submits), so a bare CR alone does NOT submit codex.
 fn submit_chord_literal(agent: Option<&str>) -> &'static str {
     match agent {
         // These agents take bracketed paste before the CR.
-        Some("agy" | "codex" | "kimi" | "muse" | "opencode") => "bracketed-paste + \\r",
-        Some("gemini") => "\\r",
+        Some("agy" | "codex" | "grok" | "kimi" | "muse" | "opencode") => "bracketed-paste + \\r",
         // claude is the default chord for any agent member; a shell member
         // (None) is not poked as an agent, so it falls through to the claude
         // literal only as a harmless default in the note.

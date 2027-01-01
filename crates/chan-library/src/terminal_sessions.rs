@@ -179,8 +179,7 @@ const WRITE_QUEUE_BATCH_MAX_BYTES: usize = 64 * 1024;
 /// Gap between the two parts of a batched Claude delivery, its only user.
 /// Claude Code 2.1.215 passed 3/3 busy-queue runs at 64 KiB for 50, 100, 200,
 /// and 400 ms; the smallest passing value also passed 3/3 advisory runs at
-/// 256 KiB. Gemini did not preserve a 64 KiB batch under any tested fixed gap
-/// below the idle threshold, so it takes a queue entry per part instead.
+/// 256 KiB.
 const WRITE_QUEUE_INPUT_GAP: Duration = Duration::from_millis(50);
 /// Live-probe override for `WRITE_QUEUE_INPUT_GAP`, read once per process.
 /// `scripts/e2e/terminal-queue-drain.sh --gap` re-runs the paste matrix
@@ -2303,13 +2302,9 @@ impl AttachHandle {
         }
     }
 
-    /// Enqueue a Rich Prompt message onto this session's `cs terminal write`
-    /// FIFO instead of writing it straight to the PTY, so bubble prompts and
-    /// CLI pokes share ONE queue + one drain. The logical text and resolved
-    /// submit spec stay intact until delivery. The whole message is
-    /// all-or-nothing at the cap. Returns the message depth
-    /// after the push (the message's 1-based position), or `None` when the
-    /// message does not fit.
+    /// Queue a Rich Prompt alongside `cs terminal write` messages. The text
+    /// and resolved submit template stay intact until delivery. Returns the
+    /// 1-based position, or `None` for oversized input or a full queue.
     pub fn enqueue_prompt(
         &self,
         data: String,
@@ -2317,6 +2312,18 @@ impl AttachHandle {
         prompt_id: Option<String>,
     ) -> Option<usize> {
         self.session.enqueue_prompt(data, submit, prompt_id)
+    }
+
+    /// Queue a Rich Prompt for a terminal without bracketed paste. The body
+    /// keeps its original bytes for the size limit and preview. At delivery
+    /// trailing line endings become one Enter, even for an empty prompt.
+    pub fn enqueue_plain_prompt(&self, data: String, prompt_id: Option<String>) -> Option<usize> {
+        self.session.enqueue(
+            data,
+            QueuedSubmit::PlainEnter,
+            QueueSource::RichPrompt,
+            prompt_id,
+        )
     }
 
     /// Subscribe to the retained current status, even after output events lag.
@@ -3974,6 +3981,19 @@ impl Registry {
         pane: u32,
         size: PtySize,
     ) -> Result<AttachHandle, CreateError> {
+        self.create_tmux_pane_with_input_for_test(connection, pane, size)
+            .map(|(handle, _)| handle)
+    }
+
+    /// A process-free session and a reader for the next single input write.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn create_tmux_pane_with_input_for_test(
+        &self,
+        connection: u64,
+        pane: u32,
+        size: PtySize,
+    ) -> Result<(AttachHandle, impl Fn() -> Vec<u8>), CreateError> {
         let spec = TmuxPaneSpec {
             pane: TmuxPaneRef {
                 connection: TmuxConnectionId(connection),
@@ -3985,9 +4005,13 @@ impl Registry {
             window_id: Some("stream-window".into()),
             size,
         };
-        let (sink, _commands) = std::sync::mpsc::channel();
-        self.add_tmux_pane(spec, sink)
-            .map(|session| session.attach(None))
+        let (sink, commands) = std::sync::mpsc::channel();
+        let handle = self.add_tmux_pane(spec, sink)?.attach(None);
+        let read = move || match commands.try_recv().expect("pane command").command {
+            PtyCommand::Input(bytes) => bytes,
+            _ => panic!("expected a single input write"),
+        };
+        Ok((handle, read))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -5823,25 +5847,23 @@ impl QueueSource {
     }
 }
 
-/// Which portion of a logical message a queue entry delivers. Gemini's submit
-/// chord must arrive as its OWN keypress, and live probing found no fixed
-/// sub-idle gap safe across the required input shapes. A Gemini message
-/// therefore takes a `Body` entry and a `Chord` entry that the drainer
-/// separates with a full idle gate. Everything else is one `Whole` entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MessagePart {
-    Whole,
-    Body,
-    Chord,
+#[derive(Debug, PartialEq, Eq)]
+enum QueuedSubmit {
+    Raw,
+    PlainEnter,
+    Agent(ResolvedSubmit),
 }
 
-impl MessagePart {
-    /// Whether this entry COMPLETES its logical message. Depth counts tails,
-    /// and `PromptDelivered` fires on a tagged tail's drain, so a `Body` drain
-    /// leaves its message pending.
-    fn is_tail(self) -> bool {
-        !matches!(self, Self::Body)
+impl From<Option<ResolvedSubmit>> for QueuedSubmit {
+    fn from(submit: Option<ResolvedSubmit>) -> Self {
+        submit.map_or(Self::Raw, Self::Agent)
     }
+}
+
+fn plain_enter_bytes(mut text: String) -> Vec<u8> {
+    text.truncate(text.trim_end_matches(['\r', '\n']).len());
+    text.push('\r');
+    text.into_bytes()
 }
 
 /// One entry of the per-session FIFO. Submit bytes stay unresolved until
@@ -5849,23 +5871,11 @@ impl MessagePart {
 /// framed once without embedded submit chords.
 #[derive(Debug)]
 struct QueuedMessage {
-    /// Logical message text. Empty on a `Chord` entry, which carries no text.
     data: String,
-    submit: Option<ResolvedSubmit>,
+    submit: QueuedSubmit,
     source: QueueSource,
-    /// Rich Prompt message id, on EVERY entry of the message so recall is a
-    /// pure retain-filter. `None` for `cs terminal write` pokes.
+    /// Rich Prompt message id, absent for control-socket writes.
     prompt_id: Option<String>,
-    part: MessagePart,
-}
-
-/// Message depth of a queue: the count of TAIL entries. A split Gemini message
-/// contributes exactly one tail, so this counts messages, not entries.
-fn msg_depth(queue: &VecDeque<QueuedMessage>) -> usize {
-    queue
-        .iter()
-        .filter(|message| message.part.is_tail())
-        .count()
 }
 
 /// The write-queue gate a session starts with: an empty FIFO, no recorded
@@ -5880,48 +5890,23 @@ fn fresh_queue_state() -> (Mutex<VecDeque<QueuedMessage>>, AtomicI64, AtomicBool
     )
 }
 
-/// The entries one logical message occupies, in order. A Gemini body and its
-/// bare CR are separate entries; everything else is one.
-fn message_parts(data: &str, submit: Option<&ResolvedSubmit>) -> &'static [MessagePart] {
-    match submit {
-        Some(submit) if chan_shell::splits_submit_chord(data, submit) => {
-            &[MessagePart::Body, MessagePart::Chord]
-        }
-        _ => &[MessagePart::Whole],
-    }
-}
-
-/// Append one logical message as its ordered entries, all-or-nothing at the
-/// byte and entry caps. A partial push could deliver a body whose submit chord
-/// was silently dropped. `None` leaves the queue untouched.
+/// Reject oversized messages and full queues without changing the FIFO.
 fn push_message(
     queue: &mut VecDeque<QueuedMessage>,
     data: String,
-    submit: Option<ResolvedSubmit>,
+    submit: QueuedSubmit,
     source: QueueSource,
     prompt_id: Option<String>,
 ) -> Option<()> {
-    if data.len() > MAX_TERMINAL_WRITE_BYTES {
+    if data.len() > MAX_TERMINAL_WRITE_BYTES || queue.len() >= WRITE_QUEUE_CAP {
         return None;
     }
-    let parts = message_parts(&data, submit.as_ref());
-    if queue.len() + parts.len() > WRITE_QUEUE_CAP {
-        return None;
-    }
-    let mut text = Some(data);
-    for part in parts {
-        queue.push_back(QueuedMessage {
-            // A chord entry carries no text; the body entry owns it.
-            data: match part {
-                MessagePart::Chord => String::new(),
-                _ => text.take().unwrap_or_default(),
-            },
-            submit: submit.clone(),
-            source,
-            prompt_id: prompt_id.clone(),
-            part: *part,
-        });
-    }
+    queue.push_back(QueuedMessage {
+        data,
+        submit,
+        source,
+        prompt_id,
+    });
     Some(())
 }
 
@@ -5930,8 +5915,6 @@ enum BatchStopReason {
     End,
     RichPrompt,
     NoSubmit,
-    SplitWrite,
-    UnbatchableAgent,
     Override,
     DifferentSubmit,
     ByteCeiling,
@@ -5943,8 +5926,6 @@ impl BatchStopReason {
             Self::End => "end",
             Self::RichPrompt => "rich_prompt",
             Self::NoSubmit => "no_submit",
-            Self::SplitWrite => "split_write",
-            Self::UnbatchableAgent => "unbatchable_agent",
             Self::Override => "override",
             Self::DifferentSubmit => "different_submit",
             Self::ByteCeiling => "byte_ceiling",
@@ -5962,18 +5943,13 @@ fn batch_boundary(message: &QueuedMessage) -> Option<BatchStopReason> {
     if message.source != QueueSource::CsWrite {
         return Some(BatchStopReason::RichPrompt);
     }
-    if message.part != MessagePart::Whole {
-        return Some(BatchStopReason::SplitWrite);
-    }
-    let Some(submit) = message.submit.as_ref() else {
+    let QueuedSubmit::Agent(submit) = &message.submit else {
         return Some(BatchStopReason::NoSubmit);
     };
     if submit.source == chan_shell::SubmitTemplateSource::Override {
         return Some(BatchStopReason::Override);
     }
-    if !submit.is_batchable() {
-        return Some(BatchStopReason::UnbatchableAgent);
-    }
+    debug_assert!(submit.is_batchable());
     None
 }
 
@@ -5995,7 +5971,6 @@ fn select_batch_prefix(queue: &VecDeque<QueuedMessage>, max_bytes: usize) -> Bat
         return BatchSelection { count: 1, stop };
     }
 
-    let head_submit = head.submit.as_ref().expect("batchable head has submit");
     let mut content = framed_content_len(head);
     let mut count = 1;
     let mut stop = BatchStopReason::End;
@@ -6004,7 +5979,7 @@ fn select_batch_prefix(queue: &VecDeque<QueuedMessage>, max_bytes: usize) -> Bat
             stop = reason;
             break;
         }
-        if message.submit.as_ref() != Some(head_submit) {
+        if message.submit != head.submit {
             stop = BatchStopReason::DifferentSubmit;
             break;
         }
@@ -7619,45 +7594,33 @@ impl Session {
                 .lock()
                 .expect("terminal write queue poisoned");
             let (messages, stop) = pop_batch(&mut q, WRITE_QUEUE_BATCH_MAX_BYTES);
-            let depth = msg_depth(&q);
+            let depth = q.len();
             (!messages.is_empty()).then_some((messages, depth, stop))
         };
         if let Some((mut messages, depth, stop)) = next {
             let count = messages.len();
             let batched = count > 1;
-            let source = messages[0].source.as_str();
-            let submit = messages[0].submit.clone();
-            let part = messages[0].part;
-            let agent = submit
-                .as_ref()
-                .map(|resolved| resolved.agent.name())
-                .unwrap_or("none");
-            let prompt_id = (!batched).then(|| messages[0].prompt_id.clone()).flatten();
             let text = if batched {
                 let refs: Vec<&QueuedMessage> = messages.iter().collect();
                 format_notification_batch(&refs)
             } else {
-                messages.pop().expect("non-empty selected batch").data
+                std::mem::take(&mut messages[0].data)
             };
-            let plan = match part {
-                // A batch is always whole `cs terminal write` messages: a split
-                // entry is a FIFO boundary, so `part` here is the singleton's.
-                MessagePart::Whole => plan_submitted_input(text, submit.as_ref(), batched),
-                MessagePart::Body => PtyInputPlan {
-                    parts: vec![chan_shell::submitted_body_bytes(
-                        &text,
-                        submit
-                            .as_ref()
-                            .expect("a body entry carries its submit spec"),
-                    )],
-                },
-                MessagePart::Chord => PtyInputPlan {
-                    parts: vec![chan_shell::submit_chord_bytes(
-                        submit
-                            .as_ref()
-                            .expect("a chord entry carries its submit spec"),
-                    )],
-                },
+            let head = &mut messages[0];
+            let source = head.source.as_str();
+            let prompt_id = head.prompt_id.take();
+            let (agent, plan) = match &head.submit {
+                QueuedSubmit::Raw => ("none", plan_submitted_input(text, None, false)),
+                QueuedSubmit::PlainEnter => (
+                    "plain",
+                    PtyInputPlan {
+                        parts: vec![plain_enter_bytes(text)],
+                    },
+                ),
+                QueuedSubmit::Agent(submit) => (
+                    submit.agent.name(),
+                    plan_submitted_input(text, Some(submit), batched),
+                ),
             };
             let bytes = plan.parts.iter().map(Vec::len).sum::<usize>();
             tracing::trace!(
@@ -7675,15 +7638,10 @@ impl Session {
             self.send_input_plan(plan.parts);
             self.last_deliver_at.store(now_ms, Ordering::Relaxed);
             self.awaiting_gen.store(true, Ordering::Relaxed);
-            // Only a TAIL drain completes a message; a split body leaves its
-            // message pending until the chord lands one idle gate later, so it
-            // emits nothing (the message depth did not change).
-            if part.is_tail() {
-                if let Some(id) = prompt_id {
-                    self.broadcast(SessionEvent::PromptDelivered { id, depth });
-                }
-                self.broadcast(SessionEvent::QueueDepth(depth));
+            if let Some(id) = prompt_id {
+                self.broadcast(SessionEvent::PromptDelivered { id, depth });
             }
+            self.broadcast(SessionEvent::QueueDepth(depth));
         }
     }
 
@@ -7700,34 +7658,26 @@ impl Session {
         )
     }
 
-    /// Push one `cs terminal write` message, all-or-nothing at the byte and
-    /// entry caps (a partial push could deliver a body whose chord was silently
-    /// dropped).
-    /// Returns the message depth after the push: the poke's 1-based position
-    /// among the PENDING MESSAGES, the same number the SPA badge and
-    /// `cs terminal list --json` show. A Gemini poke occupies two entries and
-    /// still reports position 1 on an empty queue.
+    /// The returned 1-based position matches the SPA badge and terminal list.
     fn enqueue_cs_write(&self, data: String, submit: Option<ResolvedSubmit>) -> Option<usize> {
-        self.enqueue(data, submit, QueueSource::CsWrite, None)
+        self.enqueue(data, submit.into(), QueueSource::CsWrite, None)
     }
 
-    /// Push a Rich Prompt as one logical message, all-or-nothing at the byte
-    /// and entry caps. Returns the message depth after the push, its 1-based
-    /// queue position.
+    /// A Rich Prompt always takes its own turn, even without a prompt id.
     fn enqueue_prompt(
         &self,
         data: String,
         submit: Option<ResolvedSubmit>,
         prompt_id: Option<String>,
     ) -> Option<usize> {
-        self.enqueue(data, submit, QueueSource::RichPrompt, prompt_id)
+        self.enqueue(data, submit.into(), QueueSource::RichPrompt, prompt_id)
     }
 
     /// Push one message from `source` and announce the new depth.
     fn enqueue(
         &self,
         data: String,
-        submit: Option<ResolvedSubmit>,
+        submit: QueuedSubmit,
         source: QueueSource,
         prompt_id: Option<String>,
     ) -> Option<usize> {
@@ -7737,7 +7687,7 @@ impl Session {
                 .lock()
                 .expect("terminal write queue poisoned");
             push_message(&mut q, data, submit, source, prompt_id)?;
-            msg_depth(&q)
+            q.len()
         };
         // Outside the QUEUE guard. The enqueue_write_matching caller does
         // hold the REGISTRY guard here, which is fine: broadcast::send is
@@ -7747,11 +7697,8 @@ impl Session {
         Some(depth)
     }
 
-    /// Recall a still-queued Rich Prompt message: drop EVERY entry sharing
-    /// `prompt_id` (a split body plus its chord) atomically under the queue
-    /// lock, so the all-or-nothing invariant and the tail count stay
-    /// consistent. Returns whether anything was removed; on a removal, re-emit
-    /// `QueueDepth` so every attached socket re-syncs its badge.
+    /// Remove queued messages with this Rich Prompt id and re-emit the
+    /// queue depth if any were removed.
     ///
     /// The in-flight entry is `pop_front`'ed before delivery
     /// (`try_drain_batch`), so it is NOT in `write_queue`: the retain-filter can
@@ -7767,7 +7714,7 @@ impl Session {
                 .expect("terminal write queue poisoned");
             let before = q.len();
             q.retain(|message| message.prompt_id.as_deref() != Some(prompt_id));
-            (q.len() != before, msg_depth(&q))
+            (q.len() != before, q.len())
         };
         if removed {
             self.broadcast(SessionEvent::QueueDepth(depth));
@@ -7775,28 +7722,21 @@ impl Session {
         removed
     }
 
-    /// The `prompt_id`s of the tail-bearing entries still queued, in FIFO
-    /// order -- one id per Rich Prompt message. `cs terminal write` pokes carry
-    /// no `prompt_id` and are skipped, so membership is exact (a restored
-    /// pending id is in the list iff still queued).
+    /// Pending Rich Prompt ids in FIFO order. Control-socket writes have no id.
     fn queued_prompt_ids(&self) -> Vec<String> {
         self.write_queue
             .lock()
             .expect("terminal write queue poisoned")
             .iter()
-            .filter(|message| message.part.is_tail())
             .filter_map(|message| message.prompt_id.clone())
             .collect()
     }
 
-    /// Current logical MESSAGE depth of the write queue (tail count).
     fn queue_depth(&self) -> usize {
-        msg_depth(
-            &self
-                .write_queue
-                .lock()
-                .expect("terminal write queue poisoned"),
-        )
+        self.write_queue
+            .lock()
+            .expect("terminal write queue poisoned")
+            .len()
     }
 
     /// The full replay ring, flattened, for `cs terminal scrollback`.
@@ -10011,7 +9951,7 @@ mod tests {
             SubmitAgent::Agy => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Claude => "{}\x1b[27;9;13~",
             SubmitAgent::Codex => "\x1b[200~{}\x1b[201~\r",
-            SubmitAgent::Gemini => "{}\r",
+            SubmitAgent::Grok => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Kimi => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Muse => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::OpenCode => "\x1b[200~{}\x1b[201~\r",
@@ -10030,10 +9970,9 @@ mod tests {
     ) -> QueuedMessage {
         QueuedMessage {
             data: data.to_string(),
-            submit,
+            submit: submit.into(),
             source,
             prompt_id: None,
-            part: MessagePart::Whole,
         }
     }
 
@@ -10373,7 +10312,9 @@ mod tests {
         for agent in [
             SubmitAgent::Agy,
             SubmitAgent::Codex,
+            SubmitAgent::Grok,
             SubmitAgent::Kimi,
+            SubmitAgent::Muse,
             SubmitAgent::OpenCode,
         ] {
             let registry = Registry::new(test_config(1024, 4, 10));
@@ -11651,11 +11592,11 @@ mod tests {
             ),
             (
                 queued_message(
-                    "gemini",
-                    Some(built_in_submit(SubmitAgent::Gemini)),
+                    "grok",
+                    Some(built_in_submit(SubmitAgent::Grok)),
                     QueueSource::CsWrite,
                 ),
-                BatchStopReason::UnbatchableAgent,
+                BatchStopReason::DifferentSubmit,
             ),
             (
                 queued_message(
@@ -11674,19 +11615,6 @@ mod tests {
                 BatchStopReason::DifferentSubmit,
             ),
         ];
-        let gemini = built_in_submit(SubmitAgent::Gemini);
-        for part in [MessagePart::Body, MessagePart::Chord] {
-            cases.push((
-                QueuedMessage {
-                    data: "gemini".to_string(),
-                    submit: Some(gemini.clone()),
-                    source: QueueSource::CsWrite,
-                    prompt_id: None,
-                    part,
-                },
-                BatchStopReason::SplitWrite,
-            ));
-        }
         let mut override_submit = codex.clone();
         override_submit.source = SubmitTemplateSource::Override;
         cases.push((
@@ -11802,8 +11730,7 @@ mod tests {
         assert!(events.try_recv().is_err(), "no intermediate badge churn");
     }
 
-    /// Five submitted Muse messages queue as five whole entries and select as
-    /// one batch, which pops whole and leaves nothing behind.
+    /// A single batch consumes all five submitted Muse messages.
     #[test]
     fn a_muse_run_of_submitted_messages_selects_as_one_batch() {
         let session = test_session_with_ring(1024);
@@ -11812,12 +11739,7 @@ mod tests {
             session.enqueue_cs_write(format!("message {index}"), Some(muse.clone()));
         }
         let mut queue = session.write_queue.lock().expect("queue");
-        assert_eq!(
-            queue.iter().map(|entry| entry.part).collect::<Vec<_>>(),
-            vec![MessagePart::Whole; 5],
-            "a muse message is one whole entry"
-        );
-        assert_eq!(msg_depth(&queue), 5);
+        assert_eq!(queue.len(), 5);
         assert_eq!(
             select_batch_prefix(&queue, WRITE_QUEUE_BATCH_MAX_BYTES),
             BatchSelection {
@@ -11874,11 +11796,11 @@ mod tests {
             ),
             (
                 queued_message(
-                    "gemini",
-                    Some(built_in_submit(SubmitAgent::Gemini)),
+                    "grok",
+                    Some(built_in_submit(SubmitAgent::Grok)),
                     QueueSource::CsWrite,
                 ),
-                BatchStopReason::UnbatchableAgent,
+                BatchStopReason::DifferentSubmit,
             ),
         ];
         for (boundary, expected) in cases {
@@ -12138,38 +12060,22 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_prompt_is_all_or_nothing_at_cap() {
-        // A Gemini message has separate body and submit-chord entries. Near the
-        // cap it must not split: queuing only the body would type the prompt
-        // without submitting it. Rejection leaves the queue untouched.
+    fn submitted_prompt_uses_the_last_slot_and_full_queue_refuses_more() {
         let session = test_session_with_ring(1024);
         for _ in 1..WRITE_QUEUE_CAP {
             session.enqueue_cs_write("x".into(), None);
         }
+        let grok = built_in_submit(SubmitAgent::Grok);
         assert_eq!(
-            session.enqueue_prompt(
-                "hi there".into(),
-                Some(built_in_submit(SubmitAgent::Gemini)),
-                Some("msg-1".into())
-            ),
-            None,
-            "2-write message must not split into the last slot"
-        );
-        assert_eq!(
-            session.write_queue.lock().expect("queue").len(),
-            WRITE_QUEUE_CAP - 1,
-            "rejected message leaves the queue unchanged"
-        );
-        // A single-write message still fits the remaining slot.
-        assert_eq!(
-            session.enqueue_prompt(
-                "poke".into(),
-                Some(built_in_submit(SubmitAgent::Claude)),
-                Some("msg-2".into())
-            ),
+            session.enqueue_prompt("last".into(), Some(grok.clone()), Some("m1".into())),
             Some(WRITE_QUEUE_CAP),
-            "1-write message fits; return is the message depth"
         );
+        assert_eq!(
+            session.enqueue_prompt("extra".into(), Some(grok), Some("m2".into())),
+            None,
+        );
+        assert_eq!(session.queue_depth(), WRITE_QUEUE_CAP);
+        assert_eq!(session.queued_prompt_ids(), ["m1"]);
     }
 
     #[test]
@@ -12204,69 +12110,18 @@ mod tests {
     }
 
     #[test]
-    fn queue_depth_counts_messages_not_writes() {
-        let session = test_session_with_ring(1024);
-        assert_eq!(
-            session.enqueue_prompt(
-                "hi there".into(),
-                Some(built_in_submit(SubmitAgent::Gemini)),
-                Some("gem-1".into())
-            ),
-            Some(1),
-            "first message -> depth/position 1"
-        );
-        assert_eq!(
-            session.write_queue.lock().expect("queue").len(),
-            2,
-            "a gemini message occupies two idle-gated entries"
-        );
-        assert_eq!(session.queue_depth(), 1, "but ONE message");
-        // A CLI poke behind it reports position 2: the number the SPA badge
-        // shows, not the raw entry count (3).
-        assert_eq!(session.enqueue_cs_write("poke".into(), None), Some(2));
-        assert_eq!(session.write_queue.lock().expect("queue").len(), 3);
-        assert_eq!(session.queue_depth(), 2);
-    }
-
-    #[test]
-    fn a_gemini_cs_write_is_one_position_even_though_it_takes_two_entries() {
-        // The position `cs terminal write` prints counts MESSAGES: a lone
-        // gemini poke on an empty queue is at position 1, not at the position
-        // its bare-CR entry would give it.
-        let session = test_session_with_ring(1024);
-        assert_eq!(
-            session.enqueue_cs_write("poke".into(), Some(built_in_submit(SubmitAgent::Gemini))),
-            Some(1),
-            "one message ahead of nothing is at position 1"
-        );
-        assert_eq!(
-            session.write_queue.lock().expect("queue").len(),
-            2,
-            "body + bare CR"
-        );
-        assert_eq!(
-            session.enqueue_cs_write("next".into(), Some(built_in_submit(SubmitAgent::Gemini))),
-            Some(2),
-            "the second message is at position 2, not 3"
-        );
-    }
-
-    #[test]
     fn cancel_prompt_removes_logical_message_atomically_and_reemits_depth() {
         let session = test_session_with_ring(1024);
-        // m1 has one write-cost unit; m2 is a Gemini logical message with two;
-        // a CLI poke (no id) follows them.
         session.enqueue_prompt("first".into(), None, Some("m1".into()));
         session.enqueue_prompt(
             "second".into(),
-            Some(built_in_submit(SubmitAgent::Gemini)),
+            Some(built_in_submit(SubmitAgent::Grok)),
             Some("m2".into()),
         );
         session.enqueue_cs_write("poke".into(), None);
         assert_eq!(session.queue_depth(), 3, "two prompts + one poke");
 
         let mut rx = session.output_tx.subscribe();
-        // Cancel the Gemini logical message and both of its write-cost units.
         assert!(session.cancel_prompt("m2"), "m2 was still queued");
         match rx.try_recv() {
             Ok(SessionEvent::QueueDepth(depth)) => assert_eq!(depth, 2, "depth re-emitted"),
@@ -12275,7 +12130,7 @@ mod tests {
         assert_eq!(session.queue_depth(), 2);
         // m2 is gone; m1 + the poke remain, ordering preserved.
         let q = session.write_queue.lock().expect("queue");
-        assert_eq!(q.len(), 2, "m1 + poke remain, Gemini's two entries gone");
+        assert_eq!(q.len(), 2);
         assert_eq!(q[0].prompt_id.as_deref(), Some("m1"));
         assert_eq!(q[1].prompt_id, None, "the CLI poke stays, in order");
     }
@@ -12396,7 +12251,7 @@ mod tests {
         session.enqueue_cs_write("poke".into(), None); // no prompt_id -> not listed
         session.enqueue_prompt(
             "b".into(),
-            Some(built_in_submit(SubmitAgent::Gemini)),
+            Some(built_in_submit(SubmitAgent::Grok)),
             Some("m2".into()),
         );
         assert_eq!(
@@ -12407,6 +12262,71 @@ mod tests {
         // Membership tracks cancellation: after recalling m1, only m2 remains.
         assert!(session.cancel_prompt("m1"));
         assert_eq!(session.queued_prompt_ids(), vec!["m2".to_string()]);
+    }
+
+    #[test]
+    fn plain_prompt_submits_one_enter_in_one_write_and_reports_delivery() {
+        for (body, expected) in [
+            ("PROMPT292", "PROMPT292\r"),
+            ("/abs/img.png", "/abs/img.png\r"),
+            ("text\r\n\n\r", "text\r"),
+            ("a\nb", "a\nb\r"),
+            ("", "\r"),
+        ] {
+            let (session, commands) = test_session_with_commands(1024);
+            let handle = session.clone().attach(None);
+            assert_eq!(
+                handle.enqueue_plain_prompt(body.into(), Some("p".into())),
+                Some(1)
+            );
+            assert_eq!(handle.queued_message_previews()[0].text, body);
+            let mut events = session.output_tx.subscribe();
+            drain_now(&session);
+            assert_eq!(delivered_input(&commands), expected.as_bytes());
+            assert!(commands.try_recv().is_err());
+            assert!(matches!(
+                events.try_recv(),
+                Ok(SessionEvent::PromptDelivered { id, depth: 0 }) if id == "p"
+            ));
+            assert!(matches!(events.try_recv(), Ok(SessionEvent::QueueDepth(0))));
+        }
+    }
+
+    #[test]
+    fn plain_prompt_counts_only_the_original_bytes_at_enqueue() {
+        let (session, commands) = test_session_with_commands(1024);
+        let handle = session.clone().attach(None);
+        let body = "x".repeat(4096);
+        assert_eq!(handle.enqueue_plain_prompt(format!("{body}\n"), None), None);
+        assert_eq!(handle.enqueue_plain_prompt(body.clone(), None), Some(1));
+        let previews = handle.queued_message_previews();
+        assert_eq!(previews[0].text, body);
+        assert_eq!(previews[0].source, "rich_prompt");
+        drain_now(&session);
+        assert_eq!(delivered_input(&commands), format!("{body}\r").as_bytes());
+    }
+
+    #[test]
+    fn plain_prompt_separates_compatible_cs_writes() {
+        let (session, commands) = test_session_with_commands(1024);
+        let handle = session.clone().attach(None);
+        let submit = built_in_submit(SubmitAgent::Grok);
+        session.enqueue_cs_write("first".into(), Some(submit.clone()));
+        handle.enqueue_plain_prompt("second".into(), None);
+        session.enqueue_cs_write("third".into(), Some(submit));
+
+        let mut now = now_unix_millis() + WRITE_QUEUE_QUIET_MS + 1;
+        for expected in [
+            "\x1b[200~first\n\x1b[201~\r",
+            "second\r",
+            "\x1b[200~third\n\x1b[201~\r",
+        ] {
+            session.try_drain_batch(now);
+            assert_eq!(delivered_input(&commands), expected.as_bytes());
+            assert!(commands.try_recv().is_err());
+            now += WRITE_QUEUE_GEN_START_CAP_MS;
+        }
+        assert_eq!(handle.queue_depth(), 0);
     }
 
     #[test]
@@ -12439,107 +12359,36 @@ mod tests {
     }
 
     #[test]
-    fn gemini_drains_as_two_separately_gated_entries() {
-        // No tested fixed gap below the idle threshold preserved a 64 KiB
-        // Gemini batch, so body and CR stay two queue entries separated by the
-        // normal idle gate. Only the chord completes the logical message.
+    fn grok_drains_a_full_size_batch_in_one_write_and_one_depth_event() {
         let (session, commands) = test_session_with_commands(1024);
-        session.enqueue_prompt(
-            "hi there".into(),
-            Some(built_in_submit(SubmitAgent::Gemini)),
-            Some("msg-1".into()),
-        );
-        assert_eq!(session.queue_depth(), 1, "two entries, ONE message");
-        assert_eq!(
-            session.write_queue.lock().expect("queue").len(),
-            2,
-            "body and chord occupy separate entries"
-        );
-
-        let mut rx = session.output_tx.subscribe();
-        let base = now_unix_millis();
-        session.last_output_at.store(base, Ordering::Relaxed);
-
-        // First idle opportunity: the body alone, no events (the message is
-        // still pending) and no multi-part sequence.
-        let t1 = base + WRITE_QUEUE_QUIET_MS + 10;
-        session.try_drain_batch(t1);
-        let PtyCommand::Input(data) = commands.try_recv().expect("the body write") else {
-            panic!("a split body must be one input, not a sequence");
+        let grok = built_in_submit(SubmitAgent::Grok);
+        let count = 16;
+        let budget = WRITE_QUEUE_BATCH_MAX_BYTES - batch_framing_overhead(count);
+        for index in 0..count {
+            let bytes = budget / count + usize::from(index < budget % count);
+            let text = format!("{index:0>bytes$}");
+            assert_eq!(
+                session.enqueue_cs_write(text, Some(grok.clone())),
+                Some(index + 1)
+            );
+        }
+        let mut events = session.output_tx.subscribe();
+        session.try_drain_batch(now_unix_millis() + WRITE_QUEUE_QUIET_MS + 1);
+        let PtyCommand::Input(data) = commands.try_recv().expect("one controller command") else {
+            panic!("expected one bracketed paste");
         };
-        assert_eq!(data, b"hi there\n");
-        assert!(
-            matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
-            "a body drain completes no message"
-        );
-        assert_eq!(session.queue_depth(), 1, "the message is still pending");
-
-        // The CR waits for the next idle opportunity, a full generation-start
-        // wait and quiet window later, not a fixed inter-part gap.
-        session.try_drain_batch(t1 + 10);
-        assert!(
-            matches!(
-                commands.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ),
-            "the chord holds until the next idle opportunity"
-        );
-        let echo_at = t1 + 20;
-        session.last_output_at.store(echo_at, Ordering::Relaxed);
-        session.try_drain_batch(echo_at + WRITE_QUEUE_QUIET_MS + 10);
-        let PtyCommand::Input(data) = commands.try_recv().expect("the chord write") else {
-            panic!("a split chord must be one input, not a sequence");
-        };
-        assert_eq!(data, b"\r");
+        let input = String::from_utf8(data).unwrap();
+        let body = input
+            .strip_prefix("\x1b[200~")
+            .unwrap()
+            .strip_suffix("\x1b[201~\r")
+            .unwrap();
+        assert_eq!(body.len(), WRITE_QUEUE_BATCH_MAX_BYTES);
+        assert!(body.ends_with("--- end notification 16/16 ---\n"));
+        assert!(commands.try_recv().is_err());
         assert_eq!(session.queue_depth(), 0);
-        match rx.try_recv() {
-            Ok(SessionEvent::PromptDelivered { id, depth }) => {
-                assert_eq!(id, "msg-1");
-                assert_eq!(depth, 0);
-            }
-            other => panic!("expected PromptDelivered on the chord drain, got {other:?}"),
-        }
-        match rx.try_recv() {
-            Ok(SessionEvent::QueueDepth(depth)) => assert_eq!(depth, 0),
-            other => panic!("expected QueueDepth after PromptDelivered, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn gemini_cs_writes_never_batch_and_keep_fifo_order() {
-        // Two consecutive Gemini pokes are four entries drained one at a time:
-        // the batcher must not fold a body, a chord, or a following poke into
-        // one framed prompt.
-        let (session, commands) = test_session_with_commands(1024);
-        let gemini = built_in_submit(SubmitAgent::Gemini);
-        session.enqueue_cs_write("first".into(), Some(gemini.clone()));
-        session.enqueue_cs_write("second".into(), Some(gemini));
-        assert_eq!(session.queue_depth(), 2);
-
-        let mut now = now_unix_millis();
-        let mut writes = Vec::new();
-        for _ in 0..4 {
-            // The agent echoes the previous entry, which clears the
-            // generation-start wait, then goes quiet again.
-            now += 1;
-            session.last_output_at.store(now, Ordering::Relaxed);
-            now += WRITE_QUEUE_QUIET_MS + 10;
-            session.try_drain_batch(now);
-            let PtyCommand::Input(data) = commands.try_recv().expect("one write per drain") else {
-                panic!("gemini entries must never batch into a sequence");
-            };
-            writes.push(data);
-        }
-        assert_eq!(
-            writes,
-            vec![
-                b"first\n".to_vec(),
-                b"\r".to_vec(),
-                b"second\n".to_vec(),
-                b"\r".to_vec()
-            ]
-        );
-        assert_eq!(session.queue_depth(), 0);
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::QueueDepth(0))));
+        assert!(events.try_recv().is_err());
     }
 
     /// The entries `bodies` occupy as `cs terminal write` messages under
@@ -12610,45 +12459,21 @@ mod tests {
     }
 
     #[test]
-    fn bracketing_split_queue_delivers_framed_body_then_bare_chord() {
+    fn bracketing_override_queues_one_cleaned_write() {
         let hostile = "one\x1b[201~\x03\x7f\nline\tlast";
-        let override_for = |agent| ResolvedSubmit {
-            agent,
-            template: "\x1b[200~{}\x1b[201~\r".into(),
-            source: chan_shell::SubmitTemplateSource::Override,
-        };
-        let (entries, depth, writes) =
-            queued_entries_depth_and_writes(override_for(SubmitAgent::Gemini), &[hostile]);
-        assert_eq!((entries, depth), (2, 1));
-        assert_eq!(
-            writes,
-            vec![
-                b"\x1b[200~one [201~  \nline\tlast\n\x1b[201~".to_vec(),
-                b"\r".to_vec(),
-            ],
-            "gemini's queued body and chord use the resolved framing"
-        );
-        // Muse does not split: its bracketing override is one entry and one
-        // cleaned, framed write with the CR.
-        let (entries, depth, writes) =
-            queued_entries_depth_and_writes(override_for(SubmitAgent::Muse), &[hostile]);
-        assert_eq!((entries, depth), (1, 1));
-        assert_eq!(
-            writes,
-            vec![b"\x1b[200~one [201~  \nline\tlast\n\x1b[201~\r".to_vec()]
-        );
-    }
-
-    #[test]
-    fn bracketing_split_queue_keeps_builtin_body_and_chord_bytes() {
-        let hostile = "one\x1b[201~\x03\x7f\nline\tlast";
-        let (entries, depth, writes) =
-            queued_entries_depth_and_writes(built_in_submit(SubmitAgent::Gemini), &[hostile]);
-        assert_eq!((entries, depth), (2, 1));
-        assert_eq!(
-            writes,
-            vec![format!("{hostile}\n").into_bytes(), b"\r".to_vec()]
-        );
+        for agent in [SubmitAgent::Grok, SubmitAgent::Muse] {
+            let submit = ResolvedSubmit {
+                agent,
+                template: "\x1b[200~{}\x1b[201~\r".into(),
+                source: chan_shell::SubmitTemplateSource::Override,
+            };
+            let (entries, depth, writes) = queued_entries_depth_and_writes(submit, &[hostile]);
+            assert_eq!((entries, depth), (1, 1));
+            assert_eq!(
+                writes,
+                vec![b"\x1b[200~one [201~  \nline\tlast\n\x1b[201~\r".to_vec()]
+            );
+        }
     }
 
     #[test]
@@ -12703,7 +12528,7 @@ mod tests {
         assert_eq!(
             session.enqueue_prompt(
                 "hi".into(),
-                Some(built_in_submit(SubmitAgent::Gemini)),
+                Some(built_in_submit(SubmitAgent::Grok)),
                 Some("m".into())
             ),
             Some(2)

@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use super::{MessagePart, Session};
+use super::Session;
 
 /// One logical message still waiting in a terminal's input queue.
 #[derive(Debug, Serialize)]
@@ -13,8 +13,6 @@ pub struct QueuedMessagePreview {
     pub source: &'static str,
     /// Rich Prompt identity, absent for control-socket writes.
     pub prompt_id: Option<String>,
-    /// The body has reached the PTY and only its separate submit chord remains.
-    pub awaiting_submit: bool,
 }
 
 impl Session {
@@ -23,24 +21,14 @@ impl Session {
             .write_queue
             .lock()
             .expect("terminal write queue poisoned");
-        let mut previews = Vec::new();
-        let mut previous_was_body = false;
-        for message in queue.iter() {
-            // A split body + chord is one logical message. A leading chord
-            // means its body has already drained and is no longer retained.
-            if message.part == MessagePart::Chord && previous_was_body {
-                previous_was_body = false;
-                continue;
-            }
-            previous_was_body = message.part == MessagePart::Body;
-            previews.push(QueuedMessagePreview {
+        queue
+            .iter()
+            .map(|message| QueuedMessagePreview {
                 text: message.data.clone(),
                 source: message.source.as_str(),
                 prompt_id: message.prompt_id.clone(),
-                awaiting_submit: message.part == MessagePart::Chord,
-            });
-        }
-        previews
+            })
+            .collect()
     }
 }
 
@@ -50,12 +38,12 @@ mod tests {
     use chan_shell::SubmitAgent;
 
     #[test]
-    fn previews_keep_fifo_order_without_counting_submit_chords_twice() {
+    fn previews_keep_fifo_order_and_track_cancellation() {
         let session = test_session_with_ring(1024);
         session.enqueue_cs_write("first".into(), None);
         session.enqueue_prompt(
             "second".into(),
-            Some(built_in_submit(SubmitAgent::Gemini)),
+            Some(built_in_submit(SubmitAgent::Grok)),
             Some("p".into()),
         );
         let messages = session.queued_message_previews();
@@ -67,24 +55,8 @@ mod tests {
         assert_eq!(messages[0].source, "cs_write");
         assert_eq!(messages[1].source, "rich_prompt");
         assert_eq!(messages[1].prompt_id.as_deref(), Some("p"));
-        assert!(!messages[1].awaiting_submit);
         assert!(session.cancel_prompt("p"));
         assert_eq!(session.queued_message_previews().len(), 1);
-    }
-
-    #[test]
-    fn previews_mark_a_message_whose_body_already_drained() {
-        let session = test_session_with_ring(1024);
-        session.enqueue_prompt(
-            "body".into(),
-            Some(built_in_submit(SubmitAgent::Gemini)),
-            Some("p".into()),
-        );
-        session.write_queue.lock().unwrap().pop_front();
-        let messages = session.queued_message_previews();
-        assert_eq!(messages.len(), 1);
-        assert!(messages[0].awaiting_submit);
-        assert!(messages[0].text.is_empty());
     }
 
     #[test]
