@@ -335,7 +335,7 @@ describe("translateConfig <-> wireToDialog round-trips real estate", () => {
       mcpEnv: false,
       members: [
         { name: "Lead", command: "claude", env: "", isLead: true },
-        { name: "Worker1", command: "gemini", env: "", isLead: false },
+        { name: "Worker1", command: "grok", env: "", isLead: false },
         { name: "Worker2", command: "bash", env: "", isLead: false },
       ],
       realEstate: { kind: "tabs" },
@@ -347,7 +347,7 @@ describe("translateConfig <-> wireToDialog round-trips real estate", () => {
     const wireOut = translateConfig(original);
     expect(wireOut.members.every((m) => !("agent" in m))).toBe(true);
     const back = wireToDialog(wireOut, "round");
-    expect(back.members.map((m) => m.command)).toEqual(["claude", "gemini", "bash"]);
+    expect(back.members.map((m) => m.command)).toEqual(["claude", "grok", "bash"]);
   });
 });
 
