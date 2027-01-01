@@ -396,11 +396,9 @@
         /// Set when this session shows a tmux pane: its connection and tmux's
         /// pane id. A window with such a tab is a tmux window.
         tmux_pane?: TmuxPaneRef;
-        /// The `prompt_id`s still in THIS session's write queue, FIFO order,
-        /// one per tail-bearing message. Lets a reloaded SPA re-prove its
-        /// restored pending Rich Prompt message is still queued at position
-        /// `index+1` (vs the anonymous `queue_depth`, which may count pokes
-        /// from other windows). Always present (`[]` when none).
+        /// Queued Rich Prompt ids in FIFO order. After a reload the SPA
+        /// uses these to find its pending message because `queue_depth`
+        /// also counts untagged writes from other windows.
         queued_prompt_ids?: string[];
         /// Spawn-derived submit identity. Omitted by old servers and for
         /// shells or unknown launch commands.
@@ -450,7 +448,6 @@
     text: string;
     source: "cs_write" | "rich_prompt";
     prompt_id: string | null;
-    awaiting_submit: boolean;
   };
 
   type CloseReason = "idle" | "workspace" | "parked" | "shutdown" | "explicit" | "capped" | "error";
@@ -2128,11 +2125,11 @@
   /// session's write queue (shared FIFO with `cs terminal write`) and applies
   /// the submit encoding when the agent is idle. Deliberately NOT `sendInput`
   /// (the raw keystroke path bypasses the queue). `agent` picks
-  /// the encoding (claude CSI, agy/codex/kimi/muse/opencode bracketed paste
-  /// + CR, gemini split CR); omitted defaults to claude server-side, and a name
-  /// the server does not know as an agent ("none") gets no chord. A Rich
-  /// Prompt is its own agent turn: the notification batcher never folds it
-  /// into a batch.
+  /// the template (claude CSI or bracketed paste + CR for agy, codex, grok,
+  /// kimi, muse and opencode by default). Without DECSET 2004, "plain"
+  /// requests unbracketed text followed by Enter. The server defaults an
+  /// omitted agent to claude and sends no chord for "none".
+  /// Each Rich Prompt gets its own turn.
   /// `id` tags the message for prompt-ack / prompt-delivered tracking; omitted
   /// = fire-and-forget (the orchestrator's lead-identity prompt stays so).
   /// Both Rich Prompt and deliverLeadIdentity reveal the submitted input;
@@ -3885,11 +3882,7 @@
               {#each queuedMessages as message}
                 <li>
                   <div class="queue-source">{message.source === "rich_prompt" ? "Rich Prompt" : "Terminal write"}</div>
-                  {#if message.awaiting_submit}
-                    <p>Text delivered; waiting to submit.</p>
-                  {:else}
-                    <pre>{message.text}</pre>
-                  {/if}
+                  <pre>{message.text}</pre>
                 </li>
               {/each}
             </ol>
@@ -3923,7 +3916,13 @@
        steals the keyboard. Toggled by Cmd+Shift+P / the right-click menu. -->
   {#if isRichPromptVisible(tab.id)}
     <div class="terminal-composer" bind:this={composerEl}>
-      <RichPrompt bind:this={composer} {tab} {focused} shown={active} />
+      <RichPrompt
+        bind:this={composer}
+        {tab}
+        {focused}
+        shown={active}
+        bracketedPaste={() => opened?.term.getMode(2004) ?? false}
+      />
     </div>
   {/if}
   <!-- Per-terminal survey overlay: a survey raised on THIS terminal

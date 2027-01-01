@@ -27,7 +27,7 @@ async function mounted(open = false) {
   return { ...view, tab: tab!, socket };
 }
 
-const message = (text: string) => ({ text, source: "cs_write", prompt_id: null, awaiting_submit: false });
+const message = (text: string) => ({ text, source: "cs_write", prompt_id: null });
 
 test("the tab menu toggles Details and shows its assigned chord and open state", async () => {
   const { tab, target } = await mounted();
@@ -89,7 +89,17 @@ test("restored Details remains open with no status records and replaces queue co
   await tick();
   expect(target.querySelector(".queue-inspector")?.textContent).not.toContain("old");
   expect(sentFrames(socket).filter(f => f.type === "queue-details").at(-1)).toEqual({ type: "queue-details", enabled: true });
-  await receive(socket, { type: "queue-details", messages: [{ ...message(""), awaiting_submit: true }] });
+  await receive(socket, { type: "queue-details", messages: [message("new")] });
   await tick();
-  expect(target.querySelector(".queue-inspector")?.textContent).toContain("waiting to submit");
+  expect(target.querySelector(".queue-inspector pre")?.textContent).toBe("new");
+});
+
+test("Details ignores extra queue fields from an older server", async () => {
+  const { socket, target } = await mounted(true);
+  await receive(socket, {
+    type: "queue-details",
+    messages: [{ ...message(""), awaiting_submit: true }, { ...message("next"), awaiting_submit: false }],
+  });
+  await tick();
+  expect([...target.querySelectorAll(".queue-inspector pre")].map(el => el.textContent)).toEqual(["", "next"]);
 });

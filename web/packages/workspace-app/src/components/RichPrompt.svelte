@@ -125,7 +125,7 @@
   import { mayFocus } from "../state/keyboardOwner.svelte";
   import {
     submitAgentForTerminal,
-    type SubmitAgent,
+    type PromptSubmitTarget,
   } from "../terminal/submitMode";
 
   // `focused` is true only while this bubble's terminal is the active tab
@@ -137,8 +137,12 @@
   // keyboard's owner (a modal dialog, the Computers launcher, an overlay over
   // the panes, a cover, a survey over this terminal) holds the keyboard
   // while it shows.
-  let { tab, focused = false, shown = true }: { tab: TerminalTab; focused?: boolean; shown?: boolean } =
-    $props();
+  let { tab, focused = false, shown = true, bracketedPaste = () => false }: {
+    tab: TerminalTab;
+    focused?: boolean;
+    shown?: boolean;
+    bracketedPaste?: () => boolean;
+  } = $props();
 
   let rootEl = $state<HTMLDivElement>();
 
@@ -634,8 +638,8 @@
     scheduleWrite();
   });
 
-  function submitAgent(): SubmitAgent {
-    return submitAgentForTerminal(tab.submitAgent, tab.keyboardProtocol);
+  function submitAgent(): PromptSubmitTarget {
+    return submitAgentForTerminal(tab.submitAgent, tab.keyboardProtocol, bracketedPaste());
   }
 
   function submitFromView(view: EditorView): boolean {

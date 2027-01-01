@@ -50,7 +50,7 @@
     <div class="shot-placeholder-frame" data-shot="prompt-queued" data-shot-kind="still">screenshot to capture<small>the bubble over a busy agent, its strip reading 1 queued and esc cancel, the terminal tab showing a queue count of 1</small></div>
   </figure>
   <p><strong>Rich Prompt style toolbar</strong>, in the terminal's right-click menu and the command launcher, shows the formatting toolbar over the text while the bubble is open.</p>
-  <p>Submit sends the key the terminal's agent expects. A terminal started with <code>agy</code>, <code>claude</code>, <code>codex</code>, <code>gemini</code>, <code>kimi</code>, <code>muse</code> or <code>opencode</code> picks it by itself. For a launcher chan does not recognise, set <code>CHAN_AGENT</code> to one of those names; <code>cs terminal write --submit=AGENT</code> does the same from a script.</p>
+  <p>Submit sends the key the terminal's agent expects. A terminal started with <code>agy</code>, <code>claude</code>, <code>codex</code>, <code>grok</code>, <code>kimi</code>, <code>muse</code> or <code>opencode</code> picks it by itself. For a launcher chan does not recognise, set <code>CHAN_AGENT</code> to one of those names. In a script, use <code>cs terminal write --submit=AGENT</code>.</p>
   <details class="doc-details">
     <summary>How does the Rich Prompt keep, queue and send text?</summary>
     <ul>
@@ -60,7 +60,7 @@
       <li>The strip reads <em>queue full, try again</em> when the terminal's queue is full, and <em>connection lost, message may still be queued</em> when chan cannot confirm the send.</li>
       <li>If the terminal is disconnected when you submit, the strip briefly reads <em>terminal not connected; try again</em>. Your text stays editable. Submit again after the terminal reconnects; it is not sent automatically.</li>
       <li>Drag the bubble's top edge to resize it. It reopens at that height.</li>
-      <li>For an agent started by hand at a shell prompt, chan picks the submit key from the keyboard mode the agent turns on.</li>
+      <li>For a terminal chan cannot identify from its launch command, chan uses the <code>claude</code> template if the program enables <code>modifyOtherKeys</code>, the <code>codex</code> template (bracketed paste followed by Enter) if it enables bracketed paste, and a plain line followed by Enter otherwise.</li>
       <li>Group broadcast does not copy Rich Prompt messages to other terminals.</li>
       <li>The Rich Prompt needs a window that holds drafts: any workspace window, or a standalone terminal window whose machine serves files. A devserver's control terminal has none.</li>
     </ul>

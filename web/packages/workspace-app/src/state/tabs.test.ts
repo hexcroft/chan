@@ -3398,8 +3398,8 @@ describe("terminal keyboard-protocol survival", () => {
     const tab = terminalTab();
     setTerminalSubmitAgent(tab, "opencode");
     expect(tab.submitAgent).toBe("opencode");
-    setTerminalSubmitAgent(tab, "gemini");
-    expect(tab.submitAgent).toBe("gemini");
+    setTerminalSubmitAgent(tab, "grok");
+    expect(tab.submitAgent).toBe("grok");
     setTerminalSubmitAgent(tab, undefined);
     expect(tab.submitAgent).toBeUndefined();
   });

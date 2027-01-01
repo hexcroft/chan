@@ -633,12 +633,9 @@ export type TerminalTab = {
   /// once output stops but is still unseen (the dot goes SOLID). Cleared
   /// with terminalActivity when the user sees it.
   terminalActivityPulsing?: boolean;
-  /// MESSAGE depth of this session's server-side write queue (Rich Prompt
-  /// messages + `cs terminal write` teammate pokes share one FIFO; a gemini
-  /// text+chord pair counts once). Drives the tab-strip badge and the idle
-  /// prompt label. 0 is stored as undefined (truthiness renders like
-  /// terminalActivity); never persisted -- every (re)attach re-syncs it from
-  /// the WS `session` frame.
+  /// Rich Prompt and `cs terminal write` share one FIFO. The tab badge and
+  /// idle prompt label use its message count, with undefined for zero.
+  /// Each attach restores the count from the server's `session` frame.
   queueDepth?: number;
   /// Terminal Details visibility and width, retained across reloads.
   inspectorOpen?: boolean;

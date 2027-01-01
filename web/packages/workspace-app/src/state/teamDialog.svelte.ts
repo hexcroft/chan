@@ -25,37 +25,30 @@ export type AgentTarget =
   | "agy"
   | "claude"
   | "codex"
-  | "gemini"
+  | "grok"
   | "kimi"
   | "muse"
   | "opencode";
 
 /// Derive a member's submit-encoding agent from its spawn command. The match
-/// is intentionally LOOSE: it recognizes agy/claude/codex/gemini/kimi/muse/
-/// opencode anywhere in the command as a whole word, not just the first
-/// token, so wrappers like
-/// `my-claude.sh`, `/usr/local/bin/codex-cli`, or `claude --resume` still
-/// resolve (the `\b` boundaries keep `claudette` from matching). Anything
-/// unrecognized falls back to `"none"` (a shell member, plain Enter); set
-/// `CHAN_AGENT` in the member's env to override (see `agentForMember`).
+/// mirrors the server's alphabetical order for agy, claude, codex, grok,
+/// kimi, muse and opencode. A whole word anywhere in the command counts
+/// so wrappers like `my-claude.sh` resolve and `claudette` does not.
 export function agentForCommand(command: string): AgentTarget {
   const c = command.toLowerCase();
   if (/\bagy\b/.test(c)) return "agy";
   if (/\bclaude\b/.test(c)) return "claude";
   if (/\bcodex\b/.test(c)) return "codex";
-  if (/\bgemini\b/.test(c)) return "gemini";
+  if (/\bgrok\b/.test(c)) return "grok";
   if (/\bkimi\b/.test(c)) return "kimi";
   if (/\bmuse\b/.test(c)) return "muse";
   if (/\bopencode\b/.test(c)) return "opencode";
   return "none";
 }
 
-/// A member's submit-encoding agent. An
-/// explicit `CHAN_AGENT=<agy|claude|codex|gemini|kimi|muse|opencode|none|shell>`
-/// in the member's env
-/// WINS - the escape hatch for unorthodox setups (custom launcher scripts a
-/// command sniff can't recognize). Otherwise derive loosely from the command.
-/// An unrecognized CHAN_AGENT value is ignored (falls through to the command).
+/// Set `CHAN_AGENT` to agy, claude, codex, grok, kimi, muse or opencode
+/// for a custom launcher, or to none or shell for a plain shell. Unknown
+/// values fall through to command detection.
 export function agentForMember(command: string, envText: string): AgentTarget {
   const m = envText.match(/^[ \t]*CHAN_AGENT[ \t]*=[ \t]*(\S+)/m);
   if (m) {
@@ -64,7 +57,7 @@ export function agentForMember(command: string, envText: string): AgentTarget {
       v === "agy" ||
       v === "claude" ||
       v === "codex" ||
-      v === "gemini" ||
+      v === "grok" ||
       v === "kimi" ||
       v === "muse" ||
       v === "opencode"

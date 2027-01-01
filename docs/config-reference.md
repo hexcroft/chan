@@ -100,7 +100,7 @@ The proxy strips browser credential headers on the upstream leg (`Authorization`
 
 Source: `crates/chan-server/src/submit_config.rs` and `crates/chan-shell/src/submit.rs`.
 
-Each optional agent table has one `template` string containing at most one `{}` placeholder for the normalized prompt body: trailing newlines are removed, then one newline is appended when the body is non-empty. An empty body stays chord-only. A template without `{}` is appended as a suffix after the normalized body. Escapes are `\e`, `\xHH`, `\r`, `\n`, `\t`, `\0`, and `\\`. Resolution order is the `CHAN_SUBMIT_<AGENT>` environment variable, then this file, then the built-in default. The defaults are:
+Each optional agent table has one `template` string containing at most one `{}` placeholder for the normalized prompt body. chan strips trailing newlines and adds one newline to any non-empty input. For empty input, the placeholder expands to an empty string. A template without `{}` is appended as a suffix after the normalized body. Escapes are `\e`, `\xHH`, `\r`, `\n`, `\t`, `\0`, and `\\`. Resolution order is the `CHAN_SUBMIT_<AGENT>` environment variable, then this file, then the built-in default. These are the built-in templates.
 
 ```toml
 [agy]
@@ -112,8 +112,8 @@ template = '{}\e[27;9;13~'
 [codex]
 template = '\e[200~{}\e[201~\r'
 
-[gemini]
-template = '{}\r'
+[grok]
+template = '\e[200~{}\e[201~\r'
 
 [kimi]
 template = '\e[200~{}\e[201~\r'
@@ -125,7 +125,9 @@ template = '\e[200~{}\e[201~\r'
 template = '\e[200~{}\e[201~\r'
 ```
 
-The environment equivalents are `CHAN_SUBMIT_AGY`, `CHAN_SUBMIT_CLAUDE`, `CHAN_SUBMIT_CODEX`, `CHAN_SUBMIT_GEMINI`, `CHAN_SUBMIT_KIMI`, `CHAN_SUBMIT_MUSE`, and `CHAN_SUBMIT_OPENCODE`. gemini delivers a non-empty normalized body before its submit chord, in separate ordered PTY writes; every other agent receives its template's bytes in one write. With a bracketing override, the body write includes the template prefix and the first closing bracket after `{}`; only the suffix after that bracket is the chord. A template with no chord sends one body write, and an empty body sends only the chord, without an empty bracket pair. An unclosed bracket keeps the remaining template with the body; chan does not add a closing marker. Submitted messages queued for agy, claude, codex, kimi, muse or opencode under the built-in template drain as one framed batch per agent turn; gemini, and any agent under an override, take one message per turn.
+The environment equivalents are `CHAN_SUBMIT_AGY`, `CHAN_SUBMIT_CLAUDE`, `CHAN_SUBMIT_CODEX`, `CHAN_SUBMIT_GROK`, `CHAN_SUBMIT_KIMI`, `CHAN_SUBMIT_MUSE`, and `CHAN_SUBMIT_OPENCODE`.
+
+Consecutive `cs terminal write` messages submitted with the same agent's built-in template drain together in FIFO order, up to 64 KiB per framed batch. A template override disables batching for that agent, even if it matches the default. Rich Prompt messages and writes without `--submit` also drain individually.
 
 When the part of a template before `{}` leaves a bracketed paste open (an `\e[200~` with no `\e[201~` after it), a default or an override alike, the body's NUL, ENQ, EOT, BS, ESC and DEL bytes and its Ctrl+C, `Ctrl+\`, Ctrl+U, Ctrl+Z, Ctrl+Q, Ctrl+S, Ctrl+W, Ctrl+V, Ctrl+R and Ctrl+O characters are sent as spaces, as a terminal's paste sends them, so a body holding `\e[201~` cannot end the bracket early; line feeds and tabs are kept. Any other template sends the body unchanged.
 
@@ -274,7 +276,7 @@ Source: `crates/chan-workspace/src/teams.rs`; validation in `crates/chan-server/
 | `created_at` | `String` (ISO 8601) | stamped on write | set at create time | sort and display |
 | `members[]` | `Vec<Member>` | empty | config | the roster, 1 to 9 members with exactly one lead |
 
-`Member` is `handle`, `command`, `env` (a string map), `is_lead`, and an optional `position` of `row` and `col`. The submit agent is derived from a whole-word `agy`, `claude`, `codex`, `gemini`, `kimi`, `muse`, or `opencode` in `command`; `env.CHAN_AGENT` overrides it, and `none` or `shell` forces plain shell behaviour. Positions place members on a pane grid that both the Team Work dialog and `cs terminal team new|load` carve (`--tabs` stacks them instead); validation caps the grid at nine panes. The team directory and its conventions are in [.agents/orchestration/teams.md](../.agents/orchestration/teams.md).
+`Member` is `handle`, `command`, `env` (a string map), `is_lead`, and an optional `position` of `row` and `col`. The submit agent is derived from a whole-word `agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, or `opencode` in `command`. A recognized `env.CHAN_AGENT` overrides this detection. Use `none` or `shell` to force plain shell behaviour. Positions place members on a pane grid that both the Team Work dialog and `cs terminal team new|load` carve (`--tabs` stacks them instead). Validation caps the grid at nine panes. The team directory and its conventions are in [.agents/orchestration/teams.md](../.agents/orchestration/teams.md).
 
 ## chan devserver
 
