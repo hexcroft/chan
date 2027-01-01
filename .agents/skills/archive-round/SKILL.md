@@ -9,57 +9,39 @@ when_to_use: >-
   or reports to chan-dev, or before committing anything there.
 ---
 
-# Archiving a round into chan-dev
+# Archive a round in chan-dev
 
-Rounds run in `dev/` inside the chan checkout, which is gitignored and local. `../chan-dev` is a separate repository that keeps that material as durable history and is intended to become public. Moving files between them is not a copy: everything crossing the boundary is written for one machine and has to be rewritten for readers who do not have it.
+Treat the separate `../chan-dev` repository as public history. The source checkout ignores `dev/`. Its Git status cannot establish what is safe to transfer. Sanitize before the first archive commit. A later cleanup leaves the original in history.
 
-Copy, sanitize, verify, then commit. Never commit the copy first and clean it up afterwards, because the unsanitized version stays in the history.
+## Prepare an add-only transfer
 
-## What the round tree carries that the archive must not
+1. Inspect destination ignore rules and the existing release directory. Copy release evidence to `releases/<version>/` and unrelated investigations to `lost-and-found/`. Never overwrite records or change conclusions. Read both copies on collision and keep distinct names for later source material and hand-edited archive versions. Continue screenshot numbering and fix references.
+2. Exclude credentials even when ignored. Leave installers, packages, archives, bytecode, PDFs, video and audio in `dev/`. Record omissions by safe name, size and SHA-256 in a manifest under `lost-and-found/`. Keep cited screenshots only after inspecting visible content and metadata for private data.
+3. Sanitize every copied file and filename, including briefs, config, tasks, journals, logs and manifests. Match complete paths and names, longest specific prefix first. Apply the following substitutions before staging.
+4. Repair relative links at the new depth. Write source references as backticked `<chan-source>/...`. Preserve examples of link syntax such as `[x](x.md)`.
 
-Agents are routed by absolute path, so briefs, `config.toml`, task files, and journals name the worktree they ran in. Archived verbatim, every one of those becomes a literal home path in public history. It is the largest source of leaks, so it is the first thing to rewrite.
+### Substitutions
 
-| in the round tree | in the archive |
-| --- | --- |
-| `/home/<user>/dev/github.com/<user>/chan-<worktree>` | `<checkout-root>/chan-<worktree>` |
-| any other path under the home directory | `$HOME/...` |
-| the chan checkout itself, referenced from an archived doc | `<chan-source>/...` |
-| maintainer display name or personal email | `@@Alex` |
-| Apple signing identity, team identifier | `<signing-identity>`, `<apple-team-id>` |
+- Replace the actual chan source root with `<chan-source>` and the parent of sibling checkouts with `<checkout-root>`, retaining e.g. `<checkout-root>/chan-<worktree>`.
+- Replace other home prefixes with literal `$HOME`, including macOS homes. Account for digits, punctuation and uppercase letters in usernames.
+- Replace maintainer names and personal addresses with `@@Alex`, Apple signing identities with `<signing-identity>` and team IDs with `<apple-team-id>`.
 
-`@@Alex` is the handle the archive uses for the maintainer throughout. Do not invent a substitute like "the repository owner"; it reads as a different person and breaks prose that already uses the handle.
+## Verify the archive index
 
-## Sequence
+In the destination clone, confirm `git config --local user.email` is the ID-based noreply address. Clones do not inherit local settings. Verify effective author and committer too. Start with a clean index and stage only the reviewed paths. Supply `identifiers` locally as a nonempty extended regular expression of correctly escaped literal alternatives for real private paths, names, emails, signing identities and team IDs. Do not record it or enable shell tracing. Run the check in a private subprocess from the archive root.
 
-1. **Copy into place.** Round records go to `releases/<version>/`; investigations with no release home go to `lost-and-found/`. Merge into an existing round directory add-only, and never overwrite a file the archive already has. Independently numbered screenshots collide (`image-1.png` means different things in the two trees), so continue the archive's sequence instead of clobbering.
+```bash
+: "${identifiers:?supply escaped local identifiers}"
+private_pattern="/(home|Users)/[^/[:space:]]+|($identifiers)"
+git diff --cached --name-status -z || exit 1
+if git grep --cached -a -l -z -E -e "$private_pattern" --; then
+    echo "Private data matches in index. Stop." >&2
+    exit 1
+else
+    rc=$?
+    [ "$rc" -eq 1 ] || exit "$rc"
+fi
+git diff --cached --no-ext-diff --no-textconv || exit 1
+```
 
-2. **Sanitize before staging.** Apply the table above to every copied text file.
-
-   ```bash
-   perl -0777 -i -pe '
-     s{(?:/home|/Users)/[a-z]+/dev/github\.com/[a-z]+/}{<checkout-root>/}g;
-     s{(?:/home|/Users)/[a-z]+}{\$HOME}g;
-   ' <files>
-   ```
-
-3. **Leave artifacts behind.** Installers, packages, archives, `.pyc`, PDFs, video, audio, and anything holding a credential stay in `dev/`. `chan-dev/.gitignore` already matches them. Screenshots do come across: the smoke reports and bug requests that cite them are unreadable without them. Record anything omitted in a manifest under `lost-and-found/` with its size and SHA-256 so the omission is auditable and reversible.
-
-4. **Fix the links the move breaks.** Relative links that resolved in `dev/` often do not resolve at the new depth. Point references to the chan source tree at `<chan-source>/...` in backticks rather than as links. Leave prose that discusses link syntax alone: `[x](x.md)` inside a sentence about Markdown is not a broken link, and the archive is full of it.
-
-5. **Check the commit identity.** `git config --local user.email` in `chan-dev` must be the ID-based noreply address. Repository-local configuration is not inherited by a clone, so it is absent in every fresh checkout and the commit silently falls through to the personal global identity.
-
-6. **Scan the staged set, then commit.**
-
-   ```bash
-   git ls-files -z | xargs -0 rg --text --no-ignore -l \
-     '(/home/[a-z]+|/Users/[a-z]+|<display name>|<personal email>)'
-   ```
-
-   Expect no hit. Review `git diff --staged --name-only` for anything matching `.env`, `.exe`, `.pdf`, `.pyc`, or `DS_Store` before the commit lands.
-
-## Invariants
-
-- **Sanitize before the commit, not after.** A follow-up cleanup leaves the original in the history, and removing it then costs a rewrite and a force push.
-- **The archive is append-mostly.** Round records are evidence. Correct a path or a link; do not rewrite what a round concluded.
-- **A later copy of a document does not always win.** When the archive and `dev/` both hold a file, read both. The archive's copy may carry hand edits, and the `dev/` copy may be a later state. Keep both under distinct names rather than losing either.
-- **`git add` is not a review.** Audit the exact staged set. The `dev/` tree holds credentials and build output that no `.gitignore` in the chan checkout was protecting, because that tree was never meant to be committed anywhere.
+Inspect the NUL-delimited names and statuses locally, including extensions, modes and unexpected edits. Reject secrets, `.env`, `.exe`, `.pdf`, `.pyc`, `.DS_Store` and other excluded material. The scan prints paths only. Exit 0 means hits, 1 means none and any higher status means the check failed. Read the staged diff and inspect staged image bytes visually and for metadata. A clean working copy can hide an unsafe staged blob. Resolve every finding, restage and repeat before committing exactly the reviewed content with authorization.
