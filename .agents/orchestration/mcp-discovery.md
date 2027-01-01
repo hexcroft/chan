@@ -1,6 +1,6 @@
 # MCP Discovery
 
-chan-server exposes its MCP bridge over a Unix-domain socket (a named pipe on Windows) while a server runs, and never publishes it into an agent CLI's own config files (`~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`, `~/.config/opencode/opencode.json` and the like). The supported discovery path is the environment of a chan-launched terminal, and it is off by default because a stray descriptor makes codex refuse to start, since it wants file-based config. Opt in per server (`terminal.mcp_env` in the server config), per attach (`?mcp_env=on` on the terminal WebSocket), or per team (`mcp_env` in the team config, `cs terminal team new --mcp-env on`). Opted in, the terminal's processes receive:
+chan-server exposes its MCP bridge over a Unix-domain socket or a Windows named pipe. It never edits an agent CLI's config files. Discovery through the environment of a chan-launched terminal is off by default because codex expects file-based config and a stray `CHAN_MCP_*` descriptor prevents startup. Opt in per server (`terminal.mcp_env`), per attach (`?mcp_env=on` on the terminal WebSocket) or per team (`mcp_env` in the team config or `cs terminal team new --mcp-env on`). Processes in that terminal then receive the following variables.
 
 ```text
 CHAN_MCP_SERVER_NAME=chan

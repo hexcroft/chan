@@ -41,11 +41,13 @@ To run these gates in a Linux container that mirrors CI (natively on Linux, or v
 
 ## Pre-push gate
 
-`./scripts/install-hooks` wires `make pre-push`, the local gate: static lints for the shell scripts and workflows, the build-matrix and Nix hash contracts, formatting, clippy and rustdoc with warnings denied, the tests, the no-default-features build, the gateway workspace's own checks on Linux (formatting, lints, rustdoc, the database-free tests and a build of the crates a release ships), the web checks, a release devserver boot smoke and the native desktop package. Linux produces an AppImage; macOS produces an ad-hoc-signed `.app`. The step list, what each host skips, and the isolated-gate model for multi-agent rounds are in [`.agents/skills/gate/SKILL.md`](.agents/skills/gate/SKILL.md). Run it locally before pushing; CI fails fast otherwise.
+Run `make pre-push` locally before pushing. `./scripts/install-hooks` installs it as the pre-push hook. It covers static and contract checks, Rust checks and tests, Linux gateway checks, web and marketing checks, E2E and consistency checks, a release devserver smoke test and native desktop packaging. The [gate guide](.agents/skills/gate/SKILL.md) lists the steps, platform exceptions and how to gate committed work in isolation.
 
 CI runs more than the hook. Its Linux job runs `make ci-linux`, which is `make pre-push` plus two Linux checks: the build-matrix contracts and the CLI, library, server and workspace tests under a symlinked temporary directory (`make test-symlink-tmpdir`), and a Windows-target clippy pass (`make check-windows-test-target`). The macOS and Windows jobs run their own focused targets, `make ci-macos` and `make ci-windows`, and separate jobs build the direct-download Linux packages, the distro source packages, the AUR and Nix packages and the chan container image. The gateway and FreeBSD have workflows of their own.
 
-Two steps need a word. The static linters download shellcheck and actionlint at pinned, checksummed versions into `${XDG_CACHE_HOME:-~/.cache}/chan/lint-tools` (`CHAN_LINT_TOOLS_DIR` moves it); only a cold cache needs network, and severity and excludes live in [`.shellcheckrc`](.shellcheckrc). `make nix-hash-check` fails when `Cargo.lock` changed and the Nix `cargoHash` pins were not harvested for it: harvest on a Linux host with `make nix-sdme-check NIX_PACKAGE=chan` (or `make nix-check` where Nix is installed), then pin with `make nix-hash-pin CARGO_HASH=sha256-...`. Neither harvest runs on macOS or Windows, so harvest in a Linux VM or container or ask a maintainer; [`packaging/nix/README.md`](packaging/nix/README.md) has the detail.
+The static linters download pinned, checksummed versions of shellcheck and actionlint into `${XDG_CACHE_HOME:-~/.cache}/chan/lint-tools` (override with `CHAN_LINT_TOOLS_DIR`). Only a cold cache needs network access. See [`.shellcheckrc`](.shellcheckrc) for severity and exclusions.
+
+When `Cargo.lock` changes, `make nix-hash-check` fails until you refresh the Nix `cargoHash` pins. Harvest on Linux with `make nix-sdme-check NIX_PACKAGE=chan` or `make nix-check` where Nix is installed, then run `make nix-hash-pin CARGO_HASH=sha256-...`. On macOS or Windows, use a Linux VM or container or ask a maintainer. When `web/package-lock.json` changes, [update `npmDeps.hash` in both derivations](packaging/nix/README.md) too, since `make nix-hash-check` cannot detect a stale npm hash.
 
 Do not bypass with `--no-verify` unless explicitly agreed. Hook failures get fixed in a NEW commit, not amended into the previous one.
 
@@ -62,7 +64,7 @@ Do not bypass with `--no-verify` unless explicitly agreed. Hook failures get fix
 
 * Conventional Commits-flavored prefixes: `feat:` / `fix:` / `docs:` / `refactor:` / `test:` / `chore:` / `ci:`. Not strictly enforced, but the repo's history reads cleaner that way.
 * Subject line < 70 chars; body wraps at ~72. Explain the **why**, not just the what. The subject states what the change IS: no archaeology, no plan/round/phase numbers or task ids in the headline (change history lives in `CHANGELOG.md`, `team/`, and the `dev/` tree).
-* No em dashes; tables are pure ASCII targeting 80 columns; prose does not hard-wrap (one logical line per paragraph). See [`.agents/writing-rules.md`](.agents/writing-rules.md).
+* Follow the [writing rules](.agents/writing-rules.md) for punctuation and formatting.
 
 ### Architectural ground rules
 
@@ -71,7 +73,7 @@ These are load-bearing for chan's identity; PRs that breach them get bounced for
 * **Workspace boundary**: every filesystem operation on user content routes through a `chan_workspace` facade: `Workspace` for a registered workspace, `MiniWorkspace` for the standalone terminal window's file surface. No direct `std::fs::*` on user content from anywhere else.
 * **Single binary, no runtime deps**: no Node.js, Python, or native daemons at runtime. The frontend embeds at build time.
 * **Local-first by default**: the HTTP server binds `127.0.0.1` behind a persisted bearer token. A non-loopback bind (`chan serve --host`, `chan devserver run --bind`) and the gateway tunnel (`--tunnel-url` with `--tunnel-token`) are explicit opt-ins.
-* **MCP-only for agents**: external agents (Claude, Codex, Gemini) connect via the in-process MCP server over a Unix-domain socket, a named pipe on Windows. Do not add HTTP-side agent surfaces or in-app agent UI.
+* External coding agents connect through the **in-process MCP server** over a Unix-domain socket or a Windows named pipe. Do not add HTTP-side agent surfaces or in-app agent UI.
 * **Pinned toolchain**: code that needs a newer Rust bumps `rust-toolchain.toml` in the SAME commit and fixes any new clippy findings.
 
 ## Gateway (server-side, Postgres)
@@ -90,7 +92,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test                             # profile + identity need the DB
 ```
 
-Because the shared pre-push hook is intentionally Postgres-free, it never runs the gateway's database-backed integration tests, and off Linux it skips the gateway altogether. Run the block above by hand before pushing gateway changes. Gateway CI runs on pushes to `main` and pull requests whose paths match its build inputs, and by manual dispatch. Its filter covers `gateway/**`, the root crates the gateway compiles by path, the root `Cargo.toml`, `Makefile` and Rust toolchain pin, the web package manifest and lockfile and the profile SPA, the gateway Docker build inputs, `packaging/gateway/**`, `packaging/kube/**`, `packaging/sdme/chan-devserver-provision.sh`, and the workflow itself. The workflow holds the exact path list; `make build-matrix-check` requires it to name every one of those root crates.
+The shared pre-push hook skips database-backed gateway tests on every host and all gateway checks outside Linux. Run the block above before pushing gateway changes. [Gateway CI](.github/workflows/gateway-ci.yml) runs on manual dispatch and on pushes to `main` and pull requests matching its path filters, including `packaging/compose/**`. `make build-matrix-check` verifies that both filters agree and cover the root crates the gateway compiles.
 
 ## Reporting bugs
 
