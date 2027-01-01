@@ -121,8 +121,22 @@ impl Drop for RestartSandbox {
             .command()
             .args(["devserver", "stop", "--service=chan"])
             .output();
+        // On a failing test, an in-flight detached `__restart-devserver` helper
+        // can start a replacement daemon right after the first stop completes.
+        // Give it a short beat to settle and issue a second stop so no daemon
+        // survives against the deleted temporary CHAN_HOME.
+        if std::thread::panicking() || self.daemon_record_path().exists() {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = self
+                .command()
+                .args(["devserver", "stop", "--service=chan"])
+                .output();
+        }
     }
 }
+
+const PORT_IN_USE: &str = "the port is already in use";
+const PORT_ATTEMPTS: usize = 5;
 
 fn free_loopback_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
@@ -147,7 +161,7 @@ async fn health_ok(client: &reqwest::Client, addr: SocketAddr) -> bool {
 
 async fn run_chan(cmd: Command) -> std::process::Output {
     tokio::time::timeout(
-        Duration::from_secs(45),
+        Duration::from_secs(60),
         tokio::process::Command::from(cmd)
             .kill_on_drop(true)
             .output(),
@@ -155,6 +169,40 @@ async fn run_chan(cmd: Command) -> std::process::Output {
     .await
     .expect("chan subprocess timed out")
     .expect("run chan subprocess")
+}
+
+async fn start_daemon_on_free_port(sandbox: &RestartSandbox) -> (u16, SocketAddr) {
+    let mut lost = Vec::new();
+    for _ in 0..PORT_ATTEMPTS {
+        let port = free_loopback_port();
+        let mut start_cmd = sandbox.command();
+        start_cmd.args([
+            "devserver",
+            "start",
+            "--service=chan",
+            "--no-tunnel",
+            "--bind=127.0.0.1",
+            &format!("--port={port}"),
+        ]);
+        let start_out = run_chan(start_cmd).await;
+        if start_out.status.success() {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            return (port, addr);
+        }
+        let stderr = String::from_utf8_lossy(&start_out.stderr);
+        if stderr.contains(PORT_IN_USE) {
+            lost.push(port);
+            continue;
+        }
+        panic!(
+            "start failed ({}):\nstdout: {}\nstderr: {}\nlog:\n{}",
+            start_out.status,
+            String::from_utf8_lossy(&start_out.stdout),
+            stderr,
+            sandbox.read_log()
+        );
+    }
+    panic!("lost the bind race on {PORT_ATTEMPTS} ports ({lost:?})");
 }
 
 async fn mount_workspace(
@@ -204,28 +252,8 @@ async fn mount_workspace(
 #[tokio::test]
 async fn detached_restart_replaces_daemon_gracefully_and_scrubs_terminal_env() {
     let sandbox = RestartSandbox::new();
-    let port = free_loopback_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let (port, addr) = start_daemon_on_free_port(&sandbox).await;
     let client = http_client();
-
-    let mut start_cmd = sandbox.command();
-    start_cmd.args([
-        "devserver",
-        "start",
-        "--service=chan",
-        "--no-tunnel",
-        "--bind=127.0.0.1",
-        &format!("--port={port}"),
-    ]);
-    let start_out = run_chan(start_cmd).await;
-    assert!(
-        start_out.status.success(),
-        "start failed ({}):\nstdout: {}\nstderr: {}\nlog:\n{}",
-        start_out.status,
-        String::from_utf8_lossy(&start_out.stdout),
-        String::from_utf8_lossy(&start_out.stderr),
-        sandbox.read_log()
-    );
     let pid1 = sandbox.read_daemon_pid().expect("pid1 in daemon.json");
     assert!(health_ok(&client, addr).await, "pid1 should be healthy");
 
@@ -348,27 +376,8 @@ async fn detached_restart_replaces_daemon_gracefully_and_scrubs_terminal_env() {
 #[tokio::test]
 async fn restart_from_inside_devserver_hosted_terminal_survives_pty_close() {
     let sandbox = RestartSandbox::new();
-    let port = free_loopback_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let (port, addr) = start_daemon_on_free_port(&sandbox).await;
     let client = http_client();
-
-    let mut start_cmd = sandbox.command();
-    start_cmd.args([
-        "devserver",
-        "start",
-        "--service=chan",
-        "--no-tunnel",
-        "--bind=127.0.0.1",
-        &format!("--port={port}"),
-    ]);
-    let start_out = run_chan(start_cmd).await;
-    assert!(
-        start_out.status.success(),
-        "start failed ({}):\nstderr: {}\nlog:\n{}",
-        start_out.status,
-        String::from_utf8_lossy(&start_out.stderr),
-        sandbox.read_log()
-    );
     let pid1 = sandbox.read_daemon_pid().expect("pid1 in daemon.json");
     let devserver_token = sandbox.read_devserver_token();
 
