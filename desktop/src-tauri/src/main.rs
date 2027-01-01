@@ -8927,6 +8927,17 @@ async fn run_mcp_proxy(socket: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("running MCP proxy: {e}"))
 }
 
+/// Internal devserver subcommands launched with `DETACHED_PROCESS` and
+/// file-backed stdio. Re-attaching them to the invoking shell's console would
+/// bind them to the caller's ConPTY so `ClosePseudoConsole` kills them mid-stop.
+#[cfg(any(windows, test))]
+fn is_detached_cli_subcommand(first_arg: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        first_arg.and_then(std::ffi::OsStr::to_str),
+        Some("__devserver-daemon" | "__restart-devserver")
+    )
+}
+
 /// Windows console attach for the `chan` / `cs` CLI dispatch.
 ///
 /// A release `chan-desktop.exe` is built `windows_subsystem = "windows"` (GUI
@@ -8939,7 +8950,8 @@ async fn run_mcp_proxy(socket: PathBuf) -> Result<(), String> {
 /// to it) is what routes the CLI output back to the terminal.
 ///
 /// Gated on the CLI invocation: a normal GUI launch (`argv[0]` stem
-/// "chan-desktop") returns early and stays console-free.
+/// "chan-desktop") returns early and stays console-free, and detached internal
+/// devserver helpers stay detached so ConPTY teardown cannot kill them.
 #[cfg(windows)]
 fn attach_parent_console_for_cli() {
     let arg0 = chan_shell::invoked_arg0();
@@ -8948,6 +8960,9 @@ fn attach_parent_console_for_cli() {
         && !chan::invoked_as_opener(&arg0)
         && !chan::term::invoked_as_term(&arg0)
     {
+        return;
+    }
+    if is_detached_cli_subcommand(std::env::args_os().nth(1).as_deref()) {
         return;
     }
     win_console::attach_parent();
@@ -18881,6 +18896,26 @@ mod tests {
             attach.contains("!chan::term::invoked_as_term(&arg0)"),
             "chan-term reattaches it too, for its help and its usage errors"
         );
+        assert!(
+            attach.contains("is_detached_cli_subcommand("),
+            "detached devserver helpers must never reattach to the parent ConPTY"
+        );
+    }
+
+    #[test]
+    fn detached_devserver_helpers_skip_parent_console_attach() {
+        for sub in ["__devserver-daemon", "__restart-devserver"] {
+            assert!(
+                is_detached_cli_subcommand(Some(OsStr::new(sub))),
+                "{sub} must stay detached from the parent console"
+            );
+        }
+        for sub in [None, Some("devserver"), Some("serve"), Some("--version")] {
+            assert!(
+                !is_detached_cli_subcommand(sub.map(OsStr::new)),
+                "{sub:?} should attach the parent console for interactive CLI output"
+            );
+        }
     }
 
     /// A desktop a `chan-term` started opens that terminal in the boot, after
