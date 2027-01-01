@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -340,12 +341,10 @@ fn child_process_running(pid: u32) -> bool {
     rustix::process::test_kill_process(pid).is_ok()
 }
 
-/// Non-Unix: no `/proc` and no `rustix::process`, and the systemd-only
-/// drain path that consumes this can never run here. Rather than fabricate
-/// a death confirmation (or pull in a platform subsystem for an unreachable
-/// verification), report the pid as still running: a hypothetical direct
-/// drain call sees its children as `lingering` -- unconfirmed -- which is
-/// the honest answer on a target with no probe.
+/// Non-Unix direct-PTY fallback: sidecar sessions on Windows verify exit
+/// through `Exit` acknowledgement plus `process_exit_confirmed`, while direct
+/// non-Unix PTYs without a kernel PID probe report as unconfirmed (`true`)
+/// rather than fabricating death.
 #[cfg(not(unix))]
 fn child_process_running(_pid: u32) -> bool {
     true
@@ -670,6 +669,10 @@ pub struct WorkspaceHost {
     /// [`install_terminal_sidecar_launcher`](Self::install_terminal_sidecar_launcher)).
     /// Set only by a non-systemd devserver opted into sidecar parking.
     terminal_sidecar_launcher: OnceLock<Arc<dyn SidecarLauncher>>,
+    /// Set by [`drain_terminal_sessions_for_shutdown`](Self::drain_terminal_sessions_for_shutdown)
+    /// so any tenant mounting concurrently during destructive shutdown inherits
+    /// the drain fence immediately.
+    shutdown_draining: std::sync::atomic::AtomicBool,
     /// Route prefix of this library's shared terminal tenant -- the one
     /// standalone-terminal tenant mounted via [`open_terminal_session`](
     /// Self::open_terminal_session) that every terminal window attaches to.
@@ -1818,6 +1821,7 @@ impl WorkspaceHost {
             #[cfg(target_os = "linux")]
             terminal_fd_parker: OnceLock::new(),
             terminal_sidecar_launcher: OnceLock::new(),
+            shutdown_draining: std::sync::atomic::AtomicBool::new(false),
             terminal_tenant_prefix: OnceLock::new(),
             last_routed_standalone: Mutex::new(None),
             control_tenants: RwLock::new(HashMap::new()),
@@ -3714,10 +3718,12 @@ impl WorkspaceHost {
     }
 
     /// Remove dangling standalone terminal windows whose sidecar PTY could not
-    /// be restored. Workspace windows are left intact.
+    /// be restored, ONLY when no restored, pending, or newly created session
+    /// still belongs to that window. Workspace windows are left intact.
     pub fn cleanup_skipped_sidecar_sessions(
         &self,
         skipped_sessions: &[SidecarSkippedSession],
+        pending_window_ids: &HashSet<String>,
     ) -> Vec<String> {
         let Some(registry) = self.window_registry() else {
             return Vec::new();
@@ -3729,6 +3735,23 @@ impl WorkspaceHost {
                 continue;
             };
             if !seen.insert(window_id.to_string()) {
+                continue;
+            }
+            if pending_window_ids.contains(window_id) {
+                continue;
+            }
+            // Check every mounted workspace for any surviving sibling session
+            // in this window (for example a second tab in a multi-tab
+            // standalone window, or a newly adopted replacement incarnation).
+            let has_survivor = self.workspaces.read().is_ok_and(|workspaces| {
+                workspaces.values().any(|runtime| {
+                    runtime
+                        .artifacts
+                        .terminal_sessions
+                        .has_live_session_for_window(window_id)
+                })
+            });
+            if has_survivor {
                 continue;
             }
             registry.defer_missing_native_terminal(window_id, Some(&skipped.session_id));
@@ -3745,24 +3768,73 @@ impl WorkspaceHost {
 
     /// Explicitly end every terminal session in every tenant and wait,
     /// bounded, until each child process is observably dead. Backs the
-    /// devserver drain endpoint (`chan devserver stop` / `chan devserver
-    /// restart --force`): the response must not claim completion before the
-    /// children are gone, HUP-immune ones included.
+    /// standalone devserver drain endpoint (`POST /api/devserver/terminal-sessions/drain`):
+    /// uses a temporary admission fence during the drain and releases it on
+    /// return so a still-running server (for example if a subsequent supervisor
+    /// stop fails) remains able to create new terminals.
     pub async fn drain_terminal_sessions(&self) -> TerminalDrainOutcome {
-        self.drain_terminal_sessions_with(child_process_running, Duration::from_secs(5))
+        self.drain_terminal_sessions_inner(child_process_running, Duration::from_secs(5), false)
+            .await
+    }
+
+    /// Destructive shutdown terminal drain: latches host-wide shutdown
+    /// admission fencing permanently (including late-mounting tenants), waits
+    /// for in-flight spawns/replacements to settle, closes every terminal
+    /// session, and verifies both child and shim retirement.
+    pub async fn drain_terminal_sessions_for_shutdown(&self) -> TerminalDrainOutcome {
+        self.drain_terminal_sessions_inner(child_process_running, Duration::from_secs(5), true)
             .await
     }
 
     /// Liveness- and deadline-injectable body of
     /// [`drain_terminal_sessions`](Self::drain_terminal_sessions), so tests
     /// can force the lingering arm without an unkillable process.
+    #[cfg(all(test, target_os = "linux"))]
     async fn drain_terminal_sessions_with(
         &self,
         alive: impl Fn(u32) -> bool,
         wait: Duration,
     ) -> TerminalDrainOutcome {
+        self.drain_terminal_sessions_inner(alive, wait, false).await
+    }
+
+    async fn drain_terminal_sessions_inner(
+        &self,
+        alive: impl Fn(u32) -> bool,
+        wait: Duration,
+        permanent_shutdown: bool,
+    ) -> TerminalDrainOutcome {
+        if permanent_shutdown {
+            self.shutdown_draining.store(true, Ordering::Release);
+        }
+        // Snapshot mounted registries and fence them before waiting for any
+        // in-flight spawns/replacements that started before the fence.
+        let initial_registries = {
+            let Ok(workspaces) = self.workspaces.read() else {
+                return TerminalDrainOutcome::default();
+            };
+            let registries: Vec<_> = workspaces
+                .values()
+                .map(|runtime| runtime.artifacts.terminal_sessions.clone())
+                .collect();
+            for registry in &registries {
+                registry.fence_drain();
+            }
+            registries
+        };
+        for registry in &initial_registries {
+            registry.wait_in_flight_spawns(Duration::from_secs(2));
+        }
+
+        // Re-snapshot after waiting so any tenant that mounted right before
+        // `shutdown_draining` is also fenced and drained.
         let (registries, mut pids, mut sidecars) = {
             let Ok(workspaces) = self.workspaces.read() else {
+                if !permanent_shutdown {
+                    for registry in &initial_registries {
+                        registry.unfence_drain();
+                    }
+                }
                 return TerminalDrainOutcome::default();
             };
             let registries: Vec<_> = workspaces
@@ -3776,33 +3848,46 @@ impl WorkspaceHost {
                 .iter()
                 .flat_map(|registry| registry.live_child_pids())
                 .collect();
-            let sidecars: Vec<(u32, u64, Arc<std::sync::atomic::AtomicBool>)> = registries
+            let sidecars: Vec<_> = registries
                 .iter()
                 .flat_map(|registry| registry.live_sidecar_handles())
                 .collect();
             (registries, pids, sidecars)
         };
         let mut closed = 0;
-        for registry in registries {
+        for registry in &registries {
             closed += registry.close_all(CloseReason::Shutdown);
         }
         let total = pids.len() + sidecars.len();
         let deadline = std::time::Instant::now() + wait;
         loop {
             pids.retain(|pid| alive(*pid));
-            sidecars.retain(|(shim_pid, creation_time, retired)| {
-                let exit_seen = retired.load(std::sync::atomic::Ordering::Acquire);
-                let gone =
-                    chan_workspace::daemon_lock::process_exit_confirmed(*shim_pid, *creation_time);
-                !(exit_seen && gone)
+            sidecars.retain(|handle| {
+                let exit_seen = handle.retired.load(Ordering::Acquire);
+                let shim_gone = chan_workspace::daemon_lock::process_exit_confirmed(
+                    handle.shim_pid,
+                    handle.shim_creation_time,
+                );
+                let child_gone = handle.child_pid.is_none_or(|pid| {
+                    chan_workspace::daemon_lock::process_exit_confirmed(
+                        pid,
+                        handle.child_creation_time,
+                    )
+                });
+                !(exit_seen && shim_gone && child_gone)
             });
             if (pids.is_empty() && sidecars.is_empty()) || std::time::Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        if !permanent_shutdown {
+            for registry in &registries {
+                registry.unfence_drain();
+            }
+        }
         let mut lingering = pids;
-        lingering.extend(sidecars.into_iter().map(|(shim_pid, _, _)| shim_pid));
+        lingering.extend(sidecars.into_iter().map(|handle| handle.shim_pid));
         TerminalDrainOutcome {
             closed,
             dead: total.saturating_sub(lingering.len()),
@@ -6739,6 +6824,9 @@ impl WorkspaceHost {
             artifacts
                 .terminal_sessions
                 .install_sidecar_launcher(prefix.to_string(), launcher.clone());
+        }
+        if self.shutdown_draining.load(Ordering::Acquire) {
+            artifacts.terminal_sessions.fence_drain();
         }
     }
 
@@ -22556,5 +22644,182 @@ pub(crate) mod tests {
         );
         control0_sessions.close_all(CloseReason::Shutdown);
         let _ = host.close_terminal_tenant("/control-0").await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_skipped_sidecar_sessions_preserves_window_with_live_or_pending_sibling() {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(registry.clone(), "local".into());
+
+        host.open_terminal_session_with_command(serve_config("/api/terminal"), None, None)
+            .await
+            .expect("mount /api/terminal");
+        let win_id = registry.create_throwaway_terminal().window_id;
+        let sessions = terminal_sessions_for(&host, "/api/terminal");
+        let sibling = sessions
+            .create(CreateOptions {
+                size: PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: Some("live-sibling".into()),
+                tab_group: None,
+                window_id: Some(win_id.clone()),
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                profile: None,
+                env: Default::default(),
+            })
+            .expect("spawn live sibling tab");
+
+        let skipped = vec![SidecarSkippedSession {
+            tenant_prefix: "/api/terminal".into(),
+            session_id: "missing-tab".into(),
+            window_id: Some(win_id.clone()),
+            incarnation: "0000000000000001".into(),
+            reason: "dead shim".into(),
+        }];
+
+        // Live sibling in the same standalone window must keep the window alive.
+        let removed_with_live = host.cleanup_skipped_sidecar_sessions(&skipped, &HashSet::new());
+        assert!(removed_with_live.is_empty());
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == win_id));
+
+        // Close the live sibling, but keep the window marked pending -> still preserved.
+        assert!(sessions.close(sibling.id(), CloseReason::Explicit));
+        let mut pending = HashSet::new();
+        pending.insert(win_id.clone());
+        let removed_with_pending = host.cleanup_skipped_sidecar_sessions(&skipped, &pending);
+        assert!(removed_with_pending.is_empty());
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == win_id));
+
+        // With neither live nor pending siblings, the dangling standalone window is removed.
+        let removed = host.cleanup_skipped_sidecar_sessions(&skipped, &HashSet::new());
+        assert_eq!(removed.len(), 1);
+        assert!(!host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == win_id));
+    }
+
+    #[tokio::test]
+    async fn standalone_drain_unfences_registry_while_shutdown_drain_fences_existing_and_late_mounts(
+    ) {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+
+        host.open_terminal_session_with_command(serve_config("/api/terminal"), None, None)
+            .await
+            .expect("mount /api/terminal");
+        let sessions = terminal_sessions_for(&host, "/api/terminal");
+        let _first = sessions
+            .create(CreateOptions {
+                size: PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: None,
+                tab_group: None,
+                window_id: None,
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                profile: None,
+                env: Default::default(),
+            })
+            .expect("initial create");
+
+        // Standalone drain closes active sessions then lifts its temporary fence.
+        let outcome = host.drain_terminal_sessions().await;
+        assert_eq!(outcome.closed, 1);
+        let second = sessions
+            .create(CreateOptions {
+                size: PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: None,
+                tab_group: None,
+                window_id: None,
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                profile: None,
+                env: Default::default(),
+            })
+            .expect("registry must remain usable after standalone drain");
+        assert!(sessions.close(second.id(), CloseReason::Explicit));
+
+        // Destructive shutdown drain permanently fences existing AND late-mounted tenants.
+        let _shutdown_outcome = host.drain_terminal_sessions_for_shutdown().await;
+        let denied_existing = sessions.create(CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: None,
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        });
+        assert!(
+            matches!(
+                denied_existing,
+                Err(crate::terminal_sessions::CreateError::Closed)
+            ),
+            "existing tenant must stay fenced after shutdown drain"
+        );
+
+        host.open_terminal_session_with_command(serve_config("/late-control"), None, None)
+            .await
+            .expect("mount late tenant");
+        let late_sessions = terminal_sessions_for(&host, "/late-control");
+        let denied_late = late_sessions.create(CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: None,
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        });
+        assert!(
+            matches!(
+                denied_late,
+                Err(crate::terminal_sessions::CreateError::Closed)
+            ),
+            "late-mounting tenant must inherit shutdown drain fence"
+        );
     }
 }

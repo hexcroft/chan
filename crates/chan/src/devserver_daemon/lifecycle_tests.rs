@@ -3,13 +3,17 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type SignalHook = Box<dyn FnMut(u32)>;
+type SignalKindHook = Box<dyn FnMut(u32, bool)>;
+type DrainHook = Box<dyn FnMut(SocketAddr) -> bool>;
 type GracefulShutdownHook = Box<dyn FnMut(u32, SocketAddr) -> bool>;
 
 thread_local! {
     static SPAWN: RefCell<Option<Result<Child>>> = const { RefCell::new(None) };
     static SPAWN_RESTART: RefCell<Option<Result<Child>>> = const { RefCell::new(None) };
+    static DRAIN: RefCell<Option<DrainHook>> = const { RefCell::new(None) };
     static GRACEFUL_SHUTDOWN: RefCell<Option<GracefulShutdownHook>> = const { RefCell::new(None) };
     static SIGNAL: RefCell<Option<SignalHook>> = const { RefCell::new(None) };
+    static SIGNAL_KIND: RefCell<Option<SignalKindHook>> = const { RefCell::new(None) };
     static WAIT: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     static TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
     static GRACEFUL_TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
@@ -42,8 +46,10 @@ impl Drop for Hooks {
     fn drop(&mut self) {
         SPAWN.with(|hook| hook.borrow_mut().take());
         SPAWN_RESTART.with(|hook| hook.borrow_mut().take());
+        DRAIN.with(|hook| hook.borrow_mut().take());
         GRACEFUL_SHUTDOWN.with(|hook| hook.borrow_mut().take());
         SIGNAL.with(|hook| hook.borrow_mut().take());
+        SIGNAL_KIND.with(|hook| hook.borrow_mut().take());
         WAIT.with(|hook| hook.borrow_mut().take());
         TIMEOUT.with(|hook| hook.set(None));
         GRACEFUL_TIMEOUT.with(|hook| hook.set(None));
@@ -59,11 +65,26 @@ pub(super) fn spawn_restart() -> Option<Result<Child>> {
     SPAWN_RESTART.with(|hook| hook.borrow_mut().take())
 }
 
+pub(super) fn drain(addr: SocketAddr) -> Option<bool> {
+    DRAIN.with(|hook| hook.borrow_mut().as_mut().map(|cb| cb(addr)))
+}
+
 pub(super) fn graceful_shutdown(pid: u32, addr: SocketAddr) -> Option<bool> {
     GRACEFUL_SHUTDOWN.with(|hook| hook.borrow_mut().as_mut().map(|cb| cb(pid, addr)))
 }
 
-pub(super) fn signal(pid: u32) -> bool {
+pub(super) fn signal_with_kind(pid: u32, force_kill: bool) -> bool {
+    let handled = SIGNAL_KIND.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(pid, force_kill);
+            true
+        } else {
+            false
+        }
+    });
+    if handled {
+        return true;
+    }
     SIGNAL.with(|hook| {
         if let Some(hook) = hook.borrow_mut().as_mut() {
             hook(pid);
@@ -990,4 +1011,99 @@ mod linux_identity {
         assert!(read_daemon_record(&path).is_none());
         drop(takeover.borrow_mut().take());
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn warm_restart_without_force_refuses_signal_and_with_force_uses_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let _hooks = Hooks::new();
+    let lock = dir.path().join("daemon.lock");
+    let path = dir.path().join("daemon.json");
+    let holder = match DaemonLock::acquire(&lock, &path, "127.0.0.1:8787", false).unwrap() {
+        DaemonAcquire::Daemon(holder) => holder,
+        DaemonAcquire::Running(_) => panic!("private fixture lock is free"),
+    };
+    let holder_cell = Rc::new(RefCell::new(Some(holder)));
+    let recorded = Rc::new(RefCell::new(Vec::<(u32, bool)>::new()));
+
+    // Without --force, failed warm POST must bail without sending ANY signal.
+    let err = stop_daemon_with_mode(
+        &lock,
+        &path,
+        STOP_TIMEOUT,
+        StopMode::WarmRestart { force: false },
+    )
+    .await
+    .unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("live terminal sessions were left untouched"));
+    assert!(daemon_lock_held(&lock));
+
+    // With --force, failed warm POST must send crash-grade SIGKILL (force_kill == true).
+    let rec_clone = recorded.clone();
+    let hold_clone = holder_cell.clone();
+    SIGNAL_KIND.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |pid, force_kill| {
+            rec_clone.borrow_mut().push((pid, force_kill));
+            drop(hold_clone.borrow_mut().take());
+        }))
+    });
+    let stopped = stop_daemon_with_mode(
+        &lock,
+        &path,
+        STOP_TIMEOUT,
+        StopMode::WarmRestart { force: true },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
+    assert_eq!(*recorded.borrow(), vec![(std::process::id(), true)]);
+
+    // Destructive stop keeps graceful SIGTERM (force_kill == false).
+    let holder2 = match DaemonLock::acquire(&lock, &path, "127.0.0.1:8787", false).unwrap() {
+        DaemonAcquire::Daemon(holder) => holder,
+        DaemonAcquire::Running(_) => panic!("private fixture lock is free"),
+    };
+    *holder_cell.borrow_mut() = Some(holder2);
+    recorded.borrow_mut().clear();
+    let stopped = stop_daemon_with_mode(&lock, &path, STOP_TIMEOUT, StopMode::Destructive)
+        .await
+        .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
+    assert_eq!(*recorded.borrow(), vec![(std::process::id(), false)]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn destructive_stop_skips_shutdown_and_signal_when_replaced_during_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let _hooks = Hooks::new();
+    let lock = dir.path().join("daemon.lock");
+    let path = dir.path().join("daemon.json");
+    let _holder = match DaemonLock::acquire(&lock, &path, "127.0.0.1:8787", false).unwrap() {
+        DaemonAcquire::Daemon(holder) => holder,
+        DaemonAcquire::Running(_) => panic!("private fixture lock is free"),
+    };
+    let path_for_drain = path.clone();
+    DRAIN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_| {
+            // Simulate a newer daemon replacing the original record while
+            // `request_daemon_drain` was in flight.
+            let mut rec = read_daemon_record(&path_for_drain).expect("record");
+            rec.pid = rec.pid.saturating_add(1);
+            rec.started_at = "2099-01-01T00:00:00Z".into();
+            std::fs::write(&path_for_drain, serde_json::to_vec(&rec).unwrap()).unwrap();
+            true
+        }))
+    });
+    // Neither GRACEFUL_SHUTDOWN nor SIGNAL may fire on the replacement.
+    GRACEFUL_SHUTDOWN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|pid, addr| {
+            panic!("unexpected graceful shutdown to replacement pid={pid} addr={addr}")
+        }))
+    });
+    let stopped = stop_daemon_with_mode(&lock, &path, STOP_TIMEOUT, StopMode::Destructive)
+        .await
+        .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
 }

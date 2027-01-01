@@ -59,12 +59,15 @@ pub const ERR_BAD_FRAME: u16 = 5;
 pub const ERR_LAPPED: u16 = 6;
 pub const ERR_NOT_ATTACHED: u16 = 7;
 pub const ERR_IO: u16 = 8;
+pub const ERR_CLOSE_TIMEOUT: u16 = 9;
 
 /// Child exit status reported by `__pty-shim`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShimExit {
     pub code: Option<i32>,
     pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_name: Option<String>,
 }
 
 /// Frozen leading identity prefix of `0x01 Hello`.
@@ -99,6 +102,8 @@ pub struct HelloBody {
     pub alt_screen: bool,
     #[serde(default)]
     pub private_modes: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vt_tail: Vec<u8>,
     #[serde(default)]
     pub meta_json: String,
 }
@@ -151,7 +156,7 @@ pub enum ShimReady {
 /// All wire frames exchanged over the authenticated sidecar IPC stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarFrame {
-    Hello(HelloFrame),
+    Hello(Box<HelloFrame>),
     Attach {
         version: u16,
         epoch: u64,
@@ -166,6 +171,7 @@ pub enum SidecarFrame {
         lossy: bool,
         alt_screen: bool,
         private_modes: Vec<u16>,
+        vt_tail: Vec<u8>,
     },
     Output {
         pty_seq_start: u64,
@@ -213,6 +219,8 @@ struct ReplayEndWire {
     lossy: bool,
     alt_screen: bool,
     private_modes: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vt_tail: Vec<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -362,12 +370,14 @@ pub fn encode_frame(frame: &SidecarFrame) -> io::Result<Vec<u8>> {
             lossy,
             alt_screen,
             private_modes,
+            vt_tail,
         } => {
             let body = serde_json::to_vec(&ReplayEndWire {
                 pty_seq_end: *pty_seq_end,
                 lossy: *lossy,
                 alt_screen: *alt_screen,
                 private_modes: private_modes.clone(),
+                vt_tail: vt_tail.clone(),
             })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             (TAG_REPLAY_END, body)
@@ -496,7 +506,7 @@ pub fn decode_frame(tag: u8, payload: &[u8]) -> io::Result<SidecarFrame> {
                     "Hello meta_json exceeds MAX_META_JSON_BYTES",
                 ));
             }
-            Ok(SidecarFrame::Hello(HelloFrame { prefix, body }))
+            Ok(SidecarFrame::Hello(Box::new(HelloFrame { prefix, body })))
         }
         TAG_ATTACH => {
             let mut slice = payload;
@@ -537,6 +547,7 @@ pub fn decode_frame(tag: u8, payload: &[u8]) -> io::Result<SidecarFrame> {
                 lossy: wire.lossy,
                 alt_screen: wire.alt_screen,
                 private_modes: wire.private_modes,
+                vt_tail: wire.vt_tail,
             })
         }
         TAG_OUTPUT => {
@@ -714,6 +725,99 @@ pub async fn read_frame_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resul
     decode_frame(tag, &payload)
 }
 
+/// Cancel-safe incremental frame reader for use inside `tokio::select!`.
+///
+/// Unlike [`read_frame_async`], which performs two `read_exact` calls and
+/// discards buffered header/payload bytes if dropped mid-frame by another
+/// `select!` arm, `FrameReader` preserves partial header and payload bytes
+/// across cancellations and only awaits single `AsyncReadExt::read` calls
+/// (which are cancel-safe in Tokio).
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    header: [u8; 5],
+    header_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
+    payload_len: usize,
+    header_parsed: bool,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancel-safe read of the next raw `(tag, payload)` frame.
+    pub async fn read_raw<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        while self.header_read < 5 {
+            let n = reader.read(&mut self.header[self.header_read..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF while reading sidecar frame header",
+                ));
+            }
+            self.header_read += n;
+        }
+        if !self.header_parsed {
+            let len = u32::from_le_bytes([
+                self.header[1],
+                self.header[2],
+                self.header[3],
+                self.header[4],
+            ]) as usize;
+            if len > MAX_FRAME_BYTES {
+                self.reset();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "sidecar frame length {len} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+                    ),
+                ));
+            }
+            self.payload_len = len;
+            self.payload = vec![0u8; len];
+            self.header_parsed = true;
+        }
+        while self.payload_read < self.payload_len {
+            let n = reader
+                .read(&mut self.payload[self.payload_read..self.payload_len])
+                .await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF while reading sidecar frame payload",
+                ));
+            }
+            self.payload_read += n;
+        }
+        let tag = self.header[0];
+        let payload = std::mem::take(&mut self.payload);
+        self.reset();
+        Ok((tag, payload))
+    }
+
+    /// Cancel-safe read and decode of the next [`SidecarFrame`].
+    pub async fn read_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<SidecarFrame> {
+        let (tag, payload) = self.read_raw(reader).await?;
+        decode_frame(tag, &payload)
+    }
+
+    fn reset(&mut self) {
+        self.header_read = 0;
+        self.payload_read = 0;
+        self.payload_len = 0;
+        self.header_parsed = false;
+        self.payload.clear();
+    }
+}
+
 /// Write a bounded length-prefixed JSON bootstrap message (`u32 le len` + JSON).
 pub fn write_bootstrap_json<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     let json =
@@ -776,6 +880,7 @@ mod tests {
                 echo: Some(false),
                 alt_screen: false,
                 private_modes: vec![2004],
+                vt_tail: Vec::new(),
                 meta_json: r#"{"ok":true}"#.into(),
             },
         }
@@ -784,7 +889,7 @@ mod tests {
     #[tokio::test]
     async fn every_frame_round_trips_over_async_stream() {
         let frames = vec![
-            SidecarFrame::Hello(sample_hello()),
+            SidecarFrame::Hello(Box::new(sample_hello())),
             SidecarFrame::Attach {
                 version: SIDECAR_PROTOCOL_VERSION,
                 epoch: 7,
@@ -799,6 +904,7 @@ mod tests {
                 lossy: true,
                 alt_screen: true,
                 private_modes: vec![1, 1000, 2004],
+                vt_tail: b"\x1b[?20".to_vec(),
             },
             SidecarFrame::Output {
                 pty_seq_start: 140,
@@ -834,6 +940,7 @@ mod tests {
             SidecarFrame::Exit(ShimExit {
                 code: Some(0),
                 signal: None,
+                signal_name: None,
             }),
             SidecarFrame::Error {
                 code: ERR_STALE_EPOCH,
@@ -856,7 +963,7 @@ mod tests {
     fn frozen_hello_prefix_decodes_even_with_future_version_body() {
         let mut hello = sample_hello();
         hello.prefix.version = 2;
-        let encoded = encode_frame(&SidecarFrame::Hello(hello.clone())).unwrap();
+        let encoded = encode_frame(&SidecarFrame::Hello(Box::new(hello.clone()))).unwrap();
         // Replace trailing JSON body with opaque v2 bytes; frozen prefix must still decode.
         let payload = &encoded[5..];
         let (prefix, rest) = decode_hello_prefix(payload).unwrap();
@@ -931,5 +1038,58 @@ mod tests {
         let oversized_len = ((MAX_BOOTSTRAP_BYTES as u32) + 1).to_le_bytes();
         let err = read_bootstrap_json::<_, SpawnSpec>(&mut oversized_len.as_slice()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_is_cancel_safe_across_partial_header_and_body() {
+        let frames = vec![
+            SidecarFrame::Input(b"hello world 0123456789".to_vec()),
+            SidecarFrame::Detach,
+            SidecarFrame::Resize {
+                rows: 40,
+                cols: 120,
+                px_w: 960,
+                px_h: 640,
+            },
+            SidecarFrame::Output {
+                pty_seq_start: 42,
+                bytes: vec![b'X'; 257],
+            },
+            SidecarFrame::DetachAck,
+        ];
+        let mut wire = Vec::new();
+        for frame in &frames {
+            wire.extend_from_slice(&encode_frame(frame).unwrap());
+        }
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let trickle = tokio::spawn(async move {
+            // Dribble 1 byte at a time with yields so every single header and
+            // body byte forces partial reads and select! cancellations.
+            for chunk in wire.chunks(1) {
+                writer.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut frame_reader = FrameReader::new();
+        let mut decoded = Vec::new();
+        let mut cancellations = 0usize;
+        while decoded.len() < frames.len() {
+            tokio::select! {
+                res = frame_reader.read_frame(&mut reader) => {
+                    decoded.push(res.expect("cancel-safe frame decode"));
+                }
+                _ = tokio::task::yield_now() => {
+                    cancellations += 1;
+                }
+            }
+        }
+        trickle.await.unwrap();
+        assert!(
+            cancellations > 0,
+            "expected select! to cancel mid-frame reads"
+        );
+        assert_eq!(decoded, frames);
     }
 }

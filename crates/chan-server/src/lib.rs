@@ -135,10 +135,11 @@ pub use chan_library::{
     WorkspaceStatus, CONNECTION_SAMPLE_CAP, WIREGUARD_NOT_OFFERED,
 };
 pub use devserver::{
-    persisted_devserver_port, persisted_devserver_token, rotate_persisted_devserver_token,
-    run_devserver, spawn_root_health_probe, sweep_orphaned_sidecars_for_stop, DevserverConfig,
-    DevserverTunnel, DevserverWireguard, SidecarConfig, DEVSERVER_TOKEN_MARKER,
-    DEVSERVER_TOKEN_MAX_AGE_SECS, ROOT_HEALTH_PROBE_INTERVAL, WORKSPACE_MOUNT_TIMEOUT,
+    persisted_devserver_port, persisted_devserver_token, read_sidecar_owner_epoch,
+    rotate_persisted_devserver_token, run_devserver, spawn_root_health_probe,
+    sweep_orphaned_sidecars_for_stop, DevserverConfig, DevserverTunnel, DevserverWireguard,
+    SidecarConfig, DEVSERVER_TOKEN_MARKER, DEVSERVER_TOKEN_MAX_AGE_SECS,
+    ROOT_HEALTH_PROBE_INTERVAL, WORKSPACE_MOUNT_TIMEOUT,
 };
 pub use devserver_gateway::{EnrolledIngress, EnrolledWireguard, PersistedGatewayEnrollment};
 pub use error::{mount_timed_out, Error, WORKSPACE_OPEN_ELSEWHERE, WORKSPACE_STILL_RELEASING};

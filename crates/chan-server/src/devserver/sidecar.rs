@@ -6,12 +6,12 @@
 //! engages on foreground `chan devserver run`, standalone `chan serve`, or
 //! `chan-desktop` local mode.
 //!
-//! Lock hierarchy (H2):
+//! Lock hierarchy:
 //! `HomeWriterGuard` (shared) -> `daemon.lock` (`--service=chan` only) ->
 //! `sidecar-owner.lock` (exclusive) -> durable monotonic `controller_epoch`
 //! persisted in `sidecar-owner.json` BEFORE taking over or spawning any shim.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,12 +27,14 @@ use chan_library::terminal_sessions::{
     SidecarSessionImport, SidecarSessionRecord, SidecarSkippedSession, SidecarSpawnRequest,
 };
 use chan_workspace::daemon_lock::current_boot_id;
+use chan_workspace::home_writer_guard::HomeWriterGuard;
 use serde::{Deserialize, Serialize};
 
 use super::DevserverState;
 use crate::pty_shim::{
     allocate_incarnation_endpoint, connect_and_attach_blocking, default_runtime_dir,
     enumerate_live_endpoints, probe_and_close_endpoint, probe_endpoint_hello, spawn_shim_process,
+    HelloProbe,
 };
 use crate::WorkspaceHost;
 
@@ -78,7 +80,15 @@ struct SidecarRestartManifest {
     controller_epoch: u64,
     #[serde(default)]
     sealed: bool,
+    /// Durable per-session committed winner (`"{tenant_prefix}\0{session_id}" -> incarnation`)
+    /// written before an in-place replacement retires its predecessor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    committed_incarnations: BTreeMap<String, String>,
     sessions: Vec<SidecarSessionRecord>,
+}
+
+fn committed_session_key(tenant_prefix: &str, session_id: &str) -> String {
+    format!("{tenant_prefix}\0{session_id}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +100,7 @@ enum ParkerPhase {
 
 /// Exclusive per-`CHAN_HOME` ownership lock (`$CHAN_HOME/devserver/sidecar-owner.lock`)
 /// serializing sidecar controller takeover, continuous manifest writes, and
-/// wedged-daemon fallback sweeps (H2).
+/// wedged-daemon fallback sweeps.
 pub(crate) struct SidecarOwnerLock {
     file: File,
 }
@@ -145,7 +155,7 @@ impl SidecarOwnerLock {
 
     /// Try to acquire an EXISTING `sidecar-owner.lock` WITHOUT creating it
     /// (preserving read-only `HomeWriterGuard` stop exemption and preventing
-    /// a `stop` sweep from creating an owner anchor, H2).
+    /// a `stop` sweep from creating an owner anchor).
     fn try_acquire_existing(lock_path: &Path) -> Result<Option<Self>> {
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -202,19 +212,48 @@ fn manifest_path_in(chan_home: &Path) -> PathBuf {
     chan_home.join("devserver").join("sidecar-restart.json")
 }
 
-fn read_controller_epoch(state_path: &Path) -> u64 {
-    std::fs::read(state_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<OwnerState>(&bytes).ok())
-        .map(|s| s.controller_epoch)
-        .unwrap_or(0)
+/// Strictly read the durable `controller_epoch` from `sidecar-owner.json`.
+///
+/// Only a missing file (`NotFound`) yields `Ok(None)`. Any read error, corrupt
+/// JSON, or unsupported `version` fails closed so a damaged owner file can
+/// never roll the epoch backwards and cause live shims to reject takeover.
+fn read_controller_epoch_strict(state_path: &Path) -> Result<Option<u64>> {
+    let bytes = match std::fs::read(state_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", state_path.display()));
+        }
+    };
+    let state: OwnerState = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing corrupt owner state {}", state_path.display()))?;
+    if state.version != OWNER_STATE_VERSION {
+        bail!(
+            "unsupported sidecar owner state version {} in {} (expected {OWNER_STATE_VERSION})",
+            state.version,
+            state_path.display()
+        );
+    }
+    Ok(Some(state.controller_epoch))
 }
 
 /// Atomically advance and persist the durable monotonic `controller_epoch`
-/// while holding `SidecarOwnerLock` (H2).
-fn bump_controller_epoch(state_path: &Path, _lock: &SidecarOwnerLock) -> Result<u64> {
-    let prev = read_controller_epoch(state_path);
-    let next = prev.saturating_add(1).max(1);
+/// while holding `SidecarOwnerLock`. Seeds the floor from `manifest_floor`
+/// (from `sidecar-restart.json` if present) and rejects `u64::MAX` overflow.
+fn bump_controller_epoch(
+    state_path: &Path,
+    manifest_floor: u64,
+    _lock: &SidecarOwnerLock,
+) -> Result<u64> {
+    let prev = read_controller_epoch_strict(state_path)?
+        .unwrap_or(0)
+        .max(manifest_floor);
+    let next = prev.checked_add(1).ok_or_else(|| {
+        anyhow::anyhow!(
+            "sidecar controller_epoch overflow in {}",
+            state_path.display()
+        )
+    })?;
     let state = OwnerState {
         version: OWNER_STATE_VERSION,
         controller_epoch: next,
@@ -244,6 +283,11 @@ struct ParkerShared {
     /// Incarnations closed/retired locally, excluded immediately from any
     /// manifest write without needing a registry lock on the closing thread.
     closed_incarnations: Mutex<HashSet<String>>,
+    /// Durable per-session committed incarnation markers (`"{prefix}\0{sid}" -> incarnation`).
+    committed_incarnations: Mutex<BTreeMap<String, String>>,
+    /// Background failed-spawn cleanup tasks tracked so `SidecarParker` awaits
+    /// or cancels them before releasing `SidecarOwnerLock`.
+    cleanup_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Immediate rewrite requested (on session close) vs debounced metadata
     /// rewrite.
     urgent: AtomicBool,
@@ -283,28 +327,62 @@ impl ParkerShared {
             let _ = std::fs::remove_file(&self.manifest_path);
             return Ok(());
         }
+        let mut committed = self
+            .committed_incarnations
+            .lock()
+            .expect("sidecar committed map poisoned")
+            .clone();
+        for rec in &entries {
+            committed
+                .entry(committed_session_key(
+                    &rec.meta.tenant_prefix,
+                    &rec.meta.session_id,
+                ))
+                .or_insert_with(|| rec.incarnation.clone());
+        }
         let manifest = SidecarRestartManifest {
             version: MANIFEST_VERSION,
             library_id: self.library_id.clone(),
             boot_id: current_boot_id(),
             controller_epoch: self.controller_epoch,
             sealed: **phase == ParkerPhase::Sealed,
+            committed_incarnations: committed,
             sessions: entries,
         };
         write_json_atomic(&self.manifest_path, &manifest)
     }
 
-    fn write_if_active(&self) {
+    fn write_if_active(&self) -> Result<()> {
         if self.sealing.load(Ordering::SeqCst) {
-            return;
+            return Ok(());
         }
         let phase = self.phase.lock().expect("sidecar parker poisoned");
         if *phase != ParkerPhase::Active || self.sealing.load(Ordering::SeqCst) {
-            return;
+            return Ok(());
         }
         let entries = self.snapshot_live_records(false);
-        if let Err(err) = self.write_entries_locked(&phase, entries) {
-            tracing::warn!(%err, "sidecar manifest rewrite failed");
+        self.write_entries_locked(&phase, entries)
+    }
+
+    fn track_cleanup(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self
+            .cleanup_tasks
+            .lock()
+            .expect("sidecar cleanup tasks poisoned");
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle);
+    }
+
+    async fn drain_cleanup_tasks(&self) {
+        let tasks = {
+            let mut guard = self
+                .cleanup_tasks
+                .lock()
+                .expect("sidecar cleanup tasks poisoned");
+            std::mem::take(&mut *guard)
+        };
+        for task in tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
     }
 }
@@ -386,14 +464,18 @@ impl SidecarLauncher for ParkerLauncher {
                 Ok(conn)
             }
             Err(err) => {
-                // Best-effort cleanup of the newly spawned shim if attach failed.
+                // Tracked cleanup of the newly spawned shim if attach failed so
+                // it finishes before `SidecarOwnerLock` is released.
                 let rt = self.rt_handle.clone();
                 let ep = endpoint.clone();
                 let lib = self.library_id.clone();
                 let inc = incarnation.clone();
-                rt.spawn(async move {
+                let handle = rt.spawn(async move {
                     let _ = probe_and_close_endpoint(&ep, &lib, Some(&inc), CLOSE_GRACE_MS).await;
                 });
+                if let Some(shared) = self.shared.upgrade() {
+                    shared.track_cleanup(handle);
+                }
                 Err(err)
             }
         }
@@ -414,16 +496,26 @@ impl SidecarLauncher for ParkerLauncher {
         )
     }
 
-    fn on_session_committed(&self, _record: SidecarSessionRecord) {
+    fn on_session_committed(&self, record: SidecarSessionRecord) -> Result<()> {
         let Some(shared) = self.shared.upgrade() else {
-            return;
+            return Ok(());
         };
+        {
+            shared
+                .committed_incarnations
+                .lock()
+                .expect("sidecar committed map poisoned")
+                .insert(
+                    committed_session_key(&record.meta.tenant_prefix, &record.meta.session_id),
+                    record.incarnation,
+                );
+        }
         // Synchronous additive manifest write when Active so a newly created
-        // terminal is durable before create returns (crash parity). During
-        // boot (Disabled), leave the inherited manifest untouched until
-        // activate() writes the full reconciled set; crash-lagged boot spawns
-        // remain discoverable via live endpoint scan + Hello.meta_json.
-        shared.write_if_active();
+        // or replaced terminal is durably committed before reporting success
+        // or retiring a predecessor. During boot (Disabled), leave the
+        // inherited manifest untouched until activate() writes the reconciled
+        // set; boot-time spawns stay discoverable via live endpoint scan.
+        shared.write_if_active()
     }
 
     fn on_session_metadata_changed(&self, _incarnation: &str) {
@@ -441,6 +533,19 @@ impl SidecarLauncher for ParkerLauncher {
                 .insert(incarnation.to_string());
             shared.urgent.store(true, Ordering::Release);
             shared.dirty.notify_one();
+        }
+    }
+
+    fn close_orphaned_endpoint(&self, endpoint: &str, incarnation: &str) {
+        let rt = self.rt_handle.clone();
+        let ep = endpoint.to_string();
+        let lib = self.library_id.clone();
+        let inc = incarnation.to_string();
+        let handle = rt.spawn(async move {
+            let _ = probe_and_close_endpoint(&ep, &lib, Some(&inc), CLOSE_GRACE_MS).await;
+        });
+        if let Some(shared) = self.shared.upgrade() {
+            shared.track_cleanup(handle);
         }
     }
 }
@@ -472,9 +577,15 @@ impl SidecarParker {
         let runtime_dir = config.resolved_runtime_dir();
         let rt_handle = tokio::runtime::Handle::current();
 
+        let manifest_for_floor = manifest_path.clone();
         let (owner_lock, controller_epoch) = tokio::task::spawn_blocking(move || -> Result<_> {
             let lock = SidecarOwnerLock::acquire(&lock_path, OWNER_LOCK_WAIT)?;
-            let epoch = bump_controller_epoch(&state_path, &lock)?;
+            let manifest_floor = std::fs::read(&manifest_for_floor)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<SidecarRestartManifest>(&bytes).ok())
+                .map(|m| m.controller_epoch)
+                .unwrap_or(0);
+            let epoch = bump_controller_epoch(&state_path, manifest_floor, &lock)?;
             Ok((lock, epoch))
         })
         .await
@@ -488,6 +599,8 @@ impl SidecarParker {
             phase: Mutex::new(ParkerPhase::Disabled),
             sealing: AtomicBool::new(false),
             closed_incarnations: Mutex::new(HashSet::new()),
+            committed_incarnations: Mutex::new(BTreeMap::new()),
+            cleanup_tasks: Mutex::new(Vec::new()),
             urgent: AtomicBool::new(false),
             dirty: tokio::sync::Notify::new(),
         });
@@ -511,20 +624,16 @@ impl SidecarParker {
                 }
                 let shared = writer_shared.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    shared.write_if_active();
+                    if let Err(err) = shared.write_if_active() {
+                        tracing::warn!(%err, "sidecar manifest rewrite failed");
+                    }
                 })
                 .await;
             }
         });
 
-        let restore = StartupRestore::take(
-            manifest_path,
-            runtime_dir,
-            library_id,
-            launcher.clone(),
-            rt_handle,
-        )
-        .await;
+        let restore =
+            StartupRestore::take(manifest_path, runtime_dir, library_id, launcher.clone()).await;
         Ok((
             Self {
                 shared,
@@ -545,7 +654,9 @@ impl SidecarParker {
                 *phase = ParkerPhase::Active;
             }
         }
-        self.shared.write_if_active();
+        if let Err(err) = self.shared.write_if_active() {
+            tracing::warn!(%err, "sidecar manifest activation write failed");
+        }
     }
 
     /// Warm restart handover: detach every live sidecar session (sending
@@ -582,39 +693,51 @@ impl SidecarParker {
         count
     }
 
-    /// Stop background writer and release `SidecarOwnerLock` so a replacement
-    /// devserver can take ownership cleanly.
+    /// Stop background writer, finish any outstanding cleanup closes, and
+    /// release `SidecarOwnerLock` so a replacement devserver can take
+    /// ownership cleanly.
     pub(crate) async fn stop(mut self) {
         self.writer.abort();
         let _ = self.writer.await;
+        self.shared.drain_cleanup_tasks().await;
         let _ = self.launcher;
         drop(self.owner_lock.take());
     }
 
     /// Destructive shutdown (`stop`, `SIGTERM`, Ctrl-C, `--kill-sessions`):
-    /// seal against new writes, remove `sidecar-restart.json`, stop writer,
-    /// and release `SidecarOwnerLock`.
-    pub(crate) async fn clear_manifest_and_stop(mut self) {
+    /// seal against new writes, remove `sidecar-restart.json` ONLY when
+    /// `drain_complete` confirmed every live and pending session closed (and
+    /// the parker was Active), finish cleanup closes, and release
+    /// `SidecarOwnerLock`.
+    pub(crate) async fn clear_manifest_and_stop(mut self, drain_complete: bool) {
         self.shared.sealing.store(true, Ordering::SeqCst);
         {
             let mut phase = self.shared.phase.lock().expect("sidecar parker poisoned");
+            // Only remove the manifest when drain confirmed all sessions closed
+            // and the parker was Active (or early shutdown explicitly drained
+            // all pending inherited sessions too).
+            let was_active = *phase == ParkerPhase::Active;
             *phase = ParkerPhase::Sealed;
-            let _ = std::fs::remove_file(&self.shared.manifest_path);
+            if drain_complete && was_active {
+                let _ = std::fs::remove_file(&self.shared.manifest_path);
+            }
         }
         self.writer.abort();
         let _ = self.writer.await;
+        self.shared.drain_cleanup_tasks().await;
         let _ = self.launcher;
         drop(self.owner_lock.take());
     }
 }
 
 // ---------------------------------------------------------------------------
-// StartupRestore: manifest + live endpoint discovery + H2 same-session winner
+// StartupRestore: manifest + live endpoint discovery + same-session winner
 // ---------------------------------------------------------------------------
 
 struct PendingCandidate {
     record: SidecarSessionRecord,
     hello: HelloFrame,
+    committed_winner: bool,
     from_manifest: bool,
     sealed_manifest: bool,
     since_pty_seq: u64,
@@ -626,13 +749,16 @@ pub(crate) struct StartupRestore {
     manifest_path: PathBuf,
     library_id: String,
     launcher: Arc<dyn SidecarLauncher>,
-    rt_handle: tokio::runtime::Handle,
     pending: Vec<PendingCandidate>,
     skipped: Vec<String>,
     skipped_sessions: Vec<SidecarSkippedSession>,
-    /// Live shims owned by our `library_id` that must be closed in `apply()`
-    /// (endpoint, optional expected incarnation).
+    /// Confirmed duplicate/unparseable live shims owned by our `library_id`
+    /// that must be closed in `apply()`.
     endpoints_to_close: Vec<(String, Option<String>)>,
+    /// Whether any live session belonging to our library was skipped for a
+    /// transient/version-skew reason and intentionally left detached (in which
+    /// case `apply()` preserves `sidecar-restart.json` when `restored == 0`).
+    retained_unresolved: bool,
     remove_stale_manifest: bool,
     restored: usize,
 }
@@ -643,12 +769,12 @@ impl StartupRestore {
         runtime_dir: PathBuf,
         library_id: String,
         launcher: Arc<dyn SidecarLauncher>,
-        rt_handle: tokio::runtime::Handle,
     ) -> Self {
         let local_boot = current_boot_id();
         let mut skipped = Vec::new();
         let mut skipped_sessions = Vec::new();
         let mut endpoints_to_close: Vec<(String, Option<String>)> = Vec::new();
+        let mut retained_unresolved = false;
         let mut remove_stale_manifest = false;
 
         // 1. Read optional sidecar-restart.json (if matching version & library).
@@ -658,8 +784,10 @@ impl StartupRestore {
 
         let mut manifest_by_endpoint: HashMap<String, (SidecarSessionRecord, bool)> =
             HashMap::new();
+        let mut committed_incarnations: BTreeMap<String, String> = BTreeMap::new();
         if let Some(manifest) = raw_manifest {
             if manifest.version != MANIFEST_VERSION {
+                retained_unresolved = true;
                 for rec in &manifest.sessions {
                     skipped.push(format!(
                         "session {}: unsupported sidecar manifest version {}",
@@ -694,6 +822,7 @@ impl StartupRestore {
                 }
                 remove_stale_manifest = true;
             } else {
+                committed_incarnations = manifest.committed_incarnations;
                 for rec in manifest.sessions {
                     manifest_by_endpoint.insert(rec.endpoint.clone(), (rec, manifest.sealed));
                 }
@@ -711,12 +840,28 @@ impl StartupRestore {
         all_endpoints.sort();
         all_endpoints.dedup();
 
-        // 3. Probe each endpoint via Hello and filter strictly by library_id.
+        // 3. Probe each endpoint via Hello (prefix-first) and filter strictly by library_id.
         let mut live_candidates: Vec<PendingCandidate> = Vec::new();
         for endpoint in all_endpoints {
             let manifest_entry = manifest_by_endpoint.remove(&endpoint);
             match probe_endpoint_hello(&endpoint).await {
-                Ok(hello) => {
+                Ok(HelloProbe::VersionSkew(prefix)) => {
+                    // Never unlink or kill a live version-skewed shim: keep it
+                    // detached and retain unresolved rows so a compatible
+                    // binary or explicit `devserver stop` can handle it.
+                    if prefix.library_id == library_id {
+                        retained_unresolved = true;
+                        if let Some((rec, _)) = manifest_entry {
+                            let reason = format!(
+                                "sidecar protocol version {} is incompatible",
+                                prefix.version
+                            );
+                            skipped.push(format!("session {}: {reason}", rec.meta.session_id));
+                            skipped_sessions.push(SidecarSkippedSession::from_record(&rec, reason));
+                        }
+                    }
+                }
+                Ok(HelloProbe::Compatible(hello)) => {
                     if hello.prefix.library_id != library_id {
                         // Belongs to another CHAN_HOME / devserver: never touch!
                         if let Some((rec, _)) = manifest_entry {
@@ -750,6 +895,12 @@ impl StartupRestore {
                                 .push((endpoint.clone(), Some(hello.prefix.incarnation.clone())));
                             continue;
                         }
+                        let committed_winner = committed_incarnations
+                            .get(&committed_session_key(
+                                &rec.meta.tenant_prefix,
+                                &rec.meta.session_id,
+                            ))
+                            .is_some_and(|inc| inc == &rec.incarnation);
                         let since_pty_seq = rec.meta.pty_seq.min(hello.body.pty_seq_tail);
                         rec.shim_pid = hello.prefix.shim_pid;
                         rec.shim_creation_time = hello.prefix.shim_creation_time;
@@ -758,13 +909,17 @@ impl StartupRestore {
                         live_candidates.push(PendingCandidate {
                             record: rec,
                             hello,
+                            committed_winner,
                             from_manifest: true,
                             sealed_manifest,
                             since_pty_seq,
                         });
                     } else {
                         // Discovered via runtime dir scan (crash-lagged spawn):
-                        // reconstruct ParkedSessionMeta from Hello.body.meta_json.
+                        // reconstruct ParkedSessionMeta from Hello.body.meta_json
+                        // and reset cursors/displayed replay consistently to 0
+                        // (unsealed lossy recovery) so raw replay is never
+                        // double-counted on top of a stale ring offset.
                         let parsed_meta =
                             serde_json::from_str::<ParkedSessionMeta>(&hello.body.meta_json)
                                 .ok()
@@ -776,6 +931,17 @@ impl StartupRestore {
                         match parsed_meta {
                             Some(mut meta) => {
                                 meta.child_pid = hello.body.child_pid;
+                                meta.pty_seq = 0;
+                                meta.ring_seq = 0;
+                                meta.displayed_replay_b64.clear();
+                                meta.program_status = None;
+                                meta.sealed = false;
+                                let committed_winner = committed_incarnations
+                                    .get(&committed_session_key(
+                                        &meta.tenant_prefix,
+                                        &meta.session_id,
+                                    ))
+                                    .is_some_and(|inc| inc == &hello.prefix.incarnation);
                                 let rec = SidecarSessionRecord {
                                     incarnation: hello.prefix.incarnation.clone(),
                                     endpoint: endpoint.clone(),
@@ -788,6 +954,7 @@ impl StartupRestore {
                                 live_candidates.push(PendingCandidate {
                                     record: rec,
                                     hello,
+                                    committed_winner,
                                     from_manifest: false,
                                     sealed_manifest: false,
                                     since_pty_seq: 0,
@@ -804,10 +971,20 @@ impl StartupRestore {
                 }
                 Err(err) => {
                     #[cfg(unix)]
-                    if manifest_entry.is_some() {
+                    let confirmed_dead = is_definitive_dead_unix_socket_error(&err);
+                    #[cfg(not(unix))]
+                    let confirmed_dead = false;
+                    #[cfg(unix)]
+                    if manifest_entry.is_some()
+                        && confirmed_dead
+                        && is_owned_socket_under_runtime_dir(&endpoint, &runtime_dir)
+                    {
                         let _ = std::fs::remove_file(&endpoint);
                     }
                     if let Some((rec, _)) = manifest_entry {
+                        if !confirmed_dead {
+                            retained_unresolved = true;
+                        }
                         let reason = format!("sidecar unreachable at {endpoint}: {err}");
                         skipped.push(format!("session {}: {reason}", rec.meta.session_id));
                         skipped_sessions.push(SidecarSkippedSession::from_record(&rec, reason));
@@ -816,9 +993,10 @@ impl StartupRestore {
             }
         }
 
-        // 4. H2 Same-session replacement winner rule: if two live incarnations
+        // 4. Same-session replacement winner rule: if two live incarnations
         //    answer for the same `(tenant_prefix, session_id)`, keep ONE
-        //    deterministic winner and close every loser immediately.
+        //    deterministic winner (durable committed marker first) and close
+        //    every loser immediately.
         let (winners, losers) = select_same_session_winners(live_candidates);
         for loser in losers {
             let _ = probe_and_close_endpoint(
@@ -834,11 +1012,11 @@ impl StartupRestore {
             manifest_path,
             library_id,
             launcher,
-            rt_handle,
             pending: winners,
             skipped,
             skipped_sessions,
             endpoints_to_close,
+            retained_unresolved,
             remove_stale_manifest,
             restored: 0,
         }
@@ -849,6 +1027,42 @@ impl StartupRestore {
             .iter()
             .map(|item| item.record.meta.tenant_prefix.clone())
             .collect()
+    }
+
+    /// Close every still-pending (not yet adopted) live shim during a
+    /// destructive shutdown or `--kill-sessions` drain so unmounted tenants do
+    /// not survive stop. Returns `(closed, unconfirmed)`.
+    pub(crate) async fn close_all_pending(mut self) -> (usize, usize) {
+        let mut closed = 0usize;
+        let mut unconfirmed = 0usize;
+        let pending = std::mem::take(&mut self.pending);
+        for item in pending {
+            match probe_and_close_endpoint(
+                &item.record.endpoint,
+                &self.library_id,
+                Some(&item.hello.prefix.incarnation),
+                CLOSE_GRACE_MS,
+            )
+            .await
+            {
+                Ok(Some(_)) => closed += 1,
+                _ => unconfirmed += 1,
+            }
+        }
+        let extra = std::mem::take(&mut self.endpoints_to_close);
+        for (endpoint, inc) in extra {
+            if let Ok(Some(_)) = probe_and_close_endpoint(
+                &endpoint,
+                &self.library_id,
+                inc.as_deref(),
+                CLOSE_GRACE_MS,
+            )
+            .await
+            {
+                closed += 1;
+            }
+        }
+        (closed, unconfirmed)
     }
 
     /// Restore pending sidecar sessions belonging to `prefix` right after that
@@ -869,9 +1083,11 @@ impl StartupRestore {
 
     /// Final startup apply once all startup mounts have settled (or late_apply
     /// after READY at the bound): restores any remaining pending sessions,
-    /// closes skipped/orphan shims, cleans up skipped terminal windows, and
-    /// removes the manifest if nothing was restored.
-    pub(crate) fn apply(mut self, state: &DevserverState) {
+    /// closes confirmed duplicate/orphan shims asynchronously without blocking
+    /// the calling executor, cleans up standalone terminal windows only when
+    /// no sibling survives, and removes the manifest only when no unresolved
+    /// live shims were retained.
+    pub(crate) async fn apply(mut self, state: &DevserverState) {
         if self.pending.is_empty()
             && self.skipped.is_empty()
             && self.skipped_sessions.is_empty()
@@ -900,38 +1116,34 @@ impl StartupRestore {
             }
         }
 
-        // Close every unmatched/orphan or skipped live shim belonging to this
-        // library synchronously on a dedicated helper thread driving rt_handle
-        // (safe whether called from multi-thread or current-thread runtimes).
+        // Close confirmed identity-mismatched/corrupt-metadata live shims
+        // owned by this library directly on the async runtime (never blocking
+        // a current_thread executor with thread::join + Handle::block_on).
         if !self.endpoints_to_close.is_empty() {
             let endpoints = std::mem::take(&mut self.endpoints_to_close);
-            let library_id = self.library_id.clone();
-            let rt = self.rt_handle.clone();
-            let _ = std::thread::Builder::new()
-                .name("chan-sidecar-cleanup".into())
-                .spawn(move || {
-                    rt.block_on(async move {
-                        for (endpoint, inc) in endpoints {
-                            let _ = probe_and_close_endpoint(
-                                &endpoint,
-                                &library_id,
-                                inc.as_deref(),
-                                CLOSE_GRACE_MS,
-                            )
-                            .await;
-                        }
-                    });
-                })
-                .and_then(|h| h.join().map_err(|_| std::io::Error::other("join failed")));
+            for (endpoint, inc) in endpoints {
+                let _ = probe_and_close_endpoint(
+                    &endpoint,
+                    &self.library_id,
+                    inc.as_deref(),
+                    CLOSE_GRACE_MS,
+                )
+                .await;
+            }
         }
 
+        let pending_windows: HashSet<String> = self
+            .pending
+            .iter()
+            .filter_map(|item| item.record.meta.window_id.clone())
+            .collect();
         self.skipped.extend(
             state
                 .host
-                .cleanup_skipped_sidecar_sessions(&self.skipped_sessions),
+                .cleanup_skipped_sidecar_sessions(&self.skipped_sessions, &pending_windows),
         );
 
-        if self.restored == 0 || self.remove_stale_manifest {
+        if (self.restored == 0 && !self.retained_unresolved) || self.remove_stale_manifest {
             let _ = std::fs::remove_file(&self.manifest_path);
         }
         if self.restored > 0 || !self.skipped.is_empty() {
@@ -954,7 +1166,6 @@ impl StartupRestore {
 
     fn attach_and_restore(&mut self, state: &DevserverState, batch: Vec<PendingCandidate>) {
         let mut imports = Vec::with_capacity(batch.len());
-        let mut endpoint_by_incarnation: HashMap<String, (String, Option<String>)> = HashMap::new();
         for item in batch {
             let expected = SidecarExpectedIdentity {
                 library_id: self.library_id.clone(),
@@ -968,13 +1179,6 @@ impl StartupRestore {
                 item.since_pty_seq,
             ) {
                 Ok((connection, hello)) => {
-                    endpoint_by_incarnation.insert(
-                        item.record.incarnation.clone(),
-                        (
-                            item.record.endpoint.clone(),
-                            Some(item.hello.prefix.incarnation.clone()),
-                        ),
-                    );
                     imports.push(SidecarSessionImport {
                         record: item.record,
                         connection,
@@ -983,16 +1187,15 @@ impl StartupRestore {
                     });
                 }
                 Err(err) => {
+                    // Keep the live shim detached rather than killing it on a
+                    // transient attach failure or version skew.
+                    self.retained_unresolved = true;
                     let reason =
                         format!("attaching sidecar {} failed: {err}", item.record.endpoint);
                     self.skipped
                         .push(format!("session {}: {reason}", item.record.meta.session_id));
                     self.skipped_sessions
                         .push(SidecarSkippedSession::from_record(&item.record, reason));
-                    self.endpoints_to_close.push((
-                        item.record.endpoint.clone(),
-                        Some(item.hello.prefix.incarnation.clone()),
-                    ));
                 }
             }
         }
@@ -1002,12 +1205,10 @@ impl StartupRestore {
         let report = state.host.restore_sidecar_terminal_sessions(imports);
         self.restored += report.restored;
         self.skipped.extend(report.skipped);
-        for skipped_sess in report.skipped_sessions {
-            if let Some(ep) = endpoint_by_incarnation.remove(&skipped_sess.incarnation) {
-                self.endpoints_to_close.push(ep);
-            }
-            self.skipped_sessions.push(skipped_sess);
+        if !report.skipped_sessions.is_empty() {
+            self.retained_unresolved = true;
         }
+        self.skipped_sessions.extend(report.skipped_sessions);
     }
 }
 
@@ -1018,12 +1219,63 @@ fn boot_ids_conflict(recorded: Option<&str>, current: Option<&str>) -> bool {
     }
 }
 
-/// Deterministic H2 winner key for two live incarnations sharing the same
+/// Only treat a definitive `ConnectionRefused` (`ECONNREFUSED`) on a verified
+/// same-UID Unix socket as a dead stale socket node safe to unlink; never
+/// unlink on transient timeouts, permission denials, or UID mismatch refusals.
+#[cfg(unix)]
+fn is_definitive_dead_unix_socket_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::ConnectionRefused)
+    })
+}
+
+/// Cross-platform check for a definitively absent or dead sidecar endpoint
+/// (`ConnectionRefused` or `NotFound`) during stop sweep so transient probe
+/// timeouts keep the manifest intact.
+fn is_definitive_dead_endpoint_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                )
+            })
+    })
+}
+
+/// Confirm via `symlink_metadata` that `endpoint` is a real Unix socket owned
+/// by the current effective UID and located directly inside `runtime_dir` or
+/// the per-UID fallback socket directory before unlinking a dead node.
+#[cfg(unix)]
+fn is_owned_socket_under_runtime_dir(endpoint: &str, runtime_dir: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let path = Path::new(endpoint);
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let fallback = chan_shell::control_socket_fallback_dir_at(Path::new("/tmp"));
+    let under_allowed_dir = parent == runtime_dir || parent == fallback.as_path();
+    if !under_allowed_dir {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.file_type().is_socket() && meta.uid() == rustix::process::geteuid().as_raw()
+}
+
+/// Deterministic winner key for two live incarnations sharing the same
 /// `(tenant_prefix, session_id)` after an abrupt crash mid-replacement:
-/// manifest-committed > non-manifest, then highest `committed_at_ms`, then
-/// highest `shim_creation_time`, then lexicographically highest `incarnation`.
-fn winner_rank(candidate: &PendingCandidate) -> (bool, u64, u64, &str) {
+/// durable committed incarnation marker first, then manifest presence, then
+/// highest `committed_at_ms`, then highest `shim_creation_time`, then
+/// lexicographically highest `incarnation`.
+fn winner_rank(candidate: &PendingCandidate) -> (bool, bool, u64, u64, &str) {
     (
+        candidate.committed_winner,
         candidate.from_manifest,
         candidate.record.committed_at_ms,
         candidate.record.shim_creation_time,
@@ -1058,7 +1310,7 @@ fn select_same_session_winners(
 }
 
 // ---------------------------------------------------------------------------
-// Wedged-daemon / server-absent `stop` fallback sweep (H2)
+// Wedged-daemon / server-absent `stop` fallback sweep
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -1085,27 +1337,59 @@ fn read_library_id_for_sweep(chan_home: &Path) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// Best-effort read of the current sidecar controller epoch from
+/// `sidecar-owner.json` so CLI `stop` can fence its post-stop fallback sweep
+/// against a newer devserver taking ownership in between.
+pub fn read_sidecar_owner_epoch(chan_home: &Path) -> Option<u64> {
+    let state_path = owner_state_path(chan_home);
+    match read_controller_epoch_strict(&state_path) {
+        Ok(Some(epoch)) if epoch > 0 => Some(epoch),
+        _ => None,
+    }
+}
+
 /// Sweep orphaned live sidecars belonging to `chan_home` during `chan devserver
 /// stop` (or `--kill-sessions`) when the devserver process is absent or wedged.
 ///
-/// Safety invariants (H2):
-/// - Serializes against an EXISTING `sidecar-owner.lock` WITHOUT creating the
-///   lock file, preserving read-only `HomeWriterGuard` stop exemption and
-///   refusing to sweep if an active devserver holds ownership.
+/// Safety invariants:
+/// - Follows the lock order `HomeWriterGuard` (best-effort for writable homes)
+///   -> existing `sidecar-owner.lock` (never created; returns 0 if absent so
+///   an emerging first owner can never race a lockless sweep, and fails if an
+///   active devserver holds ownership).
+/// - When `expected_epoch` is `Some(epoch)`, refuses to sweep if the durable
+///   controller epoch has already advanced (meaning a newer devserver took
+///   ownership after `stop` began).
 /// - Re-verifies frozen `HelloPrefix.library_id == library_id` (and peer
 ///   UID/SID) on every endpoint before sending frozen `Close`.
-/// - Only removes `sidecar-restart.json` when the home is writable and
-///   compatible (`HomeWriterGuard::with_compatible_home_in`).
+/// - Only removes `sidecar-restart.json` when the home is writable and every
+///   live or transiently unreachable manifest sidecar owned by `library_id`
+///   confirmed `Exit` (or was definitively gone).
 pub async fn sweep_orphaned_sidecars_for_stop(
     chan_home: &Path,
     runtime_dir_override: Option<&Path>,
+    expected_epoch: Option<u64>,
 ) -> Result<usize> {
     let lock_path = owner_lock_path(chan_home);
     let state_path = owner_state_path(chan_home);
     let manifest_path = manifest_path_in(chan_home);
 
-    let _owner_guard = SidecarOwnerLock::try_acquire_existing(&lock_path)?;
-    let epoch_before = read_controller_epoch(&state_path);
+    // Acquire HomeWriterGuard BEFORE SidecarOwnerLock when the home is
+    // compatible and writable (never inverting lock order). On a read-only or
+    // incompatible home, `home_writer` is `None`: we still sweep live shims
+    // under the existing flock and skip removing `sidecar-restart.json`.
+    let home_writer = HomeWriterGuard::acquire_shared_in(chan_home).ok();
+    let Some(_owner_guard) = SidecarOwnerLock::try_acquire_existing(&lock_path)? else {
+        return Ok(0);
+    };
+    let epoch_before = read_controller_epoch_strict(&state_path)?;
+    if let Some(expected) = expected_epoch {
+        if epoch_before != Some(expected) {
+            bail!(
+                "a newer devserver took sidecar ownership before stop sweep \
+                 (expected epoch {expected}, found {epoch_before:?})"
+            );
+        }
+    }
 
     let Some(library_id) = read_library_id_for_sweep(chan_home) else {
         return Ok(0);
@@ -1114,34 +1398,47 @@ pub async fn sweep_orphaned_sidecars_for_stop(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_runtime_dir);
 
-    let mut endpoints: Vec<String> = std::fs::read(&manifest_path)
+    let manifest_endpoints: HashSet<String> = std::fs::read(&manifest_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<SidecarRestartManifest>(&bytes).ok())
         .filter(|m| m.library_id == library_id)
         .map(|m| m.sessions.into_iter().map(|s| s.endpoint).collect())
         .unwrap_or_default();
+    let mut endpoints: Vec<String> = manifest_endpoints.iter().cloned().collect();
     endpoints.extend(enumerate_live_endpoints(&runtime_dir));
     endpoints.sort();
     endpoints.dedup();
 
     let mut closed = 0usize;
+    let mut unconfirmed = 0usize;
     for endpoint in endpoints {
-        if read_controller_epoch(&state_path) != epoch_before {
+        if read_controller_epoch_strict(&state_path)? != epoch_before {
             bail!("a new devserver took sidecar ownership during stop sweep");
         }
-        if let Ok(Some(_exit)) =
-            probe_and_close_endpoint(&endpoint, &library_id, None, CLOSE_GRACE_MS).await
-        {
-            closed += 1;
+        let owned_by_us = match probe_endpoint_hello(&endpoint).await {
+            Ok(HelloProbe::Compatible(hello)) => hello.prefix.library_id == library_id,
+            Ok(HelloProbe::VersionSkew(prefix)) => prefix.library_id == library_id,
+            Err(err) => {
+                if manifest_endpoints.contains(&endpoint)
+                    && !is_definitive_dead_endpoint_error(&err)
+                {
+                    unconfirmed += 1;
+                }
+                false
+            }
+        };
+        if !owned_by_us {
+            continue;
+        }
+        match probe_and_close_endpoint(&endpoint, &library_id, None, CLOSE_GRACE_MS).await {
+            Ok(Some(_exit)) => closed += 1,
+            _ => unconfirmed += 1,
         }
     }
 
-    let _ = chan_workspace::home_writer_guard::HomeWriterGuard::with_compatible_home_in(
-        chan_home,
-        || {
-            let _ = std::fs::remove_file(&manifest_path);
-        },
-    );
+    if unconfirmed == 0 && home_writer.is_some() {
+        let _ = std::fs::remove_file(&manifest_path);
+    }
     Ok(closed)
 }
 
@@ -1154,6 +1451,7 @@ mod tests {
     fn sample_candidate(
         session_id: &str,
         incarnation: &str,
+        committed_winner: bool,
         from_manifest: bool,
         committed_at_ms: u64,
         shim_creation_time: u64,
@@ -1223,12 +1521,14 @@ mod tests {
                 echo: None,
                 alt_screen: false,
                 private_modes: vec![],
+                vt_tail: vec![],
                 meta_json: String::new(),
             },
         };
         PendingCandidate {
             record,
             hello,
+            committed_winner,
             from_manifest,
             sealed_manifest: false,
             since_pty_seq: 0,
@@ -1236,10 +1536,10 @@ mod tests {
     }
 
     #[test]
-    fn same_session_winner_prefers_manifest_then_commit_time_then_incarnation() {
-        let a = sample_candidate("s1", "0000000000000001", true, 1000, 500);
-        let b = sample_candidate("s1", "0000000000000002", true, 2000, 400);
-        let c = sample_candidate("s1", "0000000000000003", false, 9999, 999);
+    fn same_session_winner_prefers_committed_marker_then_manifest_then_commit_time() {
+        let a = sample_candidate("s1", "0000000000000001", false, true, 1000, 500);
+        let b = sample_candidate("s1", "0000000000000002", true, true, 1000, 400);
+        let c = sample_candidate("s1", "0000000000000003", false, false, 9999, 999);
         let (winners, losers) = select_same_session_winners(vec![a, b, c]);
         assert_eq!(winners.len(), 1);
         assert_eq!(winners[0].record.incarnation, "0000000000000002");
@@ -1247,12 +1547,12 @@ mod tests {
     }
 
     #[test]
-    fn owner_lock_refuses_second_holder_and_existing_probe_never_creates_file() {
+    fn owner_lock_refuses_second_holder_and_corrupt_or_overflow_state_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let lock_path = owner_lock_path(dir.path());
         assert!(!lock_path.exists());
 
-        // Probing a missing lock file must NOT create it (H2).
+        // Probing a missing lock file must NOT create it.
         let probe = SidecarOwnerLock::try_acquire_existing(&lock_path).unwrap();
         assert!(probe.is_none());
         assert!(!lock_path.exists());
@@ -1264,10 +1564,29 @@ mod tests {
             .expect("held lock must refuse sweep");
         assert!(err.to_string().contains("held by an active devserver"));
 
-        // Durable monotonic epoch bumps under lock.
+        // Durable monotonic epoch bumps under lock and respects manifest floor.
         let state_path = owner_state_path(dir.path());
-        assert_eq!(bump_controller_epoch(&state_path, &holder).unwrap(), 1);
-        assert_eq!(bump_controller_epoch(&state_path, &holder).unwrap(), 2);
+        assert_eq!(bump_controller_epoch(&state_path, 0, &holder).unwrap(), 1);
+        assert_eq!(bump_controller_epoch(&state_path, 5, &holder).unwrap(), 6);
+
+        // Corrupt JSON, unknown version, and u64::MAX overflow must fail closed
+        // without overwriting the existing state file.
+        std::fs::write(&state_path, b"{not valid json").unwrap();
+        assert!(bump_controller_epoch(&state_path, 0, &holder).is_err());
+
+        let future = OwnerState {
+            version: 99,
+            controller_epoch: 10,
+        };
+        write_json_atomic(&state_path, &future).unwrap();
+        assert!(bump_controller_epoch(&state_path, 0, &holder).is_err());
+
+        let maxed = OwnerState {
+            version: OWNER_STATE_VERSION,
+            controller_epoch: u64::MAX,
+        };
+        write_json_atomic(&state_path, &maxed).unwrap();
+        assert!(bump_controller_epoch(&state_path, 0, &holder).is_err());
 
         drop(holder);
         // Once released, existing probe acquires cleanly.
@@ -1275,5 +1594,52 @@ mod tests {
             .unwrap()
             .expect("existing released lock");
         drop(sweep_guard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dead_socket_error_check_only_matches_connection_refused() {
+        let refused: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused").into();
+        assert!(is_definitive_dead_unix_socket_error(
+            &refused.context("connecting to sidecar socket")
+        ));
+
+        let timed_out: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout").into();
+        assert!(!is_definitive_dead_unix_socket_error(
+            &timed_out.context("timed out reading Hello")
+        ));
+
+        let perm: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
+        assert!(!is_definitive_dead_unix_socket_error(&perm));
+
+        let uid_mismatch = anyhow::anyhow!("refusing sidecar socket owned by uid 0");
+        assert!(!is_definitive_dead_unix_socket_error(&uid_mismatch));
+    }
+
+    #[tokio::test]
+    async fn stop_sweep_refuses_when_owner_epoch_advanced() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tempfile::tempdir().unwrap();
+        let lock_path = owner_lock_path(dir.path());
+        let state_path = owner_state_path(dir.path());
+        let manifest_path = manifest_path_in(dir.path());
+
+        let holder = SidecarOwnerLock::acquire(&lock_path, Duration::from_millis(50)).unwrap();
+        assert_eq!(bump_controller_epoch(&state_path, 0, &holder).unwrap(), 1);
+        assert_eq!(bump_controller_epoch(&state_path, 0, &holder).unwrap(), 2);
+        std::fs::write(&manifest_path, b"{}").unwrap();
+        drop(holder);
+
+        let err = sweep_orphaned_sidecars_for_stop(dir.path(), Some(rt.path()), Some(1))
+            .await
+            .expect_err("advanced owner epoch must fence stale stop sweep");
+        assert!(err.to_string().contains("expected epoch 1"));
+        assert!(
+            manifest_path.exists(),
+            "fenced stop sweep must not delete newer generation manifest"
+        );
     }
 }

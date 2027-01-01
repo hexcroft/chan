@@ -112,6 +112,7 @@ pub enum SidecarEvent {
         lossy: bool,
         alt_screen: bool,
         private_modes: Vec<u16>,
+        vt_tail: Vec<u8>,
     },
     Output {
         pty_seq_start: u64,
@@ -123,6 +124,7 @@ pub enum SidecarEvent {
         pty_seq_end: u64,
         alt_screen: bool,
         private_modes: Vec<u16>,
+        vt_tail: Vec<u8>,
     },
     PtyMeta {
         fg_pgrp: Option<u32>,
@@ -134,19 +136,23 @@ pub enum SidecarEvent {
     Disconnected(String),
 }
 
-/// Commands sent from `Session` to the sidecar transport task.
+/// Data-plane commands sent from `Session` to the sidecar transport task.
 #[derive(Debug)]
 pub enum SidecarCommand {
     Input(Vec<u8>),
-    InputSequence {
-        parts: Vec<Vec<u8>>,
-        gap: Duration,
-    },
+    InputSequence { parts: Vec<Vec<u8>>, gap: Duration },
     ProgramStatusReply(Vec<u8>),
     Resize(PtySize),
     Redraw,
+}
+
+/// Priority control-plane commands that bypass any queued data-plane input so
+/// `Close`, `Detach`, and `UpdateMeta` never wait behind sustained typing or
+/// paste bursts.
+#[derive(Debug)]
+pub enum SidecarControl {
     UpdateMeta(String),
-    Detach(std::sync::mpsc::SyncSender<()>),
+    Detach(std::sync::mpsc::SyncSender<bool>),
     Close {
         grace_ms: u32,
         done: std::sync::mpsc::SyncSender<Option<ShimExit>>,
@@ -166,15 +172,28 @@ pub struct SidecarConnection {
     pub initial_pty_seq: u64,
     pub initial_fg_pgrp: Option<u32>,
     pub initial_echo: Option<bool>,
-    pub cmd_tx: std::sync::mpsc::SyncSender<SidecarCommand>,
-    pub event_rx: std::sync::mpsc::Receiver<SidecarEvent>,
+    pub cmd_tx: tokio::sync::mpsc::Sender<SidecarCommand>,
+    pub ctrl_tx: tokio::sync::mpsc::UnboundedSender<SidecarControl>,
+    pub event_rx: tokio::sync::mpsc::Receiver<SidecarEvent>,
     /// Set to `true` once the shim process itself is confirmed retired.
+    pub retired: Arc<AtomicBool>,
+}
+
+/// Snapshot of a live sidecar session's process identities and retirement
+/// signal for bounded shutdown drain verification.
+#[derive(Debug, Clone)]
+pub(crate) struct SidecarProcessHandle {
+    pub shim_pid: u32,
+    pub shim_creation_time: u64,
+    pub child_pid: Option<u32>,
+    pub child_creation_time: u64,
     pub retired: Arc<AtomicBool>,
 }
 
 /// Sidecar runtime state attached to a live [`super::Session`].
 #[derive(Debug)]
 pub(super) struct SidecarSessionState {
+    pub(super) tenant_prefix: String,
     pub(super) incarnation: String,
     pub(super) endpoint: String,
     pub(super) shim_pid: u32,
@@ -186,8 +205,12 @@ pub(super) struct SidecarSessionState {
     pub(super) cached_echo: AtomicBool,
     pub(super) detached: AtomicBool,
     pub(super) retired: Arc<AtomicBool>,
-    pub(super) cmd_tx: std::sync::mpsc::SyncSender<SidecarCommand>,
+    pub(super) ctrl_tx: tokio::sync::mpsc::UnboundedSender<SidecarControl>,
     pub(super) launcher: Arc<dyn SidecarLauncher>,
+    /// Signalled once the reader thread has drained through the detach barrier
+    /// so `detach_for_sidecar_restart` snapshots the exact post-detach output
+    /// boundary before sealing.
+    pub(super) reader_stopped: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 /// Injected launcher/parker hook implemented in `chan-server` (or in-process
@@ -202,9 +225,14 @@ pub trait SidecarLauncher: Send + Sync + std::fmt::Debug + 'static {
         expected: &SidecarExpectedIdentity,
         since_pty_seq: u64,
     ) -> anyhow::Result<(SidecarConnection, HelloFrame)>;
-    fn on_session_committed(&self, record: SidecarSessionRecord);
+    /// Synchronously persist a newly committed (or replaced) session record so
+    /// a durable winner exists before the caller retires the previous session.
+    fn on_session_committed(&self, record: SidecarSessionRecord) -> anyhow::Result<()>;
     fn on_session_metadata_changed(&self, incarnation: &str);
     fn on_session_closed(&self, incarnation: &str);
+    /// Best-effort incarnation-pinned close for an unexpectedly disconnected
+    /// live shim so its child shell is not left orphaned.
+    fn close_orphaned_endpoint(&self, endpoint: &str, incarnation: &str);
 }
 
 /// One live sidecar session queued for restore into a tenant during devserver
@@ -302,6 +330,10 @@ impl VtModeTracker {
 
     pub fn private_modes(&self) -> Vec<u16> {
         self.private_modes.iter().copied().collect()
+    }
+
+    pub fn pending_bytes(&self) -> Vec<u8> {
+        self.open.pending_bytes()
     }
 }
 

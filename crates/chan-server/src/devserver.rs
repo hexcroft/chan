@@ -74,7 +74,7 @@ use chan_library::{
 mod fdstore;
 mod sidecar;
 
-pub use sidecar::{sweep_orphaned_sidecars_for_stop, SidecarConfig};
+pub use sidecar::{read_sidecar_owner_epoch, sweep_orphaned_sidecars_for_stop, SidecarConfig};
 
 /// Inputs the CLI resolves for `chan devserver`. The `--service=systemd`
 /// supervision path is layered on in the CLI around this; the runtime
@@ -890,10 +890,10 @@ impl InheritedTerminals {
         }
     }
 
-    fn apply(self, state: &DevserverState) {
+    async fn apply(self, state: &DevserverState) {
         match self {
             Self::FdStore(r) => r.apply(state),
-            Self::Sidecar(r) => r.apply(state),
+            Self::Sidecar(r) => r.apply(state).await,
         }
     }
 }
@@ -1347,7 +1347,7 @@ struct DevserverState {
     /// graceful teardown as SIGTERM/Ctrl-C.
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
     /// Latched warm-restart intent set by `POST /api/devserver/shutdown` when
-    /// `{"preserve_sessions": true}` is sent (H1). Defaults to `false` so
+    /// `{"preserve_sessions": true}` is sent. Defaults to `false` so
     /// bare `SIGTERM`, Ctrl-C, or empty `POST /api/devserver/shutdown` close
     /// sidecar PTYs cleanly; once latched `true`, a follow-up signal cannot
     /// downgrade warm handover into destructive teardown.
@@ -3028,7 +3028,7 @@ impl DevserverState {
     /// is whole once the attempts the start tracked have settled: the
     /// start's two paths both end their restore here, so this is where the
     /// coordinator learns it. A second call finds nothing.
-    fn apply_inherited(&self) {
+    async fn apply_inherited(&self) {
         let inherited = self
             .startup
             .inherited
@@ -3036,10 +3036,35 @@ impl DevserverState {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(inherited) = inherited {
-            inherited.apply(self);
+            inherited.apply(self).await;
         }
         self.startup.open_tenants();
         self.startup.inherited_applied();
+    }
+
+    /// Take and close any unapplied pending sidecar restore sessions during a
+    /// destructive drain or early shutdown so unmounted tenants' shims do not
+    /// survive stop or `--kill-sessions`. Returns `(closed, unconfirmed)`.
+    async fn drain_pending_sidecar_restore(&self) -> (usize, usize) {
+        let pending = {
+            let mut guard = self
+                .startup
+                .inherited
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(InheritedTerminals::Sidecar(_)) => match guard.take() {
+                    Some(InheritedTerminals::Sidecar(r)) => Some(r),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let Some(pending) = pending {
+            pending.close_all_pending().await
+        } else {
+            (0, 0)
+        }
     }
 
     /// The start's wait before READY: for the startup restore to end and
@@ -3504,6 +3529,23 @@ async fn run_devserver_body(
         std::env::var_os("NOTIFY_SOCKET").is_some_and(|value| !value.is_empty());
     let fd_parker =
         under_systemd_notify.then(|| fdstore::DevserverParker::install(&host, library_id.clone()));
+    // Bind the local TCP listener up front (BEFORE installing sidecars or
+    // acquiring `sidecar-owner.lock` / adopting live shims), so a busy bind
+    // address fails cleanly without stealing sidecar ownership or detaching a
+    // running devserver's live sessions.
+    let listener = if config.listen {
+        // Bind intent, printed BEFORE the bind: on failure the journal names
+        // the attempted address (port 0 = the OS assigns a free port).
+        println!("chan devserver: binding {}", config.addr);
+        Some(
+            tokio::net::TcpListener::bind(config.addr)
+                .await
+                .with_context(|| format!("binding devserver on {}", config.addr))?,
+        )
+    } else {
+        None
+    };
+
     // Per-PTY sidecar parking, only when explicitly opted in (`config.sidecar`)
     // and NOT under systemd notify (`fdstore` always wins under systemd).
     let (sidecar_parker, sidecar_restore) = if !under_systemd_notify {
@@ -3596,26 +3638,10 @@ async fn run_devserver_body(
 
     let (app, serve_addr_cell) = build_devserver_app(state.clone(), host.clone());
 
-    // Bind the local TCP listener up front (so a bind failure errors before we
-    // dial the tunnel), unless the resolved config is tunnel-only. `addr` is
-    // still meaningful when unbound -- the discovery socket and the per-tenant
-    // window records use it; only the loopback TCP bind is skipped.
     state
         .startup
         .advance(StartupPhase::Binding)
         .map_err(anyhow::Error::msg)?;
-    let listener = if config.listen {
-        // Bind intent, printed BEFORE the bind: on failure the journal names
-        // the attempted address (port 0 = the OS assigns a free port).
-        println!("chan devserver: binding {}", config.addr);
-        Some(
-            tokio::net::TcpListener::bind(config.addr)
-                .await
-                .with_context(|| format!("binding devserver on {}", config.addr))?,
-        )
-    } else {
-        None
-    };
 
     // Discovery names include the actual bound port. Resolve `local_addr`
     // before publishing the endpoint so `--port 0` is selectable by the port
@@ -3706,7 +3732,7 @@ async fn run_devserver_body(
             // of the inherited state, the sessions of rows that did not
             // mount and the cleanup, is applied against the tenants mounted
             // now; parking activates over the whole set, and then READY.
-            state.apply_inherited();
+            state.apply_inherited().await;
             if let Some(parker) = &fd_parker {
                 parker.activate();
             }
@@ -3752,7 +3778,7 @@ async fn run_devserver_body(
             state.startup.stop();
             let _ = signal_tx.send(true);
         } else if state.startup.begin_fdstore_apply_after_ready() {
-            state.apply_inherited();
+            state.apply_inherited().await;
             if let Some(parker) = &fd_parker {
                 parker.activate();
             }
@@ -3786,16 +3812,18 @@ async fn run_devserver_body(
             }
             parker.stop().await;
         } else {
-            let outcome = state.host.drain_terminal_sessions().await;
-            if outcome.closed > 0 || !outcome.lingering.is_empty() {
+            let outcome = state.host.drain_terminal_sessions_for_shutdown().await;
+            let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
+            let total_closed = outcome.closed + pending_closed;
+            let total_lingering = outcome.lingering.len() + pending_unconfirmed;
+            if total_closed > 0 || total_lingering > 0 {
                 eprintln!(
-                    "chan devserver: pty sidecar: closed {} terminal(s) ({} dead, {} lingering)",
-                    outcome.closed,
-                    outcome.dead,
-                    outcome.lingering.len()
+                    "chan devserver: pty sidecar: closed {total_closed} terminal(s) ({} dead, {total_lingering} lingering)",
+                    outcome.dead + pending_closed,
                 );
             }
-            parker.clear_manifest_and_stop().await;
+            let drain_complete = total_lingering == 0;
+            parker.clear_manifest_and_stop(drain_complete).await;
         }
     }
     let hosted_shutdown = shut_down_hosted(&state, discovery).await;
@@ -4880,7 +4908,13 @@ async fn handle_set_workspace_on(
 /// its destructive bounce; the response never claims completion for a child
 /// that is still running (`lingering`).
 async fn handle_terminal_sessions_drain(State(state): State<Arc<DevserverState>>) -> Response {
-    let outcome = state.host.drain_terminal_sessions().await;
+    let mut outcome = state.host.drain_terminal_sessions().await;
+    let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
+    outcome.closed += pending_closed;
+    outcome.dead += pending_closed;
+    for _ in 0..pending_unconfirmed {
+        outcome.lingering.push(0);
+    }
     Json(crate::devserver_api::DrainedTerminals {
         closed: outcome.closed,
         dead: outcome.dead,
@@ -4893,12 +4927,12 @@ async fn handle_terminal_sessions_drain(State(state): State<Arc<DevserverState>>
 /// shutdown watch channel as SIGTERM/Ctrl-C so platforms without a graceful
 /// process-terminate signal (Windows) can drain cleanly before exit.
 ///
-/// Optional JSON body: `{"preserve_sessions": true|false}`. An empty body
-/// defaults to `preserve_sessions: false` (destructive stop). Malformed
-/// nonempty bodies are rejected with `400 Bad Request` without signaling
-/// shutdown. When `preserve_sessions` is `true`, warm-handover intent is
-/// latched BEFORE signaling `shutdown_tx` (H1) and cannot be downgraded by a
-/// subsequent signal.
+/// Optional JSON body: `{"preserve_sessions": true|false}`. Only an empty
+/// (zero-byte) body defaults to `preserve_sessions: false` (destructive stop).
+/// Whitespace-only, unknown-field, or malformed nonempty bodies are rejected
+/// with `400 Bad Request` without signaling shutdown. When `preserve_sessions`
+/// is `true`, warm-handover intent is latched BEFORE signaling `shutdown_tx`
+/// and cannot be downgraded by a subsequent signal.
 async fn handle_shutdown(
     State(state): State<Arc<DevserverState>>,
     body: axum::body::Bytes,
@@ -4910,7 +4944,7 @@ async fn handle_shutdown(
             "shutdown request body exceeds limit".into(),
         );
     }
-    let preserve_sessions = if body.iter().all(|b| b.is_ascii_whitespace()) {
+    let preserve_sessions = if body.is_empty() {
         false
     } else {
         match serde_json::from_slice::<crate::devserver_api::ShutdownRequest>(&body) {
@@ -11986,8 +12020,15 @@ mod tests {
         let host = state.host.clone();
         let (app, _serve_addr) = build_devserver_app(state.clone(), host);
 
-        // Malformed nonempty JSON must return 400 WITHOUT triggering shutdown.
-        for bad in ["{not-json", r#"{"preserve_sessions":"yes"}"#] {
+        // Malformed, whitespace-only, or unknown-field nonempty bodies must
+        // return 400 WITHOUT triggering shutdown.
+        for bad in [
+            "   ",
+            "\n",
+            "{not-json",
+            r#"{"preserve_sessions":"yes"}"#,
+            r#"{"preserve_session":true}"#,
+        ] {
             let resp = app
                 .clone()
                 .oneshot(
@@ -12030,7 +12071,7 @@ mod tests {
         assert!(*state.shutdown_tx.borrow());
         assert!(state.preserve_sessions_on_shutdown.load(Ordering::SeqCst));
 
-        // A follow-up empty POST cannot downgrade already-latched warm intent (H1).
+        // A follow-up empty POST cannot downgrade already-latched warm intent.
         let followup = app
             .oneshot(
                 HttpRequest::builder()
@@ -15679,7 +15720,7 @@ mod tests {
                 .expect("fixture: a startup attempt never settled"),
                 "fixture: the start stopped instead of applying the fdstore"
             );
-            state.apply_inherited();
+            state.apply_inherited().await;
             state
                 .startup
                 .advance(StartupPhase::Ready)
@@ -15845,7 +15886,7 @@ mod tests {
                 "the window list opened when the late apply was claimed, before it ran"
             );
 
-            state.apply_inherited();
+            state.apply_inherited().await;
             let (applied, listed) = window_list(&app).await;
             assert_eq!(
                 applied,
@@ -15878,7 +15919,7 @@ mod tests {
                 state.startup.begin_fdstore_apply_after_ready(),
                 "fixture: the late apply was not owed"
             );
-            state.apply_inherited();
+            state.apply_inherited().await;
 
             let (pending, listed) = window_list(&app).await;
             assert_eq!(
@@ -15932,7 +15973,7 @@ mod tests {
                 ReadyWait::Restored,
                 "fixture: a start with no rows did not end with its restore"
             );
-            state.apply_inherited();
+            state.apply_inherited().await;
             state
                 .startup
                 .advance(StartupPhase::Ready)
@@ -15975,7 +16016,7 @@ mod tests {
                 !state.startup.begin_fdstore_apply_after_ready(),
                 "fixture: the late apply was claimed at a stop"
             );
-            state.apply_inherited();
+            state.apply_inherited().await;
             let (applied, listed) = window_list(&app).await;
 
             assert_eq!(
@@ -24148,7 +24189,7 @@ mod tests {
             .advance(StartupPhase::ServingAndRestoring)
             .expect("binding -> serving");
         assert!(state.startup.begin_fdstore_apply_after_restore().await);
-        state.apply_inherited();
+        state.apply_inherited().await;
         state
             .startup
             .advance(StartupPhase::Ready)

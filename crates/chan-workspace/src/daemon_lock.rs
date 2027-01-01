@@ -555,6 +555,37 @@ pub fn signal_terminate(_pid: u32) -> bool {
     false
 }
 
+/// Immediate crash-grade stop of `pid`: `SIGKILL` on Unix (bypassing
+/// destructive `SIGTERM` session teardown during `--force` warm takeover so
+/// detached PTY sidecars survive for the replacement daemon), and
+/// `TerminateProcess` on Windows. Returns `true` when delivered or the process
+/// was already gone.
+#[cfg(unix)]
+pub fn signal_kill(pid: u32) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal};
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    matches!(
+        rustix::process::kill_process(pid, Signal::KILL),
+        Ok(()) | Err(Errno::SRCH)
+    )
+}
+
+/// Windows crash-grade stop: identical to [`signal_terminate`]
+/// (`TerminateProcess`).
+#[cfg(windows)]
+pub fn signal_kill(pid: u32) -> bool {
+    signal_terminate(pid)
+}
+
+/// No process-signalling primitive on this target.
+#[cfg(not(any(unix, windows)))]
+pub fn signal_kill(_pid: u32) -> bool {
+    false
+}
+
 /// Spawn a detached background child without leaking this process's
 /// inherited `stdin`/`stdout`/`stderr` handles into it.
 ///
@@ -634,6 +665,34 @@ pub fn spawn_without_inheriting_stdio(
 ) -> std::io::Result<std::process::Child> {
     cmd.spawn()
 }
+
+/// Detach this process's standard input and output descriptors onto `/dev/null`
+/// after a one-shot stdin/stdout bootstrap handshake completes, closing the
+/// inherited parent pipes immediately so any parent or wrapper waiting on EOF
+/// never blocks for the lifetime of the long-lived helper.
+#[cfg(unix)]
+pub fn redirect_stdio_to_null() {
+    use std::os::fd::AsRawFd;
+    if let Ok(devnull) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+    {
+        let fd = devnull.as_raw_fd();
+        // SAFETY: `fd` is a valid open descriptor on `/dev/null` and 0/1 are
+        // the process's stdin/stdout descriptors. `dup2` atomically replaces
+        // each descriptor and closes the previous pipe end.
+        unsafe {
+            let _ = libc::dup2(fd, 0);
+            let _ = libc::dup2(fd, 1);
+        }
+    }
+}
+
+/// Non-Unix no-op: parent closes the one-shot stdout pipe immediately after
+/// reading the single JSON readiness line.
+#[cfg(not(unix))]
+pub fn redirect_stdio_to_null() {}
 
 #[cfg(test)]
 mod tests {

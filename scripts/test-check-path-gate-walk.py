@@ -849,7 +849,11 @@ fn manifest_path_in(chan_home: &Path) -> PathBuf {
     chan_home.join("devserver").join("sidecar-restart.json")
 }
 
-fn bump_controller_epoch(state_path: &Path, _lock: &SidecarOwnerLock) -> std::io::Result<u64> {
+fn bump_controller_epoch(
+    state_path: &Path,
+    _manifest_floor: u64,
+    _lock: &SidecarOwnerLock,
+) -> std::io::Result<u64> {
     write_json_atomic(state_path, &1u64)?;
     Ok(1)
 }
@@ -884,7 +888,7 @@ impl SidecarParker {
         let state_path = owner_state_path(&chan_home);
         let manifest_path = manifest_path_in(&chan_home);
         let lock = SidecarOwnerLock::acquire(&lock_path, Duration::from_secs(5))?;
-        let _epoch = bump_controller_epoch(&state_path, &lock)?;
+        let _epoch = bump_controller_epoch(&state_path, 0, &lock)?;
         Ok(Self {
             shared: ParkerShared { manifest_path },
         })
@@ -924,21 +928,12 @@ impl StartupRestore {
             let _ = std::fs::remove_file(&self.manifest_path);
         }
     }
-
-    fn attach_and_restore(
-        &mut self,
-        mut endpoint_by_incarnation: HashMap<String, String>,
-        skipped: Vec<String>,
-    ) {
-        for inc in skipped {
-            let _ = endpoint_by_incarnation.remove(&inc);
-        }
-    }
 }
 
 pub async fn sweep_orphaned_sidecars_for_stop(
     chan_home: &Path,
     _runtime_dir_override: Option<&Path>,
+    _expected_epoch: Option<u64>,
 ) -> std::io::Result<usize> {
     let lock_path = owner_lock_path(chan_home);
     let manifest_path = manifest_path_in(chan_home);
@@ -973,9 +968,6 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         let path = PathBuf::from(&spec.endpoint);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         let _guard = UnixEndpointGuard(path);
     }
@@ -5537,8 +5529,8 @@ WRAPPER_ARGUMENTS = {
     ("devserver/sidecar.rs", "SidecarOwnerLock::acquire"): "{call}({dest}, std::time::Duration::from_secs(1))",
     ("devserver/sidecar.rs", "SidecarOwnerLock::try_acquire_existing"): "{call}({dest})",
     ("devserver/sidecar.rs", "write_json_atomic"): "{call}({dest}, &0u8)",
-    ("devserver/sidecar.rs", "bump_controller_epoch"): "{call}({dest}, &lock)",
-    ("devserver/sidecar.rs", "sweep_orphaned_sidecars_for_stop"): "{call}({dest}, None)",
+    ("devserver/sidecar.rs", "bump_controller_epoch"): "{call}({dest}, 0, &lock)",
+    ("devserver/sidecar.rs", "sweep_orphaned_sidecars_for_stop"): "{call}({dest}, None, None)",
     ("devserver_gateway.rs", "PersistedGatewayEnrollment::save"): "{call}({dest})",
     ("devserver_gateway.rs", "write_preshared_key_file"): "{call}({dest}, None)",
     ("control_socket.rs", "bind"): "{call}({dest})",
@@ -5861,7 +5853,7 @@ class PinGreenControlTests(PinCase):
         policy = walk.DEFAULT_POLICY
         self.assertEqual(
             (len(policy.collision_sites), len(policy.output_exceptions), len(policy.wrappers), len(policy.wrapper_calls)),
-            (61, 49, 39, 49),
+            (60, 48, 39, 49),
         )
         # Every listed wrapper has a way in for the seeds below.
         self.assertEqual({wrapper_key(entry) for entry in policy.wrappers}, set(WRAPPER_ARGUMENTS))

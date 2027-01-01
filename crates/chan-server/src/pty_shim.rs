@@ -11,21 +11,22 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chan_library::terminal_sessions::sidecar_proto::{
     decode_frame, decode_hello_prefix, read_bootstrap_json, read_frame_async, read_raw_frame_async,
-    write_bootstrap_json, write_frame_async, HelloBody, HelloFrame, HelloPrefix, ShimExit,
-    ShimReady, SidecarFrame, SpawnSpec, DEFAULT_EXIT_GRACE_SECS, DEFAULT_ORPHAN_TTL_SECS,
-    ERR_BAD_FRAME, ERR_CURSOR_PAST_TAIL, ERR_LAPPED, ERR_RESIZE_FAILED, ERR_STALE_EPOCH,
-    ERR_UNSUPPORTED_VERSION, MAX_DATA_CHUNK_BYTES, MAX_META_JSON_BYTES, SIDECAR_PROTOCOL_VERSION,
-    TAG_HELLO,
+    write_bootstrap_json, write_frame_async, FrameReader, HelloBody, HelloFrame, HelloPrefix,
+    ShimExit, ShimReady, SidecarFrame, SpawnSpec, DEFAULT_EXIT_GRACE_SECS, DEFAULT_ORPHAN_TTL_SECS,
+    ERR_BAD_FRAME, ERR_CLOSE_TIMEOUT, ERR_CURSOR_PAST_TAIL, ERR_LAPPED, ERR_RESIZE_FAILED,
+    ERR_STALE_EPOCH, ERR_UNSUPPORTED_VERSION, MAX_DATA_CHUNK_BYTES, MAX_META_JSON_BYTES,
+    SIDECAR_PROTOCOL_VERSION, TAG_HELLO,
 };
 use chan_library::terminal_sessions::{
-    SidecarCommand, SidecarConnection, SidecarEvent, SidecarExpectedIdentity, VtModeTracker,
+    SidecarCommand, SidecarConnection, SidecarControl, SidecarEvent, SidecarExpectedIdentity,
+    VtModeTracker, CHAN_SPAWN_ENV_KEYS,
 };
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use rand::RngCore;
@@ -43,6 +44,15 @@ const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const PTY_META_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const SHIM_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING_PTY_WRITE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_PTY_WRITE_JOBS: usize = 4096;
+const MAX_INPUT_SEQUENCE_GAP_MS: u32 = 10_000;
+const MAX_PENDING_STATUS_REPLIES: usize = 8;
+const MAX_STATUS_REPLIES_PER_SECOND: usize = 8;
+const NATURAL_EXIT_EOF_WAIT: Duration = Duration::from_millis(200);
+const FINAL_EOF_DRAIN_WAIT: Duration = Duration::from_millis(500);
+const CLIENT_EVENT_QUEUE_CAP: usize = 256;
 
 /// Synchronous pre-tokio / pre-GUI dispatch entrypoint for `chan __pty-shim`.
 ///
@@ -312,6 +322,7 @@ impl ShimRingState {
                 echo: self.echo,
                 alt_screen: self.vt.alt_screen(),
                 private_modes: self.vt.private_modes(),
+                vt_tail: self.vt.pending_bytes(),
                 meta_json: self.meta_json.clone(),
             },
         }
@@ -341,6 +352,7 @@ impl ShimRingState {
             lossy,
             alt_screen: self.vt.alt_screen(),
             private_modes: self.vt.private_modes(),
+            vt_tail: self.vt.pending_bytes(),
             bytes,
         })
     }
@@ -352,6 +364,7 @@ impl ShimRingState {
                 new_cursor: self.tail_seq,
                 alt_screen: self.vt.alt_screen(),
                 private_modes: self.vt.private_modes(),
+                vt_tail: self.vt.pending_bytes(),
             };
         }
         if cursor >= self.tail_seq {
@@ -377,6 +390,7 @@ struct ReplaySnapshot {
     lossy: bool,
     alt_screen: bool,
     private_modes: Vec<u16>,
+    vt_tail: Vec<u8>,
     bytes: Vec<u8>,
 }
 
@@ -390,6 +404,7 @@ enum LiveRead {
         new_cursor: u64,
         alt_screen: bool,
         private_modes: Vec<u16>,
+        vt_tail: Vec<u8>,
     },
 }
 
@@ -405,6 +420,86 @@ enum PtyWriteJob {
         ack: oneshot::Sender<std::result::Result<PtySize, String>>,
     },
     Redraw,
+}
+
+impl PtyWriteJob {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Input(data) | Self::ProgramStatusReply(data) => data.len(),
+            Self::InputSequence { parts, .. } => parts.iter().map(Vec::len).sum(),
+            Self::Resize { .. } | Self::Redraw => 0,
+        }
+    }
+}
+
+struct PtyWriteBudget {
+    bytes: AtomicUsize,
+    jobs: AtomicUsize,
+    status_replies: AtomicUsize,
+}
+
+/// Non-blocking PTY write queue with generous burst capacity (4 MiB / 4096
+/// jobs) and controller-epoch fencing so normal typing/paste bursts never drop
+/// frames while a wedged PTY writer can never block `Close` / `Detach` /
+/// `Output` on the IPC loop, and stale writes from a superseded controller are
+/// discarded before reaching the PTY master.
+#[derive(Clone)]
+struct PtyWriteQueue {
+    tx: tokio::sync::mpsc::UnboundedSender<(u64, usize, PtyWriteJob)>,
+    budget: Arc<PtyWriteBudget>,
+}
+
+impl PtyWriteQueue {
+    fn new() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<(u64, usize, PtyWriteJob)>,
+        Arc<PtyWriteBudget>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let budget = Arc::new(PtyWriteBudget {
+            bytes: AtomicUsize::new(0),
+            jobs: AtomicUsize::new(0),
+            status_replies: AtomicUsize::new(0),
+        });
+        (
+            Self {
+                tx,
+                budget: budget.clone(),
+            },
+            rx,
+            budget,
+        )
+    }
+
+    fn enqueue(&self, epoch: u64, job: PtyWriteJob) -> bool {
+        let is_status_reply = matches!(job, PtyWriteJob::ProgramStatusReply(_));
+        if is_status_reply {
+            let prev_status = self.budget.status_replies.fetch_add(1, Ordering::AcqRel);
+            if prev_status >= MAX_PENDING_STATUS_REPLIES {
+                self.budget.status_replies.fetch_sub(1, Ordering::AcqRel);
+                return false;
+            }
+        }
+        let payload_bytes = job.byte_len();
+        let is_control = matches!(job, PtyWriteJob::Resize { .. } | PtyWriteJob::Redraw);
+        let prev_jobs = self.budget.jobs.fetch_add(1, Ordering::AcqRel);
+        let prev_bytes = self.budget.bytes.fetch_add(payload_bytes, Ordering::AcqRel);
+        let over_limit = if is_control {
+            prev_jobs >= MAX_PENDING_PTY_WRITE_JOBS * 2
+        } else {
+            prev_jobs >= MAX_PENDING_PTY_WRITE_JOBS
+                || prev_bytes.saturating_add(payload_bytes) > MAX_PENDING_PTY_WRITE_BYTES
+        };
+        if over_limit || self.tx.send((epoch, payload_bytes, job)).is_err() {
+            self.budget.jobs.fetch_sub(1, Ordering::AcqRel);
+            self.budget.bytes.fetch_sub(payload_bytes, Ordering::AcqRel);
+            if is_status_reply {
+                self.budget.status_replies.fetch_sub(1, Ordering::AcqRel);
+            }
+            return false;
+        }
+        true
+    }
 }
 
 #[cfg(unix)]
@@ -443,6 +538,7 @@ pub fn run_shim_process() -> Result<()> {
                     tracing::debug!(%err, "failed to write ShimReady to parent stdout");
                 }
                 drop(stdout);
+                chan_workspace::daemon_lock::redirect_stdio_to_null();
                 runtime.run().await;
                 Ok(())
             }
@@ -484,7 +580,8 @@ struct ShimRuntime {
     meta_notify: Arc<Notify>,
     exit_notify: Arc<Notify>,
     eof_notify: Arc<Notify>,
-    write_tx: std::sync::mpsc::SyncSender<PtyWriteJob>,
+    active_epoch: Arc<AtomicU64>,
+    write_tx: PtyWriteQueue,
     master_holder: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     #[cfg(unix)]
     master_fd: Option<Arc<std::os::fd::OwnedFd>>,
@@ -504,8 +601,8 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
             );
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            chan_shell::ensure_control_socket_dir(parent)
+                .with_context(|| format!("ensuring owner-only socket dir {}", parent.display()))?;
         }
         // Restrict socket creation mode to 0600, then restore the caller's
         // saved umask immediately before spawning the user shell so 0077 never
@@ -534,9 +631,6 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
         }
     };
 
-    if spec.argv.is_empty() {
-        bail!("SpawnSpec argv must not be empty");
-    }
     let size = PtySize {
         rows: spec.rows.max(1),
         cols: spec.cols.max(1),
@@ -546,7 +640,13 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
     let pty_system = native_pty_system();
     let pair = pty_system.openpty(size).context("opening sidecar PTY")?;
 
-    let mut cmd = CommandBuilder::from_argv(spec.argv.iter().map(Into::into).collect());
+    // Empty argv represents the user's default login shell (`CommandBuilder::new_default_prog()`),
+    // matching direct PTY spawns when no explicit profile/command is configured.
+    let mut cmd = if spec.argv.is_empty() {
+        CommandBuilder::new_default_prog()
+    } else {
+        CommandBuilder::from_argv(spec.argv.iter().map(Into::into).collect())
+    };
     cmd.cwd(&spec.cwd);
     cmd.env_clear();
     for (k, v) in &spec.env {
@@ -597,7 +697,8 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
     let meta_notify = Arc::new(Notify::new());
     let exit_notify = Arc::new(Notify::new());
     let eof_notify = Arc::new(Notify::new());
-    let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<PtyWriteJob>(64);
+    let active_epoch = Arc::new(AtomicU64::new(0));
+    let (write_tx, mut write_rx, write_budget) = PtyWriteQueue::new();
 
     // 1. Dedicated std blocking PTY reader: never writes to IPC sockets/pipes.
     {
@@ -668,49 +769,92 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
     {
         let state = state.clone();
         let master_holder = master_holder.clone();
+        let active_epoch_writer = active_epoch.clone();
         #[cfg(unix)]
         let master_fd_writer = master_fd.clone();
         std::thread::Builder::new()
             .name("pty-shim-writer".into())
             .spawn(move || {
-                for job in write_rx {
+                let mut status_written: VecDeque<Instant> = VecDeque::new();
+                while let Some((job_epoch, payload_bytes, job)) = write_rx.blocking_recv() {
+                    let is_status_reply = matches!(job, PtyWriteJob::ProgramStatusReply(_));
+                    write_budget.jobs.fetch_sub(1, Ordering::AcqRel);
+                    write_budget
+                        .bytes
+                        .fetch_sub(payload_bytes, Ordering::AcqRel);
+                    // Discard stale queued work belonging to a superseded controller.
+                    if job_epoch != active_epoch_writer.load(Ordering::Acquire) {
+                        if is_status_reply {
+                            write_budget.status_replies.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        continue;
+                    }
                     match job {
                         PtyWriteJob::Input(data) => {
                             if state.lock().expect("shim state poisoned").input_fenced {
                                 continue;
                             }
-                            let _ = writer.write_all(&data);
-                            let _ = writer.flush();
+                            if let Err(err) = writer.write_all(&data).and_then(|()| writer.flush())
+                            {
+                                tracing::debug!(%err, "__pty-shim Input write failed");
+                            }
                         }
                         PtyWriteJob::InputSequence { gap_ms, parts } => {
+                            let capped_gap = gap_ms.min(MAX_INPUT_SEQUENCE_GAP_MS);
                             for (idx, part) in parts.into_iter().enumerate() {
-                                if state.lock().expect("shim state poisoned").input_fenced {
+                                if state.lock().expect("shim state poisoned").input_fenced
+                                    || job_epoch != active_epoch_writer.load(Ordering::Acquire)
+                                {
                                     break;
                                 }
-                                if idx > 0 && gap_ms > 0 {
-                                    std::thread::sleep(Duration::from_millis(u64::from(gap_ms)));
+                                if idx > 0 && capped_gap > 0 {
+                                    std::thread::sleep(Duration::from_millis(u64::from(
+                                        capped_gap,
+                                    )));
+                                    // Re-check input fence and active epoch after sleeping.
+                                    if state.lock().expect("shim state poisoned").input_fenced
+                                        || job_epoch != active_epoch_writer.load(Ordering::Acquire)
+                                    {
+                                        break;
+                                    }
                                 }
-                                if writer.write_all(&part).is_err() {
+                                if let Err(err) =
+                                    writer.write_all(&part).and_then(|()| writer.flush())
+                                {
+                                    tracing::debug!(%err, "__pty-shim InputSequence write failed");
                                     break;
                                 }
-                                let _ = writer.flush();
                             }
                         }
                         PtyWriteJob::ProgramStatusReply(bytes) => {
-                            if state.lock().expect("shim state poisoned").input_fenced {
-                                continue;
+                            // Keep the pending status reply slot occupied until write completion
+                            // and enforce MAX_STATUS_REPLIES_PER_SECOND at completion time.
+                            let now = Instant::now();
+                            while status_written.front().is_some_and(|time| {
+                                now.saturating_duration_since(*time) >= Duration::from_secs(1)
+                            }) {
+                                status_written.pop_front();
                             }
-                            #[cfg(unix)]
-                            let echoes = master_fd_writer.as_deref().is_some_and(|fd| {
-                                use std::os::fd::AsFd;
-                                chan_library::terminal_sessions::pty_echoes_query(fd.as_fd())
-                            });
-                            #[cfg(not(unix))]
-                            let echoes = false;
-                            if !echoes {
-                                let _ = writer.write_all(&bytes);
-                                let _ = writer.flush();
+                            if !state.lock().expect("shim state poisoned").input_fenced
+                                && status_written.len() < MAX_STATUS_REPLIES_PER_SECOND
+                            {
+                                #[cfg(unix)]
+                                let echoes = master_fd_writer.as_deref().is_some_and(|fd| {
+                                    use std::os::fd::AsFd;
+                                    chan_library::terminal_sessions::pty_echoes_query(fd.as_fd())
+                                });
+                                #[cfg(not(unix))]
+                                let echoes = false;
+                                if !echoes
+                                    && writer
+                                        .write_all(&bytes)
+                                        .and_then(|()| writer.flush())
+                                        .is_ok()
+                                {
+                                    status_written.push_back(Instant::now());
+                                }
                             }
+                            write_budget.status_replies.fetch_sub(1, Ordering::AcqRel);
                         }
                         PtyWriteJob::Resize { size, ack } => {
                             let res = {
@@ -767,21 +911,37 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
             .context("spawning pty-shim-writer thread")?;
     }
 
-    // 3. Dedicated child waiter: observes child exit independently of PTY EOF.
+    // 3. Dedicated child waiter: observes child exit independently of PTY EOF,
+    //    preserves portable Unix signals, and initiates off-thread MasterPty
+    //    teardown after a brief flush window so retained slaves or Windows
+    //    ConPTY cannot hang EOF indefinitely.
     {
         let state = state.clone();
         let exit_notify = exit_notify.clone();
+        let master_holder_waiter = master_holder.clone();
         std::thread::Builder::new()
             .name("pty-shim-waiter".into())
             .spawn(move || {
                 let exit = match child.wait() {
                     Ok(status) => {
-                        let code = i32::try_from(status.exit_code()).ok();
-                        ShimExit { code, signal: None }
+                        if let Some(sig) = status.signal() {
+                            ShimExit {
+                                code: None,
+                                signal: None,
+                                signal_name: Some(sig.to_string()),
+                            }
+                        } else {
+                            ShimExit {
+                                code: i32::try_from(status.exit_code()).ok(),
+                                signal: None,
+                                signal_name: None,
+                            }
+                        }
                     }
                     Err(_) => ShimExit {
-                        code: Some(1),
+                        code: None,
                         signal: None,
+                        signal_name: None,
                     },
                 };
                 {
@@ -792,6 +952,28 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
                     }
                 }
                 exit_notify.notify_waiters();
+
+                // Allow final buffered output to flush cleanly, then drop
+                // MasterPty off-thread so a background child holding the slave
+                // or Windows ConPTY cannot keep the PTY reader open forever.
+                let flush_deadline = Instant::now() + NATURAL_EXIT_EOF_WAIT;
+                while Instant::now() < flush_deadline {
+                    if state.lock().expect("shim state poisoned").reader_eof {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !state.lock().expect("shim state poisoned").reader_eof {
+                    if let Some(master) = master_holder_waiter
+                        .lock()
+                        .expect("master holder poisoned")
+                        .take()
+                    {
+                        let _ = std::thread::Builder::new()
+                            .name("pty-shim-master-drop".into())
+                            .spawn(move || drop(master));
+                    }
+                }
             })
             .context("spawning pty-shim-waiter thread")?;
     }
@@ -813,6 +995,7 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
         meta_notify,
         exit_notify,
         eof_notify,
+        active_epoch,
         write_tx,
         master_holder,
         #[cfg(unix)]
@@ -822,131 +1005,159 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
     Ok((ready, runtime))
 }
 
-/// Trigger independent H4 termination without ever queuing behind blocked PTY
+/// Trigger independent termination without ever queuing behind blocked PTY
 /// writes: fence input, escalate HUP/TERM -> KILL on Unix (or drop MasterPty on
 /// a dedicated thread while reader drains + kill child on Windows), wait bounded
-/// for child exit + reader EOF, and return the terminal `ShimExit`.
+/// for child exit + reader EOF, and return `Some(exit)` only when real exit was
+/// observed (`None` on timeout so drain reports lingering rather than
+/// fabricating `Exit(1)`).
+#[allow(clippy::too_many_arguments)]
 fn trigger_independent_close(
     state: Arc<Mutex<ShimRingState>>,
     child_pid: Option<u32>,
+    child_creation_time: u64,
     child_killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
     master_holder: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     exit_notify: Arc<Notify>,
     eof_notify: Arc<Notify>,
     grace_ms: u32,
-) -> oneshot::Receiver<ShimExit> {
+) -> oneshot::Receiver<Option<ShimExit>> {
     let (tx, rx) = oneshot::channel();
-    {
+    let grace = Duration::from_millis(u64::from(grace_ms.clamp(100, 10_000)));
+    let already_closing = {
         let mut guard = state.lock().expect("shim state poisoned");
         guard.input_fenced = true;
-        if let Some(exit) = guard.exited.clone() {
-            let _ = tx.send(exit);
-            return rx;
+        if guard.exited.is_some() {
+            // Even when the child already exited, still fall through to bounded
+            // reader EOF wait below so final ring bytes flush before Exit.
+            true
+        } else if guard.closing {
+            true
+        } else {
+            guard.closing = true;
+            false
         }
-        if guard.closing {
-            // Another close is already escalating; just wait for exit_notify.
-            let state_wait = state.clone();
-            tokio::spawn(async move {
-                loop {
-                    let notified = exit_notify.notified();
-                    if let Some(exit) = state_wait
+    };
+
+    if !already_closing {
+        // Spawn termination escalation on a detached OS thread so it never
+        // stalls the tokio reactor or blocked PTY writes.
+        let state_bg = state.clone();
+        std::thread::Builder::new()
+            .name("pty-shim-close".into())
+            .spawn(move || {
+                // Drop MasterPty on its own teardown thread so on Windows
+                // ClosePseudoConsole never deadlocks while the reader drains to EOF.
+                if let Some(master) = master_holder.lock().expect("master holder poisoned").take() {
+                    let _ = std::thread::Builder::new()
+                        .name("pty-shim-master-drop".into())
+                        .spawn(move || drop(master));
+                }
+
+                let still_live_target = |pid: u32| -> bool {
+                    if state_bg
                         .lock()
                         .expect("shim state poisoned")
                         .exited
-                        .clone()
+                        .is_some()
                     {
-                        let _ = tx.send(exit);
-                        return;
+                        return false;
                     }
-                    if tokio::time::timeout(Duration::from_secs(5), notified)
-                        .await
-                        .is_err()
-                    {
-                        let _ = tx.send(ShimExit {
-                            code: Some(1),
-                            signal: None,
-                        });
-                        return;
+                    if child_creation_time != 0 {
+                        if let Some(cur) = chan_workspace::daemon_lock::process_creation_time(pid) {
+                            if cur != child_creation_time {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                };
+
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    if still_live_target(pid) {
+                        if let Some(p) = i32::try_from(pid)
+                            .ok()
+                            .and_then(rustix::process::Pid::from_raw)
+                        {
+                            let _ = rustix::process::kill_process_group(
+                                p,
+                                rustix::process::Signal::HUP,
+                            );
+                            let _ = rustix::process::kill_process_group(
+                                p,
+                                rustix::process::Signal::TERM,
+                            );
+                            let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+                        }
                     }
                 }
-            });
-            return rx;
-        }
-        guard.closing = true;
-    }
 
-    let grace = Duration::from_millis(u64::from(grace_ms.clamp(100, 10_000)));
-    // Spawn termination escalation on a detached OS thread so it never stalls
-    // the tokio reactor or blocked PTY writes.
-    let state_bg = state.clone();
-    std::thread::Builder::new()
-        .name("pty-shim-close".into())
-        .spawn(move || {
-            // Drop MasterPty on its own teardown thread so on Windows
-            // ClosePseudoConsole never deadlocks while the reader drains to EOF.
-            if let Some(master) = master_holder.lock().expect("master holder poisoned").take() {
-                let _ = std::thread::Builder::new()
-                    .name("pty-shim-master-drop".into())
-                    .spawn(move || drop(master));
-            }
-
-            #[cfg(unix)]
-            if let Some(pid) = child_pid.and_then(|p| i32::try_from(p).ok()) {
-                if let Some(p) = rustix::process::Pid::from_raw(pid) {
-                    let _ = rustix::process::kill_process_group(p, rustix::process::Signal::HUP);
-                    let _ = rustix::process::kill_process_group(p, rustix::process::Signal::TERM);
-                    let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+                let deadline = Instant::now() + grace;
+                while Instant::now() < deadline {
+                    if state_bg
+                        .lock()
+                        .expect("shim state poisoned")
+                        .exited
+                        .is_some()
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
                 }
-            }
 
-            let deadline = Instant::now() + grace;
-            while Instant::now() < deadline {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    if still_live_target(pid) {
+                        if let Some(p) = i32::try_from(pid)
+                            .ok()
+                            .and_then(rustix::process::Pid::from_raw)
+                        {
+                            let _ = rustix::process::kill_process_group(
+                                p,
+                                rustix::process::Signal::KILL,
+                            );
+                            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+                        }
+                    }
+                }
                 if state_bg
                     .lock()
                     .expect("shim state poisoned")
                     .exited
-                    .is_some()
+                    .is_none()
                 {
-                    return;
+                    if let Some(mut killer) =
+                        child_killer.lock().expect("child killer poisoned").take()
+                    {
+                        let _ = killer.kill();
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-
-            #[cfg(unix)]
-            if let Some(pid) = child_pid.and_then(|p| i32::try_from(p).ok()) {
-                if let Some(p) = rustix::process::Pid::from_raw(pid) {
-                    let _ = rustix::process::kill_process_group(p, rustix::process::Signal::KILL);
-                    let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
-                }
-            }
-            if let Some(mut killer) = child_killer.lock().expect("child killer poisoned").take() {
-                let _ = killer.kill();
-            }
-        })
-        .ok();
+            })
+            .ok();
+    }
 
     tokio::spawn(async move {
         let exit_deadline = Instant::now() + grace + Duration::from_secs(2);
         let exit = loop {
             let notified = exit_notify.notified();
             if let Some(exit) = state.lock().expect("shim state poisoned").exited.clone() {
-                break exit;
+                break Some(exit);
             }
             let remaining = exit_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
-                break ShimExit {
-                    code: Some(1),
-                    signal: None,
-                };
+                break None;
             }
         };
-        // Bounded final reader drain after child exit.
-        let eof_deadline = Instant::now() + Duration::from_millis(500);
-        while !state.lock().expect("shim state poisoned").reader_eof {
-            let notified = eof_notify.notified();
-            let remaining = eof_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
-                break;
+        if exit.is_some() {
+            // Bounded final reader drain after child exit.
+            let eof_deadline = Instant::now() + FINAL_EOF_DRAIN_WAIT;
+            while !state.lock().expect("shim state poisoned").reader_eof {
+                let notified = eof_notify.notified();
+                let remaining = eof_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                    break;
+                }
             }
         }
         let _ = tx.send(exit);
@@ -1009,6 +1220,9 @@ impl ShimRuntime {
         let shutdown_tx = Arc::new(Mutex::new(Some(shutdown_tx)));
 
         loop {
+            // Register exit_notify BEFORE inspecting state.exited_at so an
+            // exit racing between unlock and select! can never be missed.
+            let exit_wait = self.exit_notify.notified();
             let sleep_until = {
                 let guard = self.state.lock().expect("shim state poisoned");
                 let mut soonest: Option<Instant> = None;
@@ -1046,7 +1260,7 @@ impl ShimRuntime {
                         detached_since = Some(Instant::now());
                     }
                 }
-                _ = self.exit_notify.notified() => {
+                _ = exit_wait => {
                     // Re-evaluate detached exit grace timer on next loop tick.
                 }
                 _ = timer => {
@@ -1054,6 +1268,7 @@ impl ShimRuntime {
                     let rx = trigger_independent_close(
                         self.state.clone(),
                         self.child_pid,
+                        self.child_creation_time,
                         self.child_killer.clone(),
                         self.master_holder.clone(),
                         self.exit_notify.clone(),
@@ -1099,18 +1314,34 @@ impl ShimRuntime {
                             let rx = trigger_independent_close(
                                 self.state.clone(),
                                 self.child_pid,
+                                self.child_creation_time,
                                 self.child_killer.clone(),
                                 self.master_holder.clone(),
                                 self.exit_notify.clone(),
                                 self.eof_notify.clone(),
                                 grace_ms,
                             );
-                            let exit = rx.await.unwrap_or(ShimExit {
-                                code: Some(1),
-                                signal: None,
-                            });
-                            let _ = write_accepted_frame(&mut stream, &SidecarFrame::Exit(exit)).await;
-                            break;
+                            match rx.await {
+                                Ok(Some(exit)) => {
+                                    let _ = write_accepted_frame(
+                                        &mut stream,
+                                        &SidecarFrame::Exit(exit),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                _ => {
+                                    let _ = write_accepted_frame(
+                                        &mut stream,
+                                        &SidecarFrame::Error {
+                                            code: ERR_CLOSE_TIMEOUT,
+                                            message: "child did not exit before close deadline"
+                                                .into(),
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                         HandshakeOutcome::Attached {
                             stream,
@@ -1121,6 +1352,7 @@ impl ShimRuntime {
                                 let _ = prev.cancel.send(());
                             }
                             current_epoch = epoch;
+                            self.active_epoch.store(epoch, Ordering::Release);
                             detached_since = None;
                             let (cancel_tx, cancel_rx) = oneshot::channel();
                             active = Some(ActiveController {
@@ -1129,6 +1361,7 @@ impl ShimRuntime {
                             });
                             let task_ctx = ControllerTaskCtx {
                                 epoch,
+                                active_epoch: self.active_epoch.clone(),
                                 replay,
                                 state: self.state.clone(),
                                 ring_notify: self.ring_notify.clone(),
@@ -1137,6 +1370,7 @@ impl ShimRuntime {
                                 eof_notify: self.eof_notify.clone(),
                                 write_tx: self.write_tx.clone(),
                                 child_pid: self.child_pid,
+                                child_creation_time: self.child_creation_time,
                                 child_killer: self.child_killer.clone(),
                                 master_holder: self.master_holder.clone(),
                                 #[cfg(unix)]
@@ -1215,7 +1449,7 @@ async fn handshake_connection(
     current_epoch: u64,
     state: &Arc<Mutex<ShimRingState>>,
 ) -> HandshakeOutcome {
-    if write_accepted_frame(&mut stream, &SidecarFrame::Hello(hello))
+    if write_accepted_frame(&mut stream, &SidecarFrame::Hello(Box::new(hello)))
         .await
         .is_err()
     {
@@ -1301,14 +1535,16 @@ async fn handshake_connection(
 
 struct ControllerTaskCtx {
     epoch: u64,
+    active_epoch: Arc<AtomicU64>,
     replay: ReplaySnapshot,
     state: Arc<Mutex<ShimRingState>>,
     ring_notify: Arc<Notify>,
     meta_notify: Arc<Notify>,
     exit_notify: Arc<Notify>,
     eof_notify: Arc<Notify>,
-    write_tx: std::sync::mpsc::SyncSender<PtyWriteJob>,
+    write_tx: PtyWriteQueue,
     child_pid: Option<u32>,
+    child_creation_time: u64,
     child_killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
     master_holder: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     #[cfg(unix)]
@@ -1338,6 +1574,19 @@ async fn run_attached_controller(stream: AcceptedStream, ctx: ControllerTaskCtx)
     }
 }
 
+async fn write_frame_bounded<W: AsyncWrite + Unpin>(writer: &mut W, frame: &SidecarFrame) -> bool {
+    matches!(
+        tokio::time::timeout(IPC_WRITE_TIMEOUT, write_frame_async(writer, frame)).await,
+        Ok(Ok(()))
+    )
+}
+
+enum ControlReply {
+    DetachAck,
+    ExitAndShutdown(Option<ShimExit>),
+    ReaderClosed,
+}
+
 async fn run_attached_io<R, W>(reader: &mut R, writer: &mut W, mut ctx: ControllerTaskCtx)
 where
     R: AsyncRead + Unpin,
@@ -1345,134 +1594,254 @@ where
 {
     let done_tx = ctx.done_tx.clone();
     let epoch = ctx.epoch;
-
-    // 1. Emit bounded <=64 KiB Replay chunks followed by explicit ReplayEnd
-    //    (even when replay bytes are empty).
-    let mut seq = ctx.replay.start;
-    for chunk in ctx.replay.bytes.chunks(MAX_DATA_CHUNK_BYTES) {
-        let frame = SidecarFrame::Replay {
-            pty_seq_start: seq,
-            bytes: chunk.to_vec(),
-        };
-        if tokio::time::timeout(IPC_WRITE_TIMEOUT, write_frame_async(writer, &frame))
-            .await
-            .is_err()
-        {
-            let _ = done_tx.send(epoch);
-            return;
-        }
-        seq = seq.saturating_add(chunk.len() as u64);
-    }
-    let replay_end = SidecarFrame::ReplayEnd {
-        pty_seq_end: ctx.replay.end,
-        lossy: ctx.replay.lossy,
-        alt_screen: ctx.replay.alt_screen,
-        private_modes: ctx.replay.private_modes,
-    };
-    if tokio::time::timeout(IPC_WRITE_TIMEOUT, write_frame_async(writer, &replay_end))
-        .await
-        .is_err()
-    {
-        let _ = done_tx.send(epoch);
-        return;
-    }
-
-    let mut cursor = ctx.replay.end;
-    let mut meta_tick = tokio::time::interval(PTY_META_POLL_INTERVAL);
-    meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stop_read = Arc::new(Notify::new());
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ControlReply>();
     let (resize_res_tx, mut resize_res_rx) =
         tokio::sync::mpsc::unbounded_channel::<std::result::Result<PtySize, String>>();
 
-    loop {
-        // Drain any pending live output chunks from the ring before waiting.
+    // Split reader and writer concurrently on the same task so full-duplex
+    // traffic can never deadlock on a full pipe/socket buffer, and Close /
+    // Detach / higher-epoch takeover can never starve behind sustained output.
+    let read_state = ctx.state.clone();
+    let read_write_tx = ctx.write_tx.clone();
+    let read_child_pid = ctx.child_pid;
+    let read_child_creation_time = ctx.child_creation_time;
+    let read_child_killer = ctx.child_killer.clone();
+    let read_master_holder = ctx.master_holder.clone();
+    let read_exit_notify = ctx.exit_notify.clone();
+    let read_eof_notify = ctx.eof_notify.clone();
+    let stop_read_rx = stop_read.clone();
+
+    let read_fut = async move {
+        let mut frame_reader = FrameReader::new();
         loop {
-            let next_read = ctx
-                .state
-                .lock()
-                .expect("shim state poisoned")
-                .read_from(cursor);
-            match next_read {
-                LiveRead::CaughtUp => break,
-                LiveRead::Chunk { start, bytes } => {
-                    let len = bytes.len() as u64;
-                    let frame = SidecarFrame::Output {
-                        pty_seq_start: start,
-                        bytes,
-                    };
-                    if tokio::time::timeout(IPC_WRITE_TIMEOUT, write_frame_async(writer, &frame))
-                        .await
-                        .is_err()
-                    {
-                        let _ = done_tx.send(epoch);
-                        return;
+            let incoming = tokio::select! {
+                biased;
+                _ = stop_read_rx.notified() => break,
+                res = frame_reader.read_frame(reader) => res,
+            };
+            match incoming {
+                Ok(SidecarFrame::Input(data)) => {
+                    if !read_write_tx.enqueue(epoch, PtyWriteJob::Input(data)) {
+                        tracing::warn!("__pty-shim PTY write queue saturated; dropping Input");
                     }
-                    cursor = start.saturating_add(len);
                 }
-                LiveRead::Lapped {
-                    new_cursor,
-                    alt_screen,
-                    private_modes,
-                } => {
-                    cursor = new_cursor;
-                    let err_frame = SidecarFrame::Error {
-                        code: ERR_LAPPED,
-                        message: serde_json::json!({
-                            "pty_seq_end": new_cursor,
-                            "alt_screen": alt_screen,
-                            "private_modes": private_modes,
-                        })
-                        .to_string(),
-                    };
-                    if tokio::time::timeout(
-                        IPC_WRITE_TIMEOUT,
-                        write_frame_async(writer, &err_frame),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        let _ = done_tx.send(epoch);
-                        return;
+                Ok(SidecarFrame::InputSequence { gap_ms, parts }) => {
+                    if !read_write_tx.enqueue(epoch, PtyWriteJob::InputSequence { gap_ms, parts }) {
+                        tracing::warn!(
+                            "__pty-shim PTY write queue saturated; dropping InputSequence"
+                        );
                     }
+                }
+                Ok(SidecarFrame::ProgramStatusReply(bytes)) => {
+                    let _ = read_write_tx.enqueue(epoch, PtyWriteJob::ProgramStatusReply(bytes));
+                }
+                Ok(SidecarFrame::Resize {
+                    rows,
+                    cols,
+                    px_w,
+                    px_h,
+                }) => {
+                    let size = PtySize {
+                        rows: rows.max(1),
+                        cols: cols.max(1),
+                        pixel_width: px_w,
+                        pixel_height: px_h,
+                    };
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    if read_write_tx.enqueue(epoch, PtyWriteJob::Resize { size, ack: ack_tx }) {
+                        let tx = resize_res_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(res) = ack_rx.await {
+                                let _ = tx.send(res);
+                            }
+                        });
+                    } else {
+                        let _ = resize_res_tx.send(Err("PTY writer queue full".into()));
+                    }
+                }
+                Ok(SidecarFrame::Redraw) => {
+                    let _ = read_write_tx.enqueue(epoch, PtyWriteJob::Redraw);
+                }
+                Ok(SidecarFrame::UpdateMeta(meta_json)) => {
+                    if meta_json.len() <= MAX_META_JSON_BYTES {
+                        read_state.lock().expect("shim state poisoned").meta_json = meta_json;
+                    }
+                }
+                Ok(SidecarFrame::Detach) => {
+                    let _ = ctrl_tx.send(ControlReply::DetachAck);
+                    break;
+                }
+                Ok(SidecarFrame::Close { grace_ms }) => {
+                    let rx = trigger_independent_close(
+                        read_state.clone(),
+                        read_child_pid,
+                        read_child_creation_time,
+                        read_child_killer.clone(),
+                        read_master_holder.clone(),
+                        read_exit_notify.clone(),
+                        read_eof_notify.clone(),
+                        grace_ms,
+                    );
+                    let exit = rx.await.ok().flatten();
+                    let _ = ctrl_tx.send(ControlReply::ExitAndShutdown(exit));
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = ctrl_tx.send(ControlReply::ReaderClosed);
                     break;
                 }
             }
         }
+    };
 
-        // If child exited and ring is caught up, emit Exit once and trigger
-        // process shutdown once delivered.
-        let maybe_exit = {
-            let guard = ctx.state.lock().expect("shim state poisoned");
-            if guard.exited.is_some() && guard.reader_eof && cursor >= guard.tail_seq {
-                guard.exited.clone()
-            } else {
-                None
+    let write_state = ctx.state.clone();
+    let write_active_epoch = ctx.active_epoch.clone();
+    let write_ring_notify = ctx.ring_notify.clone();
+    let write_meta_notify = ctx.meta_notify.clone();
+    let write_exit_notify = ctx.exit_notify.clone();
+    let write_eof_notify = ctx.eof_notify.clone();
+    let write_shutdown_tx = ctx.shutdown_tx.clone();
+    #[cfg(unix)]
+    let write_master_fd = ctx.master_fd.clone();
+    let replay = ctx.replay;
+    let stop_read_tx = stop_read.clone();
+
+    let write_fut = async move {
+        // Flush any final unread ring bytes before sending a terminal Exit
+        // frame so delayed child output before teardown is never truncated.
+        async fn flush_final_output<W: AsyncWrite + Unpin>(
+            writer: &mut W,
+            state: &Arc<Mutex<ShimRingState>>,
+            cursor: &mut u64,
+        ) {
+            for _ in 0..64 {
+                let next_read = state
+                    .lock()
+                    .expect("shim state poisoned")
+                    .read_from(*cursor);
+                match next_read {
+                    LiveRead::Chunk { start, bytes } => {
+                        let len = bytes.len() as u64;
+                        let frame = SidecarFrame::Output {
+                            pty_seq_start: start,
+                            bytes,
+                        };
+                        if !write_frame_bounded(writer, &frame).await {
+                            break;
+                        }
+                        *cursor = start.saturating_add(len);
+                    }
+                    LiveRead::Lapped { .. } | LiveRead::CaughtUp => break,
+                }
             }
+        }
+
+        async fn finish_ctrl<W: AsyncWrite + Unpin>(
+            reply: ControlReply,
+            writer: &mut W,
+            state: &Arc<Mutex<ShimRingState>>,
+            cursor: &mut u64,
+            epoch: u64,
+            active_epoch: &Arc<AtomicU64>,
+            shutdown_tx: &Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        ) {
+            match reply {
+                ControlReply::DetachAck => {
+                    let _ = write_frame_bounded(writer, &SidecarFrame::DetachAck).await;
+                }
+                ControlReply::ExitAndShutdown(Some(exit)) => {
+                    flush_final_output(writer, state, cursor).await;
+                    let _ = write_frame_bounded(writer, &SidecarFrame::Exit(exit)).await;
+                    if active_epoch.load(Ordering::Acquire) == epoch {
+                        if let Some(tx) = shutdown_tx.lock().expect("shutdown tx poisoned").take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+                ControlReply::ExitAndShutdown(None) => {
+                    let _ = write_frame_bounded(
+                        writer,
+                        &SidecarFrame::Error {
+                            code: ERR_CLOSE_TIMEOUT,
+                            message: "child did not exit before close deadline".into(),
+                        },
+                    )
+                    .await;
+                }
+                ControlReply::ReaderClosed => {}
+            }
+        }
+
+        // 1. Emit bounded <=64 KiB Replay chunks followed by explicit ReplayEnd
+        //    (even when replay bytes are empty), yielding to urgent Close/Detach.
+        let mut seq = replay.start;
+        let mut cursor = replay.end;
+        for chunk in replay.bytes.chunks(MAX_DATA_CHUNK_BYTES) {
+            if let Ok(reply) = ctrl_rx.try_recv() {
+                finish_ctrl(
+                    reply,
+                    writer,
+                    &write_state,
+                    &mut cursor,
+                    epoch,
+                    &write_active_epoch,
+                    &write_shutdown_tx,
+                )
+                .await;
+                stop_read_tx.notify_one();
+                return;
+            }
+            let frame = SidecarFrame::Replay {
+                pty_seq_start: seq,
+                bytes: chunk.to_vec(),
+            };
+            if !write_frame_bounded(writer, &frame).await {
+                stop_read_tx.notify_one();
+                return;
+            }
+            seq = seq.saturating_add(chunk.len() as u64);
+        }
+        let replay_end = SidecarFrame::ReplayEnd {
+            pty_seq_end: replay.end,
+            lossy: replay.lossy,
+            alt_screen: replay.alt_screen,
+            private_modes: replay.private_modes,
+            vt_tail: replay.vt_tail,
         };
-        if let Some(exit) = maybe_exit {
-            let _ = tokio::time::timeout(
-                IPC_WRITE_TIMEOUT,
-                write_frame_async(writer, &SidecarFrame::Exit(exit)),
-            )
-            .await;
-            if let Some(tx) = ctx.shutdown_tx.lock().expect("shutdown tx poisoned").take() {
-                let _ = tx.send(());
-            }
-            let _ = done_tx.send(epoch);
+        if !write_frame_bounded(writer, &replay_end).await {
+            stop_read_tx.notify_one();
             return;
         }
 
-        let ring_wait = ctx.ring_notify.notified();
-        let meta_wait = ctx.meta_notify.notified();
-        let exit_wait = ctx.exit_notify.notified();
-        let eof_wait = ctx.eof_notify.notified();
+        let mut last_sent_meta = {
+            let g = write_state.lock().expect("shim state poisoned");
+            (g.fg_pgrp, g.echo)
+        };
+        let mut meta_tick = tokio::time::interval(PTY_META_POLL_INTERVAL);
+        meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        tokio::select! {
-            biased;
-            _ = &mut ctx.cancel_rx => {
-                let _ = done_tx.send(epoch);
+        loop {
+            // Priority 1: Handle urgent Close / Detach / ReaderClosed immediately
+            // so sustained PTY output can never starve control replies.
+            if let Ok(reply) = ctrl_rx.try_recv() {
+                finish_ctrl(
+                    reply,
+                    writer,
+                    &write_state,
+                    &mut cursor,
+                    epoch,
+                    &write_active_epoch,
+                    &write_shutdown_tx,
+                )
+                .await;
+                stop_read_tx.notify_one();
                 return;
             }
-            Some(resize_res) = resize_res_rx.recv() => {
+
+            // Priority 2: Flush any pending ResizeAck frames.
+            while let Ok(resize_res) = resize_res_rx.try_recv() {
                 let frame = match resize_res {
                     Ok(size) => SidecarFrame::ResizeAck {
                         rows: size.rows,
@@ -1485,143 +1854,195 @@ where
                         message,
                     },
                 };
-                if tokio::time::timeout(IPC_WRITE_TIMEOUT, write_frame_async(writer, &frame))
-                    .await
-                    .is_err()
-                {
-                    let _ = done_tx.send(epoch);
+                if !write_frame_bounded(writer, &frame).await {
+                    stop_read_tx.notify_one();
                     return;
                 }
             }
-            incoming = read_frame_async(reader) => {
-                match incoming {
-                    Ok(SidecarFrame::Input(data)) => {
-                        let _ = ctx.write_tx.try_send(PtyWriteJob::Input(data));
-                    }
-                    Ok(SidecarFrame::InputSequence { gap_ms, parts }) => {
-                        let _ = ctx.write_tx.try_send(PtyWriteJob::InputSequence { gap_ms, parts });
-                    }
-                    Ok(SidecarFrame::ProgramStatusReply(bytes)) => {
-                        let _ = ctx.write_tx.try_send(PtyWriteJob::ProgramStatusReply(bytes));
-                    }
-                    Ok(SidecarFrame::Resize { rows, cols, px_w, px_h }) => {
-                        let size = PtySize {
-                            rows: rows.max(1),
-                            cols: cols.max(1),
-                            pixel_width: px_w,
-                            pixel_height: px_h,
-                        };
-                        let (ack_tx, ack_rx) = oneshot::channel();
-                        if ctx.write_tx.try_send(PtyWriteJob::Resize { size, ack: ack_tx }).is_ok() {
-                            let tx = resize_res_tx.clone();
-                            tokio::spawn(async move {
-                                if let Ok(res) = ack_rx.await {
-                                    let _ = tx.send(res);
-                                }
-                            });
-                        } else {
-                            let _ = resize_res_tx.send(Err("PTY writer queue full".into()));
-                        }
-                    }
-                    Ok(SidecarFrame::Redraw) => {
-                        let _ = ctx.write_tx.try_send(PtyWriteJob::Redraw);
-                    }
-                    Ok(SidecarFrame::UpdateMeta(meta_json)) => {
-                        if meta_json.len() <= MAX_META_JSON_BYTES {
-                            ctx.state.lock().expect("shim state poisoned").meta_json = meta_json;
-                        }
-                    }
-                    Ok(SidecarFrame::Detach) => {
-                        let _ = tokio::time::timeout(
-                            IPC_WRITE_TIMEOUT,
-                            write_frame_async(writer, &SidecarFrame::DetachAck),
-                        )
-                        .await;
-                        let _ = done_tx.send(epoch);
-                        return;
-                    }
-                    Ok(SidecarFrame::Close { grace_ms }) => {
-                        let rx = trigger_independent_close(
-                            ctx.state.clone(),
-                            ctx.child_pid,
-                            ctx.child_killer.clone(),
-                            ctx.master_holder.clone(),
-                            ctx.exit_notify.clone(),
-                            ctx.eof_notify.clone(),
-                            grace_ms,
-                        );
-                        let exit = rx.await.unwrap_or(ShimExit {
-                            code: Some(1),
-                            signal: None,
-                        });
-                        let _ = tokio::time::timeout(
-                            IPC_WRITE_TIMEOUT,
-                            write_frame_async(writer, &SidecarFrame::Exit(exit)),
-                        )
-                        .await;
-                        if let Some(tx) = ctx.shutdown_tx.lock().expect("shutdown tx poisoned").take() {
-                            let _ = tx.send(());
-                        }
-                        let _ = done_tx.send(epoch);
-                        return;
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        let _ = done_tx.send(epoch);
-                        return;
-                    }
-                }
-            }
-            _ = ring_wait => {}
-            _ = exit_wait => {}
-            _ = eof_wait => {}
-            _ = meta_wait => {
-                let (fg_pgrp, echo) = {
-                    let g = ctx.state.lock().expect("shim state poisoned");
-                    (g.fg_pgrp, g.echo)
-                };
-                if tokio::time::timeout(
-                    IPC_WRITE_TIMEOUT,
-                    write_frame_async(writer, &SidecarFrame::PtyMeta { fg_pgrp, echo }),
+
+            // Priority 3: Forward metadata changes comparing against the last
+            // value sent to THIS controller (never lost when ring wakes first).
+            let current_meta = {
+                let g = write_state.lock().expect("shim state poisoned");
+                (g.fg_pgrp, g.echo)
+            };
+            if current_meta != last_sent_meta {
+                last_sent_meta = current_meta;
+                if !write_frame_bounded(
+                    writer,
+                    &SidecarFrame::PtyMeta {
+                        fg_pgrp: current_meta.0,
+                        echo: current_meta.1,
+                    },
                 )
                 .await
-                .is_err()
                 {
-                    let _ = done_tx.send(epoch);
+                    stop_read_tx.notify_one();
                     return;
                 }
             }
-            _ = meta_tick.tick() => {
-                #[cfg(unix)]
-                if let Some(fd) = ctx.master_fd.as_deref() {
-                    use std::os::fd::AsFd;
-                    let fg = chan_library::terminal_sessions::pty_foreground_pgrp(fd.as_fd());
-                    let echo = Some(chan_library::terminal_sessions::pty_echoes_query(fd.as_fd()));
-                    let changed = {
-                        let mut g = ctx.state.lock().expect("shim state poisoned");
-                        if g.fg_pgrp != fg || g.echo != echo {
-                            g.fg_pgrp = fg;
-                            g.echo = echo;
-                            true
-                        } else {
-                            false
-                        }
+
+            // Priority 4: Emit at most ONE live output chunk per loop turn so
+            // control frames stay interleaved with sustained output bursts.
+            let next_read = write_state
+                .lock()
+                .expect("shim state poisoned")
+                .read_from(cursor);
+            match next_read {
+                LiveRead::Chunk { start, bytes } => {
+                    let len = bytes.len() as u64;
+                    let frame = SidecarFrame::Output {
+                        pty_seq_start: start,
+                        bytes,
                     };
-                    if changed
-                        && tokio::time::timeout(
-                            IPC_WRITE_TIMEOUT,
-                            write_frame_async(writer, &SidecarFrame::PtyMeta { fg_pgrp: fg, echo }),
-                        )
-                        .await
-                        .is_err()
-                    {
-                        let _ = done_tx.send(epoch);
+                    if !write_frame_bounded(writer, &frame).await {
+                        stop_read_tx.notify_one();
                         return;
+                    }
+                    cursor = start.saturating_add(len);
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                LiveRead::Lapped {
+                    new_cursor,
+                    alt_screen,
+                    private_modes,
+                    vt_tail,
+                } => {
+                    cursor = new_cursor;
+                    let err_frame = SidecarFrame::Error {
+                        code: ERR_LAPPED,
+                        message: serde_json::json!({
+                            "pty_seq_end": new_cursor,
+                            "alt_screen": alt_screen,
+                            "private_modes": private_modes,
+                            "vt_tail": vt_tail,
+                        })
+                        .to_string(),
+                    };
+                    if !write_frame_bounded(writer, &err_frame).await {
+                        stop_read_tx.notify_one();
+                        return;
+                    }
+                    continue;
+                }
+                LiveRead::CaughtUp => {}
+            }
+
+            // Priority 5: Natural child exit after ring is caught up and either
+            // reader EOF arrived or the bounded post-exit drain window elapsed
+            // (so a retained slave fd cannot keep an exited terminal open forever).
+            let (maybe_exit, eof_deadline) = {
+                let guard = write_state.lock().expect("shim state poisoned");
+                if let Some(exit) = guard.exited.clone() {
+                    let deadline = guard
+                        .exited_at
+                        .map(|t| t + FINAL_EOF_DRAIN_WAIT)
+                        .unwrap_or_else(Instant::now);
+                    if cursor >= guard.tail_seq && (guard.reader_eof || Instant::now() >= deadline)
+                    {
+                        (Some(exit), None)
+                    } else {
+                        (None, Some(deadline))
+                    }
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(exit) = maybe_exit {
+                let _ = write_frame_bounded(writer, &SidecarFrame::Exit(exit)).await;
+                if write_active_epoch.load(Ordering::Acquire) == epoch {
+                    if let Some(tx) = write_shutdown_tx
+                        .lock()
+                        .expect("shutdown tx poisoned")
+                        .take()
+                    {
+                        let _ = tx.send(());
+                    }
+                }
+                stop_read_tx.notify_one();
+                return;
+            }
+
+            let ring_wait = write_ring_notify.notified();
+            let meta_wait = write_meta_notify.notified();
+            let exit_wait = write_exit_notify.notified();
+            let eof_wait = write_eof_notify.notified();
+            let eof_timer = async {
+                match eof_deadline {
+                    Some(dl) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                maybe_reply = ctrl_rx.recv() => {
+                    let Some(reply) = maybe_reply else {
+                        stop_read_tx.notify_one();
+                        return;
+                    };
+                    finish_ctrl(
+                        reply,
+                        writer,
+                        &write_state,
+                        &mut cursor,
+                        epoch,
+                        &write_active_epoch,
+                        &write_shutdown_tx,
+                    )
+                    .await;
+                    stop_read_tx.notify_one();
+                    return;
+                }
+                Some(resize_res) = resize_res_rx.recv() => {
+                    let frame = match resize_res {
+                        Ok(size) => SidecarFrame::ResizeAck {
+                            rows: size.rows,
+                            cols: size.cols,
+                            px_w: size.pixel_width,
+                            px_h: size.pixel_height,
+                        },
+                        Err(message) => SidecarFrame::Error {
+                            code: ERR_RESIZE_FAILED,
+                            message,
+                        },
+                    };
+                    if !write_frame_bounded(writer, &frame).await {
+                        stop_read_tx.notify_one();
+                        return;
+                    }
+                }
+                _ = ring_wait => {}
+                _ = exit_wait => {}
+                _ = eof_wait => {}
+                _ = eof_timer => {}
+                _ = meta_wait => {}
+                _ = meta_tick.tick() => {
+                    #[cfg(unix)]
+                    if let Some(fd) = write_master_fd.as_deref() {
+                        use std::os::fd::AsFd;
+                        let fg = chan_library::terminal_sessions::pty_foreground_pgrp(fd.as_fd());
+                        let echo = Some(chan_library::terminal_sessions::pty_echoes_query(fd.as_fd()));
+                        let mut g = write_state.lock().expect("shim state poisoned");
+                        g.fg_pgrp = fg;
+                        g.echo = echo;
                     }
                 }
             }
         }
+    };
+
+    tokio::select! {
+        biased;
+        _ = &mut ctx.cancel_rx => {}
+        _ = async {
+            tokio::join!(read_fut, write_fut);
+        } => {}
     }
+    let _ = done_tx.send(epoch);
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,9 +2060,15 @@ pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
         .stderr(Stdio::null());
     // Scrub inherited ARGV0 / CHAN_* session variables so Windows desktop alias
     // shims and parent terminal state never alter `__pty-shim` dispatch.
+    for key in CHAN_SPAWN_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    cmd.env_remove("CHAN_AGENT");
+    cmd.env_remove("CHAN_DESKTOP_HANDOFF");
     cmd.env_remove("ARGV0");
     cmd.env_remove("CHAN_TUNNEL_TOKEN");
     cmd.env_remove("CHAN_DEVSERVER_TOKEN");
+    cmd.env_remove("CHAN_TUNNEL_URL");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1655,26 +2082,101 @@ pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
 
     {
         let mut stdin = child.stdin.take().context("taking __pty-shim stdin pipe")?;
-        write_bootstrap_json(&mut stdin, spec).context("writing SpawnSpec to __pty-shim stdin")?;
+        if let Err(err) = write_bootstrap_json(&mut stdin, spec) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("writing SpawnSpec to __pty-shim stdin");
+        }
     }
 
     let mut stdout = child
         .stdout
         .take()
         .context("taking __pty-shim stdout pipe")?;
-    let ready: ShimReady = read_bootstrap_json(&mut stdout)
-        .context("reading ShimReady acknowledgement from __pty-shim stdout")?;
-    drop(stdout);
-    // Do not wait on `child`: it intentionally outlives this devserver across
-    // restarts. Detach the handle (on Unix init/subreaper reaps it on exit; on
-    // Windows dropping Child closes the handle without terminating the process).
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<ShimReady>>(1);
+    std::thread::Builder::new()
+        .name("pty-shim-ready".into())
+        .spawn(move || {
+            let res = read_bootstrap_json(&mut stdout);
+            let _ = ready_tx.send(res);
+        })
+        .context("spawning __pty-shim readiness reader thread")?;
+
+    let ready = match ready_rx.recv_timeout(SHIM_READY_TIMEOUT) {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("reading ShimReady acknowledgement from __pty-shim stdout");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "timed out after {}s waiting for __pty-shim readiness acknowledgement",
+                SHIM_READY_TIMEOUT.as_secs()
+            );
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("__pty-shim readiness reader terminated unexpectedly");
+        }
+    };
+    // Reap direct Unix shim children asynchronously on a single background
+    // reaper thread so closed shims never accumulate as zombies while the
+    // devserver stays alive (leaving live shims untouched across warm restarts
+    // when the parent exits and init/subreaper inherits them).
     match ready {
-        ShimReady::Ok { .. } => Ok(ready),
+        ShimReady::Ok { .. } => {
+            #[cfg(unix)]
+            reap_detached_shim_child(child);
+            Ok(ready)
+        }
         ShimReady::Err { message } => {
             let _ = child.wait();
             bail!("__pty-shim startup failed: {message}");
         }
     }
+}
+
+#[cfg(unix)]
+fn reap_detached_shim_child(child: std::process::Child) {
+    use std::sync::OnceLock;
+    static REAP_TX: OnceLock<std::sync::mpsc::Sender<std::process::Child>> = OnceLock::new();
+    let tx = REAP_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<std::process::Child>();
+        let _ = std::thread::Builder::new()
+            .name("pty-shim-reaper".into())
+            .spawn(move || {
+                let mut children: Vec<std::process::Child> = Vec::new();
+                loop {
+                    if children.is_empty() {
+                        match rx.recv() {
+                            Ok(child) => children.push(child),
+                            Err(_) => break,
+                        }
+                    } else {
+                        while let Ok(child) = rx.try_recv() {
+                            children.push(child);
+                        }
+                    }
+                    children.retain_mut(|c| match c.try_wait() {
+                        Ok(Some(_)) | Err(_) => false,
+                        Ok(None) => true,
+                    });
+                    if !children.is_empty() {
+                        match rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(child) => children.push(child),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send(child);
 }
 
 enum ClientStream {
@@ -1687,17 +2189,10 @@ enum ClientStream {
 async fn connect_verified_client(endpoint: &str) -> Result<ClientStream> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let path = Path::new(endpoint);
-        let meta = std::fs::symlink_metadata(path)
-            .with_context(|| format!("stat sidecar socket {endpoint}"))?;
+        chan_shell::validate_control_socket_node(path)
+            .with_context(|| format!("validating sidecar socket {endpoint}"))?;
         let my_uid = rustix::process::geteuid().as_raw();
-        if meta.uid() != my_uid {
-            bail!(
-                "refusing sidecar socket {endpoint} owned by uid {} (expected {my_uid})",
-                meta.uid()
-            );
-        }
         let stream = tokio::time::timeout(
             CLIENT_CONNECT_TIMEOUT,
             tokio::net::UnixStream::connect(path),
@@ -1767,9 +2262,17 @@ async fn write_client_frame(stream: &mut ClientStream, frame: &SidecarFrame) -> 
     }
 }
 
+/// Probe result distinguishing a full compatible `Hello` from a version-skewed
+/// live shim whose frozen `HelloPrefix` still identifies its owner.
+pub enum HelloProbe {
+    Compatible(HelloFrame),
+    VersionSkew(HelloPrefix),
+}
+
 /// Probe an endpoint's authenticated `Hello` frame (used by startup discovery
-/// and orphan inspection).
-pub async fn probe_endpoint_hello(endpoint: &str) -> Result<HelloFrame> {
+/// and orphan inspection), decoding the frozen `HelloPrefix` first so future or
+/// mismatched protocol versions are recognized as live rather than stale.
+pub async fn probe_endpoint_hello(endpoint: &str) -> Result<HelloProbe> {
     let mut stream = connect_verified_client(endpoint).await?;
     let (tag, payload) =
         tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, read_client_raw(&mut stream))
@@ -1779,9 +2282,15 @@ pub async fn probe_endpoint_hello(endpoint: &str) -> Result<HelloFrame> {
     if tag != TAG_HELLO {
         bail!("expected Hello (0x01) from {endpoint}, got 0x{tag:02x}");
     }
-    match decode_frame(tag, &payload)? {
-        SidecarFrame::Hello(hello) => Ok(hello),
-        _ => unreachable!(),
+    let (prefix, _) = decode_hello_prefix(&payload)
+        .with_context(|| format!("decoding frozen Hello prefix from {endpoint}"))?;
+    if prefix.version != SIDECAR_PROTOCOL_VERSION {
+        return Ok(HelloProbe::VersionSkew(prefix));
+    }
+    match decode_frame(tag, &payload) {
+        Ok(SidecarFrame::Hello(hello)) => Ok(HelloProbe::Compatible(*hello)),
+        Err(_) => Ok(HelloProbe::VersionSkew(prefix)),
+        Ok(_) => unreachable!(),
     }
 }
 
@@ -1834,9 +2343,9 @@ pub async fn probe_and_close_endpoint(
 
 /// Connect to a live shim at `endpoint`, verify `expected` identity, send
 /// `Attach { version, epoch, since_pty_seq }`, and start the background async
-/// bridge pumping `SidecarCommand` / `SidecarEvent`.
+/// bridge pumping `SidecarCommand` / `SidecarControl` / `SidecarEvent`.
 ///
-/// Safe to call from any thread — including a Tokio `multi_thread` worker
+/// Safe to call from any thread -- including a Tokio `multi_thread` worker
 /// (uses `block_in_place` so the spawned task never gets trapped in the
 /// caller's unstealable LIFO slot) or a `current_thread` test runtime (falls
 /// back to a dedicated single-thread client runtime).
@@ -1866,6 +2375,7 @@ pub fn connect_and_attach_blocking(
             let SidecarFrame::Hello(hello) = decode_frame(tag, &payload)? else {
                 unreachable!()
             };
+            let hello = *hello;
             if hello.prefix.version != SIDECAR_PROTOCOL_VERSION {
                 bail!(
                     "sidecar protocol version mismatch: got {}, expected {SIDECAR_PROTOCOL_VERSION}",
@@ -1925,8 +2435,10 @@ pub fn connect_and_attach_blocking(
             }
         };
 
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<SidecarCommand>(128);
-        let (event_tx, event_rx) = std::sync::mpsc::channel::<SidecarEvent>();
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(128);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+        let (event_tx, event_rx) =
+            tokio::sync::mpsc::channel::<SidecarEvent>(CLIENT_EVENT_QUEUE_CAP);
         let retired = Arc::new(AtomicBool::new(false));
         let conn = SidecarConnection {
             incarnation: hello.prefix.incarnation.clone(),
@@ -1945,6 +2457,7 @@ pub fn connect_and_attach_blocking(
             initial_fg_pgrp: hello.body.fg_pgrp,
             initial_echo: hello.body.echo,
             cmd_tx,
+            ctrl_tx,
             event_rx,
             retired: retired.clone(),
         };
@@ -1952,30 +2465,16 @@ pub fn connect_and_attach_blocking(
             return;
         }
 
-        // Bridge sync mpsc command receiver into async channel on a dedicated
-        // blocking bridge task so we never block tokio workers.
-        let (async_cmd_tx, async_cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(128);
-        std::thread::Builder::new()
-            .name("sidecar-cmd-bridge".into())
-            .spawn(move || {
-                for cmd in cmd_rx {
-                    if async_cmd_tx.blocking_send(cmd).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok();
-
         match stream {
             #[cfg(unix)]
             ClientStream::Unix(s) => {
                 let (r, w) = tokio::io::split(s);
-                pump_client_stream(r, w, async_cmd_rx, event_tx, retired).await;
+                pump_client_stream(r, w, cmd_rx, ctrl_rx, event_tx, retired).await;
             }
             #[cfg(windows)]
             ClientStream::Windows(s) => {
                 let (r, w) = tokio::io::split(s);
-                pump_client_stream(r, w, async_cmd_rx, event_tx, retired).await;
+                pump_client_stream(r, w, cmd_rx, ctrl_rx, event_tx, retired).await;
             }
         }
     };
@@ -2016,140 +2515,271 @@ async fn pump_client_stream<R, W>(
     mut reader: R,
     mut writer: W,
     mut cmd_rx: tokio::sync::mpsc::Receiver<SidecarCommand>,
-    event_tx: std::sync::mpsc::Sender<SidecarEvent>,
+    mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<SidecarControl>,
+    event_tx: tokio::sync::mpsc::Sender<SidecarEvent>,
     retired: Arc<AtomicBool>,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut pending_detach: Option<std::sync::mpsc::SyncSender<()>> = None;
-    let mut pending_close: Option<std::sync::mpsc::SyncSender<Option<ShimExit>>> = None;
+    let pending_detach: Arc<Mutex<Option<std::sync::mpsc::SyncSender<bool>>>> =
+        Arc::new(Mutex::new(None));
+    let pending_close: Arc<Mutex<Option<std::sync::mpsc::SyncSender<Option<ShimExit>>>>> =
+        Arc::new(Mutex::new(None));
+    let stop = Arc::new(Notify::new());
 
-    loop {
-        tokio::select! {
-            frame = read_frame_async(&mut reader) => {
-                match frame {
-                    Ok(SidecarFrame::Replay { pty_seq_start, bytes }) => {
-                        let _ = event_tx.send(SidecarEvent::ReplayChunk { pty_seq_start, bytes });
-                    }
-                    Ok(SidecarFrame::ReplayEnd { pty_seq_end, lossy, alt_screen, private_modes }) => {
-                        let _ = event_tx.send(SidecarEvent::ReplayEnd {
-                            pty_seq_end,
-                            lossy,
-                            alt_screen,
-                            private_modes,
-                        });
-                    }
-                    Ok(SidecarFrame::Output { pty_seq_start, bytes }) => {
-                        let _ = event_tx.send(SidecarEvent::Output { pty_seq_start, bytes });
-                    }
-                    Ok(SidecarFrame::PtyMeta { fg_pgrp, echo }) => {
-                        let _ = event_tx.send(SidecarEvent::PtyMeta { fg_pgrp, echo });
-                    }
-                    Ok(SidecarFrame::ResizeAck { rows, cols, px_w, px_h }) => {
-                        let _ = event_tx.send(SidecarEvent::ResizeApplied(PtySize {
-                            rows,
-                            cols,
-                            pixel_width: px_w,
-                            pixel_height: px_h,
-                        }));
-                    }
-                    Ok(SidecarFrame::DetachAck) => {
-                        if let Some(ack) = pending_detach.take() {
-                            let _ = ack.send(());
-                        }
-                        break;
-                    }
-                    Ok(SidecarFrame::Exit(exit)) => {
-                        retired.store(true, Ordering::Release);
-                        if let Some(done) = pending_close.take() {
-                            let _ = done.send(Some(exit.clone()));
-                        }
-                        let _ = event_tx.send(SidecarEvent::Exit(exit));
-                        break;
-                    }
-                    Ok(SidecarFrame::Error { code, message }) => {
-                        if code == ERR_LAPPED {
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&message) {
-                                let pty_seq_end = v["pty_seq_end"].as_u64().unwrap_or(0);
-                                let alt_screen = v["alt_screen"].as_bool().unwrap_or(false);
-                                let private_modes = v["private_modes"]
-                                    .as_array()
-                                    .map(|a| {
-                                        a.iter()
-                                            .filter_map(|n| n.as_u64().and_then(|v| u16::try_from(v).ok()))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let _ = event_tx.send(SidecarEvent::Lapped {
-                                    pty_seq_end,
-                                    alt_screen,
-                                    private_modes,
-                                });
-                            }
-                        } else if code == ERR_RESIZE_FAILED {
-                            let _ = event_tx.send(SidecarEvent::ResizeError(message));
-                        } else {
-                            let _ = event_tx.send(SidecarEvent::Disconnected(format!(
-                                "shim error {code}: {message}"
-                            )));
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        if let Some(ack) = pending_detach.take() {
-                            let _ = ack.send(());
-                        }
-                        if let Some(done) = pending_close.take() {
-                            let _ = done.send(None);
-                        }
-                        let _ = event_tx.send(SidecarEvent::Disconnected(err.to_string()));
+    let read_detach = pending_detach.clone();
+    let read_close = pending_close.clone();
+    let read_stop = stop.clone();
+    let read_event_tx = event_tx.clone();
+    let read_fut = async move {
+        let mut frame_reader = FrameReader::new();
+        let send_event = async |event: SidecarEvent| -> bool {
+            tokio::select! {
+                biased;
+                _ = read_stop.notified() => false,
+                res = read_event_tx.send(event) => res.is_ok(),
+            }
+        };
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = read_stop.notified() => break,
+                res = frame_reader.read_frame(&mut reader) => res,
+            };
+            match frame {
+                Ok(SidecarFrame::Replay {
+                    pty_seq_start,
+                    bytes,
+                }) => {
+                    if !send_event(SidecarEvent::ReplayChunk {
+                        pty_seq_start,
+                        bytes,
+                    })
+                    .await
+                    {
+                        read_stop.notify_waiters();
                         break;
                     }
                 }
-            }
-            maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else {
+                Ok(SidecarFrame::ReplayEnd {
+                    pty_seq_end,
+                    lossy,
+                    alt_screen,
+                    private_modes,
+                    vt_tail,
+                }) => {
+                    if !send_event(SidecarEvent::ReplayEnd {
+                        pty_seq_end,
+                        lossy,
+                        alt_screen,
+                        private_modes,
+                        vt_tail,
+                    })
+                    .await
+                    {
+                        read_stop.notify_waiters();
+                        break;
+                    }
+                }
+                Ok(SidecarFrame::Output {
+                    pty_seq_start,
+                    bytes,
+                }) => {
+                    if !send_event(SidecarEvent::Output {
+                        pty_seq_start,
+                        bytes,
+                    })
+                    .await
+                    {
+                        read_stop.notify_waiters();
+                        break;
+                    }
+                }
+                Ok(SidecarFrame::PtyMeta { fg_pgrp, echo }) => {
+                    if !send_event(SidecarEvent::PtyMeta { fg_pgrp, echo }).await {
+                        read_stop.notify_waiters();
+                        break;
+                    }
+                }
+                Ok(SidecarFrame::ResizeAck {
+                    rows,
+                    cols,
+                    px_w,
+                    px_h,
+                }) => {
+                    if !send_event(SidecarEvent::ResizeApplied(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: px_w,
+                        pixel_height: px_h,
+                    }))
+                    .await
+                    {
+                        read_stop.notify_waiters();
+                        break;
+                    }
+                }
+                Ok(SidecarFrame::DetachAck) => {
+                    if let Some(ack) = read_detach.lock().expect("detach lock poisoned").take() {
+                        let _ = ack.send(true);
+                    }
+                    read_stop.notify_waiters();
                     break;
-                };
-                let frame = match cmd {
-                    SidecarCommand::Input(data) => SidecarFrame::Input(data),
-                    SidecarCommand::InputSequence { parts, gap } => SidecarFrame::InputSequence {
-                        gap_ms: u32::try_from(gap.as_millis()).unwrap_or(u32::MAX),
-                        parts,
-                    },
-                    SidecarCommand::ProgramStatusReply(bytes) => SidecarFrame::ProgramStatusReply(bytes),
-                    SidecarCommand::Resize(size) => SidecarFrame::Resize {
-                        rows: size.rows,
-                        cols: size.cols,
-                        px_w: size.pixel_width,
-                        px_h: size.pixel_height,
-                    },
-                    SidecarCommand::Redraw => SidecarFrame::Redraw,
-                    SidecarCommand::UpdateMeta(meta_json) => SidecarFrame::UpdateMeta(meta_json),
-                    SidecarCommand::Detach(ack) => {
-                        pending_detach = Some(ack);
-                        SidecarFrame::Detach
+                }
+                Ok(SidecarFrame::Exit(exit)) => {
+                    retired.store(true, Ordering::Release);
+                    if let Some(done) = read_close.lock().expect("close lock poisoned").take() {
+                        let _ = done.send(Some(exit.clone()));
                     }
-                    SidecarCommand::Close { grace_ms, done } => {
-                        pending_close = Some(done);
-                        SidecarFrame::Close { grace_ms }
+                    let _ = read_event_tx.try_send(SidecarEvent::Exit(exit));
+                    read_stop.notify_waiters();
+                    break;
+                }
+                Ok(SidecarFrame::Error { code, message }) => {
+                    if code == ERR_LAPPED {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&message) {
+                            let pty_seq_end = v["pty_seq_end"].as_u64().unwrap_or(0);
+                            let alt_screen = v["alt_screen"].as_bool().unwrap_or(false);
+                            let private_modes = v["private_modes"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|n| {
+                                            n.as_u64().and_then(|v| u16::try_from(v).ok())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let vt_tail = v["vt_tail"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|n| {
+                                            n.as_u64().and_then(|v| u8::try_from(v).ok())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !send_event(SidecarEvent::Lapped {
+                                pty_seq_end,
+                                alt_screen,
+                                private_modes,
+                                vt_tail,
+                            })
+                            .await
+                            {
+                                read_stop.notify_waiters();
+                                break;
+                            }
+                        }
+                    } else if code == ERR_RESIZE_FAILED {
+                        let _ = read_event_tx.try_send(SidecarEvent::ResizeError(message));
+                    } else {
+                        if let Some(ack) = read_detach.lock().expect("detach lock poisoned").take()
+                        {
+                            let _ = ack.send(false);
+                        }
+                        if let Some(done) = read_close.lock().expect("close lock poisoned").take() {
+                            let _ = done.send(None);
+                        }
+                        let _ = read_event_tx.try_send(SidecarEvent::Disconnected(format!(
+                            "shim error {code}: {message}"
+                        )));
+                        read_stop.notify_waiters();
+                        break;
                     }
-                };
-                if write_frame_async(&mut writer, &frame).await.is_err() {
-                    if let Some(ack) = pending_detach.take() {
-                        let _ = ack.send(());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Some(ack) = read_detach.lock().expect("detach lock poisoned").take() {
+                        let _ = ack.send(false);
                     }
-                    if let Some(done) = pending_close.take() {
+                    if let Some(done) = read_close.lock().expect("close lock poisoned").take() {
                         let _ = done.send(None);
                     }
-                    let _ = event_tx.send(SidecarEvent::Disconnected("write failed".into()));
+                    let _ = read_event_tx.try_send(SidecarEvent::Disconnected(err.to_string()));
+                    read_stop.notify_waiters();
                     break;
                 }
             }
         }
-    }
+    };
+
+    let write_detach = pending_detach.clone();
+    let write_close = pending_close.clone();
+    let write_stop = stop.clone();
+    let write_fut = async move {
+        let mut cmd_closed = false;
+        let mut ctrl_closed = false;
+        loop {
+            if cmd_closed && ctrl_closed {
+                write_stop.notify_waiters();
+                break;
+            }
+            // Priority biased select: Close / Detach / UpdateMeta always jump
+            // ahead of queued data-plane Input frames.
+            let frame = tokio::select! {
+                biased;
+                _ = write_stop.notified() => break,
+                maybe_ctrl = ctrl_rx.recv(), if !ctrl_closed => {
+                    let Some(ctrl) = maybe_ctrl else {
+                        ctrl_closed = true;
+                        continue;
+                    };
+                    match ctrl {
+                        SidecarControl::UpdateMeta(meta_json) => SidecarFrame::UpdateMeta(meta_json),
+                        SidecarControl::Detach(ack) => {
+                            *write_detach.lock().expect("detach lock poisoned") = Some(ack);
+                            SidecarFrame::Detach
+                        }
+                        SidecarControl::Close { grace_ms, done } => {
+                            *write_close.lock().expect("close lock poisoned") = Some(done);
+                            SidecarFrame::Close { grace_ms }
+                        }
+                    }
+                }
+                maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
+                    let Some(cmd) = maybe_cmd else {
+                        cmd_closed = true;
+                        continue;
+                    };
+                    match cmd {
+                        SidecarCommand::Input(data) => SidecarFrame::Input(data),
+                        SidecarCommand::InputSequence { parts, gap } => {
+                            SidecarFrame::InputSequence {
+                                gap_ms: u32::try_from(gap.as_millis()).unwrap_or(u32::MAX),
+                                parts,
+                            }
+                        }
+                        SidecarCommand::ProgramStatusReply(bytes) => {
+                            SidecarFrame::ProgramStatusReply(bytes)
+                        }
+                        SidecarCommand::Resize(size) => SidecarFrame::Resize {
+                            rows: size.rows,
+                            cols: size.cols,
+                            px_w: size.pixel_width,
+                            px_h: size.pixel_height,
+                        },
+                        SidecarCommand::Redraw => SidecarFrame::Redraw,
+                    }
+                }
+            };
+            if !write_frame_bounded(&mut writer, &frame).await {
+                if let Some(ack) = write_detach.lock().expect("detach lock poisoned").take() {
+                    let _ = ack.send(false);
+                }
+                if let Some(done) = write_close.lock().expect("close lock poisoned").take() {
+                    let _ = done.send(None);
+                }
+                let _ = event_tx.try_send(SidecarEvent::Disconnected("write failed".into()));
+                write_stop.notify_waiters();
+                break;
+            }
+        }
+    };
+
+    tokio::join!(read_fut, write_fut);
 }
 
 #[cfg(test)]
@@ -2203,6 +2833,7 @@ mod tests {
                 new_cursor,
                 alt_screen,
                 private_modes,
+                ..
             } => {
                 assert_eq!(new_cursor, ring.tail_seq);
                 assert!(alt_screen);
@@ -2221,5 +2852,498 @@ mod tests {
         assert_ne!(inc1, inc2);
         assert_ne!(ep1, ep2);
         assert!(ep1.len() <= MAX_UNIX_SUN_PATH_BYTES, "path too long: {ep1}");
+    }
+
+    #[tokio::test]
+    async fn bidirectional_flood_output_and_rapid_input_never_corrupts_frames() {
+        let spec = test_spec(2 * 1024 * 1024);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        let ring_notify = Arc::new(Notify::new());
+        let meta_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let eof_notify = Arc::new(Notify::new());
+        let (write_tx, mut write_rx, write_budget) = PtyWriteQueue::new();
+        let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        // Small duplex buffer forces partial reads/writes and heavy select!
+        // contention in BOTH `run_attached_io` and `pump_client_stream`.
+        let (server_io, client_io) = tokio::io::duplex(256);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            state: state.clone(),
+            ring_notify: ring_notify.clone(),
+            meta_notify: meta_notify.clone(),
+            exit_notify: exit_notify.clone(),
+            eof_notify: eof_notify.clone(),
+            write_tx,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            master_fd: None,
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(async move {
+            run_attached_io(&mut srv_r, &mut srv_w, ctx).await;
+        });
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(256);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let retired = Arc::new(AtomicBool::new(false));
+        let cli_task = tokio::spawn(async move {
+            pump_client_stream(cli_r, cli_w, cmd_rx, ctrl_rx, event_tx, retired).await;
+        });
+
+        // Drain client events concurrently so bounded backpressure flows cleanly.
+        let event_consumer = tokio::spawn(async move {
+            let mut got_replay_end = false;
+            let mut total_out = 0usize;
+            let mut last_fg = None;
+            let mut disconnected_err = None;
+            while let Some(ev) = event_rx.recv().await {
+                match ev {
+                    SidecarEvent::ReplayEnd { .. } => got_replay_end = true,
+                    SidecarEvent::Output { bytes, .. } => total_out += bytes.len(),
+                    SidecarEvent::PtyMeta { fg_pgrp, .. } => last_fg = fg_pgrp,
+                    SidecarEvent::Disconnected(msg) => disconnected_err = Some(msg),
+                    _ => {}
+                }
+            }
+            (got_replay_end, total_out, last_fg, disconnected_err)
+        });
+
+        // Concurrent output flood from shim ring + metadata notifications.
+        let total_output_chunks = 200usize;
+        let chunk_payload = vec![b'Z'; 512];
+        let expected_output_bytes = total_output_chunks * chunk_payload.len();
+        let flood_state = state.clone();
+        let flood_ring_notify = ring_notify.clone();
+        let flood_meta_notify = meta_notify.clone();
+        let flood_task = tokio::spawn(async move {
+            for i in 0..total_output_chunks {
+                {
+                    let mut g = flood_state.lock().expect("state poisoned");
+                    g.append(&chunk_payload);
+                    if i % 10 == 0 {
+                        g.fg_pgrp = Some(1000 + i as u32);
+                    }
+                }
+                flood_ring_notify.notify_waiters();
+                if i % 10 == 0 {
+                    flood_meta_notify.notify_waiters();
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        // Concurrent rapid input burst from client (300 frames, exceeding old 64-slot cap).
+        let total_inputs = 300usize;
+        let input_task = tokio::spawn(async move {
+            for i in 0..total_inputs {
+                let payload = format!("in-{i:04}-payload-0123456789\n").into_bytes();
+                cmd_tx
+                    .send(SidecarCommand::Input(payload))
+                    .await
+                    .expect("send input");
+            }
+            cmd_tx
+        });
+
+        let mut received_inputs = Vec::with_capacity(total_inputs);
+        let collect_inputs = tokio::spawn(async move {
+            while received_inputs.len() < total_inputs {
+                let (_epoch, bytes, job) = write_rx.recv().await.expect("write_rx open");
+                write_budget.jobs.fetch_sub(1, Ordering::AcqRel);
+                write_budget.bytes.fetch_sub(bytes, Ordering::AcqRel);
+                if let PtyWriteJob::Input(data) = job {
+                    received_inputs.push(data);
+                }
+            }
+            received_inputs
+        });
+
+        flood_task.await.unwrap();
+        let cmd_tx = input_task.await.unwrap();
+        let received_inputs = tokio::time::timeout(Duration::from_secs(10), collect_inputs)
+            .await
+            .expect("timed out receiving all inputs")
+            .unwrap();
+        assert_eq!(received_inputs.len(), total_inputs);
+        for (i, data) in received_inputs.iter().enumerate() {
+            assert_eq!(
+                data.as_slice(),
+                format!("in-{i:04}-payload-0123456789\n").as_bytes()
+            );
+        }
+
+        // Wait until all flooded bytes have been read by the consumer before detaching.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while state.lock().expect("state").tail_seq < expected_output_bytes as u64
+            && Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Clean detach via priority control lane confirms framing stayed 100% synchronized.
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        ctrl_tx.send(SidecarControl::Detach(ack_tx)).unwrap();
+        let acked = tokio::task::spawn_blocking(move || {
+            ack_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(acked, "expected real DetachAck");
+        drop(ctrl_tx);
+        drop(cmd_tx);
+
+        srv_task.await.unwrap();
+        cli_task.await.unwrap();
+
+        let (got_replay_end, total_out, last_fg, disconnected_err) = event_consumer.await.unwrap();
+        assert!(
+            disconnected_err.is_none(),
+            "unexpected disconnect/frame error: {disconnected_err:?}"
+        );
+        assert!(got_replay_end);
+        assert_eq!(total_out, expected_output_bytes);
+        assert_eq!(last_fg, Some(1190));
+    }
+
+    #[tokio::test]
+    async fn echoing_large_paste_and_detach_disconnect_never_deadlock_or_false_ack() {
+        let spec = test_spec(2 * 1024 * 1024);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        let ring_notify = Arc::new(Notify::new());
+        let meta_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let eof_notify = Arc::new(Notify::new());
+        let (write_tx, mut write_rx, write_budget) = PtyWriteQueue::new();
+        let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+
+        // Tight 512B duplex buffer + 24 KiB echoing paste would deadlock any
+        // single-loop half-duplex IPC implementation.
+        let (server_io, client_io) = tokio::io::duplex(512);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            state: state.clone(),
+            ring_notify: ring_notify.clone(),
+            meta_notify: meta_notify.clone(),
+            exit_notify: exit_notify.clone(),
+            eof_notify: eof_notify.clone(),
+            write_tx,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            master_fd: None,
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(async move {
+            run_attached_io(&mut srv_r, &mut srv_w, ctx).await;
+        });
+
+        let echo_state = state.clone();
+        let echo_notify = ring_notify.clone();
+        let echo_task = tokio::spawn(async move {
+            while let Some((_epoch, bytes, job)) = write_rx.recv().await {
+                write_budget.jobs.fetch_sub(1, Ordering::AcqRel);
+                write_budget.bytes.fetch_sub(bytes, Ordering::AcqRel);
+                if let PtyWriteJob::Input(data) = job {
+                    echo_state.lock().expect("state").append(&data);
+                    echo_notify.notify_waiters();
+                }
+            }
+        });
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(256);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let retired = Arc::new(AtomicBool::new(false));
+        let cli_task = tokio::spawn(async move {
+            pump_client_stream(cli_r, cli_w, cmd_rx, ctrl_rx, event_tx, retired).await;
+        });
+
+        let paste_len = 24 * 1024;
+        let paste = vec![b'P'; paste_len];
+        let send_task = tokio::spawn(async move {
+            for chunk in paste.chunks(2048) {
+                cmd_tx
+                    .send(SidecarCommand::Input(chunk.to_vec()))
+                    .await
+                    .expect("send paste chunk");
+            }
+            cmd_tx
+        });
+
+        let mut echoed = 0usize;
+        let collect = tokio::time::timeout(Duration::from_secs(5), async {
+            while echoed < paste_len {
+                match event_rx.recv().await {
+                    Some(SidecarEvent::Output { bytes, .. }) => echoed += bytes.len(),
+                    Some(SidecarEvent::ReplayEnd { .. }) => {}
+                    other => panic!("unexpected event during echoing paste: {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(
+            collect.is_ok(),
+            "24 KiB echoing paste timed out / deadlocked"
+        );
+        let cmd_tx = send_task.await.unwrap();
+
+        // Abruptly cancel server side without sending DetachAck -> Detach must
+        // report `false` (unsealed), never fabricate `true`.
+        let _ = cancel_tx.send(());
+        srv_task.await.unwrap();
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let _ = ctrl_tx.send(SidecarControl::Detach(ack_tx));
+        let acked = tokio::task::spawn_blocking(move || {
+            ack_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+        })
+        .await
+        .unwrap();
+        assert!(
+            !acked,
+            "transport close without DetachAck must report false"
+        );
+
+        drop(ctrl_tx);
+        drop(cmd_tx);
+        cli_task.await.unwrap();
+        echo_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_shell_empty_argv_spawns_and_echoes_over_sidecar() {
+        let dir = tempfile::Builder::new()
+            .prefix("chan-def-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_dir = dir.path().join("rt");
+        let (incarnation, endpoint) = allocate_incarnation_endpoint(&sock_dir).unwrap();
+        let mut spec = test_spec(256 * 1024);
+        spec.argv = Vec::new();
+        spec.cwd = dir.path().to_path_buf();
+        spec.endpoint = endpoint.clone();
+        spec.incarnation = incarnation.clone();
+        spec.env.insert("TERM".into(), "xterm-256color".into());
+        spec.env.insert("SHELL".into(), "/bin/sh".into());
+
+        let (ready, runtime) = setup_shim_runtime(spec)
+            .await
+            .expect("empty argv default shell must spawn cleanly");
+        assert!(matches!(
+            ready,
+            ShimReady::Ok {
+                child_pid: Some(_),
+                ..
+            }
+        ));
+
+        let rt_task = tokio::spawn(async move {
+            runtime.run().await;
+        });
+
+        let expected = SidecarExpectedIdentity {
+            library_id: "lib-test".into(),
+            tenant_id: Some("/api/ws".into()),
+            session_id: Some("sid-test".into()),
+            incarnation: Some(incarnation),
+        };
+        let (mut conn, _hello) = connect_and_attach_blocking(
+            &tokio::runtime::Handle::current(),
+            &endpoint,
+            &expected,
+            1,
+            0,
+        )
+        .expect("attach to default-shell shim");
+
+        conn.cmd_tx
+            .send(SidecarCommand::Input(b"echo DEFAULT_SHELL_OK\n".to_vec()))
+            .await
+            .expect("send echo");
+
+        let mut collected = String::new();
+        let found = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = conn.event_rx.recv().await {
+                if let SidecarEvent::Output { bytes, .. }
+                | SidecarEvent::ReplayChunk { bytes, .. } = ev
+                {
+                    collected.push_str(&String::from_utf8_lossy(&bytes));
+                    if collected.contains("DEFAULT_SHELL_OK") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            matches!(found, Ok(true)),
+            "expected DEFAULT_SHELL_OK from default shell, got: {collected:?}"
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        conn.ctrl_tx
+            .send(SidecarControl::Close {
+                grace_ms: 1500,
+                done: done_tx,
+            })
+            .expect("send Close");
+        let exit = tokio::task::spawn_blocking(move || {
+            done_rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+        })
+        .await
+        .unwrap();
+        assert!(exit.is_some(), "expected real Exit on Close");
+        tokio::time::timeout(Duration::from_secs(5), rt_task)
+            .await
+            .expect("shim runtime exits after Close")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn natural_exit_with_held_slave_completes_within_bounded_eof() {
+        let dir = tempfile::Builder::new()
+            .prefix("chan-eof-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_dir = dir.path().join("rt");
+        let (incarnation, endpoint) = allocate_incarnation_endpoint(&sock_dir).unwrap();
+        let mut spec = test_spec(256 * 1024);
+        spec.argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "sleep 4 & echo BYE_HELD_SLAVE; exit 0".into(),
+        ];
+        spec.cwd = dir.path().to_path_buf();
+        spec.endpoint = endpoint.clone();
+        spec.incarnation = incarnation.clone();
+
+        let (_ready, runtime) = setup_shim_runtime(spec)
+            .await
+            .expect("spawn held-slave test");
+        let rt_task = tokio::spawn(async move {
+            runtime.run().await;
+        });
+
+        let expected = SidecarExpectedIdentity {
+            library_id: "lib-test".into(),
+            tenant_id: Some("/api/ws".into()),
+            session_id: Some("sid-test".into()),
+            incarnation: Some(incarnation),
+        };
+        let (mut conn, _hello) = connect_and_attach_blocking(
+            &tokio::runtime::Handle::current(),
+            &endpoint,
+            &expected,
+            1,
+            0,
+        )
+        .expect("attach to held-slave shim");
+
+        let started = Instant::now();
+        let mut collected = String::new();
+        let mut exit_seen = None;
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = conn.event_rx.recv().await {
+                match ev {
+                    SidecarEvent::Output { bytes, .. }
+                    | SidecarEvent::ReplayChunk { bytes, .. } => {
+                        collected.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    SidecarEvent::Exit(exit) => {
+                        exit_seen = Some(exit);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            outcome.is_ok(),
+            "natural exit with held slave fd hung past bounded EOF drain"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "expected exit well before 4s background sleep, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            collected.contains("BYE_HELD_SLAVE"),
+            "missing final output before exit: {collected:?}"
+        );
+        assert_eq!(exit_seen.and_then(|e| e.code), Some(0));
+        tokio::time::timeout(Duration::from_secs(3), rt_task)
+            .await
+            .expect("shim runtime exits after natural Exit")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_detached_shim_child_leaves_no_zombies_and_confirms_exit() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let ctime = chan_workspace::daemon_lock::process_creation_time(pid).unwrap_or(0);
+        reap_detached_shim_child(child);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if chan_workspace::daemon_lock::process_exit_confirmed(pid, ctime) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("detached child pid {pid} was not reaped (zombie leaked)");
     }
 }

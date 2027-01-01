@@ -1602,6 +1602,10 @@ async fn terminal_ws(
                                 // Their retained value survives output eviction.
                                 continue;
                             }
+                            SessionEvent::Resync => {
+                                recover = true;
+                                continue;
+                            }
                         }
                         progress.sent_event();
                     }

@@ -7147,8 +7147,6 @@ OUTPUT_EXCEPTIONS = (
                "the desktop claim directory"),
     _exception("pty_shim.rs", "UnixEndpointGuard::drop", "std::fs::remove_file", "&self.0",
                "the PTY sidecar Unix socket node at its guard's drop"),
-    _exception("pty_shim.rs", "setup_shim_runtime", "std::fs::create_dir_all", "parent",
-               "the PTY sidecar runtime socket directory"),
     _exception("pty_shim.rs", "setup_shim_runtime", "std::fs::set_permissions", "&path",
                "the bound PTY sidecar socket's mode 0600"),
     # Server state files and the directories their watches need.
@@ -7301,8 +7299,6 @@ COLLISION_SITES = (
           "an inherited PTY master fd, claimed for its session or cleaned up"),
     _site("devserver/sidecar.rs", "StartupRestore::take", "manifest_by_endpoint", "remove",
           "a manifest session record, claimed by its sidecar endpoint"),
-    _site("devserver/sidecar.rs", "StartupRestore::attach_and_restore", "endpoint_by_incarnation", "remove",
-          "a skipped sidecar incarnation's endpoint, queued for cleanup"),
     _site("path_locks.rs", "PathGuard::drop", "locks", "remove",
           "a path lock with no holder or waiter left"),
     _site("round_trip_bus.rs", "RoundTripBus::cancel",

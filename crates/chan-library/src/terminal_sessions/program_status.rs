@@ -822,6 +822,7 @@ impl ProgramStatus {
                 .into_iter()
                 .map(|record| StoredRecord {
                     record: record.into(),
+                    #[cfg(unix)]
                     foreground_group: None,
                 })
                 .collect(),
