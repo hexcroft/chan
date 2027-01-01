@@ -128,6 +128,11 @@ for cmd in xcodebuild xcodegen xcrun node plutil python3 openssl perl; do
     fi
 done
 
+if ! EXPECTED_VERSION="$(node "$SCRIPT_DIR/ios-contract-matrix.mjs" --print-workspace-version)" || [ -z "$EXPECTED_VERSION" ]; then
+    echo "verdict tier4 sim-prereq 2 PREREQ cannot read workspace version from $REPO/Cargo.toml"
+    exit 2
+fi
+
 if ! python3 -c 'import socket; socket.getaddrinfo("localtest.me", 80)' >/dev/null 2>&1; then
     echo "verdict tier4 sim-prereq 2 PREREQ localtest.me DNS resolution failed"
     exit 2
@@ -217,15 +222,16 @@ PLIST_RC=0
 node -e '
 const assert = require("node:assert/strict");
 const plist = JSON.parse(process.argv[1]);
-assert.equal(plist.CFBundleShortVersionString, "0.140.0");
-assert.equal(plist.CFBundleVersion, "0.140.0");
+const expectedVersion = process.argv[2];
+assert.equal(plist.CFBundleShortVersionString, expectedVersion);
+assert.equal(plist.CFBundleVersion, expectedVersion);
 const [major, minor] = String(plist.MinimumOSVersion || "0").split(".").map(Number);
 assert.ok(major > 17 || (major === 17 && (minor || 0) >= 4), `MinimumOSVersion ${plist.MinimumOSVersion} < 17.4`);
 assert.equal(plist.NSAppTransportSecurity?.NSAllowsLocalNetworking, true);
-' "$PLIST_JSON" >"$WORK/plist-check.log" 2>&1 || PLIST_RC="$?"
+' "$PLIST_JSON" "$EXPECTED_VERSION" >"$WORK/plist-check.log" 2>&1 || PLIST_RC="$?"
 
 if [ "$PLIST_RC" = 0 ]; then
-    echo "verdict tier4 sim-plist 0 PASS Chan.app Info.plist pins 0.140.0 and iOS >= 17.4 ($SHA)"
+    echo "verdict tier4 sim-plist 0 PASS Chan.app Info.plist pins $EXPECTED_VERSION and iOS >= 17.4 ($SHA)"
 else
     echo "verdict tier4 sim-plist 1 FAIL Chan.app Info.plist check failed ($SHA)"
     cat "$WORK/plist-check.log" >&2
