@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use chan_shell::ShellAction;
 use chan_workspace::{SearchAggression, WorkspaceSearchRequest};
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
 use crate::help::{
@@ -26,6 +26,13 @@ pub(crate) const CHAN_VERSION: &str = concat!(
     env!("CHAN_BUILD_ID"),
     ")"
 );
+
+/// Backend handled by the hidden `__restart-devserver` detached helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RestartBackend {
+    Chan,
+    Launchd,
+}
 
 #[derive(Parser, Debug)]
 // `about` is set here rather than inherited from the Cargo description:
@@ -290,6 +297,50 @@ pub(super) enum Command {
         tunnel_wireguard: Option<PathBuf>,
         /// Gateway identity origin for an enrolled WireGuard tunnel. The
         /// parent already enrolled or reconciled it before spawning.
+        #[arg(
+            long,
+            env = "CHAN_TUNNEL_GATEWAY",
+            value_name = "URL",
+            verbatim_doc_comment
+        )]
+        tunnel_gateway: Option<String>,
+    },
+    /// Internal: detached restart helper for `chan devserver restart`.
+    /// Spawned detached before stopping the live devserver so invoking
+    /// `restart` from inside a chan-hosted terminal completes even if the
+    /// caller's PTY closes mid-stop.
+    #[command(name = "__restart-devserver", hide = true)]
+    RestartDevserver {
+        /// Supervision backend being restarted (`chan` or `launchd`).
+        #[arg(long, value_enum, default_value_t = RestartBackend::Chan)]
+        backend: RestartBackend,
+        /// Host address to bind.
+        #[arg(long)]
+        bind: IpAddr,
+        /// Port to bind.
+        #[arg(long)]
+        port: u16,
+        /// Force replacement when starting the new daemon (`--service=chan`).
+        #[arg(long)]
+        force: bool,
+        /// Tunnel endpoint URL (`--service=chan`). The token, if any, is read
+        /// only from CHAN_TUNNEL_TOKEN.
+        #[arg(long, env = "CHAN_TUNNEL_URL", verbatim_doc_comment)]
+        tunnel_url: Option<String>,
+        /// Display name for the gateway roster (`--service=chan`); the parent
+        /// passes the resolved value through argv.
+        #[arg(long, verbatim_doc_comment)]
+        tunnel_devserver_name: Option<String>,
+        /// wg-quick file of the WireGuard tunnel (`--service=chan`).
+        #[arg(
+            long,
+            env = "CHAN_TUNNEL_WIREGUARD",
+            value_name = "FILE",
+            verbatim_doc_comment
+        )]
+        tunnel_wireguard: Option<PathBuf>,
+        /// Gateway identity origin for an enrolled WireGuard tunnel
+        /// (`--service=chan`).
         #[arg(
             long,
             env = "CHAN_TUNNEL_GATEWAY",
@@ -2162,6 +2213,49 @@ mod tests {
                 Some(std::path::Path::new("/etc/wireguard/chan.conf"))
             ),
             other => panic!("expected Command::DevserverDaemon, got {other:?}"),
+        }
+        let restart = Cli::parse_from([
+            "chan",
+            "__restart-devserver",
+            "--backend=chan",
+            "--bind=127.0.0.1",
+            "--port=8787",
+            "--force",
+            "--tunnel-wireguard=/etc/wireguard/chan.conf",
+        ]);
+        match restart.command {
+            Command::RestartDevserver {
+                backend,
+                bind,
+                port,
+                force,
+                tunnel_wireguard,
+                ..
+            } => {
+                assert_eq!(backend, RestartBackend::Chan);
+                assert_eq!(bind, std::net::IpAddr::from([127, 0, 0, 1]));
+                assert_eq!(port, 8787);
+                assert!(force);
+                assert_eq!(
+                    tunnel_wireguard.as_deref(),
+                    Some(std::path::Path::new("/etc/wireguard/chan.conf"))
+                );
+            }
+            other => panic!("expected Command::RestartDevserver, got {other:?}"),
+        }
+        let launchd_restart = Cli::parse_from([
+            "chan",
+            "__restart-devserver",
+            "--backend=launchd",
+            "--bind=127.0.0.1",
+            "--port=8787",
+        ]);
+        match launchd_restart.command {
+            Command::RestartDevserver { backend, force, .. } => {
+                assert_eq!(backend, RestartBackend::Launchd);
+                assert!(!force);
+            }
+            other => panic!("expected Command::RestartDevserver, got {other:?}"),
         }
         let text = Cli::command()
             .find_subcommand_mut("devserver")

@@ -81,6 +81,52 @@ async fn drain_devserver_terminals_with_token(
     Ok(())
 }
 
+/// POST the shutdown endpoint: ask the running devserver to run its normal
+/// graceful shutdown path (the same signal channel as SIGTERM/Ctrl-C) before
+/// falling back to an OS terminate signal. Returns `Err` when no token is
+/// available, the server is unreachable or too old, or the request times out.
+pub(crate) async fn request_devserver_shutdown(
+    addr: SocketAddr,
+) -> std::result::Result<(), String> {
+    let Some(token) = chan_server::persisted_devserver_token() else {
+        return Err("could not read the devserver token".to_string());
+    };
+    request_devserver_shutdown_with_token(addr, &token).await
+}
+
+async fn request_devserver_shutdown_with_token(
+    addr: SocketAddr,
+    token: &str,
+) -> std::result::Result<(), String> {
+    let addr = crate::local_listener::resolve(addr).map_err(|error| error.to_string())?;
+    let url = format!("http://{addr}/api/devserver/shutdown");
+    let client = crate::http_client::local_devserver(Duration::from_secs(3))
+        .map_err(|error| error.to_string())?;
+    let request = client.post(&url).bearer_auth(token).send();
+    let response = match tokio::time::timeout(Duration::from_secs(3), request).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => return Err(format!("request failed: {e}")),
+        Err(_) => return Err("request timed out".to_string()),
+    };
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(devserver_refusal(
+            status,
+            &body,
+            format!("HTTP {status}: {body}"),
+        ));
+    }
+    let accepted: chan_server::devserver_api::ShutdownAccepted = response
+        .json()
+        .await
+        .map_err(|e| format!("parsing shutdown response: {e}"))?;
+    if !accepted.shutting_down {
+        return Err("devserver declined graceful shutdown".to_string());
+    }
+    Ok(())
+}
+
 /// `chan devserver rotate-token`: re-mint the devserver bearer. Prefer
 /// rotating THROUGH the running server's management API so the old bearer
 /// stops authorizing immediately (the suspected-leak response); fall back
@@ -633,5 +679,25 @@ mod tests {
         // caller turns into a loud failure rather than supervising blind.
         let token = resolve_devserver_token(|| None, Duration::from_millis(150)).await;
         assert_eq!(token, None);
+    }
+
+    #[test]
+    fn shutdown_request_ignores_proxy() {
+        use crate::test_env::http_proxy::{check, Route};
+        check(
+            "devserver::management::tests::shutdown_request_ignores_proxy",
+            vec![Route {
+                method: "POST",
+                path: "/api/devserver/shutdown",
+                token: Some("tok-shut"),
+                body: r#"{"shutting_down":true}"#,
+            }],
+            0,
+            |addr| async move {
+                request_devserver_shutdown_with_token(addr, "tok-shut")
+                    .await
+                    .expect("valid bearer accepted");
+            },
+        );
     }
 }

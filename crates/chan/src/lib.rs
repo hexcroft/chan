@@ -369,6 +369,30 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
             .await?;
             devserver_daemon::run_devserver_daemon_child(writer, addr, tunnel).await
         }
+        Command::RestartDevserver {
+            backend,
+            bind,
+            port,
+            force,
+            tunnel_url,
+            tunnel_devserver_name,
+            tunnel_wireguard,
+            tunnel_gateway,
+        } => match backend {
+            cli::RestartBackend::Chan => {
+                let writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()?;
+                let addr = SocketAddr::new(bind, port);
+                let tunnel = build_devserver_tunnel_from_env(
+                    tunnel_url,
+                    tunnel_devserver_name,
+                    tunnel_wireguard.as_deref(),
+                    tunnel_gateway,
+                )
+                .await?;
+                devserver_daemon::run_devserver_restart_child(writer, addr, force, tunnel).await
+            }
+            cli::RestartBackend::Launchd => devserver::launchd::run_launchd_restart_child().await,
+        },
         Command::Config { action } => cmd_config(action),
         Command::Upgrade {
             yes,
