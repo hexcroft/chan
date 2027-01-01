@@ -417,8 +417,12 @@ mod tests {
             }
             #[cfg(unix)]
             {
-                use rustix::fs::{mkfifoat, Mode, CWD};
-                mkfifoat(CWD, &path, Mode::from_raw_mode(0o600)).unwrap();
+                let status = std::process::Command::new("mkfifo")
+                    .args(["-m", "600"])
+                    .arg(&path)
+                    .status()
+                    .expect("mkfifo");
+                assert!(status.success(), "mkfifo {}: {status}", path.display());
                 check();
                 fs::remove_file(&path).unwrap();
             }
