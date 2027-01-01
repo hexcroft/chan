@@ -176,22 +176,49 @@ fn launchd_print_failed(out: &str) -> bool {
     not_running && matches!(bad_exit, Some(code) if code != 0)
 }
 
-/// Whether the agent is still loaded in the user's GUI launchd domain.
-async fn launchd_is_loaded(uid: u32) -> bool {
+/// Exit status `launchctl print` returns when the named service is not loaded
+/// in the target domain (`113` on macOS).
+const LAUNCHCTL_SERVICE_NOT_FOUND_CODE: i32 = 113;
+
+/// Whether `launchctl print` definitively reported that the service is no
+/// longer loaded. Other non-zero exits or spawn errors are treated as unknown
+/// (potentially still loaded) rather than unloaded.
+fn launchd_print_is_unloaded(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(LAUNCHCTL_SERVICE_NOT_FOUND_CODE) || stderr.contains("Could not find service")
+}
+
+/// Whether `launchctl print` definitively confirms the agent is no longer
+/// loaded in the user's GUI launchd domain.
+async fn launchd_is_unloaded(uid: u32) -> bool {
     let service = launchd_service_target(uid);
     matches!(
         run_tool("launchctl", &["print", service.as_str()]).await,
-        Ok(output) if output.status.success()
+        Ok(output)
+            if !output.status.success()
+                && launchd_print_is_unloaded(
+                    output.status.code(),
+                    &String::from_utf8_lossy(&output.stderr),
+                )
     )
 }
 
-/// Poll until the agent is no longer loaded or the deadline passes, avoiding
-/// an immediate `bootstrap` race (EIO=5) while `bootout` is still draining and
-/// unloading the old job.
-pub(super) async fn wait_until_launchd_stopped(uid: u32, timeout: Duration) {
+/// Poll until `launchctl print` definitively reports the agent unloaded or the
+/// deadline passes, avoiding an immediate `bootstrap` race (EIO=5) while
+/// `bootout` is still draining and unloading the old job. Returns `true` once
+/// unloaded and `false` if the deadline expires first.
+pub(super) async fn wait_until_launchd_stopped(uid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
-    while launchd_is_loaded(uid).await && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    loop {
+        if launchd_is_unloaded(uid).await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
     }
 }
 
@@ -360,5 +387,23 @@ mod tests {
             "\tstate = not running\n\tlast exit code = (never exited)\n"
         ));
         assert!(!launchd_print_failed("\tstate = running\n\tpid = 5\n"));
+    }
+
+    #[test]
+    fn launchd_print_is_unloaded_requires_definitive_not_found() {
+        assert!(launchd_print_is_unloaded(
+            Some(LAUNCHCTL_SERVICE_NOT_FOUND_CODE),
+            ""
+        ));
+        assert!(launchd_print_is_unloaded(
+            Some(1),
+            "Bad request.\nCould not find service \"app.chan.devserver\" in domain for user gui: 501\n"
+        ));
+        assert!(!launchd_print_is_unloaded(Some(0), ""));
+        assert!(!launchd_print_is_unloaded(
+            Some(1),
+            "Operation not permitted\n"
+        ));
+        assert!(!launchd_print_is_unloaded(None, ""));
     }
 }

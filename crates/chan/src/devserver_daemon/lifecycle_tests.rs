@@ -782,4 +782,145 @@ mod linux_identity {
         );
         assert!(!daemon_lock_held(&lock));
     }
+
+    const FLOCK_CHILD_ENV: &str = "CHAN_TEST_FLOCK_HOLDER_PATH";
+
+    #[test]
+    #[ignore = "child process helper for linux_identity flock takeover tests"]
+    fn flock_holder_child() {
+        let Ok(lock_path) = std::env::var(FLOCK_CHILD_ENV) else {
+            return;
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open flock target");
+        file.try_lock().expect("acquire exclusive flock in child");
+        println!("\nREADY");
+        std::io::stdout().flush().expect("flush readiness");
+        let _ = std::io::stdin().read_exact(&mut [0]);
+        drop(file);
+    }
+
+    struct FlockHolderChild {
+        child: Child,
+        stdin: Option<std::process::ChildStdin>,
+    }
+
+    impl FlockHolderChild {
+        fn take(lock_path: &Path) -> Self {
+            use std::io::BufRead;
+            let mut child = Command::new(std::env::current_exe().expect("current test exe"))
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "--nocapture",
+                    "devserver_daemon::lifecycle_tests::linux_identity::flock_holder_child",
+                ])
+                .env(FLOCK_CHILD_ENV, lock_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn flock holder child");
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take().expect("child stdout");
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while line.trim() != "READY" {
+                line.clear();
+                assert_ne!(
+                    reader.read_line(&mut line).expect("read child readiness"),
+                    0,
+                    "flock holder child exited before READY"
+                );
+            }
+            Self { child, stdin }
+        }
+    }
+
+    impl Drop for FlockHolderChild {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            let status = self.child.wait().expect("reap flock holder child");
+            if !std::thread::panicking() {
+                assert!(status.success(), "flock holder child failed: {status:?}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fallback_signal_skips_when_lock_is_reclaimed_during_http_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let _hooks = Hooks::new();
+        let lock = dir.path().join("daemon.lock");
+        let path = dir.path().join("daemon.json");
+        let holder = match DaemonLock::acquire(&lock, &path, "127.0.0.1:8787", false).unwrap() {
+            DaemonAcquire::Daemon(holder) => holder,
+            DaemonAcquire::Running(_) => panic!("private fixture lock is free"),
+        };
+        let mut holder = Some(holder);
+        let takeover: Rc<RefCell<Option<FlockHolderChild>>> = Rc::new(RefCell::new(None));
+        let takeover_hook = takeover.clone();
+        let lock_for_hook = lock.clone();
+        GRACEFUL_SHUTDOWN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_, _| {
+                // Drop original holder (removing daemon.json) and have a
+                // different process claim daemon.lock without writing a new
+                // daemon.json: replaced_by_other_daemon stays false, so only
+                // the pre-signal live_record re-check prevents signalling.
+                drop(holder.take().expect("release original holder"));
+                *takeover_hook.borrow_mut() = Some(FlockHolderChild::take(&lock_for_hook));
+                false
+            }))
+        });
+        // Default SIGNAL hook panics if called.
+        let stopped = stop_daemon(&lock, &path, STOP_TIMEOUT).await.unwrap();
+        assert_eq!(stopped, Some(std::process::id()));
+        assert!(takeover.borrow().is_some());
+        assert!(daemon_lock_held(&lock));
+        assert!(read_daemon_record(&path).is_none());
+        drop(takeover.borrow_mut().take());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn escalation_signal_skips_when_lock_is_reclaimed_during_graceful_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _hooks = Hooks::new();
+        let lock = dir.path().join("daemon.lock");
+        let path = dir.path().join("daemon.json");
+        let holder = match DaemonLock::acquire(&lock, &path, "127.0.0.1:8787", false).unwrap() {
+            DaemonAcquire::Daemon(holder) => holder,
+            DaemonAcquire::Running(_) => panic!("private fixture lock is free"),
+        };
+        let mut holder = Some(holder);
+        let takeover: Rc<RefCell<Option<FlockHolderChild>>> = Rc::new(RefCell::new(None));
+        let takeover_hook = takeover.clone();
+        let lock_for_hook = lock.clone();
+        GRACEFUL_SHUTDOWN.with(|hook| *hook.borrow_mut() = Some(Box::new(|_, _| true)));
+        GRACEFUL_TIMEOUT.with(|hook| hook.set(Some(Duration::from_millis(200))));
+        WAIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if let Some(original) = holder.take() {
+                    // Drop original holder (removing daemon.json) and let
+                    // another process take daemon.lock without writing a
+                    // record, then cross escalate_at so escalation hits the
+                    // live_record re-check directly.
+                    drop(original);
+                    *takeover_hook.borrow_mut() = Some(FlockHolderChild::take(&lock_for_hook));
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }))
+        });
+        // Default SIGNAL hook panics if called.
+        let stopped = stop_daemon(&lock, &path, STOP_TIMEOUT).await.unwrap();
+        assert_eq!(stopped, Some(std::process::id()));
+        assert!(takeover.borrow().is_some());
+        assert!(daemon_lock_held(&lock));
+        assert!(read_daemon_record(&path).is_none());
+        drop(takeover.borrow_mut().take());
+    }
 }

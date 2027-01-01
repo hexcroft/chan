@@ -438,6 +438,32 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_exact_refuses_fallback_to_recorded_port() {
+        use crate::test_env::http_proxy::Route;
+        use crate::test_env::local_listener::{check_without_fallback, Case};
+        check_without_fallback(
+            "devserver::management::tests::shutdown_exact_refuses_fallback_to_recorded_port",
+            Case::Fallback,
+            vec![Route {
+                method: "POST",
+                path: "/api/devserver/shutdown",
+                token: Some("test-token"),
+                body: r#"{"accepted":true}"#,
+            }],
+            |addr| async move {
+                let error = request_devserver_shutdown_with_token(addr, "test-token")
+                    .await
+                    .expect_err("exact shutdown must not fall back to another recorded port");
+                assert!(
+                    error.contains("no devserver is listening"),
+                    "unexpected shutdown refusal: {error}"
+                );
+            },
+        );
+    }
+
     #[test]
     fn drain_ignores_proxy() {
         use crate::test_env::http_proxy::{check, Route};

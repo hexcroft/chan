@@ -108,7 +108,12 @@ async fn bootstrap_launch_agent(writer: HomeWriterGuard, uid: u32, addr: SocketA
     Ok(())
 }
 
-/// Bootout any stale launchd registration, wait for the old instance to stop,
+/// Upper bound on waiting for `launchctl bootout` to finish draining and
+/// unloading the previous agent before running `bootstrap` (covers HTTP drain
+/// plus tenant, workspace, and extension teardown).
+const LAUNCHD_UNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Bootout any stale launchd registration, wait for the old instance to unload,
 /// release `writer` (the shared home guard is dropped before bootstrap so a
 /// concurrent exclusive writer is not held off across launch and the reloaded
 /// agent acquires its own shared guard on startup), enable and bootstrap the
@@ -124,7 +129,14 @@ async fn activate_launch_agent(
     // Clear any stale (loaded-but-dead, or running) registration so the freshly
     // written plist takes effect; best-effort, it errors when nothing is loaded.
     let _ = run_tool("launchctl", &["bootout", service.as_str()]).await;
-    wait_until_launchd_stopped(uid, Duration::from_secs(10)).await;
+    if !wait_until_launchd_stopped(uid, LAUNCHD_UNLOAD_TIMEOUT).await {
+        anyhow::bail!(
+            "chan devserver: the launchd agent {DEVSERVER_LAUNCHD_LABEL} \
+             did not unload within {}s after bootout:\n{}",
+            LAUNCHD_UNLOAD_TIMEOUT.as_secs(),
+            recent_launchd_log().await
+        );
+    }
     drop(writer);
     launchctl(&["enable", service.as_str()]).await?;
     let plist_arg = plist.to_string_lossy();
@@ -144,6 +156,9 @@ async fn activate_launch_agent(
 /// and `start` confirm the new devserver is actually serving before surfacing
 /// the persisted bearer token.
 async fn wait_until_launchd_healthy(uid: u32, addr: SocketAddr, timeout: Duration) -> Result<()> {
+    if addr.port() == 0 {
+        return Ok(());
+    }
     let dial = crate::local_listener::resolve_exact(addr)?;
     let client = crate::http_client::local_devserver(Duration::from_secs(2))?;
     let url = format!("http://{dial}/api/health");
