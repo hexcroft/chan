@@ -486,6 +486,7 @@ async fn restart_spawns_detached_helper_before_stopping_live_daemon() {
         "127.0.0.1:8787".parse().unwrap(),
         false,
         false,
+        false,
         None,
     )
     .await
@@ -580,6 +581,7 @@ async fn unrecorded_holder_stop_and_force_name_the_lock_without_signalling() {
         HomeWriterGuard::acquire_shared().unwrap(),
         "127.0.0.1:8787".parse().unwrap(),
         false,
+        false,
         None,
     )
     .await
@@ -587,6 +589,65 @@ async fn unrecorded_holder_stop_and_force_name_the_lock_without_signalling() {
     assert_eq!(error.to_string(), unknown_holder_message());
     assert_spawn_untouched();
     assert!(daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn warm_restart_fails_safe_without_signalling_when_http_shutdown_fails() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let _holder = held("127.0.0.1:8787");
+    GRACEFUL_SHUTDOWN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_pid, _addr| false));
+    });
+    SIGNAL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|pid| {
+            panic!("warm restart without --force must not signal pid {pid}");
+        }));
+    });
+    let err = stop_daemon_with_mode(
+        &daemon_lock_path(),
+        &daemon_record_path(),
+        STOP_TIMEOUT,
+        StopMode::WarmRestart { force: false },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("could not confirm warm shutdown"),
+        "{err}"
+    );
+    assert!(daemon_lock_held(&daemon_lock_path()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn warm_restart_with_force_signals_when_http_shutdown_fails() {
+    let _env = crate::test_env::ChanTestEnv::new();
+    let _hooks = Hooks::new();
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(Some(held("127.0.0.1:8787"))));
+    let signalled = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    GRACEFUL_SHUTDOWN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|_pid, _addr| false));
+    });
+    {
+        let holder = holder.clone();
+        let signalled = signalled.clone();
+        SIGNAL.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |pid| {
+                signalled.set(pid);
+                holder.borrow_mut().take();
+            }));
+        });
+    }
+    let stopped = stop_daemon_with_mode(
+        &daemon_lock_path(),
+        &daemon_record_path(),
+        STOP_TIMEOUT,
+        StopMode::WarmRestart { force: true },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped, Some(std::process::id()));
+    assert_eq!(signalled.get(), std::process::id());
 }
 
 #[cfg(target_os = "linux")]

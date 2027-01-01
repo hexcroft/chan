@@ -8927,6 +8927,17 @@ async fn run_mcp_proxy(socket: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("running MCP proxy: {e}"))
 }
 
+/// Cross-platform PTY-sidecar short-circuit: when chan-desktop is invoked as
+/// `<exe> __pty-shim`, run the single-threaded sidecar runtime and EXIT before
+/// any Tauri GUI, single-instance lock, or multi-thread CLI runtime setup.
+fn run_hidden_pty_shim_if_requested() -> Result<bool, String> {
+    match chan_server::pty_shim::try_run_from_args() {
+        Some(Ok(())) => Ok(true),
+        Some(Err(err)) => Err(format!("{err:#}")),
+        None => Ok(false),
+    }
+}
+
 /// Internal devserver subcommands launched with `DETACHED_PROCESS` and
 /// file-backed stdio. Re-attaching them to the invoking shell's console would
 /// bind them to the caller's ConPTY so `ClosePseudoConsole` kills them mid-stop.
@@ -8934,7 +8945,7 @@ async fn run_mcp_proxy(socket: PathBuf) -> Result<(), String> {
 fn is_detached_cli_subcommand(first_arg: Option<&std::ffi::OsStr>) -> bool {
     matches!(
         first_arg.and_then(std::ffi::OsStr::to_str),
-        Some("__devserver-daemon" | "__restart-devserver")
+        Some("__devserver-daemon" | "__restart-devserver" | "__pty-shim")
     )
 }
 
@@ -9244,7 +9255,8 @@ fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
 
 #[cfg(target_os = "linux")]
 fn cli_personality_requested(arg0: &OsStr, args: Vec<std::ffi::OsString>) -> bool {
-    args.first().is_some_and(|arg| arg == "__mcp-proxy")
+    args.first()
+        .is_some_and(|arg| arg == "__mcp-proxy" || arg == "__pty-shim")
         || chan_shell::invoked_as_cs(arg0)
         || chan_shell::invoked_as_chan(arg0)
         || chan::invoked_as_opener(arg0)
@@ -9279,6 +9291,14 @@ fn main() {
     }
 
     match run_hidden_mcp_proxy_if_requested() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+    match run_hidden_pty_shim_if_requested() {
         Ok(true) => return,
         Ok(false) => {}
         Err(e) => {
@@ -18799,6 +18819,7 @@ mod tests {
         assert!(main.find("cs_install::restore_caller_cwd();").unwrap() < prepare);
         for dispatch in [
             "run_hidden_mcp_proxy_if_requested()",
+            "run_hidden_pty_shim_if_requested()",
             "run_as_cs_if_requested()",
             "run_as_chan_if_requested()",
         ] {
@@ -18811,6 +18832,7 @@ mod tests {
         let probe = probe.split_once("\n}\n").unwrap().0;
         for predicate in [
             "__mcp-proxy",
+            "__pty-shim",
             "chan_shell::invoked_as_cs",
             "chan_shell::invoked_as_chan",
             "chan::invoked_as_opener",
@@ -18833,6 +18855,10 @@ mod tests {
         assert!(cli_personality_requested(
             OsStr::new("chan-desktop"),
             vec!["__mcp-proxy".into(), "/tmp/mcp.sock".into()]
+        ));
+        assert!(cli_personality_requested(
+            OsStr::new("chan-desktop"),
+            vec!["__pty-shim".into()]
         ));
         assert!(cli_personality_requested(
             OsStr::new("chan-term"),
@@ -18904,7 +18930,7 @@ mod tests {
 
     #[test]
     fn detached_devserver_helpers_skip_parent_console_attach() {
-        for sub in ["__devserver-daemon", "__restart-devserver"] {
+        for sub in ["__devserver-daemon", "__restart-devserver", "__pty-shim"] {
             assert!(
                 is_detached_cli_subcommand(Some(OsStr::new(sub))),
                 "{sub} must stay detached from the parent console"

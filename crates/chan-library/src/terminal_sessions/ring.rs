@@ -82,7 +82,6 @@ impl RingBuffer {
 
     /// A ring rebuilt from the `replay` its bytes end with at `end_seq`, which
     /// leave the terminal on the alternate screen when `alt_screen`.
-    #[cfg(any(target_os = "linux", test))]
     pub(super) fn new_with_replay(
         cap: usize,
         end_seq: u64,
@@ -198,7 +197,6 @@ impl RingBuffer {
 
     /// The private-mode sequence or reset the ring's last bytes leave open,
     /// which the next read may finish.
-    #[cfg(target_os = "linux")]
     pub(super) fn open_sequence(&self) -> super::OpenSequence {
         self.chunks
             .back()
@@ -206,7 +204,7 @@ impl RingBuffer {
             .unwrap_or_default()
     }
 
-    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     pub(super) fn capacity(&self) -> usize {
         self.cap
     }

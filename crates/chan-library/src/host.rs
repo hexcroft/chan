@@ -33,8 +33,9 @@ use crate::tenant::{
     EDITOR_PAGES_EXIT_BOUND,
 };
 use crate::terminal_sessions::{
-    CloseReason, TerminalExit, TmuxConnectionStatus, TmuxControl, TmuxRequest, TmuxRequestError,
-    TmuxWindowHook,
+    CloseReason, SidecarLauncher, SidecarRestoreReport, SidecarSessionImport, SidecarSessionRecord,
+    SidecarSkippedSession, TerminalExit, TmuxConnectionStatus, TmuxControl, TmuxRequest,
+    TmuxRequestError, TmuxWindowHook,
 };
 #[cfg(target_os = "linux")]
 use crate::terminal_sessions::{
@@ -664,6 +665,11 @@ pub struct WorkspaceHost {
     /// first mount; absent everywhere else.
     #[cfg(target_os = "linux")]
     terminal_fd_parker: OnceLock<FdStoreParker>,
+    /// Optional per-PTY sidecar launcher, handed to every tenant terminal
+    /// registry at mount (see
+    /// [`install_terminal_sidecar_launcher`](Self::install_terminal_sidecar_launcher)).
+    /// Set only by a non-systemd devserver opted into sidecar parking.
+    terminal_sidecar_launcher: OnceLock<Arc<dyn SidecarLauncher>>,
     /// Route prefix of this library's shared terminal tenant -- the one
     /// standalone-terminal tenant mounted via [`open_terminal_session`](
     /// Self::open_terminal_session) that every terminal window attaches to.
@@ -1811,6 +1817,7 @@ impl WorkspaceHost {
             control_identity: OnceLock::new(),
             #[cfg(target_os = "linux")]
             terminal_fd_parker: OnceLock::new(),
+            terminal_sidecar_launcher: OnceLock::new(),
             terminal_tenant_prefix: OnceLock::new(),
             last_routed_standalone: Mutex::new(None),
             control_tenants: RwLock::new(HashMap::new()),
@@ -1888,6 +1895,13 @@ impl WorkspaceHost {
     #[cfg(target_os = "linux")]
     pub fn install_terminal_fd_parker(&self, parker: FdStoreParker) {
         let _ = self.terminal_fd_parker.set(parker);
+    }
+
+    /// Install the per-PTY sidecar launcher for non-systemd devservers. Must
+    /// run before the first tenant mount so every tenant spawns PTYs inside
+    /// detached `chan __pty-shim` sidecars.
+    pub fn install_terminal_sidecar_launcher(&self, launcher: Arc<dyn SidecarLauncher>) {
+        let _ = self.terminal_sidecar_launcher.set(launcher);
     }
 
     /// The installed stable control-socket identity, cloned per mount for the
@@ -3002,7 +3016,7 @@ impl WorkspaceHost {
                 self.control_identity(),
             )
             .await?;
-        self.wire_tenant_signals(&artifacts);
+        self.wire_tenant_signals(&config.prefix, &artifacts);
         // A tmux run in a workspace terminal opens windows of that workspace:
         // their tabs attach to this tenant, where the pane sessions live.
         if let Some(window_registry) = self.window_registry().cloned() {
@@ -3299,7 +3313,7 @@ impl WorkspaceHost {
                 self.control_identity(),
             )
             .await?;
-        self.wire_tenant_signals(&artifacts);
+        self.wire_tenant_signals(&config.prefix, &artifacts);
         // A standalone terminal window IS its PTY. When the shell exits and
         // no client is attached, the registry's `reap_exited` closes the session;
         // hook it so the window-feed row leaves with it instead of lingering as a
@@ -3561,6 +3575,174 @@ impl WorkspaceHost {
             .sum()
     }
 
+    /// Snapshot all live windowed sidecar sessions across mounted tenants for
+    /// `sidecar-restart.json`.
+    pub fn sidecar_manifest_sessions(&self, seal: bool) -> Vec<SidecarSessionRecord> {
+        let Ok(workspaces) = self.workspaces.read() else {
+            return Vec::new();
+        };
+        workspaces
+            .values()
+            .flat_map(|runtime| {
+                runtime
+                    .artifacts
+                    .terminal_sessions
+                    .sidecar_manifest_sessions_in_root(
+                        &runtime.handle.prefix,
+                        &runtime.canonical_root,
+                        seal,
+                    )
+            })
+            .collect()
+    }
+
+    /// Remove and cleanly detach every live windowed sidecar session across
+    /// all mounted tenants for a warm restart handover, returning their final
+    /// sealed manifest records.
+    pub fn detach_sidecar_terminal_sessions(&self) -> Vec<SidecarSessionRecord> {
+        let targets: Vec<(String, PathBuf, Arc<crate::terminal_sessions::Registry>)> = {
+            let Ok(workspaces) = self.workspaces.read() else {
+                return Vec::new();
+            };
+            workspaces
+                .values()
+                .map(|runtime| {
+                    (
+                        runtime.handle.prefix.clone(),
+                        runtime.canonical_root.clone(),
+                        runtime.artifacts.terminal_sessions.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut records = Vec::new();
+        for (prefix, root, registry) in targets {
+            records.extend(registry.detach_sidecar_sessions(&prefix, &root));
+        }
+        records
+    }
+
+    /// Restores live sidecar sessions into their mounted tenants at boot.
+    pub fn restore_sidecar_terminal_sessions(
+        &self,
+        imports: Vec<SidecarSessionImport>,
+    ) -> SidecarRestoreReport {
+        let mut report = SidecarRestoreReport::default();
+        let Some(registry) = self.window_registry() else {
+            for import in imports {
+                report.skip_record(&import.record, "window registry not installed");
+            }
+            return report;
+        };
+        let rows: HashMap<String, PersistedWindow> = registry
+            .snapshot()
+            .into_iter()
+            .map(|row| (row.window_id.clone(), row))
+            .collect();
+        let mut by_prefix: HashMap<String, Vec<(&PersistedWindow, SidecarSessionImport)>> =
+            HashMap::new();
+        for import in imports {
+            let Some(window_id) = import.record.meta.window_id.as_deref() else {
+                report.skip_record(&import.record, "missing window id");
+                continue;
+            };
+            let Some(row) = rows.get(window_id) else {
+                report.skip_record(
+                    &import.record,
+                    format!("window {window_id} is no longer persisted"),
+                );
+                continue;
+            };
+            by_prefix
+                .entry(import.record.meta.tenant_prefix.clone())
+                .or_default()
+                .push((row, import));
+        }
+        let Ok(workspaces) = self.workspaces.read() else {
+            for (_, import) in by_prefix.into_values().flatten() {
+                report.skip_record(&import.record, "workspace host lock poisoned");
+            }
+            return report;
+        };
+        let mut unmounted = Vec::new();
+        for (prefix, sessions) in by_prefix {
+            let Some(runtime) = workspaces.get(&prefix) else {
+                unmounted.extend(sessions);
+                continue;
+            };
+            let imports = sessions.into_iter().map(|(_, import)| import).collect();
+            absorb_sidecar_restore_report(
+                &mut report,
+                runtime
+                    .artifacts
+                    .terminal_sessions
+                    .restore_sidecar_sessions(imports),
+            );
+        }
+        let mut by_window_tenant: HashMap<&str, (&HostedWorkspaceRuntime, Vec<_>)> = HashMap::new();
+        for (row, import) in unmounted {
+            match parked_window_runtime(&workspaces, row) {
+                Ok((prefix, runtime)) => {
+                    by_window_tenant
+                        .entry(prefix)
+                        .or_insert_with(|| (runtime, Vec::new()))
+                        .1
+                        .push(import);
+                }
+                Err(why) => {
+                    let reason = format!(
+                        "tenant prefix {} is not mounted and its window {} {why}",
+                        import.record.meta.tenant_prefix, row.window_id
+                    );
+                    report.skip_record(&import.record, reason);
+                }
+            }
+        }
+        for (runtime, imports) in by_window_tenant.into_values() {
+            absorb_sidecar_restore_report(
+                &mut report,
+                runtime
+                    .artifacts
+                    .terminal_sessions
+                    .restore_sidecar_sessions(imports),
+            );
+        }
+        if report.restored > 0 {
+            self.notify_window_change();
+        }
+        report
+    }
+
+    /// Remove dangling standalone terminal windows whose sidecar PTY could not
+    /// be restored. Workspace windows are left intact.
+    pub fn cleanup_skipped_sidecar_sessions(
+        &self,
+        skipped_sessions: &[SidecarSkippedSession],
+    ) -> Vec<String> {
+        let Some(registry) = self.window_registry() else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut removed = Vec::new();
+        for skipped in skipped_sessions {
+            let Some(window_id) = skipped.window_id.as_deref() else {
+                continue;
+            };
+            if !seen.insert(window_id.to_string()) {
+                continue;
+            }
+            registry.defer_missing_native_terminal(window_id, Some(&skipped.session_id));
+            if registry.remove_terminal(window_id) {
+                let reaped = self.reap_discarded_window_state(window_id);
+                self.notify_window_change();
+                removed.push(format!(
+                    "window {window_id}: removed dangling terminal window after sidecar restore skip (reaped {reaped} session(s))"
+                ));
+            }
+        }
+        removed
+    }
+
     /// Explicitly end every terminal session in every tenant and wait,
     /// bounded, until each child process is observably dead. Backs the
     /// devserver drain endpoint (`chan devserver stop` / `chan devserver
@@ -3579,7 +3761,7 @@ impl WorkspaceHost {
         alive: impl Fn(u32) -> bool,
         wait: Duration,
     ) -> TerminalDrainOutcome {
-        let (registries, mut pids) = {
+        let (registries, mut pids, mut sidecars) = {
             let Ok(workspaces) = self.workspaces.read() else {
                 return TerminalDrainOutcome::default();
             };
@@ -3587,29 +3769,44 @@ impl WorkspaceHost {
                 .values()
                 .map(|runtime| runtime.artifacts.terminal_sessions.clone())
                 .collect();
+            for registry in &registries {
+                registry.fence_drain();
+            }
             let pids: Vec<u32> = registries
                 .iter()
                 .flat_map(|registry| registry.live_child_pids())
                 .collect();
-            (registries, pids)
+            let sidecars: Vec<(u32, u64, Arc<std::sync::atomic::AtomicBool>)> = registries
+                .iter()
+                .flat_map(|registry| registry.live_sidecar_handles())
+                .collect();
+            (registries, pids, sidecars)
         };
         let mut closed = 0;
         for registry in registries {
             closed += registry.close_all(CloseReason::Shutdown);
         }
-        let total = pids.len();
+        let total = pids.len() + sidecars.len();
         let deadline = std::time::Instant::now() + wait;
         loop {
             pids.retain(|pid| alive(*pid));
-            if pids.is_empty() || std::time::Instant::now() >= deadline {
+            sidecars.retain(|(shim_pid, creation_time, retired)| {
+                let exit_seen = retired.load(std::sync::atomic::Ordering::Acquire);
+                let gone =
+                    chan_workspace::daemon_lock::process_exit_confirmed(*shim_pid, *creation_time);
+                !(exit_seen && gone)
+            });
+            if (pids.is_empty() && sidecars.is_empty()) || std::time::Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let mut lingering = pids;
+        lingering.extend(sidecars.into_iter().map(|(shim_pid, _, _)| shim_pid));
         TerminalDrainOutcome {
             closed,
-            dead: total - pids.len(),
-            lingering: pids,
+            dead: total.saturating_sub(lingering.len()),
+            lingering,
         }
     }
 
@@ -6525,7 +6722,7 @@ impl WorkspaceHost {
     /// map, both with no registry change, so the watch must hear them. fd
     /// parking spans every tenant's registry (workspace panes park exactly like
     /// standalone terminals).
-    fn wire_tenant_signals(&self, artifacts: &TenantArtifacts) {
+    fn wire_tenant_signals(&self, prefix: &str, artifacts: &TenantArtifacts) {
         artifacts
             .window_presence
             .install_change_notify(self.library_change_notify.clone());
@@ -6537,6 +6734,11 @@ impl WorkspaceHost {
             artifacts
                 .terminal_sessions
                 .install_fd_parker(parker.clone());
+        }
+        if let Some(launcher) = self.terminal_sidecar_launcher.get() {
+            artifacts
+                .terminal_sessions
+                .install_sidecar_launcher(prefix.to_string(), launcher.clone());
         }
     }
 
@@ -8073,7 +8275,6 @@ fn window_path_runtimes<'a>(
 /// not move, so a session parked under another prefix did not run there. A
 /// path more than one runtime goes by is refused because the feed's pick
 /// among them follows the routing map's order, which no other lookup repeats.
-#[cfg(target_os = "linux")]
 fn parked_window_runtime<'a>(
     workspaces: &'a HashMap<String, HostedWorkspaceRuntime>,
     row: &PersistedWindow,
@@ -8092,6 +8293,12 @@ fn parked_window_runtime<'a>(
             "names {path}, which more than one mounted workspace goes by"
         )),
     }
+}
+
+fn absorb_sidecar_restore_report(report: &mut SidecarRestoreReport, tenant: SidecarRestoreReport) {
+    report.restored += tenant.restored;
+    report.skipped.extend(tenant.skipped);
+    report.skipped_sessions.extend(tenant.skipped_sessions);
 }
 
 /// Fold one tenant's restore report into the host's.

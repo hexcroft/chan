@@ -225,6 +225,7 @@ fn checked_socket_path_in(
                 || (direct
                     && (bytes.starts_with(b"chan-control-")
                         || bytes.starts_with(b"chan-mcp-")
+                        || bytes.starts_with(b"chan-pty-")
                         || bytes.starts_with(b"chan-desktop.")))
             {
                 return Err(denied());
@@ -236,6 +237,7 @@ fn checked_socket_path_in(
     let uid = rustix::process::getuid().as_raw();
     for dir in [
         chan_shell::control_socket_fallback_dir_at(system_tmp),
+        chan_shell::control_socket_fallback_dir_at(temp),
         temp.join(format!("chan-desktop-{uid}")),
         temp.join(format!("chan-devserver-{uid}")),
         system_tmp.join(format!("chan-desktop-{uid}")),
@@ -726,6 +728,7 @@ mod tests {
         for rel in [
             "chan-control-123.sock",
             "chan-mcp-123.sock",
+            "chan-pty-0123456789abcdef.sock",
             "chan-desktop.sock",
             "chan-devserver/abc.sock",
             "chan-devserver/nested/abc.sock",

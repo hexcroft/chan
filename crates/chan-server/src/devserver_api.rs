@@ -134,6 +134,15 @@ pub struct DrainedTerminals {
     pub lingering: Vec<u32>,
 }
 
+/// Optional body of `POST /api/devserver/shutdown`. An empty body defaults to
+/// `preserve_sessions: false` (destructive stop). Only warm restarts pass
+/// `{"preserve_sessions": true}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShutdownRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_sessions: bool,
+}
+
 /// Response of `POST /api/devserver/shutdown`: the running devserver accepted
 /// the local graceful shutdown request and triggered its shutdown signal.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -381,6 +390,17 @@ mod tests {
         let v = serde_json::to_value(&accepted).unwrap();
         assert_eq!(v, json!({ "shutting_down": true }));
         assert_eq!(accepted, serde_json::from_value(v).unwrap());
+
+        let default_req: ShutdownRequest = serde_json::from_value(json!({})).unwrap();
+        assert!(!default_req.preserve_sessions);
+        assert_eq!(serde_json::to_value(&default_req).unwrap(), json!({}));
+
+        let warm_req = ShutdownRequest {
+            preserve_sessions: true,
+        };
+        let wv = serde_json::to_value(&warm_req).unwrap();
+        assert_eq!(wv, json!({ "preserve_sessions": true }));
+        assert_eq!(warm_req, serde_json::from_value(wv).unwrap());
     }
 
     #[test]

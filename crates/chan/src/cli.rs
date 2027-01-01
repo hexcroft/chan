@@ -320,9 +320,18 @@ pub(super) enum Command {
         /// Port to bind.
         #[arg(long)]
         port: u16,
-        /// Force replacement when starting the new daemon (`--service=chan`).
+        /// Force replacement when starting the new daemon (`--service=chan`)
+        /// or allow crash-grade takeover if warm shutdown is unacknowledged.
         #[arg(long)]
         force: bool,
+        /// Close live sidecar terminal sessions instead of preserving them
+        /// across restart.
+        #[arg(long)]
+        kill_sessions: bool,
+        /// Previous bound address captured before rewriting the service
+        /// definition (`--backend=launchd`).
+        #[arg(long)]
+        old_addr: Option<std::net::SocketAddr>,
         /// Tunnel endpoint URL (`--service=chan`). The token, if any, is read
         /// only from CHAN_TUNNEL_TOKEN.
         #[arg(long, env = "CHAN_TUNNEL_URL", verbatim_doc_comment)]
@@ -349,6 +358,11 @@ pub(super) enum Command {
         )]
         tunnel_gateway: Option<String>,
     },
+    /// Internal: detached per-PTY sidecar process hosting a single terminal
+    /// across non-systemd devserver restarts. Dispatched pre-tokio in `chan`
+    /// and pre-GUI in `chan-desktop`.
+    #[command(name = "__pty-shim", hide = true)]
+    PtyShim,
     /// Internal: run the chan-llm MCP server on stdio against a
     /// workspace. Spawned by MCP clients so file edits route through
     /// chan-workspace's gates instead of touching the workspace directly.
@@ -421,6 +435,11 @@ pub(super) enum DevserverAction {
     Run {
         #[command(flatten)]
         args: DevserverServeArgs,
+        /// Internal supervisor discriminator (rendered in the macOS LaunchAgent
+        /// plist) opting this supervised run into per-PTY sidecars. Plain
+        /// foreground `chan devserver run` leaves this false.
+        #[arg(long, hide = true)]
+        sidecar: bool,
     },
     /// Start the background service and return
     ///
@@ -454,6 +473,10 @@ pub(super) enum DevserverAction {
     Restart {
         #[command(flatten)]
         args: DevserverServeArgs,
+        /// Close live terminal sessions instead of preserving them across
+        /// restart.
+        #[arg(long)]
+        kill_sessions: bool,
     },
     /// Report service state and its launch URL on a terminal, then exit
     ///
@@ -1884,6 +1907,7 @@ mod tests {
             "__mcp-proxy",
             "__devserver-daemon",
             "__restart-devserver",
+            "__pty-shim",
         ];
         for name in names {
             for end in 1..=name.len() {
@@ -2161,7 +2185,7 @@ mod tests {
         let cli = Cli::parse_from(["chan", "devserver", "run"]);
         match cli.command {
             Command::Devserver {
-                action: DevserverAction::Run { args },
+                action: DevserverAction::Run { args, .. },
             } => assert_tunnel_defaults_off(
                 &args.tunnel_url,
                 &args.tunnel_token,
@@ -2177,7 +2201,7 @@ mod tests {
             .chain(args.iter().copied());
         match Cli::parse_from(argv).command {
             Command::Devserver {
-                action: DevserverAction::Run { args },
+                action: DevserverAction::Run { args, .. },
             } => args,
             other => panic!("expected Command::Devserver, got {other:?}"),
         }
@@ -2250,14 +2274,43 @@ mod tests {
             "--backend=launchd",
             "--bind=127.0.0.1",
             "--port=8787",
+            "--old-addr=127.0.0.1:8788",
+            "--kill-sessions",
         ]);
         match launchd_restart.command {
-            Command::RestartDevserver { backend, force, .. } => {
+            Command::RestartDevserver {
+                backend,
+                force,
+                kill_sessions,
+                old_addr,
+                ..
+            } => {
                 assert_eq!(backend, RestartBackend::Launchd);
                 assert!(!force);
+                assert!(kill_sessions);
+                assert_eq!(old_addr, Some("127.0.0.1:8788".parse().unwrap()));
             }
             other => panic!("expected Command::RestartDevserver, got {other:?}"),
         }
+        let shim = Cli::parse_from(["chan", "__pty-shim"]);
+        assert!(matches!(shim.command, Command::PtyShim));
+        let run_sidecar = Cli::parse_from(["chan", "devserver", "run", "--sidecar"]);
+        assert!(matches!(
+            run_sidecar.command,
+            Command::Devserver {
+                action: DevserverAction::Run { sidecar: true, .. }
+            }
+        ));
+        let restart_kill = Cli::parse_from(["chan", "devserver", "restart", "--kill-sessions"]);
+        assert!(matches!(
+            restart_kill.command,
+            Command::Devserver {
+                action: DevserverAction::Restart {
+                    kill_sessions: true,
+                    ..
+                }
+            }
+        ));
         let text = Cli::command()
             .find_subcommand_mut("devserver")
             .unwrap()
@@ -2368,7 +2421,7 @@ mod tests {
         let cli = Cli::parse_from(["chan", "devserver", "restart", "--service=systemd"]);
         match cli.command {
             Command::Devserver {
-                action: DevserverAction::Restart { args },
+                action: DevserverAction::Restart { args, .. },
             } => assert_eq!(args.service, ServiceKind::Systemd),
             other => panic!("expected Command::Devserver, got {other:?}"),
         }
@@ -2388,7 +2441,7 @@ mod tests {
         let _env = test_env::ChanTestEnv::new();
         let kind = |args: &[&str]| match Cli::parse_from(args).command {
             Command::Devserver {
-                action: DevserverAction::Run { args },
+                action: DevserverAction::Run { args, .. },
             } => args.service,
             other => panic!("expected Command::Devserver run, got {other:?}"),
         };
@@ -2481,7 +2534,7 @@ mod tests {
         ]);
         match cli.command {
             Command::Devserver {
-                action: DevserverAction::Run { args },
+                action: DevserverAction::Run { args, .. },
             } => {
                 assert_eq!(
                     args.tunnel_url.as_deref(),
@@ -2931,7 +2984,7 @@ mod tests {
         ]);
         match cli.command {
             Command::Devserver {
-                action: DevserverAction::Run { args },
+                action: DevserverAction::Run { args, .. },
             } => assert_eq!(args.tunnel_devserver_name.as_deref(), Some("office box")),
             other => panic!("expected Command::Devserver, got {other:?}"),
         }

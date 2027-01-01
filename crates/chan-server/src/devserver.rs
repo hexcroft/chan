@@ -72,6 +72,9 @@ use chan_library::{
 };
 
 mod fdstore;
+mod sidecar;
+
+pub use sidecar::{sweep_orphaned_sidecars_for_stop, SidecarConfig};
 
 /// Inputs the CLI resolves for `chan devserver`. The `--service=systemd`
 /// supervision path is layered on in the CLI around this; the runtime
@@ -93,6 +96,12 @@ pub struct DevserverConfig {
     /// bind is skipped. The CLI resolves this from `CHAN_DEVSERVER_LISTEN` +
     /// tunnel presence (see `cmd_devserver`).
     pub listen: bool,
+    /// Explicit opt-in for per-PTY `chan __pty-shim` sidecars on non-systemd
+    /// supervised backends (`--service=chan` and macOS `--service=launchd`).
+    /// Always `None` for foreground `chan devserver run`, `chan serve`,
+    /// `chan-desktop` local mode, and unit tests. Ignored when `NOTIFY_SOCKET`
+    /// is non-empty (Linux systemd `fdstore` wins).
+    pub sidecar: Option<SidecarConfig>,
 }
 
 /// Gateway tunnel registration for a devserver. The devserver identity is
@@ -861,13 +870,41 @@ impl StartupInner {
 /// restored, so a root that does not answer keeps its own tenant closed and
 /// no other. A start whose inherited sessions name a tenant no startup
 /// attempt mounts opens none of them before `Ready`.
+enum InheritedTerminals {
+    FdStore(fdstore::StartupRestore),
+    Sidecar(sidecar::StartupRestore),
+}
+
+impl InheritedTerminals {
+    fn session_prefixes(&self) -> HashSet<String> {
+        match self {
+            Self::FdStore(r) => r.session_prefixes(),
+            Self::Sidecar(r) => r.session_prefixes(),
+        }
+    }
+
+    fn apply_prefix(&mut self, state: &DevserverState, prefix: &str) {
+        match self {
+            Self::FdStore(r) => r.apply_prefix(state, prefix),
+            Self::Sidecar(r) => r.apply_prefix(state, prefix),
+        }
+    }
+
+    fn apply(self, state: &DevserverState) {
+        match self {
+            Self::FdStore(r) => r.apply(state),
+            Self::Sidecar(r) => r.apply(state),
+        }
+    }
+}
+
 struct StartupCoordinator {
     inner: Mutex<StartupInner>,
     changed: tokio::sync::Notify,
     /// What a restart handed down and this start has not applied yet. Under
     /// a lock of its own: applying it restores terminal sessions, which no
     /// reader of the phase waits for.
-    inherited: Mutex<Option<fdstore::StartupRestore>>,
+    inherited: Mutex<Option<InheritedTerminals>>,
     /// When this start began, for the line that says how long its window
     /// set took to become whole.
     started: std::time::Instant,
@@ -898,6 +935,14 @@ impl StartupCoordinator {
     /// by its window, among every mounted one, so such a start opens no
     /// tenant before `Ready`.
     fn hold_inherited(&self, inherited: fdstore::StartupRestore) {
+        self.hold_inherited_inner(InheritedTerminals::FdStore(inherited));
+    }
+
+    fn hold_inherited_sidecar(&self, inherited: sidecar::StartupRestore) {
+        self.hold_inherited_inner(InheritedTerminals::Sidecar(inherited));
+    }
+
+    fn hold_inherited_inner(&self, inherited: InheritedTerminals) {
         let named = inherited.session_prefixes();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1301,6 +1346,12 @@ struct DevserverState {
     /// bearer-authenticated `POST /api/devserver/shutdown` initiates the same
     /// graceful teardown as SIGTERM/Ctrl-C.
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Latched warm-restart intent set by `POST /api/devserver/shutdown` when
+    /// `{"preserve_sessions": true}` is sent (H1). Defaults to `false` so
+    /// bare `SIGTERM`, Ctrl-C, or empty `POST /api/devserver/shutdown` close
+    /// sidecar PTYs cleanly; once latched `true`, a follow-up signal cannot
+    /// downgrade warm handover into destructive teardown.
+    preserve_sessions_on_shutdown: AtomicBool,
 }
 
 /// Makes startup tracking cancellation-safe for request-owned mount futures.
@@ -2934,6 +2985,11 @@ impl DevserverState {
         self.adopt_inherited_terminals(DEVSERVER_SHARED_TERMINAL_PREFIX);
     }
 
+    fn hold_inherited_sidecar_terminals(&self, inherited: sidecar::StartupRestore) {
+        self.startup.hold_inherited_sidecar(inherited);
+        self.adopt_inherited_terminals(DEVSERVER_SHARED_TERMINAL_PREFIX);
+    }
+
     /// Restore the inherited terminal sessions that name the tenant mounted
     /// at `prefix` into it, and stop refusing it. Nothing happens when no
     /// tenant is mounted there, as after an attempt that failed, was
@@ -3444,9 +3500,23 @@ async fn run_devserver_body(
     // first mount (the hook reaches registries at mount wiring); it starts
     // Disabled and activates after the inherited-fd restore applies, so no
     // early spawn or manifest write can race the taken restore state.
-    let fd_parker = std::env::var_os("NOTIFY_SOCKET")
-        .is_some_and(|value| !value.is_empty())
-        .then(|| fdstore::DevserverParker::install(&host, library_id.clone()));
+    let under_systemd_notify =
+        std::env::var_os("NOTIFY_SOCKET").is_some_and(|value| !value.is_empty());
+    let fd_parker =
+        under_systemd_notify.then(|| fdstore::DevserverParker::install(&host, library_id.clone()));
+    // Per-PTY sidecar parking, only when explicitly opted in (`config.sidecar`)
+    // and NOT under systemd notify (`fdstore` always wins under systemd).
+    let (sidecar_parker, sidecar_restore) = if !under_systemd_notify {
+        if let Some(sc_cfg) = config.sidecar.as_ref() {
+            let (parker, restore) =
+                sidecar::SidecarParker::install(&host, library_id.clone(), sc_cfg).await?;
+            (Some(parker), Some(restore))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
     // Install the library-owned workspace on/off overlay beside the window
     // registry, so the restore below re-mounts what was on. Same shape + store
     // the desktop-local library uses (`~/.chan/workspaces.json`).
@@ -3484,6 +3554,7 @@ async fn run_devserver_body(
         bound_port: AtomicU16::new(0),
         shutting_down: AtomicBool::new(false),
         shutdown_tx: signal_tx.clone(),
+        preserve_sessions_on_shutdown: AtomicBool::new(false),
     });
 
     // Mount the per-library SHARED terminal tenant before serving, so
@@ -3517,7 +3588,11 @@ async fn run_devserver_body(
     let restore_rows = state.register_restore_rows(restore_rows).await;
     let restore_attempts = state.prepare_restore_rows(restore_rows);
     state.save_prepared_restore_state();
-    state.hold_inherited_terminals(fdstore_restore);
+    if let Some(sidecar_restore) = sidecar_restore {
+        state.hold_inherited_sidecar_terminals(sidecar_restore);
+    } else {
+        state.hold_inherited_terminals(fdstore_restore);
+    }
 
     let (app, serve_addr_cell) = build_devserver_app(state.clone(), host.clone());
 
@@ -3635,6 +3710,9 @@ async fn run_devserver_body(
             if let Some(parker) = &fd_parker {
                 parker.activate();
             }
+            if let Some(parker) = &sidecar_parker {
+                parker.activate();
+            }
             state.startup.advance(StartupPhase::Ready).is_ok()
         }
         // One mount bound has passed with a root still pending: READY does
@@ -3678,6 +3756,9 @@ async fn run_devserver_body(
             if let Some(parker) = &fd_parker {
                 parker.activate();
             }
+            if let Some(parker) = &sidecar_parker {
+                parker.activate();
+            }
         }
     };
     let (serve_join, ()) = tokio::join!(serve_arm.join(watchdog_pings), late_apply);
@@ -3694,6 +3775,28 @@ async fn run_devserver_body(
             );
         }
         parker.stop().await;
+    }
+    if let Some(parker) = sidecar_parker {
+        if state.preserve_sessions_on_shutdown.load(Ordering::SeqCst) {
+            let detached = parker.seal_flush_detach();
+            if detached > 0 {
+                eprintln!(
+                    "chan devserver: pty sidecar: detached {detached} terminal(s) for handover"
+                );
+            }
+            parker.stop().await;
+        } else {
+            let outcome = state.host.drain_terminal_sessions().await;
+            if outcome.closed > 0 || !outcome.lingering.is_empty() {
+                eprintln!(
+                    "chan devserver: pty sidecar: closed {} terminal(s) ({} dead, {} lingering)",
+                    outcome.closed,
+                    outcome.dead,
+                    outcome.lingering.len()
+                );
+            }
+            parker.clear_manifest_and_stop().await;
+        }
     }
     let hosted_shutdown = shut_down_hosted(&state, discovery).await;
     let _ = tunnel_stop.send(true);
@@ -4789,8 +4892,46 @@ async fn handle_terminal_sessions_drain(State(state): State<Arc<DevserverState>>
 /// Request graceful shutdown of the devserver process. Fires the same
 /// shutdown watch channel as SIGTERM/Ctrl-C so platforms without a graceful
 /// process-terminate signal (Windows) can drain cleanly before exit.
-async fn handle_shutdown(State(state): State<Arc<DevserverState>>) -> Response {
-    tracing::info!("devserver graceful shutdown requested via management API");
+///
+/// Optional JSON body: `{"preserve_sessions": true|false}`. An empty body
+/// defaults to `preserve_sessions: false` (destructive stop). Malformed
+/// nonempty bodies are rejected with `400 Bad Request` without signaling
+/// shutdown. When `preserve_sessions` is `true`, warm-handover intent is
+/// latched BEFORE signaling `shutdown_tx` (H1) and cannot be downgraded by a
+/// subsequent signal.
+async fn handle_shutdown(
+    State(state): State<Arc<DevserverState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    const MAX_SHUTDOWN_BODY_BYTES: usize = 4 * 1024;
+    if body.len() > MAX_SHUTDOWN_BODY_BYTES {
+        return crate::error::err(
+            StatusCode::BAD_REQUEST,
+            "shutdown request body exceeds limit".into(),
+        );
+    }
+    let preserve_sessions = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        false
+    } else {
+        match serde_json::from_slice::<crate::devserver_api::ShutdownRequest>(&body) {
+            Ok(req) => req.preserve_sessions,
+            Err(err) => {
+                return crate::error::err(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid shutdown request body: {err}"),
+                );
+            }
+        }
+    };
+    if preserve_sessions {
+        state
+            .preserve_sessions_on_shutdown
+            .store(true, Ordering::SeqCst);
+    }
+    tracing::info!(
+        preserve_sessions,
+        "devserver graceful shutdown requested via management API"
+    );
     state.shutdown_tx.send_replace(true);
     Json(crate::devserver_api::ShutdownAccepted {
         shutting_down: true,
@@ -5369,6 +5510,7 @@ mod tests {
                 host_label: "notify fixture".to_owned(),
                 tunnel: None,
                 listen: false,
+                sidecar: None,
             },
         )
         .await
@@ -11828,6 +11970,83 @@ mod tests {
             *shutdown_rx.borrow_and_update(),
             "shutdown subscribers must observe true"
         );
+        assert!(
+            !state.preserve_sessions_on_shutdown.load(Ordering::SeqCst),
+            "empty shutdown POST must default to destructive stop (preserve_sessions=false)"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_route_parses_preserve_sessions_latches_warm_intent_and_rejects_bad_json() {
+        use tower::ServiceExt;
+
+        let _env = chan_home_env_read();
+        let home = tempfile::tempdir().expect("home");
+        let state = test_state(home.path(), "127.0.0.1:0".parse().unwrap());
+        let host = state.host.clone();
+        let (app, _serve_addr) = build_devserver_app(state.clone(), host);
+
+        // Malformed nonempty JSON must return 400 WITHOUT triggering shutdown.
+        for bad in ["{not-json", r#"{"preserve_sessions":"yes"}"#] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/api/devserver/shutdown")
+                        .header(header::AUTHORIZATION, "Bearer test-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={bad}");
+            assert!(
+                !*state.shutdown_tx.borrow(),
+                "malformed shutdown body must not trigger shutdown"
+            );
+            assert!(
+                !state.preserve_sessions_on_shutdown.load(Ordering::SeqCst),
+                "malformed shutdown body must not latch preserve_sessions"
+            );
+        }
+
+        // Warm shutdown latches preserve_sessions=true before signaling.
+        let warm = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/devserver/shutdown")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"preserve_sessions":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), StatusCode::OK);
+        assert!(*state.shutdown_tx.borrow());
+        assert!(state.preserve_sessions_on_shutdown.load(Ordering::SeqCst));
+
+        // A follow-up empty POST cannot downgrade already-latched warm intent (H1).
+        let followup = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/api/devserver/shutdown")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(followup.status(), StatusCode::OK);
+        assert!(
+            state.preserve_sessions_on_shutdown.load(Ordering::SeqCst),
+            "latched preserve_sessions=true must not be cleared by a follow-up request"
+        );
     }
 
     /// The host's dispatch, into the tenants and the launcher, is the
@@ -12429,6 +12648,7 @@ mod tests {
                 bound_port: AtomicU16::new(0),
                 shutting_down: AtomicBool::new(false),
                 shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
+                preserve_sessions_on_shutdown: AtomicBool::new(false),
             });
             complete_test_startup(&state).await;
 
@@ -12655,6 +12875,7 @@ mod tests {
             bound_port: AtomicU16::new(0),
             shutting_down: AtomicBool::new(false),
             shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
+            preserve_sessions_on_shutdown: AtomicBool::new(false),
         })
     }
 
@@ -24400,6 +24621,7 @@ mod tests {
             bound_port: AtomicU16::new(0),
             shutting_down: AtomicBool::new(false),
             shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
+            preserve_sessions_on_shutdown: AtomicBool::new(false),
         });
         complete_test_startup(&state).await;
 
