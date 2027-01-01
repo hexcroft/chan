@@ -34,6 +34,58 @@ function rect(top: number, height: number, width: number): DOMRect {
   return { x: 0, y: top, top, left: 0, width, height, right: width, bottom: top + height, toJSON: () => ({}) } as DOMRect;
 }
 
+test.each([
+  { name: "right edge", viewport: 640, right: 634, initial: 382, width: 250, left: 382, grown: 342 },
+  { name: "wide menu at right edge", viewport: 640, right: 634, initial: 382, width: 265, left: 367, grown: 342 },
+  { name: "split pane", viewport: 1280, right: 634, initial: 384, width: 265, left: 369, grown: 344 },
+  { name: "left-edge Hybrid", viewport: 640, right: 32, initial: 8, width: 265, left: 8, grown: 8 },
+  // At 260 px the box fits the viewport but not both 8 px margins.
+  { name: "narrow viewport", viewport: 270, right: 264, initial: 12, width: 260, left: 8, grown: null },
+  { name: "cursor", viewport: 640, right: null, initial: 350, width: 265, left: 335, grown: 310 },
+])("$name uses the measured menu width", ({ viewport, right, initial, width, left, grown }) => {
+  vi.stubGlobal("innerWidth", viewport);
+  vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => frames.push(run));
+  const host = document.createElement("div");
+  document.body.append(host);
+  const menu = mount(HamburgerMenu, { target: host, props: { width: 250, height: 100 } });
+  flushSync();
+  try {
+    if (right === null) {
+      menu.openAtCursor(600, 100);
+    } else {
+      const trigger = host.querySelector<HTMLButtonElement>(".hamburger-trigger")!;
+      vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(new DOMRect(right - 26, 6, 26, 24));
+      trigger.click();
+    }
+    flushSync();
+    const box = document.querySelector<HTMLElement>(".hamburger-menu")!;
+    const measuredWidth = vi.spyOn(box, "offsetWidth", "get").mockReturnValue(width);
+    vi.spyOn(box, "offsetHeight", "get").mockReturnValue(100);
+    function runFrame(): number {
+      expect(frames).toHaveLength(1);
+      frames.shift()!(0);
+      flushSync();
+      return parseFloat(box.style.left);
+    }
+    expect.soft(parseFloat(box.style.left), "estimated placement").toBe(initial);
+    expect(runFrame(), "first measured placement").toBe(left);
+    expect(parseFloat(box.style.top)).toBe(right === null ? 100 : 36);
+    expect(parseFloat(box.style.left) + width).toBeLessThanOrEqual(viewport);
+
+    for (const report of reports) report();
+    expect(runFrame(), "initial observer report").toBe(left);
+    if (grown !== null) {
+      measuredWidth.mockReturnValue(290);
+      for (const report of reports) report();
+      expect(runFrame(), "wider rows").toBe(grown);
+    }
+  } finally {
+    unmount(menu);
+  }
+});
+
 test("a menu whose rows arrive after it opened is clamped into the viewport again", () => {
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   // Frames run at once.

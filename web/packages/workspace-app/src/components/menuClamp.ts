@@ -16,6 +16,8 @@ export interface ClampOpts {
   /// Cursor / desired-top-left position in viewport coords.
   x: number;
   y: number;
+  /// Where the menu's right edge goes when it flips left. Defaults to `x`.
+  flipX?: number;
   /// Where the menu's bottom edge goes when it flips up; `y` when absent. A
   /// menu opened below a band (a terminal link's row) flips to above it,
   /// never over it.
@@ -48,7 +50,7 @@ function safeAreaInsets(): { top: number; right: number; bottom: number; left: n
 export function clampToViewport(
   width: number,
   height: number,
-  { x, y, flipY = y, margin = 8 }: ClampOpts,
+  { x, y, flipX = x, flipY = y, margin = 8 }: ClampOpts,
 ): { left: number; top: number } {
   const inset = safeAreaInsets();
   const minLeft = margin + inset.left;
@@ -58,12 +60,11 @@ export function clampToViewport(
   let left = x;
   let top = y;
   if (left + width > maxRight) {
-    // Flip left: anchor right edge near the cursor.
-    left = Math.max(minLeft, x - width);
+    // A right-aligned trigger already accounts for the menu width in x.
+    left = Math.max(minLeft, flipX - width);
   }
   if (left + width > maxRight) {
-    // Still doesn't fit (menu wider than viewport minus margins);
-    // pin to the right edge with the margin honoured.
+    // The anchor itself can lie beyond the right margin.
     left = Math.max(minLeft, maxRight - width);
   }
   if (top + height > maxBottom) {

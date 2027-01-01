@@ -21,7 +21,7 @@
   //     parent's `oncontextmenu` so right-click feels native.
 
   import { tick, type Snippet } from "svelte";
-  import { clampToViewport, triggerMenuX } from "./menuClamp";
+  import { clampToViewport, triggerMenuX, type ClampOpts } from "./menuClamp";
   import { portal } from "./portal";
   import { registerOpenMenu } from "../state/openMenus.svelte";
   import { appInputBlocked } from "../state/store.svelte";
@@ -48,6 +48,9 @@
     children?: Snippet;
   } = $props();
 
+  type MenuSize = { width: number; height: number };
+  type MenuAnchor = (size: MenuSize) => ClampOpts;
+
   let pos = $state<{ top: number; left: number }>({ top: 0, left: 0 });
   let triggerEl: HTMLButtonElement | undefined = $state();
   let menuEl: HTMLElement | undefined = $state();
@@ -67,7 +70,7 @@
   $effect(() => {
     const el = menuEl;
     if (!open || !el || typeof ResizeObserver === "undefined") return;
-    let seen: { width: number; height: number } | null = null;
+    let seen: MenuSize | null = null;
     let frame = 0;
     const observer = new ResizeObserver(() => {
       const size = layoutSize(el);
@@ -76,7 +79,7 @@
       if (frame) cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         frame = 0;
-        if (placedAnchor) pos = clampToViewport(size.width, size.height, placedAnchor());
+        if (placedAnchor) pos = clampToViewport(size.width, size.height, placedAnchor(size));
       });
     });
     observer.observe(el);
@@ -97,10 +100,10 @@
   /// X aligned per triggerMenuX. Re-derived from a fresh bounding box so
   /// refineAfterMount can pick up a trigger whose transform (a pane flip
   /// or hover-scale in flight at click time) has settled since.
-  function triggerAnchor(): { x: number; y: number } | null {
+  function triggerAnchor(menuWidth: number): ClampOpts | null {
     if (!triggerEl) return null;
     const r = triggerEl.getBoundingClientRect();
-    return { x: triggerMenuX(r, width), y: r.bottom + TRIGGER_GAP };
+    return { x: triggerMenuX(r, menuWidth), y: r.bottom + TRIGGER_GAP, flipX: r.right };
   }
 
   function placeNearCursor(x: number, y: number): void {
@@ -112,20 +115,20 @@
   /// keeps the bubble on-screen if the trigger sits close to the
   /// viewport edge (e.g., when its container is near the right or
   /// bottom of the window).
-  function placeUnderTrigger(anchor: { x: number; y: number }): void {
+  function placeUnderTrigger(anchor: ClampOpts): void {
     pos = clampToViewport(width, height, anchor);
-    refineAfterMount(() => triggerAnchor() ?? anchor);
+    refineAfterMount((size) => triggerAnchor(size.width) ?? anchor);
   }
 
   /// The anchor the open menu was placed against, kept so a later change of
   /// its box can clamp it again.
-  let placedAnchor: (() => { x: number; y: number }) | null = null;
+  let placedAnchor: MenuAnchor | null = null;
 
   /// The room the menu takes: its layout box, since the open animation's
   /// scale makes the transformed box read smaller. An element with no
   /// layout box (display: none, or a DOM without layout) falls back to the
   /// transformed one.
-  function layoutSize(el: HTMLElement): { width: number; height: number } {
+  function layoutSize(el: HTMLElement): MenuSize {
     if (el.offsetWidth || el.offsetHeight) {
       return { width: el.offsetWidth, height: el.offsetHeight };
     }
@@ -136,12 +139,12 @@
   /// After the bubble renders, swap the estimated size for the real one
   /// and re-clamp against a freshly resolved anchor. Runs at next-frame
   /// to catch the painted box and any settled trigger transform.
-  function refineAfterMount(anchor: () => { x: number; y: number }): void {
+  function refineAfterMount(anchor: MenuAnchor): void {
     placedAnchor = anchor;
     requestAnimationFrame(() => {
       if (!menuEl) return;
       const size = layoutSize(menuEl);
-      pos = clampToViewport(size.width, size.height, anchor());
+      pos = clampToViewport(size.width, size.height, anchor(size));
     });
   }
 
@@ -150,7 +153,7 @@
       open = false;
       return;
     }
-    const anchor = triggerAnchor();
+    const anchor = triggerAnchor(width);
     if (!anchor) {
       onBeforeOpen?.();
       open = true;

@@ -37,6 +37,17 @@ describe("clampToViewport", () => {
     expect(clampToViewport(250, 210, { x: 900, y: 100 }).left).toBe(650);
   });
 
+  test("flips against the supplied right edge independently of the vertical anchor", () => {
+    expect(clampToViewport(250, 210, { x: 900, y: 700, flipX: 940, flipY: 690 })).toEqual({
+      left: 690,
+      top: 480,
+    });
+  });
+
+  test("clamps a right-aligned trigger inside the margin without subtracting the width twice", () => {
+    expect(clampToViewport(250, 210, { x: 744, y: 36, flipX: 994 }).left).toBe(742);
+  });
+
   test("flips up from the bottom edge", () => {
     // 700 + 210 = 910 overflows 800 - 8, so anchor the bottom edge.
     expect(clampToViewport(250, 210, { x: 100, y: 700 }).top).toBe(490);
