@@ -221,7 +221,8 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	home_writer_guard::tests::shared_locks_coexist_and_exclusive_ownership_blocks \
 	home_writer_guard::tests::lock_does_not_survive_exec \
 	home_writer_guard::tests::marker_is_bounded_strict_and_never_rewritten \
-	home_writer_guard::tests::special_files_are_refused_at_both_names
+	home_writer_guard::tests::special_files_are_refused_at_both_names \
+	daemon_lock::tests::spawn_without_inheriting_stdio_does_not_leak_caller_pipe_and_restores_flags
 
 # Linux chan-desktop build (AppImage/.deb) runs inside an sdme container so a
 # macOS workstation can produce Linux bundles. DISTRO selects the rootfs +
@@ -981,16 +982,17 @@ ci-windows: ## Test the Windows-meaningful crates, build and smoke the NSIS pack
 	# `cargo build --release -p chan` a no-op.
 	$(MAKE) web
 	$(CARGO) build --release -p chan
-	# The `chan` crate's own tests run on no Windows arm (see above), and the
-	# standalone chan.exe is a published release artifact. Most of the crate is
-	# covered on the other arms through its injectable pure cores; what is not
-	# is the two Windows-only syscall wrappers. This smoke drives exactly those
-	# -- the DETACHED_PROCESS daemon spawn and the `\\.\pipe\` control-socket
-	# connect -- plus the plain fact that chan.exe reaches `main` at all. It is
-	# a few seconds and is not the deferred full-suite Windows port.
+	# Most of the `chan` crate is platform-neutral logic covered on the Unix
+	# arms through its injectable pure cores, while the standalone chan.exe is
+	# a published release artifact. The smoke script exercises the release
+	# binary's Windows syscall wrappers (`DETACHED_PROCESS` start/restart
+	# without leaking stdio pipes, and `\\.\pipe\` control-socket connect),
+	# and `devserver_restart` pins graceful restart, env scrubbing, and live
+	# ConPTY-hosted restart survival on Windows CI.
 	scripts/smoke-windows-cli.sh target/release/chan.exe
 	$(MAKE) check-chan-server-windows-tests
 	$(MAKE) check-chan-workspace-windows-tests
+	RUSTFLAGS="-D warnings" $(CARGO) test -p chan --test devserver_restart
 	RUSTFLAGS="-D warnings" $(CARGO) test \
 		$(foreach crate,$(filter-out chan-server chan-workspace,$(CHAN_WINDOWS_TEST_CRATES)),-p $(crate)) --all-targets
 	$(MAKE) -C desktop ci-windows WEB_ALREADY_BUILT=1

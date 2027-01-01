@@ -545,9 +545,11 @@ pub fn spawn_without_inheriting_stdio(
         std::io::stdout().as_raw_handle() as HANDLE,
         std::io::stderr().as_raw_handle() as HANDLE,
     ];
-    let mut cleared = Vec::with_capacity(3);
+    let mut restore = RestoreGuard {
+        handles: Vec::with_capacity(3),
+    };
     for handle in std_handles {
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE || cleared.contains(&handle) {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE || restore.handles.contains(&handle) {
             continue;
         }
         let mut flags: u32 = 0;
@@ -557,13 +559,12 @@ pub fn spawn_without_inheriting_stdio(
         if ok != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
             // SAFETY: clearing `HANDLE_FLAG_INHERIT` on this process's own
             // standard handle while `SPAWN_LOCK` serializes spawns;
-            // `RestoreGuard` restores it before returning.
+            // `RestoreGuard` restores it before returning or unwinding.
             if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0 {
-                cleared.push(handle);
+                restore.handles.push(handle);
             }
         }
     }
-    let _restore = RestoreGuard { handles: cleared };
     cmd.spawn()
 }
 
@@ -906,13 +907,30 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn spawn_without_inheriting_stdio_preserves_caller_inherit_flags() {
+    #[ignore = "run in a child with piped stdout to verify non-inheritance"]
+    fn spawn_without_inheriting_stdio_child() {
+        use std::io::Write;
         use std::os::windows::io::AsRawHandle;
         use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
         use windows_sys::Win32::Foundation::{
             GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
         };
 
+        let role = std::env::var("CHAN_TEST_STDIO_ROLE").expect("CHAN_TEST_STDIO_ROLE");
+        let stop_path =
+            std::path::PathBuf::from(std::env::var("CHAN_TEST_STDIO_STOP").expect("stop path"));
+        if role == "grandchild" {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_path.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            return;
+        }
+        assert_eq!(role, "spawner");
+
+        let log_path =
+            std::path::PathBuf::from(std::env::var("CHAN_TEST_STDIO_LOG").expect("log path"));
         let read_inherit = |handle: HANDLE| -> Option<bool> {
             if handle.is_null() || handle == INVALID_HANDLE_VALUE {
                 return None;
@@ -929,17 +947,153 @@ mod tests {
             std::io::stderr().as_raw_handle() as HANDLE,
         ];
         let before: Vec<Option<bool>> = handles.iter().map(|&h| read_inherit(h)).collect();
+        assert_eq!(
+            before[1],
+            Some(true),
+            "spawner stdout pipe must start inheritable to exercise the clearing path"
+        );
 
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", "exit", "0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = spawn_without_inheriting_stdio(&mut cmd).expect("spawn child");
-        let status = child.wait().expect("wait child");
-        assert!(status.success());
+        let log_out = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .expect("open grandchild log");
+        let log_err = log_out.try_clone().expect("clone grandchild log");
 
+        let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "daemon_lock::tests::spawn_without_inheriting_stdio_child",
+        ])
+        .env("CHAN_TEST_STDIO_ROLE", "grandchild")
+        .env("CHAN_TEST_STDIO_STOP", &stop_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+
+        // Intentionally leave the grandchild running when this spawner exits;
+        // the outer test verifies EOF while it is alive and stops it afterward.
+        #[allow(clippy::zombie_processes)]
+        let grandchild = spawn_without_inheriting_stdio(&mut cmd).expect("spawn grandchild");
         let after: Vec<Option<bool>> = handles.iter().map(|&h| read_inherit(h)).collect();
         assert_eq!(before, after, "caller stdio inherit flags must be restored");
+
+        println!("GRANDCHILD_PID={}", grandchild.id());
+        std::io::stdout().flush().expect("flush stdout");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_without_inheriting_stdio_does_not_leak_caller_pipe_and_restores_flags() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stop_path = dir.path().join("stop");
+        let log_path = dir.path().join("grandchild.log");
+
+        let mut spawner = Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "daemon_lock::tests::spawn_without_inheriting_stdio_child",
+            ])
+            .env("CHAN_TEST_STDIO_ROLE", "spawner")
+            .env("CHAN_TEST_STDIO_STOP", &stop_path)
+            .env("CHAN_TEST_STDIO_LOG", &log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn spawner");
+
+        let mut stdout = spawner.stdout.take().expect("piped stdout");
+        let mut stderr = spawner.stderr.take().expect("piped stderr");
+
+        let (out_tx, out_rx) = mpsc::channel();
+        let out_thread = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let res = stdout.read_to_string(&mut buf).map(|_| buf);
+            let _ = out_tx.send(res);
+        });
+        let (err_tx, err_rx) = mpsc::channel();
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let res = stderr.read_to_string(&mut buf).map(|_| buf);
+            let _ = err_tx.send(res);
+        });
+
+        struct GrandchildCleanup {
+            stop_path: std::path::PathBuf,
+            pid: Option<u32>,
+        }
+        impl Drop for GrandchildCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.stop_path, b"stop");
+                if let Some(pid) = self.pid {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while process_alive(pid) == ProcessLiveness::Alive && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if process_alive(pid) == ProcessLiveness::Alive {
+                        let _ = signal_terminate(pid);
+                    }
+                }
+            }
+        }
+        let mut cleanup = GrandchildCleanup {
+            stop_path: stop_path.clone(),
+            pid: None,
+        };
+
+        let stdout_text = out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("caller stdout pipe must hit EOF while detached grandchild is alive")
+            .expect("read stdout");
+        let stderr_text = err_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("caller stderr pipe must hit EOF while detached grandchild is alive")
+            .expect("read stderr");
+        let _ = out_thread.join();
+        let _ = err_thread.join();
+
+        let status = spawner.wait().expect("wait spawner");
+        assert!(
+            status.success(),
+            "spawner failed ({status}):\nstdout: {stdout_text}\nstderr: {stderr_text}"
+        );
+
+        let grandchild_pid: u32 = stdout_text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("GRANDCHILD_PID="))
+            .and_then(|val| val.parse().ok())
+            .unwrap_or_else(|| panic!("missing GRANDCHILD_PID in spawner output:\n{stdout_text}"));
+        cleanup.pid = Some(grandchild_pid);
+
+        assert_eq!(
+            process_alive(grandchild_pid),
+            ProcessLiveness::Alive,
+            "pipe EOF must arrive while grandchild {grandchild_pid} is still alive"
+        );
+
+        std::fs::write(&stop_path, b"stop").expect("write stop file");
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(grandchild_pid) == ProcessLiveness::Alive
+            && Instant::now() < exit_deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_ne!(
+            process_alive(grandchild_pid),
+            ProcessLiveness::Alive,
+            "grandchild {grandchild_pid} did not exit after stop signal"
+        );
     }
 }
