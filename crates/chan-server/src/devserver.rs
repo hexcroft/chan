@@ -74,7 +74,10 @@ use chan_library::{
 mod fdstore;
 mod sidecar;
 
-pub use sidecar::{read_sidecar_owner_epoch, sweep_orphaned_sidecars_for_stop, SidecarConfig};
+pub use sidecar::{
+    live_sidecar_shim_pids, read_sidecar_owner_epoch, sweep_orphaned_sidecars_for_stop,
+    SidecarConfig,
+};
 
 /// Inputs the CLI resolves for `chan devserver`. The `--service=systemd`
 /// supervision path is layered on in the CLI around this; the runtime
@@ -3438,6 +3441,31 @@ impl ServeLifetimeTasks {
     }
 }
 
+/// Bind a local TCP listener whose underlying socket is non-inheritable by
+/// child processes.
+///
+/// On Windows, `tokio::net::TcpListener::bind` routes through `mio`'s raw
+/// WinSock `socket(...)`, which leaves `HANDLE_FLAG_INHERIT` set. Any child
+/// spawned via `std::process::Command` with redirected stdio (including
+/// detached `chan __pty-shim` sidecars) would otherwise inherit the listening
+/// socket and hold the port open across a warm devserver restart. Binding via
+/// `std::net::TcpListener::bind` sets `WSA_FLAG_NO_HANDLE_INHERIT` at socket
+/// creation time with zero unsafe code.
+pub(crate) async fn bind_non_inheritable_tcp_listener(
+    addr: SocketAddr,
+) -> std::io::Result<tokio::net::TcpListener> {
+    #[cfg(windows)]
+    {
+        let std_listener = std::net::TcpListener::bind(addr)?;
+        std_listener.set_nonblocking(true)?;
+        tokio::net::TcpListener::from_std(std_listener)
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::net::TcpListener::bind(addr).await
+    }
+}
+
 /// Run the devserver in the foreground until the process is interrupted.
 /// Loads (or mints) the persisted token, re-mounts the enabled workspaces,
 /// echoes the bind+token line, binds the management + discovery surfaces,
@@ -3538,7 +3566,7 @@ async fn run_devserver_body(
         // the attempted address (port 0 = the OS assigns a free port).
         println!("chan devserver: binding {}", config.addr);
         Some(
-            tokio::net::TcpListener::bind(config.addr)
+            bind_non_inheritable_tcp_listener(config.addr)
                 .await
                 .with_context(|| format!("binding devserver on {}", config.addr))?,
         )

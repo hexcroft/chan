@@ -1229,4 +1229,36 @@ mod tests {
             "grandchild {grandchild_pid} did not exit after stop signal"
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_exit_confirmed_distinguishes_live_exited_and_reused() {
+        let my_pid = std::process::id();
+        let my_ct = process_creation_time(my_pid).expect("current Windows process creation time");
+        assert_ne!(my_ct, 0);
+        assert!(
+            !process_exit_confirmed(my_pid, my_ct),
+            "current live process must not report exited"
+        );
+        assert!(
+            process_exit_confirmed(my_pid, my_ct.wrapping_add(1)),
+            "mismatched creation time must detect PID reuse as exited"
+        );
+
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn short-lived cmd");
+        let child_pid = child.id();
+        let child_ct = process_creation_time(child_pid).unwrap_or(0);
+        let status = child.wait().expect("wait short-lived cmd");
+        assert!(status.success());
+        assert!(
+            process_exit_confirmed(child_pid, child_ct),
+            "reaped child pid {child_pid} must report exited"
+        );
+    }
 }

@@ -494,7 +494,7 @@ mod tests {
                 body: r#"{"accepted":true}"#,
             }],
             |addr| async move {
-                let error = request_devserver_shutdown_with_token(addr, "test-token")
+                let error = request_devserver_shutdown_with_token(addr, "test-token", false)
                     .await
                     .expect_err("exact shutdown must not fall back to another recorded port");
                 assert!(

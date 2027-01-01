@@ -5118,17 +5118,47 @@ fn windows_updater_refusal(installed: bool) -> Option<String> {
 }
 
 /// Windows: a live self-managed devserver daemon (`chan devserver start
-/// --service=chan`) runs from the install's own `chan.exe`, which the NSIS
-/// installer cannot overwrite while that image is mapped, so both update
-/// drivers refuse until it is stopped. Keyed on the pid so a test can flip it.
+/// --service=chan`) or detached `__pty-shim` sidecar runs from the install's
+/// own `chan.exe` / `chan-desktop.exe`, which the NSIS installer cannot
+/// overwrite while mapped, so both update drivers refuse until stopped. Keyed
+/// on the PIDs so tests can flip every combination.
 #[cfg(any(windows, test))]
-fn windows_devserver_daemon_refusal(daemon_pid: Option<u32>) -> Option<String> {
-    daemon_pid.map(|pid| {
-        format!(
-            "a self-managed devserver (pid {pid}) is running from this install and holds its \
-             chan.exe; stop it with `chan devserver stop`, then retry the update"
-        )
-    })
+fn windows_devserver_daemon_refusal(
+    daemon_pid: Option<u32>,
+    live_shim_pids: &[u32],
+) -> Option<String> {
+    if let Some(pid) = daemon_pid {
+        if live_shim_pids.is_empty() {
+            return Some(format!(
+                "a self-managed devserver (pid {pid}) is running from this install and holds its \
+                 chan.exe; stop it with `chan devserver stop`, then retry the update"
+            ));
+        }
+        let shims = live_shim_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "a self-managed devserver (pid {pid}) and {} live terminal sidecar(s) (pid {shims}) \
+             are running from this install and hold its chan.exe; stop them with `chan devserver \
+             stop`, then retry the update",
+            live_shim_pids.len()
+        ));
+    }
+    if !live_shim_pids.is_empty() {
+        let shims = live_shim_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "{} live devserver terminal sidecar(s) (pid {shims}) are running from this install \
+             and hold its chan.exe; stop them with `chan devserver stop`, then retry the update",
+            live_shim_pids.len()
+        ));
+    }
+    None
 }
 
 /// The Linux half of [`desktop_updater_refusal`], keyed on the AppImage path
@@ -5402,7 +5432,10 @@ async fn desktop_handle_upgrade(
     if let Some(message) = desktop_updater_refusal() {
         return Response::Error { message };
     }
-    if let Some(message) = windows_devserver_daemon_refusal(chan::self_managed_devserver_pid()) {
+    if let Some(message) = windows_devserver_daemon_refusal(
+        chan::self_managed_devserver_pid(),
+        &chan::self_managed_live_shim_pids(),
+    ) {
         return Response::Error { message };
     }
 
@@ -6015,8 +6048,10 @@ pub(crate) fn request_update_restart_from_launcher(
     }
     #[cfg(windows)]
     {
-        if let Some(message) = windows_devserver_daemon_refusal(chan::self_managed_devserver_pid())
-        {
+        if let Some(message) = windows_devserver_daemon_refusal(
+            chan::self_managed_devserver_pid(),
+            &chan::self_managed_live_shim_pids(),
+        ) {
             emit_system_notice(&app, "warning", message);
             let _ = reply.send(close_preflight::UpdateRestartOutcome::Cancelled);
             return;
@@ -20060,13 +20095,25 @@ mod tests {
 
     #[test]
     fn windows_update_refuses_while_a_self_managed_devserver_runs() {
-        // The daemon runs from the install's own chan.exe; the installer
-        // cannot overwrite a mapped image, so both drivers refuse with the
-        // pid and the command that clears it. No daemon: no refusal.
-        assert_eq!(windows_devserver_daemon_refusal(None), None);
-        let reason = windows_devserver_daemon_refusal(Some(4242)).expect("a live daemon refuses");
+        // The daemon and live __pty-shim sidecars run from the install's own
+        // chan.exe; the installer cannot overwrite a mapped image, so both
+        // drivers refuse with the PIDs and the command that clears them.
+        assert_eq!(windows_devserver_daemon_refusal(None, &[]), None);
+        let reason =
+            windows_devserver_daemon_refusal(Some(4242), &[]).expect("a live daemon refuses");
         assert!(reason.contains("4242"), "{reason}");
         assert!(reason.contains("chan devserver stop"), "{reason}");
+
+        let shims_only =
+            windows_devserver_daemon_refusal(None, &[7001, 7002]).expect("live shims alone refuse");
+        assert!(shims_only.contains("7001, 7002"), "{shims_only}");
+        assert!(shims_only.contains("chan devserver stop"), "{shims_only}");
+
+        let both = windows_devserver_daemon_refusal(Some(4242), &[7001])
+            .expect("live daemon and shims refuse");
+        assert!(both.contains("4242"), "{both}");
+        assert!(both.contains("7001"), "{both}");
+        assert!(both.contains("chan devserver stop"), "{both}");
     }
 
     #[test]
