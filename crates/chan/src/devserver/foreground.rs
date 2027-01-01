@@ -315,15 +315,57 @@ pub(super) fn resolve_devserver_port(
     }
 }
 
+/// Resolve an explicit [`chan_server::SidecarConfig`] for supervised
+/// non-systemd devserver backends (`__devserver-daemon` and `launchd`
+/// `devserver run --sidecar`). Returns `None` on Linux AppImage (ephemeral
+/// mount; falls back to direct PTYs) or when no real executable binary can be
+/// resolved (never returns a Windows `.cmd`/`.bat` wrapper).
+pub(crate) fn sidecar_config_for_supervised() -> Option<chan_server::SidecarConfig> {
+    if chan_server::own_appimage().is_some() {
+        eprintln!(
+            "chan devserver: running from a Linux AppImage without systemd; \
+             PTY sidecars disabled (using direct PTYs)."
+        );
+        return None;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            tracing::warn!(%err, "could not resolve current_exe for pty-shim; sidecar disabled");
+            return None;
+        }
+    };
+    #[cfg(windows)]
+    {
+        let ext = exe
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("cmd" | "bat" | "ps1")) {
+            tracing::warn!(
+                exe = %exe.display(),
+                "refusing script wrapper as pty-shim executable; sidecar disabled"
+            );
+            return None;
+        }
+    }
+    Some(chan_server::SidecarConfig {
+        exe,
+        runtime_dir: None,
+    })
+}
+
 /// Run the devserver in the foreground. The no-supervisor default and the
 /// systemd unit's `ExecStart` / launchd agent's `ProgramArguments` all land
-/// here. `tunnel` carries the gateway registration when `--tunnel-token` is
-/// set; the supervised backends never pass it (tunnel mode is foreground-only).
+/// here. `sidecar` is `None` for plain foreground `chan devserver run` and
+/// `Some(...)` only for supervised non-systemd backends (`__devserver-daemon`
+/// and `devserver run --sidecar`).
 pub(crate) async fn run_devserver_foreground(
     writer: &HomeWriterGuard,
     addr: SocketAddr,
     tunnel: Option<chan_server::DevserverTunnel>,
     listen: bool,
+    sidecar: Option<chan_server::SidecarConfig>,
 ) -> Result<()> {
     let lib = chan_workspace::Library::open().context("opening chan registry")?;
     let result = chan_server::run_devserver(
@@ -334,6 +376,7 @@ pub(crate) async fn run_devserver_foreground(
             host_label: devserver_host_label(),
             tunnel,
             listen,
+            sidecar,
         },
     )
     .await;

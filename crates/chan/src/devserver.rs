@@ -12,7 +12,7 @@ use crate::devserver::enroll::{
 use crate::devserver::foreground::{
     build_devserver_tunnel, devserver_listen_override, read_wireguard_config,
     resolve_devserver_listen, resolve_devserver_port, run_devserver_foreground,
-    warn_non_loopback_bind,
+    sidecar_config_for_supervised, warn_non_loopback_bind,
 };
 use crate::devserver::launchd::{
     join_devserver_under_launchd, restart_devserver_under_launchd, start_devserver_under_launchd,
@@ -90,7 +90,7 @@ enum DevPlan {
 /// service plan at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DevserverVerb {
-    Run,
+    Run { sidecar: bool },
     Manage(DevAction),
     RotateToken,
 }
@@ -103,16 +103,23 @@ enum DevserverVerb {
 /// where [`DevserverServeArgs`] is wider.
 fn devserver_verb(
     action: DevserverAction,
-) -> Result<(DevserverServeArgs, DevserverVerb), Box<DevserverAction>> {
+) -> Result<(DevserverServeArgs, DevserverVerb, bool), Box<DevserverAction>> {
     use DevserverAction as A;
     Ok(match action {
-        A::Run { args } => (args, DevserverVerb::Run),
-        A::Start { args } => (args, DevserverVerb::Manage(DevAction::Start)),
-        A::Stop { args } => (args, DevserverVerb::Manage(DevAction::Stop)),
-        A::Restart { args } => (args, DevserverVerb::Manage(DevAction::Restart)),
-        A::Status { args, .. } => (args, DevserverVerb::Manage(DevAction::Status)),
-        A::Join { args } => (args, DevserverVerb::Manage(DevAction::Join)),
-        A::RotateToken { args } => (args, DevserverVerb::RotateToken),
+        A::Run { args, sidecar } => (args, DevserverVerb::Run { sidecar }, false),
+        A::Start { args } => (args, DevserverVerb::Manage(DevAction::Start), false),
+        A::Stop { args } => (args, DevserverVerb::Manage(DevAction::Stop), false),
+        A::Restart {
+            args,
+            kill_sessions,
+        } => (
+            args,
+            DevserverVerb::Manage(DevAction::Restart),
+            kill_sessions,
+        ),
+        A::Status { args, .. } => (args, DevserverVerb::Manage(DevAction::Status), false),
+        A::Join { args } => (args, DevserverVerb::Manage(DevAction::Join), false),
+        A::RotateToken { args } => (args, DevserverVerb::RotateToken, false),
         standalone @ (A::Enroll { .. }
         | A::Register { .. }
         | A::Ls { .. }
@@ -219,7 +226,7 @@ pub(super) async fn cmd_devserver_action(action: DevserverAction, verbose: bool)
         A::Status { url, .. } => *url || std::io::stdout().is_terminal(),
         _ => false,
     };
-    let (args, verb) = match devserver_verb(action) {
+    let (args, verb, kill_sessions) = match devserver_verb(action) {
         Ok(server_side) => server_side,
         Err(standalone) => {
             return match *standalone {
@@ -252,7 +259,7 @@ pub(super) async fn cmd_devserver_action(action: DevserverAction, verbose: bool)
             };
         }
     };
-    cmd_devserver(args, verb, verbose, show_url).await
+    cmd_devserver(args, verb, kill_sessions, verbose, show_url).await
 }
 
 /// Run a headless multi-workspace devserver. The no-service default and
@@ -264,16 +271,17 @@ pub(super) async fn cmd_devserver_action(action: DevserverAction, verbose: bool)
 async fn cmd_devserver(
     args: DevserverServeArgs,
     verb: DevserverVerb,
+    kill_sessions: bool,
     verbose: bool,
     show_url: bool,
 ) -> Result<()> {
     // Backend-agnostic: rotation dials whatever devserver persisted its
     // port, or falls back to the config file, so it never needs the
     // service plan below.
-    let action = match verb {
+    let (action, run_sidecar) = match verb {
         DevserverVerb::RotateToken => return cmd_rotate_devserver_token().await,
-        DevserverVerb::Run => None,
-        DevserverVerb::Manage(action) => Some(action),
+        DevserverVerb::Run { sidecar } => (None, sidecar),
+        DevserverVerb::Manage(action) => (Some(action), false),
     };
     let DevserverServeArgs {
         bind,
@@ -364,7 +372,12 @@ async fn cmd_devserver(
                 resolve_devserver_port(port, tunnel.is_some(), listen),
             );
             warn_non_loopback_bind(requested);
-            run_devserver_foreground(&writer, requested, tunnel, listen).await
+            let sidecar = if run_sidecar && !under_systemd {
+                sidecar_config_for_supervised()
+            } else {
+                None
+            };
+            run_devserver_foreground(&writer, requested, tunnel, listen, sidecar).await
         }
         DevPlan::Foreground(kind) => {
             unreachable!("plan_devserver only routes none to Foreground, got {kind:?}")
@@ -387,8 +400,15 @@ async fn cmd_devserver(
                         .await
                 }
                 DevAction::Restart => {
-                    devserver_daemon::restart_devserver_chan(writer, addr, force, verbose, tunnel)
-                        .await
+                    devserver_daemon::restart_devserver_chan(
+                        writer,
+                        addr,
+                        force,
+                        kill_sessions,
+                        verbose,
+                        tunnel,
+                    )
+                    .await
                 }
                 DevAction::Join => {
                     devserver_daemon::join_devserver_chan(writer, addr, force, verbose, tunnel)
@@ -469,7 +489,7 @@ async fn cmd_devserver(
                     }
                 }
             }
-            run_supervised_devserver(writer, kind, action, addr, force, tunnel).await
+            run_supervised_devserver(writer, kind, action, addr, force, kill_sessions, tunnel).await
         }
     }
 }
@@ -514,6 +534,7 @@ async fn run_supervised_devserver(
     action: DevAction,
     addr: SocketAddr,
     force: bool,
+    kill_sessions: bool,
     tunnel: Option<SystemdTunnel>,
 ) -> Result<()> {
     require_service_platform(kind)?;
@@ -521,7 +542,7 @@ async fn run_supervised_devserver(
         ServiceKind::Systemd => match action {
             DevAction::Start => start_devserver_under_systemd(writer, addr, tunnel).await,
             DevAction::Restart => {
-                restart_devserver_under_systemd(writer, addr, force, tunnel).await
+                restart_devserver_under_systemd(writer, addr, force || kill_sessions, tunnel).await
             }
             DevAction::Status | DevAction::Stop => {
                 unreachable!("handled before writer acquisition")
@@ -530,7 +551,9 @@ async fn run_supervised_devserver(
         },
         ServiceKind::Launchd => match action {
             DevAction::Start => start_devserver_under_launchd(writer, addr).await,
-            DevAction::Restart => restart_devserver_under_launchd(writer, addr).await,
+            DevAction::Restart => {
+                restart_devserver_under_launchd(writer, addr, force, kill_sessions).await
+            }
             DevAction::Status | DevAction::Stop => {
                 unreachable!("handled before writer acquisition")
             }
@@ -899,7 +922,7 @@ mod tests {
             other => panic!("expected Command::Devserver, got {other:?}"),
         };
         for (spelling, expected) in [
-            ("run", DevserverVerb::Run),
+            ("run", DevserverVerb::Run { sidecar: false }),
             ("start", DevserverVerb::Manage(DevAction::Start)),
             ("stop", DevserverVerb::Manage(DevAction::Stop)),
             ("restart", DevserverVerb::Manage(DevAction::Restart)),
@@ -929,7 +952,7 @@ mod tests {
                 "https://gw.example.com",
                 "--no-tunnel",
             ]);
-            let (args, verb) = devserver_verb(action)
+            let (args, verb, _kill_sessions) = devserver_verb(action)
                 .unwrap_or_else(|client_side| panic!("{spelling}: got {client_side:?}"));
             assert_eq!(verb, expected, "{spelling}");
             assert_eq!(
@@ -1034,10 +1057,16 @@ mod tests {
             tunnel_gateway: None,
             no_tunnel: false,
         };
-        let error = cmd_devserver(args, DevserverVerb::Manage(DevAction::Start), false, false)
-            .await
-            .expect_err("launchd must refuse a WireGuard file")
-            .to_string();
+        let error = cmd_devserver(
+            args,
+            DevserverVerb::Manage(DevAction::Start),
+            false,
+            false,
+            false,
+        )
+        .await
+        .expect_err("launchd must refuse a WireGuard file")
+        .to_string();
         assert!(error.contains("--tunnel-wireguard"), "{error}");
         assert!(error.contains("--service=launchd"), "{error}");
 
@@ -1056,6 +1085,7 @@ mod tests {
         let error = cmd_devserver(
             gw_args,
             DevserverVerb::Manage(DevAction::Start),
+            false,
             false,
             false,
         )

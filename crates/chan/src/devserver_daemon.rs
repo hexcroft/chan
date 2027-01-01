@@ -128,6 +128,7 @@ pub async fn restart_devserver_chan(
     writer: HomeWriterGuard,
     addr: SocketAddr,
     force: bool,
+    kill_sessions: bool,
     verbose: bool,
     tunnel: Option<chan_server::DevserverTunnel>,
 ) -> Result<()> {
@@ -141,7 +142,9 @@ pub async fn restart_devserver_chan(
         writer,
         crate::cli::RestartBackend::Chan,
         addr,
+        None,
         force,
+        kill_sessions,
         tunnel,
         &log_path,
     )?;
@@ -169,16 +172,27 @@ pub async fn restart_devserver_chan(
 /// Hidden detached child command (`chan __restart-devserver --backend=chan`):
 /// stops any live daemon and starts a fresh background daemon. Runs detached
 /// from the caller's terminal and logs to `devserver.log`.
+///
+/// Consumes `force` ONCE during the stop phase (H1): `start_devserver_chan`
+/// is always called with `force = false` afterwards so a newly-raced
+/// replacement daemon cannot be double-stopped.
 pub async fn run_devserver_restart_child(
     writer: HomeWriterGuard,
     addr: SocketAddr,
     force: bool,
+    kill_sessions: bool,
     tunnel: Option<chan_server::DevserverTunnel>,
 ) -> Result<()> {
     let lock_path = daemon_lock_path();
     let record_path = daemon_record_path();
-    stop_live_daemon(&lock_path, &record_path, STOP_TIMEOUT).await?;
-    let record = start_devserver_chan(writer, addr, force, false, tunnel).await?;
+    let mode = if kill_sessions {
+        StopMode::Destructive
+    } else {
+        StopMode::WarmRestart { force }
+    };
+    stop_daemon_with_mode(&lock_path, &record_path, STOP_TIMEOUT, mode).await?;
+    // H1: `--force` was already consumed by `stop_daemon_with_mode` above.
+    let record = start_devserver_chan(writer, addr, false, false, tunnel).await?;
     eprintln!(
         "chan devserver: restarted the self-managed daemon (pid {}) on {}.",
         record.pid, record.addr
@@ -192,13 +206,18 @@ pub async fn run_devserver_restart_child(
 pub(crate) async fn run_detached_launchd_restart(
     writer: HomeWriterGuard,
     addr: SocketAddr,
+    old_addr: Option<SocketAddr>,
+    force: bool,
+    kill_sessions: bool,
 ) -> Result<()> {
     let log_path = crate::devserver::persisted::devserver_log_path()?;
     let mut child = spawn_restart_child(
         writer,
         crate::cli::RestartBackend::Launchd,
         addr,
-        false,
+        old_addr,
+        force,
+        kill_sessions,
         None,
         &log_path,
     )?;
@@ -373,8 +392,10 @@ async fn serve_as_daemon(
     tunnel: Option<chan_server::DevserverTunnel>,
 ) -> Result<()> {
     eprintln!("chan devserver: self-managed daemon running in the background (bind={addr}).");
+    let sidecar = crate::devserver::foreground::sidecar_config_for_supervised();
     let result =
-        crate::devserver::foreground::run_devserver_foreground(writer, addr, tunnel, true).await;
+        crate::devserver::foreground::run_devserver_foreground(writer, addr, tunnel, true, sidecar)
+            .await;
     drop(guard);
     result
 }
@@ -400,11 +421,14 @@ fn spawn_daemon_child(
         .with_context(|| format!("spawning `{}` __devserver-daemon", exe.display()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_restart_child(
     writer: HomeWriterGuard,
     backend: crate::cli::RestartBackend,
     addr: SocketAddr,
+    old_addr: Option<SocketAddr>,
     force: bool,
+    kill_sessions: bool,
     tunnel: Option<chan_server::DevserverTunnel>,
     log_path: &Path,
 ) -> Result<Child> {
@@ -419,7 +443,9 @@ fn spawn_restart_child(
         &exe,
         backend,
         addr,
+        old_addr,
         force,
+        kill_sessions,
         tunnel,
         &home,
         std::env::vars_os(),
@@ -599,11 +625,14 @@ fn daemon_command(
 /// The `__restart-devserver` detached helper command `exe` runs to bounce
 /// `backend` on `addr` in `home`, without its output files and before it is
 /// detached.
+#[allow(clippy::too_many_arguments)]
 fn restarter_command(
     exe: &Path,
     backend: crate::cli::RestartBackend,
     addr: SocketAddr,
+    old_addr: Option<SocketAddr>,
     force: bool,
+    kill_sessions: bool,
     tunnel: Option<chan_server::DevserverTunnel>,
     home: &DaemonHome,
     parent: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -623,6 +652,12 @@ fn restarter_command(
         .current_dir(&home.dir);
     if force {
         cmd.arg("--force");
+    }
+    if kill_sessions {
+        cmd.arg("--kill-sessions");
+    }
+    if let Some(old_addr) = old_addr {
+        cmd.arg(format!("--old-addr={old_addr}"));
     }
     if home.hand_over {
         cmd.env("CHAN_HOME", &home.dir);
@@ -887,12 +922,42 @@ impl StopAttempt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopMode {
+    /// Warm restart (H1): sends `POST /api/devserver/shutdown` with
+    /// `{"preserve_sessions": true}`. If unacknowledged and `force == false`,
+    /// fails safely without sending a destructive signal; if `force == true`,
+    /// escalates to terminate so the replacement devserver can adopt live
+    /// sidecars on crash-grade recovery.
+    WarmRestart { force: bool },
+    /// Destructive stop or `--kill-sessions` restart: drains terminals via
+    /// exact address, requests destructive shutdown, escalates if needed, and
+    /// sweeps orphaned sidecars if drain could not confirm or the daemon was
+    /// absent/wedged.
+    Destructive,
+}
+
+impl StopMode {
+    fn preserve_sessions(self) -> bool {
+        matches!(self, Self::WarmRestart { .. })
+    }
+}
+
 // The record disappears before its owner's flock is released. Only the
 // lock probe completes a stop, including one entered during that window.
 async fn stop_daemon(
     lock_path: &Path,
     record_path: &Path,
     timeout: Duration,
+) -> Result<Option<u32>> {
+    stop_daemon_with_mode(lock_path, record_path, timeout, StopMode::Destructive).await
+}
+
+async fn stop_daemon_with_mode(
+    lock_path: &Path,
+    record_path: &Path,
+    timeout: Duration,
+    mode: StopMode,
 ) -> Result<Option<u32>> {
     #[cfg(test)]
     let timeout = lifecycle_tests::timeout(timeout);
@@ -908,10 +973,11 @@ async fn stop_daemon(
     let started = Instant::now();
     let initial_deadline = started + timeout;
     let mut attempt = StopAttempt::Pending;
-    loop {
+    let mut drained_via_api = false;
+    let stopped_pid = loop {
         if !daemon_lock_held(lock_path) {
             clear_stale_record(lock_path, record_path);
-            return Ok(attempt.pid());
+            break attempt.pid();
         }
         // If another daemon already replaced the one we began stopping, the
         // original target has exited; never signal the replacement.
@@ -919,7 +985,7 @@ async fn stop_daemon(
             &attempt
         {
             if replaced_by_other_daemon(record_path, record) {
-                return Ok(Some(record.pid));
+                break Some(record.pid);
             }
         }
         match &attempt {
@@ -929,8 +995,18 @@ async fn stop_daemon(
                         "chan devserver: stopping the running daemon (pid {}).",
                         record.pid
                     );
+                    if matches!(mode, StopMode::Destructive) {
+                        if let Some(addr) = recorded_daemon_addr(&record) {
+                            if request_daemon_drain(addr).await {
+                                drained_via_api = true;
+                            }
+                        }
+                    }
                     let graceful_ok = match recorded_daemon_addr(&record) {
-                        Some(addr) => request_daemon_shutdown(record.pid, addr).await,
+                        Some(addr) => {
+                            request_daemon_shutdown(record.pid, addr, mode.preserve_sessions())
+                                .await
+                        }
                         None => false,
                     };
                     // Re-check lock and identity right after awaiting HTTP:
@@ -938,10 +1014,10 @@ async fn stop_daemon(
                     // request was in flight.
                     if !daemon_lock_held(lock_path) {
                         clear_stale_record(lock_path, record_path);
-                        return Ok(Some(record.pid));
+                        break Some(record.pid);
                     }
                     if replaced_by_other_daemon(record_path, &record) {
-                        return Ok(Some(record.pid));
+                        break Some(record.pid);
                     }
                     if graceful_ok {
                         let escalate_at = (Instant::now() + graceful_timeout).min(initial_deadline);
@@ -951,10 +1027,22 @@ async fn stop_daemon(
                         };
                         continue;
                     }
+                    // H1: On warm restart without `--force`, NEVER silently
+                    // fall back to a destructive OS signal if the daemon did
+                    // not acknowledge `preserve_sessions: true`.
+                    if matches!(mode, StopMode::WarmRestart { force: false }) {
+                        anyhow::bail!(
+                            "chan devserver: could not confirm warm shutdown with the running \
+                             daemon (pid {}); live terminal sessions were left untouched. \
+                             Retry with --force for a crash-grade takeover or --kill-sessions \
+                             to close terminals.",
+                            record.pid
+                        );
+                    }
                     // Re-corroborate the original record before falling back to
                     // an OS signal so a recycled PID is never signalled.
                     if !live_record(lock_path, &record) {
-                        return Ok(Some(record.pid));
+                        break Some(record.pid);
                     }
                     signal_daemon(record.pid);
                     let signal_deadline = initial_deadline.max(Instant::now() + signal_grace);
@@ -975,17 +1063,18 @@ async fn stop_daemon(
                     // is never signalled.
                     if !daemon_lock_held(lock_path) {
                         clear_stale_record(lock_path, record_path);
-                        return Ok(Some(record.pid));
+                        break Some(record.pid);
                     }
                     if replaced_by_other_daemon(record_path, &record)
                         || !live_record(lock_path, &record)
                     {
-                        return Ok(Some(record.pid));
+                        break Some(record.pid);
                     }
                     // On Windows, `signal_terminate` calls `TerminateProcess`
                     // to force-stop a wedged daemon. On Unix it sends SIGTERM
                     // as a best-effort fallback (an already-draining tokio
-                    // server ignores a second SIGTERM).
+                    // server keeps its latched warm intent and ignores a
+                    // second SIGTERM).
                     eprintln!(
                         "chan devserver: daemon (pid {}) did not exit after graceful shutdown request; sending terminate signal.",
                         record.pid
@@ -1036,25 +1125,72 @@ async fn stop_daemon(
                 .min(active_deadline.saturating_duration_since(Instant::now())),
         )
         .await;
+    };
+
+    // On destructive stop / `--kill-sessions`, if the daemon was absent or
+    // could not confirm terminal drain via HTTP, sweep any orphaned live
+    // sidecars belonging to this CHAN_HOME (serialized on existing
+    // sidecar-owner.lock without creating it, H2).
+    if matches!(mode, StopMode::Destructive) && !drained_via_api && !daemon_lock_held(lock_path) {
+        if let Some(chan_home) = record_path.parent().and_then(Path::parent) {
+            sweep_orphaned_sidecars_best_effort(chan_home).await;
+        }
+    }
+    Ok(stopped_pid)
+}
+
+async fn sweep_orphaned_sidecars_best_effort(chan_home: &Path) {
+    #[cfg(test)]
+    {
+        let _ = chan_home;
+    }
+    #[cfg(not(test))]
+    match chan_server::sweep_orphaned_sidecars_for_stop(chan_home, None).await {
+        Ok(0) => {}
+        Ok(closed) => eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s)."),
+        Err(err) => tracing::warn!(%err, "skipping sidecar fallback sweep"),
     }
 }
 
-async fn request_daemon_shutdown(pid: u32, addr: SocketAddr) -> bool {
+async fn request_daemon_drain(addr: SocketAddr) -> bool {
+    #[cfg(test)]
+    {
+        let _ = addr;
+        true
+    }
+    #[cfg(not(test))]
+    match crate::devserver::management::drain_devserver_terminals_exact(addr).await {
+        Ok(()) => true,
+        Err(reason) => {
+            tracing::debug!(%addr, %reason, "exact terminal drain before stop did not confirm");
+            false
+        }
+    }
+}
+
+async fn request_daemon_shutdown(pid: u32, addr: SocketAddr, preserve_sessions: bool) -> bool {
     #[cfg(test)]
     if let Some(accepted) = lifecycle_tests::graceful_shutdown(pid, addr) {
+        let _ = preserve_sessions;
         return accepted;
     }
-    match crate::devserver::management::request_devserver_shutdown(addr).await {
+    match crate::devserver::management::request_devserver_shutdown(addr, preserve_sessions).await {
         Ok(()) => {
-            tracing::debug!(pid, %addr, "devserver accepted graceful shutdown request");
+            tracing::debug!(
+                pid,
+                %addr,
+                preserve_sessions,
+                "devserver accepted graceful shutdown request"
+            );
             true
         }
         Err(reason) => {
             tracing::debug!(
                 pid,
                 %addr,
+                preserve_sessions,
                 %reason,
-                "graceful devserver shutdown request failed; falling back to terminate signal"
+                "graceful devserver shutdown request failed"
             );
             false
         }
@@ -1493,7 +1629,9 @@ mod command_tests {
             Path::new("chan"),
             crate::cli::RestartBackend::Chan,
             "127.0.0.1:8787".parse().unwrap(),
+            None,
             true,
+            false,
             tunnel(),
             &home,
             Vec::new(),
@@ -1549,7 +1687,9 @@ mod command_tests {
             Path::new("chan"),
             crate::cli::RestartBackend::Launchd,
             "127.0.0.1:8787".parse().unwrap(),
+            Some("127.0.0.1:8790".parse().unwrap()),
             false,
+            true,
             None,
             &home,
             Vec::new(),
@@ -1562,6 +1702,8 @@ mod command_tests {
                 std::ffi::OsStr::new("--backend=launchd"),
                 std::ffi::OsStr::new("--bind=127.0.0.1"),
                 std::ffi::OsStr::new("--port=8787"),
+                std::ffi::OsStr::new("--kill-sessions"),
+                std::ffi::OsStr::new("--old-addr=127.0.0.1:8790"),
             ]
         );
         let env_of = |key: &str| {

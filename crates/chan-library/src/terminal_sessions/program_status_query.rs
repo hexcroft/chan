@@ -93,9 +93,14 @@ impl ReplyWriter {
 }
 
 #[cfg(unix)]
-fn echoes_query(flags: rustix::termios::LocalModes) -> bool {
+pub(super) fn echoes_query_flags(flags: rustix::termios::LocalModes) -> bool {
     use rustix::termios::LocalModes;
     flags.contains(LocalModes::ECHO) && !flags.contains(LocalModes::ECHOCTL)
+}
+
+#[cfg(unix)]
+fn echoes_query(flags: rustix::termios::LocalModes) -> bool {
+    echoes_query_flags(flags)
 }
 
 pub(super) fn master_echoes_query(master: &dyn portable_pty::MasterPty) -> bool {

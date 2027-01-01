@@ -36,6 +36,12 @@ const MAX_WORKER_THREADS: usize = 8;
 const MAIN_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> Result<()> {
+    // Pre-tokio dispatch for `__pty-shim`: runs synchronously on its own
+    // current_thread runtime (0 worker threads) instead of spawning the
+    // 8-worker CLI multi-thread runtime and 8 MiB CLI main thread per tab.
+    if let Some(result) = chan_server::pty_shim::try_run_from_args() {
+        return result;
+    }
     std::thread::Builder::new()
         .name("chan-main".into())
         .stack_size(MAIN_STACK_BYTES)
@@ -124,5 +130,23 @@ mod tests {
                 "8 MiB is the floor the debug-profile future needs"
             );
         }
+    }
+
+    #[test]
+    fn pty_shim_dispatches_before_tokio_runtime() {
+        let production = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("binary source has a production half");
+        let shim_pos = production
+            .find("chan_server::pty_shim::try_run_from_args()")
+            .expect("__pty-shim pre-tokio dispatch");
+        let thread_pos = production
+            .find("std::thread::Builder::new()")
+            .expect("CLI thread spawn");
+        assert!(
+            shim_pos < thread_pos,
+            "__pty-shim must short-circuit before spawning the 8-worker CLI runtime"
+        );
     }
 }

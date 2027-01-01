@@ -132,7 +132,7 @@ fn a_redial_of_the_live_generation_resumes_as_the_live_recovery() {
             },
             "fixture: the live recovery in a {ring}-byte ring"
         );
-        let redial = dial(&registry, &session, cursor, Some(session.generation));
+        let redial = dial(&registry, &session, cursor, Some(session.generation()));
         assert_eq!(
             (redial.replay.concat(), redial.missed_bytes),
             (live.replay.concat(), live.missed_bytes),
@@ -163,14 +163,14 @@ fn a_dial_without_a_live_generation_cursor_keeps_its_resume() {
     session.record_output(b"\x1b[?1049h\x1b[?1000h");
     let cursor = session.clone().attach(None).seq;
     session.record_output(b"\x1b[?1000l\x1b[?1h");
-    let live = Some(session.generation);
+    let live = Some(session.generation());
     for (since, generation, dialed) in [
         (0, None, "a fresh view"),
         (0, live, "a cursor at 0 in the live generation"),
         (cursor, None, "a cursor with no generation"),
         (
             cursor,
-            Some(session.generation + 1),
+            Some(session.generation() + 1),
             "another life's cursor",
         ),
     ] {

@@ -374,6 +374,8 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
             bind,
             port,
             force,
+            kill_sessions,
+            old_addr,
             tunnel_url,
             tunnel_devserver_name,
             tunnel_wireguard,
@@ -389,13 +391,29 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
                     tunnel_gateway,
                 )
                 .await?;
-                devserver_daemon::run_devserver_restart_child(writer, addr, force, tunnel).await
+                devserver_daemon::run_devserver_restart_child(
+                    writer,
+                    addr,
+                    force,
+                    kill_sessions,
+                    tunnel,
+                )
+                .await
             }
             cli::RestartBackend::Launchd => {
                 let addr = SocketAddr::new(bind, port);
-                devserver::launchd::run_launchd_restart_child(addr).await
+                devserver::launchd::run_launchd_restart_child(addr, old_addr, force, kill_sessions)
+                    .await
             }
         },
+        Command::PtyShim => {
+            // Normally short-circuited pre-tokio in `chan` and pre-GUI in
+            // `chan-desktop`; kept here as a safe fallback if invoked via
+            // `chan::run` directly.
+            tokio::task::spawn_blocking(chan_server::pty_shim::run_shim_process)
+                .await
+                .map_err(|e| anyhow::anyhow!("joining pty-shim fallback thread: {e}"))?
+        }
         Command::Config { action } => cmd_config(action),
         Command::Upgrade {
             yes,

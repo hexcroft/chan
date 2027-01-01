@@ -385,6 +385,64 @@ pub fn corroborate_daemon_record(lock_path: &Path, record: &DaemonRecord) -> Dae
     }
 }
 
+/// Whether `pid` (optionally pinned to `creation_time`) is provably gone.
+///
+/// Conservative: returns `true` only on a definitive `Dead` probe or a
+/// confirmed creation-time mismatch (PID reuse). `Alive`, `Indeterminate`,
+/// and unreadable creation times return `false` so callers treat unknown
+/// liveness as still lingering.
+pub fn process_exit_confirmed(pid: u32, creation_time: u64) -> bool {
+    match process_alive(pid) {
+        ProcessLiveness::Dead => true,
+        ProcessLiveness::Indeterminate => false,
+        ProcessLiveness::Alive => {
+            creation_time != 0
+                && process_creation_time(pid).is_some_and(|current| current != creation_time)
+        }
+    }
+}
+
+/// Stable identifier for the current OS boot session, when the platform exposes
+/// one that does not shift on NTP or wall-clock adjustments.
+///
+/// Linux reads `/proc/sys/kernel/random/boot_id`; macOS reads
+/// `kern.bootsessionuuid`; Windows and FreeBSD return `None` and rely on
+/// per-process identity (`shim_pid` + creation time) plus live handshake checks.
+pub fn current_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let boot_id = boot_id.trim();
+        (!boot_id.is_empty()).then(|| boot_id.to_owned())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: `kern.bootsessionuuid` is a NUL-terminated ASCII string sysctl;
+        // `buf` and `len` are valid stack storage for the synchronous call.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 || len > buf.len() {
+            return None;
+        }
+        let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+        let text = std::str::from_utf8(&buf[..end]).ok()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Whether the recorded process is alive and any recorded creation time matches.
 ///
 /// A zero creation time checks only liveness. This does not identify a lock's
@@ -421,7 +479,7 @@ fn write_record(record_path: &Path, addr: &str) -> Result<()> {
 /// returns `None` (Unix records use liveness without a creation time), matching the
 /// "Windows-mandatory, Unix best-effort" guard policy.
 #[cfg(windows)]
-fn process_creation_time(pid: u32) -> Option<u64> {
+pub fn process_creation_time(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -451,7 +509,7 @@ fn process_creation_time(pid: u32) -> Option<u64> {
 /// Non-Windows: no creation time is recorded. Process identity alone reads
 /// liveness; daemon corroboration also probes contention and any visible owner.
 #[cfg(not(windows))]
-fn process_creation_time(_pid: u32) -> Option<u64> {
+pub fn process_creation_time(_pid: u32) -> Option<u64> {
     None
 }
 
@@ -766,6 +824,22 @@ mod tests {
             started_at: "2020-01-01T00:00:00Z".into(),
         };
         assert!(!is_record_live(&dead), "a long-dead pid is not live");
+        assert!(
+            !process_exit_confirmed(std::process::id(), 0),
+            "live current process must not be reported exited"
+        );
+        assert!(
+            process_exit_confirmed(999_999_999, 0),
+            "nonexistent pid is confirmed exited"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn current_boot_id_is_non_empty() {
+        let id = current_boot_id().expect("boot session id should resolve");
+        assert!(!id.is_empty());
+        assert_eq!(id, current_boot_id().unwrap(), "boot id must be stable");
     }
 
     #[test]

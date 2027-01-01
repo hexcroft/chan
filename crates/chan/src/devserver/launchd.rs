@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use chan_workspace::home_writer_guard::HomeWriterGuard;
 
-use crate::devserver::management::{emit_devserver_token_marker, health_ok, DEVSERVER_TOKEN_WAIT};
+use crate::devserver::management::{
+    drain_devserver_terminals_exact, emit_devserver_token_marker, health_ok,
+    request_devserver_shutdown, DEVSERVER_TOKEN_WAIT,
+};
 use crate::devserver::persisted::{
     devserver_addr_from_persisted_args, devserver_chan_home, devserver_log_path,
     keeps_recorded_service_path, launch_agent_path, read_launch_agent_plist,
@@ -182,34 +185,154 @@ async fn wait_until_launchd_healthy(uid: u32, addr: SocketAddr, timeout: Duratio
 }
 
 /// Hidden detached child command (`chan __restart-devserver --backend=launchd`):
-/// verifies home compatibility via `HomeWriterGuard` before running `bootout`,
-/// reloads the LaunchAgent plist written by the parent process, and confirms
-/// `/api/health` on `addr`.
-pub(crate) async fn run_launchd_restart_child(addr: SocketAddr) -> Result<()> {
+/// verifies home compatibility via `HomeWriterGuard`, performs warm
+/// `preserve_sessions` handover (or destructive drain under `--kill-sessions`)
+/// against `old_addr` captured before the plist rewrite, reloads the LaunchAgent
+/// plist written by the parent process, and confirms `/api/health` on `addr`.
+pub(crate) async fn run_launchd_restart_child(
+    addr: SocketAddr,
+    old_addr: Option<SocketAddr>,
+    force: bool,
+    kill_sessions: bool,
+) -> Result<()> {
     let writer = HomeWriterGuard::acquire_shared()?;
     let uid = current_uid().await?;
     let plist = launch_agent_path()?;
-    activate_launch_agent(writer, uid, &plist, addr).await?;
+    let active = launchd_is_active(uid).await;
+    let target_addr = old_addr.or(Some(addr));
+    let mut drained_via_api = false;
+
+    if kill_sessions {
+        if active {
+            if let Some(a) = target_addr {
+                drained_via_api = drain_devserver_terminals_exact(a).await.is_ok();
+            }
+        }
+    } else if active {
+        if let Some(a) = target_addr {
+            match request_devserver_shutdown(a, true).await {
+                Ok(()) => {
+                    // Wait briefly for the warm-draining agent to finish
+                    // sealing/detaching sidecars and release sidecar-owner.lock
+                    // before bootout clears the registration.
+                    wait_until_launchd_warm_exit(a, Duration::from_secs(10)).await;
+                }
+                Err(reason) if !force => {
+                    // H1: Never silently fall back to destructive `bootout`
+                    // when warm shutdown was not acknowledged.
+                    anyhow::bail!(
+                        "chan devserver: could not confirm warm shutdown with the launchd \
+                         agent on {a}: {reason}. Live terminal sessions were left untouched; \
+                         retry with --force for a crash-grade bounce or --kill-sessions to \
+                         close terminals."
+                    );
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "chan devserver: warm shutdown probe to {a} failed ({reason}); \
+                         proceeding with --force bounce."
+                    );
+                }
+            }
+        }
+    }
+
+    if kill_sessions {
+        let service = launchd_service_target(uid);
+        let _ = run_tool("launchctl", &["bootout", service.as_str()]).await;
+        if !wait_until_launchd_stopped(uid, LAUNCHD_UNLOAD_TIMEOUT).await {
+            anyhow::bail!(
+                "chan devserver: the launchd agent {DEVSERVER_LAUNCHD_LABEL} \
+                 did not unload within {}s after bootout:\n{}",
+                LAUNCHD_UNLOAD_TIMEOUT.as_secs(),
+                recent_launchd_log().await
+            );
+        }
+        if !drained_via_api {
+            let chan_home = chan_workspace::paths::config_dir();
+            match chan_server::sweep_orphaned_sidecars_for_stop(&chan_home, None).await {
+                Ok(0) => {}
+                Ok(closed) => {
+                    eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s).")
+                }
+                Err(err) => tracing::warn!(%err, "skipping sidecar fallback sweep"),
+            }
+        }
+        drop(writer);
+        launchctl(&["enable", service.as_str()]).await?;
+        let plist_arg = plist.to_string_lossy();
+        launchctl(&["bootstrap", &launchd_domain_target(uid), plist_arg.as_ref()]).await?;
+        if !wait_until_launchd_active(uid, Duration::from_secs(10)).await {
+            anyhow::bail!(
+                "chan devserver: the launchd agent {DEVSERVER_LAUNCHD_LABEL} \
+                 failed to start:\n{}",
+                recent_launchd_log().await
+            );
+        }
+        wait_until_launchd_healthy(uid, addr, Duration::from_secs(10)).await?;
+    } else {
+        activate_launch_agent(writer, uid, &plist, addr).await?;
+    }
     eprintln!("chan devserver: reloaded the launchd agent {DEVSERVER_LAUNCHD_LABEL}.");
     Ok(())
 }
 
+/// Wait briefly after a warm `POST /api/devserver/shutdown` until `/api/health`
+/// stops answering so `seal_flush_detach()` completes cleanly before `bootout`.
+async fn wait_until_launchd_warm_exit(addr: SocketAddr, timeout: Duration) {
+    if addr.port() == 0 {
+        return;
+    }
+    let Ok(dial) = crate::local_listener::resolve_exact(addr) else {
+        return;
+    };
+    let Ok(client) = crate::http_client::local_devserver(Duration::from_secs(1)) else {
+        return;
+    };
+    let url = format!("http://{dial}/api/health");
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !health_ok(&client, &url, Duration::from_millis(500)).await {
+            // Give the process a short moment to flush manifest + drop lock.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            return;
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
+    }
+}
+
 /// `chan devserver restart --service=launchd`: rewrite + re-register the agent
 /// (current binary + `addr`) so it bounces (or starts if stopped), then return.
-/// Always runs `bootout` + `bootstrap` through the detached helper so a
-/// transient `launchctl print` probe miss can never fall back to an inline
-/// `bootout` that self-kills a caller inside a chan-hosted terminal.
+/// Captures `old_addr` BEFORE overwriting the plist so rebind restarts still
+/// reach the running agent's management API. Always runs `bootout` +
+/// `bootstrap` through the detached helper so a transient `launchctl print`
+/// probe miss can never fall back to an inline `bootout` that self-kills a
+/// caller inside a chan-hosted terminal.
 pub(super) async fn restart_devserver_under_launchd(
     writer: HomeWriterGuard,
     addr: SocketAddr,
+    force: bool,
+    kill_sessions: bool,
 ) -> Result<()> {
     let uid = current_uid().await?;
     let was_running = launchd_is_active(uid).await;
+    // Capture the running agent's bound address BEFORE rewriting the plist.
+    let old_addr = installed_launch_agent_addr();
     // Write the plist in the caller before detaching so PATH harvesting
     // observes the caller's real environment and TTY state.
     let plist = write_devserver_launch_agent(addr)?;
     eprintln!("chan devserver: wrote {}", plist.display());
-    crate::devserver_daemon::run_detached_launchd_restart(writer, addr).await?;
+    crate::devserver_daemon::run_detached_launchd_restart(
+        writer,
+        addr,
+        old_addr,
+        force,
+        kill_sessions,
+    )
+    .await?;
     emit_devserver_token_marker(Some(addr), DEVSERVER_TOKEN_WAIT).await?;
     eprintln!(
         "chan devserver: {} the launchd agent {DEVSERVER_LAUNCHD_LABEL} (bind={addr})",
@@ -218,18 +341,43 @@ pub(super) async fn restart_devserver_under_launchd(
     Ok(())
 }
 
-/// `chan devserver stop --service=launchd`: bootout the agent AND disable it,
-/// so launchd does not re-bootstrap it at the next GUI login. Idempotent:
-/// `bootout` errors when nothing is loaded, which we report as already-stopped;
-/// `disable` is best-effort. The plist stays on disk, so `status` can still
-/// show its last command; `start`/`restart` re-enable it.
+/// `chan devserver stop --service=launchd`: drain live sidecar terminals,
+/// bootout the agent AND disable it, so launchd does not re-bootstrap it at
+/// the next GUI login. If the agent was already dead/wedged and could not
+/// confirm drain via HTTP, runs the fallback sidecar sweep after unload.
+/// Idempotent: `bootout` errors when nothing is loaded, which we report as
+/// already-stopped; `disable` is best-effort. The plist stays on disk, so
+/// `status` can still show its last command; `start`/`restart` re-enable it.
 pub(super) async fn stop_devserver_under_launchd() -> Result<()> {
     let uid = current_uid().await?;
     let service = launchd_service_target(uid);
+    let old_addr = installed_launch_agent_addr();
+    let was_active = launchd_is_active(uid).await;
+    let drained_via_api = if was_active {
+        match old_addr {
+            Some(addr) => drain_devserver_terminals_exact(addr).await.is_ok(),
+            None => false,
+        }
+    } else {
+        false
+    };
     let output = run_tool("launchctl", &["bootout", service.as_str()]).await?;
+    if output.status.success() || was_active {
+        let _ = wait_until_launchd_stopped(uid, LAUNCHD_UNLOAD_TIMEOUT).await;
+    }
     // Persist the disable so RunAtLoad does not relaunch it at login. Best-effort:
     // a no-op when it was never enabled, and it must not fail the stop.
     let _ = run_tool("launchctl", &["disable", service.as_str()]).await;
+    if !drained_via_api {
+        let chan_home = chan_workspace::paths::config_dir();
+        match chan_server::sweep_orphaned_sidecars_for_stop(&chan_home, None).await {
+            Ok(0) => {}
+            Ok(closed) => {
+                eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s).")
+            }
+            Err(err) => tracing::warn!(%err, "skipping sidecar fallback sweep"),
+        }
+    }
     if output.status.success() {
         eprintln!(
             "chan devserver: stopped and disabled the launchd agent {DEVSERVER_LAUNCHD_LABEL}."
@@ -333,6 +481,7 @@ pub(super) fn devserver_launch_agent_plist(
     <string>{exe}</string>
     <string>devserver</string>
     <string>run</string>
+    <string>--sidecar</string>
     <string>--bind={ip}</string>
     <string>--port={port}</string>
   </array>
@@ -395,10 +544,15 @@ mod tests {
         assert!(plist.contains("<string>/usr/local/bin/chan</string>"));
         assert!(plist.contains("<string>devserver</string>"));
         assert!(plist.contains("<string>run</string>"));
+        assert!(plist.contains("<string>--sidecar</string>"));
         assert!(plist.contains("<string>--bind=127.0.0.1</string>"));
         assert!(plist.contains("<string>--port=8799</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains("<key>SuccessfulExit</key>"));
+        assert!(
+            !plist.contains("AbandonProcessGroup"),
+            "AbandonProcessGroup must stay OFF so same-pgrp background helpers still reap on bootout"
+        );
         assert!(plist.contains("<string>/Users/x/.chan/devserver/devserver.log</string>"));
         // Without CHAN_HOME there is no EnvironmentVariables block.
         assert!(!plist.contains("EnvironmentVariables"));
@@ -445,7 +599,7 @@ mod tests {
         );
         assert_eq!(
             launchd_program_arguments(&plist).as_deref(),
-            Some("/usr/local/bin/chan devserver run --bind=127.0.0.1 --port=8799")
+            Some("/usr/local/bin/chan devserver run --sidecar --bind=127.0.0.1 --port=8799")
         );
         assert_eq!(devserver_addr_from_persisted_args(&plist), Some(addr));
         assert_eq!(

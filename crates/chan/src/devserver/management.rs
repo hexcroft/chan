@@ -39,11 +39,39 @@ pub(super) async fn drain_devserver_terminals(addr: SocketAddr) -> std::result::
     drain_devserver_terminals_with_token(addr, &token).await
 }
 
+/// Exact-address variant of [`drain_devserver_terminals`] (uses
+/// [`crate::local_listener::resolve_exact`], disabling alternate-port fallback)
+/// for sidecar stop / `--kill-sessions` teardown so a missing daemon never
+/// drains a different devserver sharing the home/bearer.
+pub(crate) async fn drain_devserver_terminals_exact(
+    addr: SocketAddr,
+) -> std::result::Result<(), String> {
+    let Some(token) = chan_server::persisted_devserver_token() else {
+        return Err("could not read the devserver token".to_string());
+    };
+    drain_devserver_terminals_exact_with_token(addr, &token).await
+}
+
 async fn drain_devserver_terminals_with_token(
     addr: SocketAddr,
     token: &str,
 ) -> std::result::Result<(), String> {
     let addr = crate::local_listener::resolve(addr).map_err(|error| error.to_string())?;
+    drain_devserver_terminals_at(addr, token).await
+}
+
+async fn drain_devserver_terminals_exact_with_token(
+    addr: SocketAddr,
+    token: &str,
+) -> std::result::Result<(), String> {
+    let addr = crate::local_listener::resolve_exact(addr).map_err(|error| error.to_string())?;
+    drain_devserver_terminals_at(addr, token).await
+}
+
+async fn drain_devserver_terminals_at(
+    addr: SocketAddr,
+    token: &str,
+) -> std::result::Result<(), String> {
     let url = format!("http://{addr}/api/devserver/terminal-sessions/drain");
     let client = crate::http_client::local_devserver(Duration::from_secs(10))
         .map_err(|error| error.to_string())?;
@@ -82,27 +110,40 @@ async fn drain_devserver_terminals_with_token(
 }
 
 /// POST the shutdown endpoint: ask the running devserver to run its normal
-/// graceful shutdown path (the same signal channel as SIGTERM/Ctrl-C) before
-/// falling back to an OS terminate signal. Returns `Err` when no token is
-/// available, the server is unreachable or too old, or the request times out.
+/// graceful shutdown path (the same signal channel as SIGTERM/Ctrl-C). When
+/// `preserve_sessions` is `true`, sends `{"preserve_sessions": true}` so the
+/// server latches warm sidecar handover before signaling; when `false`, sends
+/// an empty POST (backward-compatible destructive stop). Returns `Err` when no
+/// token is available, the server is unreachable or too old, or the request
+/// times out.
 pub(crate) async fn request_devserver_shutdown(
     addr: SocketAddr,
+    preserve_sessions: bool,
 ) -> std::result::Result<(), String> {
     let Some(token) = chan_server::persisted_devserver_token() else {
         return Err("could not read the devserver token".to_string());
     };
-    request_devserver_shutdown_with_token(addr, &token).await
+    request_devserver_shutdown_with_token(addr, &token, preserve_sessions).await
 }
 
 async fn request_devserver_shutdown_with_token(
     addr: SocketAddr,
     token: &str,
+    preserve_sessions: bool,
 ) -> std::result::Result<(), String> {
     let addr = crate::local_listener::resolve_exact(addr).map_err(|error| error.to_string())?;
     let url = format!("http://{addr}/api/devserver/shutdown");
     let client = crate::http_client::local_devserver(Duration::from_secs(3))
         .map_err(|error| error.to_string())?;
-    let request = client.post(&url).bearer_auth(token).send();
+    let req = client.post(&url).bearer_auth(token);
+    let req = if preserve_sessions {
+        req.json(&chan_server::devserver_api::ShutdownRequest {
+            preserve_sessions: true,
+        })
+    } else {
+        req
+    };
+    let request = req.send();
     let response = match tokio::time::timeout(Duration::from_secs(3), request).await {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => return Err(format!("request failed: {e}")),
@@ -712,17 +753,28 @@ mod tests {
         use crate::test_env::http_proxy::{check, Route};
         check(
             "devserver::management::tests::shutdown_request_ignores_proxy",
-            vec![Route {
-                method: "POST",
-                path: "/api/devserver/shutdown",
-                token: Some("tok-shut"),
-                body: r#"{"shutting_down":true}"#,
-            }],
+            vec![
+                Route {
+                    method: "POST",
+                    path: "/api/devserver/shutdown",
+                    token: Some("tok-shut"),
+                    body: r#"{"shutting_down":true}"#,
+                },
+                Route {
+                    method: "POST",
+                    path: "/api/devserver/shutdown",
+                    token: Some("tok-shut"),
+                    body: r#"{"shutting_down":true}"#,
+                },
+            ],
             0,
             |addr| async move {
-                request_devserver_shutdown_with_token(addr, "tok-shut")
+                request_devserver_shutdown_with_token(addr, "tok-shut", false)
                     .await
                     .expect("valid bearer accepted");
+                request_devserver_shutdown_with_token(addr, "tok-shut", true)
+                    .await
+                    .expect("warm preserve_sessions accepted");
             },
         );
     }
