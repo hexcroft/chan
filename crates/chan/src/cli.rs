@@ -1883,6 +1883,7 @@ mod tests {
             "__mcp",
             "__mcp-proxy",
             "__devserver-daemon",
+            "__restart-devserver",
         ];
         for name in names {
             for end in 1..=name.len() {

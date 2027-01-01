@@ -128,15 +128,30 @@ pub(super) const GATEWAY_NEEDS_TOKEN: &str = "chan devserver: --tunnel-gateway n
 pub(super) const GATEWAY_CONFLICTS_WITH_WIREGUARD: &str =
     "chan devserver: --tunnel-gateway cannot be combined with --tunnel-wireguard";
 
+fn absolutize_wireguard_path(path: &Path, cwd: &Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
 /// Read the wg-quick file behind `--tunnel-wireguard` through the crate's
 /// reader, which refuses a file the group or others can read before reading
 /// it and names the path, the line and the key in a refusal, never a value.
 /// The flag is named here so the refusal reads as the command's.
 pub(crate) fn read_wireguard_config(path: &Path) -> Result<chan_server::DevserverWireguard> {
-    let config = chan_wireguard::config::read_file(path)
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .context("reading the working directory for a relative --tunnel-wireguard path")?;
+        absolutize_wireguard_path(path, &cwd)
+    };
+    let config = chan_wireguard::config::read_file(&abs_path)
         .map_err(|e| anyhow::anyhow!("chan devserver: --tunnel-wireguard {e}"))?;
     Ok(chan_server::DevserverWireguard::File {
-        path: path.to_path_buf(),
+        path: abs_path,
         config: Box::new(config),
     })
 }
@@ -660,5 +675,18 @@ mod tests {
         tricky.push('é'); // 2 bytes: 63 + 2 > 64
         let resolved = resolve_tunnel_devserver_name(Some(&tricky));
         assert_eq!(resolved, "x".repeat(63));
+    }
+
+    #[test]
+    fn relative_wireguard_path_is_absolutized_against_caller_cwd() {
+        let cwd = Path::new("/tmp/caller-dir");
+        assert_eq!(
+            absolutize_wireguard_path(Path::new("wg/chan.conf"), cwd),
+            Path::new("/tmp/caller-dir/wg/chan.conf")
+        );
+        assert_eq!(
+            absolutize_wireguard_path(Path::new("/etc/chan/wg.conf"), cwd),
+            Path::new("/etc/chan/wg.conf")
+        );
     }
 }

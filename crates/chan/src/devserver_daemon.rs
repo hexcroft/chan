@@ -11,6 +11,7 @@
 //! reads and signals cannot eliminate those windows.
 
 use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,13 +28,20 @@ use chan_workspace::home_writer_guard::HomeWriterGuard;
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grace window for `POST /api/devserver/shutdown` before escalating to an OS
-/// terminate signal. Exceeds `chan_server::signal`'s 10s HTTP drain grace so a
-/// devserver with an open WebSocket finishes draining cleanly instead of being
-/// hard-killed mid-drain on Windows.
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(12);
+/// terminate signal. Upgraded WebSockets leave axum's HTTP drain at upgrade;
+/// this budget covers tenant teardown, extension shutdown grace, transfer
+/// release, and plain HTTP request drain.
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Dedicated release window granted after signalling a daemon so an escalation
+/// near `STOP_TIMEOUT` (or after a slow HTTP shutdown probe) still polls for
+/// `daemon.lock` release instead of bailing on the same tick.
+const SIGNAL_STOP_GRACE: Duration = Duration::from_secs(5);
 /// Upper bound the caller waits for a detached `__restart-devserver` helper
-/// (stop budget + start budget + startup headroom).
-const RESTART_TIMEOUT: Duration = Duration::from_secs(40);
+/// (stop budget + post-signal grace + start budget + headroom).
+const RESTART_TIMEOUT: Duration = Duration::from_secs(45);
+/// Bound on bytes read from the tail of `devserver.log` when surfacing failure
+/// diagnostics.
+const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
 /// Additional caller-session variables to scrub alongside
 /// [`chan_server::CHAN_SPAWN_ENV_KEYS`] so restarted daemons do not inherit
 /// terminal-specific identity.
@@ -441,7 +449,8 @@ async fn wait_for_restart_child(
         }
         if Instant::now() >= deadline {
             anyhow::bail!(
-                "chan devserver: detached restart helper did not finish within {}s.\n{}",
+                "chan devserver: detached restart helper did not finish within {}s \
+                 (it may still finish in the background).\n{}",
                 timeout.as_secs(),
                 recent_log_tail(log_path)
             );
@@ -552,6 +561,7 @@ fn apply_tunnel_args(cmd: &mut Command, tunnel: Option<chan_server::DevserverTun
         }
         None => {
             cmd.env_remove("CHAN_TUNNEL_TOKEN");
+            cmd.env_remove("CHAN_TUNNEL_URL");
             cmd.env_remove("CHAN_TUNNEL_WIREGUARD");
             cmd.env_remove("CHAN_TUNNEL_GATEWAY");
         }
@@ -847,18 +857,32 @@ async fn stop_live_daemon(lock_path: &Path, record_path: &Path, timeout: Duratio
         .map(|_| ())
 }
 
-#[derive(Clone, Copy, Debug)]
+fn same_daemon_identity(a: &DaemonRecord, b: &DaemonRecord) -> bool {
+    a.pid == b.pid && a.creation_time == b.creation_time && a.started_at == b.started_at
+}
+
+fn replaced_by_other_daemon(record_path: &Path, target: &DaemonRecord) -> bool {
+    read_daemon_record(record_path).is_some_and(|current| !same_daemon_identity(&current, target))
+}
+
+#[derive(Clone, Debug)]
 enum StopAttempt {
     Pending,
-    Graceful { pid: u32, escalate_at: Instant },
-    Signalled { pid: u32 },
+    Graceful {
+        record: DaemonRecord,
+        escalate_at: Instant,
+    },
+    Signalled {
+        record: DaemonRecord,
+        deadline: Instant,
+    },
 }
 
 impl StopAttempt {
-    fn pid(self) -> Option<u32> {
+    fn pid(&self) -> Option<u32> {
         match self {
             Self::Pending => None,
-            Self::Graceful { pid, .. } | Self::Signalled { pid } => Some(pid),
+            Self::Graceful { record, .. } | Self::Signalled { record, .. } => Some(record.pid),
         }
     }
 }
@@ -876,14 +900,28 @@ async fn stop_daemon(
     let graceful_timeout = lifecycle_tests::graceful_timeout(GRACEFUL_STOP_TIMEOUT);
     #[cfg(not(test))]
     let graceful_timeout = GRACEFUL_STOP_TIMEOUT;
-    let deadline = Instant::now() + timeout;
+    #[cfg(test)]
+    let signal_grace = lifecycle_tests::signal_grace(SIGNAL_STOP_GRACE);
+    #[cfg(not(test))]
+    let signal_grace = SIGNAL_STOP_GRACE;
+
+    let initial_deadline = Instant::now() + timeout;
     let mut attempt = StopAttempt::Pending;
     loop {
         if !daemon_lock_held(lock_path) {
             clear_stale_record(lock_path, record_path);
             return Ok(attempt.pid());
         }
-        match attempt {
+        // If another daemon already replaced the one we began stopping, the
+        // original target has exited; never signal the replacement.
+        if let StopAttempt::Graceful { record, .. } | StopAttempt::Signalled { record, .. } =
+            &attempt
+        {
+            if replaced_by_other_daemon(record_path, record) {
+                return Ok(Some(record.pid));
+            }
+        }
+        match &attempt {
             StopAttempt::Pending => {
                 if let Some(record) = live_daemon_record(lock_path, record_path) {
                     eprintln!(
@@ -894,45 +932,106 @@ async fn stop_daemon(
                         Some(addr) => request_daemon_shutdown(record.pid, addr).await,
                         None => false,
                     };
+                    // Re-check lock and identity right after awaiting HTTP:
+                    // the target may have exited or been replaced while the
+                    // request was in flight.
+                    if !daemon_lock_held(lock_path) {
+                        clear_stale_record(lock_path, record_path);
+                        return Ok(Some(record.pid));
+                    }
+                    if replaced_by_other_daemon(record_path, &record) {
+                        return Ok(Some(record.pid));
+                    }
                     if graceful_ok {
-                        let escalate_at = (Instant::now() + graceful_timeout).min(deadline);
+                        let escalate_at = (Instant::now() + graceful_timeout).min(initial_deadline);
                         attempt = StopAttempt::Graceful {
-                            pid: record.pid,
+                            record,
                             escalate_at,
                         };
                         continue;
                     }
+                    // Re-corroborate the original record before falling back to
+                    // an OS signal so a recycled PID is never signalled.
+                    if !live_record(lock_path, &record) {
+                        return Ok(Some(record.pid));
+                    }
                     signal_daemon(record.pid);
-                    attempt = StopAttempt::Signalled { pid: record.pid };
+                    let signal_deadline = initial_deadline.max(Instant::now() + signal_grace);
+                    attempt = StopAttempt::Signalled {
+                        record,
+                        deadline: signal_deadline,
+                    };
                 }
             }
-            StopAttempt::Graceful { pid, escalate_at } => {
-                if Instant::now() >= escalate_at {
+            StopAttempt::Graceful {
+                record,
+                escalate_at,
+            } => {
+                if Instant::now() >= *escalate_at {
+                    let record = record.clone();
+                    // Re-check lock and original record corroboration right
+                    // before escalation so a recycled PID or replacement daemon
+                    // is never signalled.
+                    if !daemon_lock_held(lock_path) {
+                        clear_stale_record(lock_path, record_path);
+                        return Ok(Some(record.pid));
+                    }
+                    if replaced_by_other_daemon(record_path, &record)
+                        || !live_record(lock_path, &record)
+                    {
+                        return Ok(Some(record.pid));
+                    }
+                    // On Windows, `signal_terminate` calls `TerminateProcess`
+                    // to force-stop a wedged daemon. On Unix it sends SIGTERM
+                    // as a best-effort fallback (an already-draining tokio
+                    // server ignores a second SIGTERM).
                     eprintln!(
-                        "chan devserver: daemon (pid {pid}) did not exit after graceful shutdown request; sending terminate signal."
+                        "chan devserver: daemon (pid {}) did not exit after graceful shutdown request; sending terminate signal.",
+                        record.pid
                     );
-                    signal_daemon(pid);
-                    attempt = StopAttempt::Signalled { pid };
+                    signal_daemon(record.pid);
+                    let signal_deadline = Instant::now() + signal_grace;
+                    attempt = StopAttempt::Signalled {
+                        record,
+                        deadline: signal_deadline,
+                    };
+                    // Enter the dedicated post-signal release window before
+                    // checking the deadline.
+                    continue;
                 }
             }
             StopAttempt::Signalled { .. } => {}
         }
-        if Instant::now() >= deadline {
-            if let Some(pid) = attempt.pid() {
-                anyhow::bail!(
-                    "chan devserver: the self-managed daemon (pid {pid}) did not stop within 15s."
-                );
+        let active_deadline = match &attempt {
+            StopAttempt::Pending => initial_deadline,
+            StopAttempt::Graceful { escalate_at, .. } => *escalate_at,
+            StopAttempt::Signalled { deadline, .. } => *deadline,
+        };
+        if Instant::now() >= active_deadline {
+            match &attempt {
+                StopAttempt::Pending => {
+                    anyhow::bail!(
+                        "chan devserver: the daemon lock {} is held by a process that wrote no pidfile \
+                         and did not release it within 15s; stop that process (on Linux, fuser {} \
+                         names it) and retry.",
+                        lock_path.display(),
+                        lock_path.display()
+                    );
+                }
+                StopAttempt::Graceful { .. } => {
+                    continue;
+                }
+                StopAttempt::Signalled { record, .. } => {
+                    anyhow::bail!(
+                        "chan devserver: the self-managed daemon (pid {}) did not stop within 15s.",
+                        record.pid
+                    );
+                }
             }
-            anyhow::bail!(
-                "chan devserver: the daemon lock {} is held by a process that wrote no pidfile \
-                 and did not release it within 15s; stop that process (on Linux, fuser {} \
-                 names it) and retry.",
-                lock_path.display(),
-                lock_path.display()
-            );
         }
         pause_stop(
-            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+            Duration::from_millis(100)
+                .min(active_deadline.saturating_duration_since(Instant::now())),
         )
         .await;
     }
@@ -995,15 +1094,69 @@ async fn watchdog(record: DaemonRecord) -> Result<()> {
     .await
 }
 
-fn recent_log_tail(path: &Path) -> String {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let mut tail: Vec<&str> = text.lines().rev().take(30).collect();
-            tail.reverse();
-            tail.join("\n")
+/// Read at most [`MAX_LOG_TAIL_BYTES`] from the end of `path`, return up to
+/// the last 30 lines, and redact devserver bearer tokens (`?t=...`, `&t=...`,
+/// `CHAN_DEVSERVER_TOKEN=...`) so failure diagnostics never leak secrets to
+/// stderr.
+pub(crate) fn recent_log_tail(path: &Path) -> String {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) => return format!("(could not read {}: {e})", path.display()),
+    };
+    let len = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(e) => return format!("(could not read {}: {e})", path.display()),
+    };
+    let start = len.saturating_sub(MAX_LOG_TAIL_BYTES);
+    if start > 0 {
+        if let Err(e) = file.seek(SeekFrom::Start(start)) {
+            return format!("(could not read {}: {e})", path.display());
         }
-        Err(e) => format!("(could not read {}: {e})", path.display()),
     }
+    let mut buf = Vec::new();
+    if let Err(e) = file.take(MAX_LOG_TAIL_BYTES).read_to_end(&mut buf) {
+        return format!("(could not read {}: {e})", path.display());
+    }
+    let text = String::from_utf8_lossy(&buf);
+    // Drop the leading partial line when we sought into the middle of the file.
+    let body = if start > 0 {
+        match text.find('\n') {
+            Some(idx) => &text[idx + 1..],
+            None => text.as_ref(),
+        }
+    } else {
+        text.as_ref()
+    };
+    let mut tail: Vec<String> = body.lines().rev().take(30).map(redact_log_line).collect();
+    tail.reverse();
+    tail.join("\n")
+}
+
+/// Redact devserver bearer values in log lines (`CHAN_DEVSERVER_TOKEN=...` and
+/// `?t=...` / `&t=...` query parameters) before printing to stderr.
+fn redact_log_line(line: &str) -> String {
+    let line = redact_marker_value(line, "CHAN_DEVSERVER_TOKEN=");
+    let line = redact_marker_value(&line, "?t=");
+    redact_marker_value(&line, "&t=")
+}
+
+fn redact_marker_value(input: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(marker) {
+        let value_start = pos + marker.len();
+        out.push_str(&rest[..value_start]);
+        let after = &rest[value_start..];
+        let value_len = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '#' | '\'' | '"' | ')' | ','))
+            .unwrap_or(after.len());
+        if value_len > 0 {
+            out.push_str("[REDACTED]");
+        }
+        rest = &after[value_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `-v`: print the daemon subsystem and the files it touches.
@@ -1406,6 +1559,73 @@ mod command_tests {
                 std::ffi::OsStr::new("--bind=127.0.0.1"),
                 std::ffi::OsStr::new("--port=8787"),
             ]
+        );
+        let env_of = |key: &str| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        };
+        assert_eq!(env_of("CHAN_TUNNEL_URL"), Some(None));
+        assert_eq!(env_of("CHAN_TUNNEL_TOKEN"), Some(None));
+        assert_eq!(env_of("CHAN_TUNNEL_WIREGUARD"), Some(None));
+        assert_eq!(env_of("CHAN_TUNNEL_GATEWAY"), Some(None));
+    }
+
+    #[test]
+    fn no_tunnel_daemon_removes_inherited_chan_tunnel_url() {
+        let home = DaemonHome::from_parts(&absolute("launch"), &absolute("home"), false, true);
+        let cmd = daemon_command(
+            Path::new("chan"),
+            "127.0.0.1:8787".parse().unwrap(),
+            None,
+            &home,
+            Vec::new(),
+        );
+        let env_of = |key: &str| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        };
+        assert_eq!(env_of("CHAN_TUNNEL_URL"), Some(None));
+        assert_eq!(env_of("CHAN_TUNNEL_TOKEN"), Some(None));
+    }
+
+    #[test]
+    fn recent_log_tail_redacts_bearer_tokens_and_bounds_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("devserver.log");
+        let mut content = String::from("EARLY_SENTINEL_BEFORE_TAIL\n");
+        let filler = "padding-line-for-log-tail-bound-check-0123456789\n";
+        while content.len() < (MAX_LOG_TAIL_BYTES as usize) + 4096 {
+            content.push_str(filler);
+        }
+        content.push_str(
+            "chan devserver: listening on http://127.0.0.1:8787/?t=secret_tok_123&foo=bar\n",
+        );
+        content.push_str("CHAN_DEVSERVER_TOKEN=secret_tok_123\n");
+        content.push_str("chan devserver: failed to bind address\n");
+        std::fs::write(&log, content).unwrap();
+
+        let tail = recent_log_tail(&log);
+        assert!(
+            !tail.contains("secret_tok_123"),
+            "bearer leaked into tail:\n{tail}"
+        );
+        assert!(
+            !tail.contains("EARLY_SENTINEL_BEFORE_TAIL"),
+            "tail read past MAX_LOG_TAIL_BYTES"
+        );
+        assert!(
+            tail.contains("http://127.0.0.1:8787/?t=[REDACTED]&foo=bar"),
+            "launch URL token was not redacted:\n{tail}"
+        );
+        assert!(
+            tail.contains("CHAN_DEVSERVER_TOKEN=[REDACTED]"),
+            "marker token was not redacted:\n{tail}"
+        );
+        assert!(
+            tail.contains("chan devserver: failed to bind address"),
+            "failure line missing from tail:\n{tail}"
         );
     }
 }

@@ -1,11 +1,11 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chan_workspace::home_writer_guard::HomeWriterGuard;
 
-use crate::devserver::management::{emit_devserver_token_marker, DEVSERVER_TOKEN_WAIT};
+use crate::devserver::management::{emit_devserver_token_marker, health_ok, DEVSERVER_TOKEN_WAIT};
 use crate::devserver::persisted::{
     devserver_addr_from_persisted_args, devserver_chan_home, devserver_log_path,
     keeps_recorded_service_path, launch_agent_path, read_launch_agent_plist,
@@ -13,8 +13,9 @@ use crate::devserver::persisted::{
 };
 use crate::devserver::relaunch::resolve_relaunchable_exe;
 use crate::devserver::supervisor::{
-    current_uid, launchctl, launchd_domain_target, launchd_is_active, launchd_service_target,
-    run_tool, wait_until_launchd_active, DEVSERVER_LAUNCHD_LABEL,
+    current_uid, launchctl, launchd_domain_target, launchd_is_active, launchd_is_failed,
+    launchd_service_target, run_tool, wait_until_launchd_active, wait_until_launchd_stopped,
+    DEVSERVER_LAUNCHD_LABEL,
 };
 use crate::devserver::watchdog::{run_health_watchdog, DaemonLiveness};
 
@@ -92,15 +93,13 @@ pub(super) async fn join_devserver_under_launchd(
 
 /// (Re)register and start the launchd agent for `addr`: rewrite the plist
 /// (current binary + `addr`), bootout any stale registration, enable, bootstrap,
-/// and wait until active. Always re-registers, so it doubles as the `restart`
-/// reload (a `kickstart -k` alone would bounce the OLD plist). Surfaces the
-/// bearer token. Shared by the first-start path and
-/// [`restart_devserver_under_launchd`]; the caller owns the started/restarted
-/// log line + watching the agent.
+/// and wait until active and serving `/api/health`. Surfaces the bearer token.
+/// Shared by `start` and `join`; `restart` runs the reload phase through the
+/// detached helper.
 async fn bootstrap_launch_agent(writer: HomeWriterGuard, uid: u32, addr: SocketAddr) -> Result<()> {
     let plist = write_devserver_launch_agent(addr)?;
     eprintln!("chan devserver: wrote {}", plist.display());
-    activate_launch_agent(Some(writer), uid, &plist).await?;
+    activate_launch_agent(writer, uid, &plist, addr).await?;
     // Same direct-emit contract as the systemd path: the service logs its
     // launch URL and marker to the log file, invisible to this terminal, so
     // surface the persisted token marker and a URL for the requested fixed
@@ -109,18 +108,23 @@ async fn bootstrap_launch_agent(writer: HomeWriterGuard, uid: u32, addr: SocketA
     Ok(())
 }
 
-/// Bootout any stale launchd registration, drop any held `writer` guard so the
-/// bootstrapped agent can take its own shared guard, enable and bootstrap the
-/// already written `plist`, and wait until the agent reports active.
+/// Bootout any stale launchd registration, wait for the old instance to stop,
+/// release `writer` (the shared home guard is dropped before bootstrap so a
+/// concurrent exclusive writer is not held off across launch and the reloaded
+/// agent acquires its own shared guard on startup), enable and bootstrap the
+/// written `plist`, and wait until the replacement agent is active and serving
+/// `/api/health` on `addr`.
 async fn activate_launch_agent(
-    writer: Option<HomeWriterGuard>,
+    writer: HomeWriterGuard,
     uid: u32,
     plist: &Path,
+    addr: SocketAddr,
 ) -> Result<()> {
     let service = launchd_service_target(uid);
     // Clear any stale (loaded-but-dead, or running) registration so the freshly
     // written plist takes effect; best-effort, it errors when nothing is loaded.
     let _ = run_tool("launchctl", &["bootout", service.as_str()]).await;
+    wait_until_launchd_stopped(uid, Duration::from_secs(10)).await;
     drop(writer);
     launchctl(&["enable", service.as_str()]).await?;
     let plist_arg = plist.to_string_lossy();
@@ -132,42 +136,66 @@ async fn activate_launch_agent(
             recent_launchd_log().await
         );
     }
+    wait_until_launchd_healthy(uid, addr, Duration::from_secs(10)).await?;
     Ok(())
 }
 
+/// Poll `/api/health` on the replacement agent's exact address so `restart`
+/// and `start` confirm the new devserver is actually serving before surfacing
+/// the persisted bearer token.
+async fn wait_until_launchd_healthy(uid: u32, addr: SocketAddr, timeout: Duration) -> Result<()> {
+    let dial = crate::local_listener::resolve_exact(addr)?;
+    let client = crate::http_client::local_devserver(Duration::from_secs(2))?;
+    let url = format!("http://{dial}/api/health");
+    let deadline = Instant::now() + timeout;
+    loop {
+        if health_ok(&client, &url, Duration::from_secs(2)).await {
+            return Ok(());
+        }
+        if launchd_is_failed(uid).await || Instant::now() >= deadline {
+            anyhow::bail!(
+                "chan devserver: the launchd agent {DEVSERVER_LAUNCHD_LABEL} \
+                 did not become healthy on {dial}:\n{}",
+                recent_launchd_log().await
+            );
+        }
+        tokio::time::sleep(
+            Duration::from_millis(150).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
+    }
+}
+
 /// Hidden detached child command (`chan __restart-devserver --backend=launchd`):
-/// reloads the LaunchAgent plist written by the parent process so a restart
-/// invoked from inside a chan-hosted terminal completes even if `bootout`
-/// terminates the caller's PTY.
-pub(crate) async fn run_launchd_restart_child() -> Result<()> {
+/// verifies home compatibility via `HomeWriterGuard` before running `bootout`,
+/// reloads the LaunchAgent plist written by the parent process, and confirms
+/// `/api/health` on `addr`.
+pub(crate) async fn run_launchd_restart_child(addr: SocketAddr) -> Result<()> {
+    let writer = HomeWriterGuard::acquire_shared()?;
     let uid = current_uid().await?;
     let plist = launch_agent_path()?;
-    activate_launch_agent(None, uid, &plist).await?;
+    activate_launch_agent(writer, uid, &plist, addr).await?;
     eprintln!("chan devserver: reloaded the launchd agent {DEVSERVER_LAUNCHD_LABEL}.");
     Ok(())
 }
 
 /// `chan devserver restart --service=launchd`: rewrite + re-register the agent
 /// (current binary + `addr`) so it bounces (or starts if stopped), then return.
-/// Use `join` to stay attached.
+/// Always runs `bootout` + `bootstrap` through the detached helper so a
+/// transient `launchctl print` probe miss can never fall back to an inline
+/// `bootout` that self-kills a caller inside a chan-hosted terminal.
 pub(super) async fn restart_devserver_under_launchd(
     writer: HomeWriterGuard,
     addr: SocketAddr,
 ) -> Result<()> {
     let uid = current_uid().await?;
     let was_running = launchd_is_active(uid).await;
-    if was_running {
-        // Write the plist in the caller before detaching so PATH harvesting
-        // observes the caller's real environment and TTY state; run the
-        // bootout + bootstrap sequence in a detached helper so a caller inside
-        // a chan-hosted terminal is not killed before bootstrap runs.
-        let plist = write_devserver_launch_agent(addr)?;
-        eprintln!("chan devserver: wrote {}", plist.display());
-        crate::devserver_daemon::run_detached_launchd_restart(writer, addr).await?;
-        emit_devserver_token_marker(Some(addr), DEVSERVER_TOKEN_WAIT).await?;
-    } else {
-        bootstrap_launch_agent(writer, uid, addr).await?;
-    }
+    // Write the plist in the caller before detaching so PATH harvesting
+    // observes the caller's real environment and TTY state.
+    let plist = write_devserver_launch_agent(addr)?;
+    eprintln!("chan devserver: wrote {}", plist.display());
+    crate::devserver_daemon::run_detached_launchd_restart(writer, addr).await?;
+    emit_devserver_token_marker(Some(addr), DEVSERVER_TOKEN_WAIT).await?;
     eprintln!(
         "chan devserver: {} the launchd agent {DEVSERVER_LAUNCHD_LABEL} (bind={addr})",
         if was_running { "restarted" } else { "started" }
@@ -322,20 +350,14 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The last lines of the agent's log file, for a failure message.
+/// The last lines of the agent's log file (bounded and bearer-redacted), for a
+/// failure message.
 async fn recent_launchd_log() -> String {
     let path = match devserver_log_path() {
         Ok(p) => p,
         Err(e) => return format!("(could not resolve the log path: {e})"),
     };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let mut tail: Vec<&str> = text.lines().rev().take(30).collect();
-            tail.reverse();
-            tail.join("\n")
-        }
-        Err(e) => format!("(could not read {}: {e})", path.display()),
-    }
+    crate::devserver_daemon::recent_log_tail(&path)
 }
 
 #[cfg(test)]
