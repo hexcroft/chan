@@ -24,6 +24,25 @@ function readRepo(relPath) {
     return readFileSync(join(repoRoot, relPath), "utf8");
 }
 
+function workspaceVersion(manifest) {
+    // Only the workspace package owns the pin. Dependency versions can look identical.
+    const sections = manifest.split(/^[ \t]*\[workspace\.package\][ \t]*(?:#.*)?$/m);
+    assert.equal(sections.length, 2, "expected one [workspace.package] table");
+    const [pkg] = sections[1].split(/^[ \t]*\[/m, 1);
+    const pins = [...pkg.matchAll(/^[ \t]*version[ \t]*=(.*)$/gm)];
+    assert.equal(pins.length, 1, "expected one [workspace.package] version");
+    const version = /^\s*"([^"]+)"\s*(?:#.*)?$/.exec(pins[0][1])?.[1];
+    const semver = /^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+    const match = semver.exec(version);
+    assert.ok(match, "invalid [workspace.package] version");
+    // Build metadata permits leading zeroes, unlike numeric prerelease identifiers.
+    const [, core, prerelease = ""] = match;
+    for (const id of [...core.split("."), ...prerelease.split(".")]) {
+        assert.doesNotMatch(id, /^0\d+$/, "invalid leading zero in [workspace.package] version");
+    }
+    return version;
+}
+
 function invoke(server, method, path, body = null, headers = {}) {
     const req = new EventEmitter();
     Object.assign(req, { method, url: path, headers });
@@ -131,6 +150,21 @@ function parseInfoPlist(plistPath) {
 }
 
 function main(argv) {
+    const printVersion = argv.length === 1 && argv[0] === "--print-workspace-version";
+    let expectedVersion;
+    try {
+        expectedVersion = workspaceVersion(readRepo("Cargo.toml"));
+    } catch (err) {
+        // A broken prerequisite must not count as a successful red probe (exit 1).
+        const prefix = printVersion ? "ios-contract-matrix" : "verdict prereq workspace-version 2 PREREQ";
+        console.error(`${prefix} Cargo.toml: ${err.message}`);
+        process.exit(2);
+    }
+    if (printVersion) {
+        console.log(expectedVersion);
+        return;
+    }
+
     let selectedTier = "all";
     let probeRed = false;
     for (let i = 0; i < argv.length; i += 1) {
@@ -146,6 +180,7 @@ function main(argv) {
         process.exit(2);
     }
 
+    const mismatchedVersion = `${expectedVersion}-red-probe`;
     const appTomlText = readRepo("mobile/ios/permissions/app.toml");
     const appTomlPerms = parseAppTomlPermissions(appTomlText);
     const iosCapJson = JSON.parse(readRepo("mobile/ios/capabilities/ios.json"));
@@ -203,22 +238,24 @@ function main(argv) {
 
     if (selectedTier === "1" || selectedTier === "all") {
         // F1 (5)
-        check("tier1", "f1-tauri-version-0.140.0", () => {
-            assert.equal(tauriConf.version, probeRed ? "0.133.0" : "0.140.0");
-            return "tauri.conf.json5 version=0.140.0";
+        check("tier1", "f1-tauri-version", () => {
+            assert.equal(probeRed ? mismatchedVersion : tauriConf.version, expectedVersion);
+            return `tauri.conf.json5 version=${expectedVersion}`;
         });
         check("tier1", "f1-tauri-min-ios-17.4", () => {
             assert.equal(tauriConf.bundle?.iOS?.minimumSystemVersion, "17.4");
             return "minimumSystemVersion=17.4";
         });
-        check("tier1", "f1-plist-version-0.140.0", () => {
-            assert.equal(infoPlistJson.CFBundleShortVersionString, "0.140.0");
-            assert.equal(infoPlistJson.CFBundleVersion, "0.140.0");
-            return "Info.plist 0.140.0";
+        check("tier1", "f1-plist-version", () => {
+            assert.equal(infoPlistJson.CFBundleShortVersionString, expectedVersion);
+            assert.equal(infoPlistJson.CFBundleVersion, expectedVersion);
+            return `Info.plist ${expectedVersion}`;
         });
         check("tier1", "f1-project-yml-ios-17.4", () => {
-            assert.ok(projectYml.includes("iOS: 17.4") && projectYml.includes("CFBundleShortVersionString: 0.140.0"));
-            return "project.yml iOS 17.4 + 0.140.0";
+            assert.ok(projectYml.includes("iOS: 17.4"));
+            const shortVersion = /^[ \t]*CFBundleShortVersionString:[ \t]*(\S+)/m.exec(projectYml);
+            assert.equal(shortVersion?.[1], expectedVersion);
+            return `project.yml iOS 17.4 + ${expectedVersion}`;
         });
         check("tier1", "f1-podfile-ios-17.4", () => {
             assert.ok(podfile.includes("platform :ios, '17.4'"));
@@ -478,8 +515,15 @@ function main(argv) {
             return "non-iOS proxy refusal test passed";
         });
         check("tier2", "f1-neg-manifest-mismatch-probe", () => {
-            assert.throws(() => assert.equal("0.133.0", tauriConf.version));
-            return "0.133.0 mismatch detected";
+            const table = "[workspace.package]\n";
+            const pin = `version = "${mismatchedVersion}"\n`;
+            const other = workspaceVersion(table + pin);
+            assert.equal(other, mismatchedVersion);
+            assert.notEqual(other, tauriConf.version);
+            assert.throws(() => workspaceVersion(table + "[package]\n" + pin), /expected one/);
+            assert.throws(() => workspaceVersion(table + pin + pin), /expected one/);
+            assert.throws(() => workspaceVersion(table + 'version = "bad"'), /invalid/);
+            return `${other} mismatch detected`;
         });
         check("tier2", "f1-neg-capabilities-no-wildcard-remote", () => {
             assert.equal(iosCapJson.remote, undefined);
@@ -1187,8 +1231,8 @@ function main(argv) {
             if (existsSync(builtPlist)) {
                 const builtInfo = parseInfoPlist(builtPlist);
                 assert.equal(builtInfo.MinimumOSVersion, "17.4");
-                assert.equal(builtInfo.CFBundleShortVersionString, "0.140.0");
-                assert.equal(builtInfo.CFBundleVersion, "0.140.0");
+                assert.equal(builtInfo.CFBundleShortVersionString, expectedVersion);
+                assert.equal(builtInfo.CFBundleVersion, expectedVersion);
                 assert.equal(builtInfo.CFBundleIdentifier, "app.chan.ios");
                 assert.equal(builtInfo.NSAppTransportSecurity?.NSAllowsLocalNetworking, true);
             }
