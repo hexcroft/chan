@@ -116,6 +116,10 @@ impl SidecarSandbox {
         self.chan_home.path().join("devserver").join("daemon.json")
     }
 
+    fn daemon_lock_path(&self) -> PathBuf {
+        self.chan_home.path().join("devserver").join("daemon.lock")
+    }
+
     fn devserver_config_path(&self) -> PathBuf {
         self.chan_home.path().join("devserver").join("config.json")
     }
@@ -181,20 +185,24 @@ impl Drop for SidecarSandbox {
                 .output();
         }
         // Final hard-kill safety net if a panicking test left a wedged daemon
-        // or sidecar shim behind under this temporary CHAN_HOME.
-        if let Ok(raw) = std::fs::read_to_string(self.daemon_record_path()) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(pid) = val
-                    .get("pid")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|p| u32::try_from(p).ok())
-                {
-                    let ct = val
-                        .get("creation_time")
+        // or sidecar shim behind under this temporary CHAN_HOME. Verify
+        // `daemon_lock_held` before signalling the daemon PID so a recycled
+        // Unix PID is never signalled after the daemon exited.
+        if chan_workspace::daemon_lock::daemon_lock_held(&self.daemon_lock_path()) {
+            if let Ok(raw) = std::fs::read_to_string(self.daemon_record_path()) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(pid) = val
+                        .get("pid")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if !process_exit_confirmed(pid, ct) {
-                        hard_kill_pid(pid);
+                        .and_then(|p| u32::try_from(p).ok())
+                    {
+                        let ct = val
+                            .get("creation_time")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if !process_exit_confirmed(pid, ct) {
+                            hard_kill_pid(pid);
+                        }
                     }
                 }
             }

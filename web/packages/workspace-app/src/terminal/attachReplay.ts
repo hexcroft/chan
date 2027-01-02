@@ -118,10 +118,24 @@ export class AttachReplay {
           ? { since: this.#receivedSeq, parsed: this.#receivedSeq }
           : undefined;
     // Mirrors attach_resuming_with_progress in chan-library and the live
-    // recovery in chan-server/src/routes/terminal.rs. Generation alone is
-    // not a replacement instruction; the server's RIS is observed as output.
-    const reconciles = (frame.missed_bytes ?? 0) > 0 && frame.id === view.priorId &&
-      (firstOnDial ? (resume?.since ?? 0) > 0 : this.#receivedSeq > 0);
+    // recovery in chan-server/src/routes/terminal.rs: reconcile on missed
+    // displayed bytes OR on a live generation change (including zero-missed
+    // LiveResync after a sidecar overrun, and redials carrying replay_screen
+    // after a generation bump). Generation alone on a fresh shell restart
+    // still observes the server's RIS as output.
+    const liveGenerationChanged = !firstOnDial &&
+      this.#generation !== null &&
+      frame.generation !== this.#generation;
+    const redialGenerationResync = firstOnDial &&
+      liveResumeGeneration !== undefined &&
+      frame.generation !== liveResumeGeneration &&
+      replayScreenOf(frame.replay_screen) !== null;
+    const reconciles = frame.id === view.priorId && (
+      ((frame.missed_bytes ?? 0) > 0 &&
+        (firstOnDial ? (resume?.since ?? 0) > 0 : this.#receivedSeq > 0)) ||
+      liveGenerationChanged ||
+      redialGenerationResync
+    );
     if (reconciles) this.#pendingAlternateRecovery ||= view.keyboardScreen === "alternate";
     else yield* this.#finishAlternateRecovery(view.keyboardScreen);
 

@@ -915,7 +915,7 @@ pub fn spawn_detached_piped_stdio_only(
             flags,
             env_block.as_ptr().cast(),
             cwd_w.as_ptr(),
-            &si.StartupInfo,
+            std::ptr::addr_of!(si).cast(),
             &mut pi,
         )
     };

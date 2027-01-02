@@ -222,164 +222,60 @@ pub(crate) async fn run_launchd_restart_child(
     let old_addr = old_addr.filter(|a| a.port() != 0);
     let chan_home_for_epoch = chan_workspace::paths::config_dir();
     let target_sidecar_epoch = chan_server::read_sidecar_owner_epoch(&chan_home_for_epoch);
-    let activity = probe_launchd_activity(uid).await;
-    let mut needs_force_kill = false;
-    let mut original_pid: Option<u32> = None;
 
     if !kill_sessions {
-        match activity {
-            LaunchdActivity::Active(pid) => {
-                original_pid = pid;
-                if let Some(a) = old_addr {
-                    match request_devserver_shutdown(a, true).await {
-                        ShutdownRequestOutcome::Accepted => {
-                            // Wait briefly for the warm-draining agent to finish
-                            // sealing/detaching sidecars and release sidecar-owner.lock
-                            // before bootout clears the registration.
-                            if !wait_until_launchd_warm_exit(a, Duration::from_secs(10)).await {
-                                if !force {
-                                    let _ = std::fs::remove_file(&staged_plist);
-                                    anyhow::bail!(
-                                        "chan devserver: launchd agent on {a} acknowledged warm shutdown \
-                                         but did not exit within 10s; live terminal sessions were left \
-                                         untouched. Retry with --force for a crash-grade bounce or \
-                                         --kill-sessions to close terminals."
-                                    );
-                                }
-                                eprintln!(
-                                    "chan devserver: launchd agent on {a} did not exit after warm shutdown; \
-                                     proceeding with --force crash-grade takeover."
-                                );
-                                needs_force_kill = true;
-                            }
-                        }
-                        ShutdownRequestOutcome::LegacyUnsupported => {
-                            // One-release upgrade compatibility (`v0.140.0`
-                            // has no `/api/devserver/shutdown` route and no
-                            // live sidecar shims): proceed straight to bootout
-                            // and bootstrap even without `--force`.
-                            eprintln!(
-                                "chan devserver: launchd agent on {a} predates graceful shutdown \
-                                 endpoint; reloading via launchctl bootout."
-                            );
-                        }
-                        ShutdownRequestOutcome::Failed(reason) if !force => {
-                            let _ = std::fs::remove_file(&staged_plist);
-                            anyhow::bail!(
-                                "chan devserver: could not confirm warm shutdown with the launchd \
-                                 agent on {a}: {reason}. Live terminal sessions were left untouched; \
-                                 retry with --force for a crash-grade bounce or --kill-sessions to \
-                                 close terminals."
-                            );
-                        }
-                        ShutdownRequestOutcome::Failed(reason) => {
-                            eprintln!(
-                                "chan devserver: warm shutdown probe to {a} failed ({reason}); \
-                                 proceeding with --force crash-grade takeover."
-                            );
-                            needs_force_kill = true;
-                        }
-                    }
-                } else if !force {
-                    let _ = std::fs::remove_file(&staged_plist);
-                    anyhow::bail!(
-                        "chan devserver: launchd agent is running but its previously bound \
-                         address could not be read; live terminal sessions were left untouched. \
-                         Retry with --force for a crash-grade bounce or --kill-sessions to \
-                         close terminals."
-                    );
-                } else {
-                    eprintln!(
-                        "chan devserver: launchd agent address unknown; proceeding with --force \
-                         crash-grade takeover."
-                    );
-                    needs_force_kill = true;
-                }
-            }
-            LaunchdActivity::Indeterminate(reason) => {
-                if !force {
-                    let _ = std::fs::remove_file(&staged_plist);
-                    anyhow::bail!(
-                        "chan devserver: could not determine whether the launchd agent is running \
-                         ({reason}); live terminal sessions were left untouched. Retry with \
-                         --force for a crash-grade bounce or --kill-sessions to close terminals."
-                    );
-                }
-                eprintln!(
-                    "chan devserver: launchd probe indeterminate ({reason}); proceeding with \
-                     --force crash-grade takeover."
-                );
-                needs_force_kill = true;
-            }
-            LaunchdActivity::Inactive => {}
-        }
-    }
-
-    // On `--force` warm takeover after an unacknowledged or stalled warm POST,
-    // send SIGKILL directly and verify the original process has actually
-    // departed BEFORE promoting the staged plist or calling `bootout`. If
-    // `launchctl kill SIGKILL` fails or the original process stays alive,
-    // refusing here keeps both live sessions and the installed plist intact
-    // rather than falling through into destructive SIGTERM via `bootout`.
-    if !kill_sessions && needs_force_kill {
         let service = launchd_service_target(uid);
-        let kill_res = ensure_force_kill_before_bootout(
+        let prep_res = ensure_launchd_inactive_before_bootout(
             &service,
-            original_pid,
-            || async { run_tool("launchctl", &["kill", "SIGKILL", service.as_str()]).await },
+            old_addr,
+            force,
             || probe_launchd_activity(uid),
+            |a| request_devserver_shutdown(a, true),
+            wait_until_launchd_warm_exit,
+            || async { run_tool("launchctl", &["kill", "SIGKILL", service.as_str()]).await },
+            Duration::from_secs(10),
             Duration::from_secs(5),
+            4,
         )
         .await;
-        if let Err(err) = kill_res {
+        if let Err(err) = prep_res {
             let _ = std::fs::remove_file(&staged_plist);
             return Err(err);
         }
-        // `KeepAlive` can respawn a fresh agent between `SIGKILL` and
-        // `bootout`. If a fresh PID already started before `bootout`, latch
-        // warm preserve on it (or crash-kill it so launchd's throttle interval
-        // holds off a third respawn) so `bootout`'s `SIGTERM` cannot destroy
-        // adopted or pending sidecars.
-        if let LaunchdActivity::Active(Some(respawned_pid)) = probe_launchd_activity(uid).await {
-            if original_pid != Some(respawned_pid) {
-                let warm_latched = match old_addr {
-                    Some(a) => {
-                        matches!(
-                            request_devserver_shutdown(a, true).await,
-                            ShutdownRequestOutcome::Accepted
-                        ) && wait_until_launchd_warm_exit(a, Duration::from_secs(5)).await
-                    }
-                    None => false,
-                };
-                if !warm_latched {
-                    let _ = run_tool("launchctl", &["kill", "SIGKILL", service.as_str()]).await;
-                }
-            }
+
+        // Only promote the staged replacement plist once warm handover (or
+        // verified forced takeover to Inactive) is complete, so a failed
+        // handover leaves the live plist recording the running agent's
+        // original address for retry or stop.
+        if staged_plist.exists() {
+            std::fs::rename(&staged_plist, &plist).with_context(|| {
+                format!(
+                    "promoting staged plist {} -> {}",
+                    staged_plist.display(),
+                    plist.display()
+                )
+            })?;
+        } else if !plist.exists() {
+            write_devserver_launch_agent(addr)?;
         }
-    }
-
-    // Only promote the staged replacement plist once warm handover (or verified
-    // forced / cold takeover) is committed, so a failed warm rebind leaves the
-    // live plist recording the running agent's original address for retry or stop.
-    if staged_plist.exists() {
-        std::fs::rename(&staged_plist, &plist).with_context(|| {
-            format!(
-                "promoting staged plist {} -> {}",
-                staged_plist.display(),
-                plist.display()
-            )
-        })?;
-    } else if !plist.exists() {
-        write_devserver_launch_agent(addr)?;
-    }
-
-    if kill_sessions {
+        activate_launch_agent(writer, uid, &plist, addr).await?;
+    } else {
+        // Keep the replacement plist staged until bootout, unload, and
+        // orphaned-sidecar sweep all succeed so an early error leaves the
+        // live plist intact for retry or stop.
         let service = launchd_service_target(uid);
-        let output = run_tool("launchctl", &["bootout", service.as_str()]).await?;
+        let output = match run_tool("launchctl", &["bootout", service.as_str()]).await {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged_plist);
+                return Err(err);
+            }
+        };
         let bootout_stderr = String::from_utf8_lossy(&output.stderr);
         let bootout_not_loaded = !output.status.success()
             && launchd_service_absent(output.status.code(), &bootout_stderr);
         if !output.status.success() && !bootout_not_loaded {
+            let _ = std::fs::remove_file(&staged_plist);
             anyhow::bail!(
                 "chan devserver: `launchctl bootout {service}` failed (exit {:?}: {})",
                 output.status.code(),
@@ -387,6 +283,7 @@ pub(crate) async fn run_launchd_restart_child(
             );
         }
         if !wait_until_launchd_stopped(uid, LAUNCHD_UNLOAD_TIMEOUT).await {
+            let _ = std::fs::remove_file(&staged_plist);
             anyhow::bail!(
                 "chan devserver: the launchd agent {DEVSERVER_LAUNCHD_LABEL} \
                  did not unload within {}s after bootout:\n{}",
@@ -394,7 +291,7 @@ pub(crate) async fn run_launchd_restart_child(
                 recent_launchd_log().await
             );
         }
-        let closed = chan_server::sweep_orphaned_sidecars_for_stop(
+        let closed = match chan_server::sweep_orphaned_sidecars_for_stop(
             &chan_home_for_epoch,
             None,
             target_sidecar_epoch,
@@ -403,9 +300,26 @@ pub(crate) async fn run_launchd_restart_child(
         .context(
             "chan devserver: could not confirm orphaned sidecar terminals closed \
              before cold restart",
-        )?;
+        ) {
+            Ok(closed) => closed,
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged_plist);
+                return Err(err);
+            }
+        };
         if closed > 0 {
             eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s).");
+        }
+        if staged_plist.exists() {
+            std::fs::rename(&staged_plist, &plist).with_context(|| {
+                format!(
+                    "promoting staged plist {} -> {}",
+                    staged_plist.display(),
+                    plist.display()
+                )
+            })?;
+        } else if !plist.exists() {
+            write_devserver_launch_agent(addr)?;
         }
         drop(writer);
         launchctl(&["enable", service.as_str()]).await?;
@@ -419,11 +333,140 @@ pub(crate) async fn run_launchd_restart_child(
             );
         }
         wait_until_launchd_healthy(uid, addr, Duration::from_secs(10)).await?;
-    } else {
-        activate_launch_agent(writer, uid, &plist, addr).await?;
     }
     eprintln!("chan devserver: reloaded the launchd agent {DEVSERVER_LAUNCHD_LABEL}.");
     Ok(())
+}
+
+/// Bounded pre-`bootout` gate for warm launchd restarts (`!kill_sessions`).
+///
+/// Loops `probe_activity` until `LaunchdActivity::Inactive` (or a legacy
+/// `v0.140.0` daemon returning `LegacyUnsupported`), trying warm POST first on
+/// every running PID (including any `KeepAlive` respawn) and only escalating
+/// to a verified `launchctl kill SIGKILL` + departure check when `force` is
+/// set. Fails closed with no `bootout` or plist promotion on `Indeterminate`,
+/// `Active(None)`, failed kill/departure, or exhausted respawn rounds.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_launchd_inactive_before_bootout<PF, PFut, SF, SFut, WF, WFut, KF, KFut>(
+    service: &str,
+    old_addr: Option<SocketAddr>,
+    force: bool,
+    mut probe_activity: PF,
+    mut request_warm_shutdown: SF,
+    mut wait_warm_exit: WF,
+    mut run_kill: KF,
+    warm_exit_timeout: Duration,
+    depart_timeout: Duration,
+    max_rounds: usize,
+) -> Result<()>
+where
+    PF: FnMut() -> PFut,
+    PFut: std::future::Future<Output = LaunchdActivity>,
+    SF: FnMut(SocketAddr) -> SFut,
+    SFut: std::future::Future<Output = ShutdownRequestOutcome>,
+    WF: FnMut(SocketAddr, Duration) -> WFut,
+    WFut: std::future::Future<Output = bool>,
+    KF: FnMut() -> KFut,
+    KFut: std::future::Future<Output = Result<std::process::Output>>,
+{
+    for round in 0..max_rounds.max(1) {
+        match probe_activity().await {
+            LaunchdActivity::Inactive => return Ok(()),
+            LaunchdActivity::Indeterminate(reason) => {
+                anyhow::bail!(
+                    "chan devserver: could not verify launchd agent state before bootout \
+                     ({reason}); refusing to fall through to destructive bootout so live \
+                     terminal sessions stay intact"
+                );
+            }
+            LaunchdActivity::Active(None) => {
+                anyhow::bail!(
+                    "chan devserver: launchd agent is active without a reported PID; \
+                     refusing to fall through to destructive bootout so live terminal \
+                     sessions stay intact"
+                );
+            }
+            LaunchdActivity::Active(Some(pid)) => {
+                if let Some(a) = old_addr {
+                    match request_warm_shutdown(a).await {
+                        ShutdownRequestOutcome::Accepted => {
+                            let timeout = if round == 0 {
+                                warm_exit_timeout
+                            } else {
+                                depart_timeout
+                            };
+                            if wait_warm_exit(a, timeout).await {
+                                continue;
+                            }
+                            if !force {
+                                anyhow::bail!(
+                                    "chan devserver: launchd agent (pid {pid}) on {a} \
+                                     acknowledged warm shutdown but did not exit within {}s; \
+                                     live terminal sessions were left untouched. Retry with \
+                                     --force for a crash-grade bounce or --kill-sessions to \
+                                     close terminals.",
+                                    timeout.as_secs()
+                                );
+                            }
+                            eprintln!(
+                                "chan devserver: launchd agent (pid {pid}) on {a} did not \
+                                 exit after warm shutdown; proceeding with --force crash-grade \
+                                 takeover."
+                            );
+                        }
+                        ShutdownRequestOutcome::LegacyUnsupported => {
+                            eprintln!(
+                                "chan devserver: launchd agent on {a} predates graceful \
+                                 shutdown endpoint; reloading via launchctl bootout."
+                            );
+                            return Ok(());
+                        }
+                        ShutdownRequestOutcome::Failed(reason) if !force => {
+                            anyhow::bail!(
+                                "chan devserver: could not confirm warm shutdown with the \
+                                 launchd agent (pid {pid}) on {a}: {reason}. Live terminal \
+                                 sessions were left untouched; retry with --force for a \
+                                 crash-grade bounce or --kill-sessions to close terminals."
+                            );
+                        }
+                        ShutdownRequestOutcome::Failed(reason) => {
+                            eprintln!(
+                                "chan devserver: warm shutdown probe to {a} (pid {pid}) \
+                                 failed ({reason}); proceeding with --force crash-grade \
+                                 takeover."
+                            );
+                        }
+                    }
+                } else if !force {
+                    anyhow::bail!(
+                        "chan devserver: launchd agent (pid {pid}) is running but its \
+                         previously bound address could not be read; live terminal sessions \
+                         were left untouched. Retry with --force for a crash-grade bounce or \
+                         --kill-sessions to close terminals."
+                    );
+                } else {
+                    eprintln!(
+                        "chan devserver: launchd agent address unknown (pid {pid}); \
+                         proceeding with --force crash-grade takeover."
+                    );
+                }
+
+                ensure_force_kill_before_bootout(
+                    service,
+                    Some(pid),
+                    &mut run_kill,
+                    &mut probe_activity,
+                    depart_timeout,
+                )
+                .await?;
+            }
+        }
+    }
+    anyhow::bail!(
+        "chan devserver: launchd agent kept respawning across {} check(s); refusing to fall \
+         through to destructive bootout so live terminal sessions stay intact",
+        max_rounds.max(1)
+    )
 }
 
 /// Deliver `SIGKILL` to the launchd service and verify the original process
@@ -573,10 +616,28 @@ pub(super) async fn restart_devserver_under_launchd(
     Ok(())
 }
 
-/// `chan devserver stop --service=launchd`: bootout the agent (sending
-/// `SIGTERM` so the devserver drains live and pending sidecars server-side
-/// even when `stop` is run from inside a hosted terminal), wait for full
-/// unload, disable it so launchd does not re-bootstrap at login, and run the
+/// Disable the launchd service BEFORE calling `bootout` so a caller running
+/// `chan devserver stop` from inside a hosted terminal cannot be killed by
+/// `bootout`'s `SIGTERM` while leaving the agent enabled for next login.
+async fn run_launchd_disable_and_bootout<F, Fut>(
+    service: &str,
+    mut run_cmd: F,
+) -> Result<std::process::Output>
+where
+    F: FnMut(&'static str, String) -> Fut,
+    Fut: std::future::Future<Output = Result<std::process::Output>>,
+{
+    // Persist the disable first so RunAtLoad does not relaunch it at login even
+    // if `bootout` terminates a hosted-terminal caller. Best-effort: a no-op
+    // when never enabled, and must not block `bootout`.
+    let _ = run_cmd("disable", service.to_string()).await;
+    run_cmd("bootout", service.to_string()).await
+}
+
+/// `chan devserver stop --service=launchd`: disable the agent first (so even a
+/// hosted-terminal caller killed during `bootout` never leaves the agent
+/// enabled), bootout the agent (sending `SIGTERM` so the devserver drains live
+/// and pending sidecars server-side), wait for full unload, and run the
 /// serialized fallback sidecar sweep to verify zero shims survive.
 /// Idempotent: `bootout` errors when nothing is loaded, which we report as
 /// already-stopped; `disable` is best-effort. The plist stays on disk, so
@@ -588,7 +649,10 @@ pub(super) async fn stop_devserver_under_launchd() -> Result<()> {
     let target_sidecar_epoch = chan_server::read_sidecar_owner_epoch(&chan_home);
     let activity = probe_launchd_activity(uid).await;
     let was_active = !matches!(activity, LaunchdActivity::Inactive);
-    let output = run_tool("launchctl", &["bootout", service.as_str()]).await?;
+    let output = run_launchd_disable_and_bootout(service.as_str(), |verb, svc| async move {
+        run_tool("launchctl", &[verb, svc.as_str()]).await
+    })
+    .await?;
     let bootout_stderr = String::from_utf8_lossy(&output.stderr);
     let bootout_not_loaded =
         !output.status.success() && launchd_service_absent(output.status.code(), &bootout_stderr);
@@ -609,9 +673,6 @@ pub(super) async fn stop_devserver_under_launchd() -> Result<()> {
             recent_launchd_log().await
         );
     }
-    // Persist the disable so RunAtLoad does not relaunch it at login. Best-effort:
-    // a no-op when it was never enabled, and it must not fail the stop.
-    let _ = run_tool("launchctl", &["disable", service.as_str()]).await;
     let closed =
         chan_server::sweep_orphaned_sidecars_for_stop(&chan_home, None, target_sidecar_epoch)
             .await
@@ -949,5 +1010,138 @@ mod tests {
         )
         .await
         .expect("already-absent service clears gate");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_restart_respawn_loop_refuses_failed_second_kill_indeterminate_and_active_none() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let addr: SocketAddr = "127.0.0.1:18799".parse().unwrap();
+
+        // 1. First SIGKILL succeeds, KeepAlive respawns a fresh PID, and the
+        //    second SIGKILL fails -> must refuse before bootout.
+        let probe_seq = AtomicUsize::new(0);
+        let kill_seq = AtomicUsize::new(0);
+        let err = ensure_launchd_inactive_before_bootout(
+            "gui/501/app.chan.devserver",
+            Some(addr),
+            true,
+            || {
+                let n = probe_seq.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0 => LaunchdActivity::Active(Some(999_991)),
+                        1 => LaunchdActivity::Active(Some(999_992)),
+                        _ => LaunchdActivity::Active(Some(999_992)),
+                    }
+                }
+            },
+            |_| async { ShutdownRequestOutcome::Failed("timed out".into()) },
+            |_, _| async { false },
+            || {
+                let n = kill_seq.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(std::process::Output {
+                            status: std::process::ExitStatus::from_raw(0),
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        })
+                    } else {
+                        Ok(std::process::Output {
+                            status: std::process::ExitStatus::from_raw(1 << 8),
+                            stdout: Vec::new(),
+                            stderr: b"Operation not permitted\n".to_vec(),
+                        })
+                    }
+                }
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            4,
+        )
+        .await
+        .expect_err("failed second SIGKILL on KeepAlive respawn must refuse");
+        assert!(err.to_string().contains("refusing to fall through"));
+
+        // 2. Indeterminate probe refuses even with --force.
+        let err_ind = ensure_launchd_inactive_before_bootout(
+            "gui/501/app.chan.devserver",
+            Some(addr),
+            true,
+            || async { LaunchdActivity::Indeterminate("launchctl timeout".into()) },
+            |_| async { ShutdownRequestOutcome::Accepted },
+            |_, _| async { true },
+            || async {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            4,
+        )
+        .await
+        .expect_err("Indeterminate probe must fail closed before bootout");
+        assert!(err_ind.to_string().contains("refusing to fall through"));
+
+        // 3. Active(None) refuses even with --force.
+        let err_none = ensure_launchd_inactive_before_bootout(
+            "gui/501/app.chan.devserver",
+            Some(addr),
+            true,
+            || async { LaunchdActivity::Active(None) },
+            |_| async { ShutdownRequestOutcome::Accepted },
+            |_, _| async { true },
+            || async {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            4,
+        )
+        .await
+        .expect_err("Active(None) must fail closed before bootout");
+        assert!(err_none.to_string().contains("without a reported PID"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launchd_stop_runs_disable_before_bootout() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::{Arc, Mutex};
+
+        let calls: Arc<Mutex<Vec<(&'static str, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let output =
+            run_launchd_disable_and_bootout("gui/501/app.chan.devserver", move |verb, svc| {
+                let recorded = recorded.clone();
+                async move {
+                    recorded.lock().unwrap().push((verb, svc));
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("disable", "gui/501/app.chan.devserver".to_string()),
+                ("bootout", "gui/501/app.chan.devserver".to_string()),
+            ]
+        );
     }
 }

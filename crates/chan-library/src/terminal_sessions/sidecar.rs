@@ -235,8 +235,10 @@ pub trait SidecarLauncher: Send + Sync + std::fmt::Debug + 'static {
     /// cannot erase lingering sidecars before teardown completes.
     fn on_session_closing(&self, _record: SidecarSessionRecord) {}
     fn on_session_closed(&self, incarnation: &str);
-    /// Best-effort incarnation-pinned close for an unexpectedly disconnected
-    /// live shim so its child shell is not left orphaned.
+    /// Best-effort incarnation-pinned close invoked on explicit close or
+    /// shutdown after an unexpected disconnect (when the controller pump is
+    /// gone) and on failed spawn cleanup, never automatically on a transient
+    /// disconnect.
     fn close_orphaned_endpoint(&self, endpoint: &str, incarnation: &str);
 }
 
@@ -249,22 +251,43 @@ pub struct SidecarSessionImport {
     pub sealed_manifest: bool,
 }
 
+/// Classification of a skipped sidecar restore entry so callers never infer
+/// permanency from free-form reason substrings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarSkipKind {
+    /// Permanently unrecoverable (window deleted or closed, invalid identity,
+    /// foreign library, host reboot, or duplicate live session ID): safe to
+    /// prune a dangling standalone terminal window.
+    Permanent,
+    /// Transient or recoverable (session cap, registry draining, live tab
+    /// name collision, unmounted tenant or runtime-dir mismatch, attach or
+    /// replay error): keep the standalone window and manifest record intact
+    /// for a later boot.
+    Transient,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarSkippedSession {
     pub tenant_prefix: String,
     pub session_id: String,
     pub window_id: Option<String>,
     pub incarnation: String,
+    pub kind: SidecarSkipKind,
     pub reason: String,
 }
 
 impl SidecarSkippedSession {
-    pub fn from_record(record: &SidecarSessionRecord, reason: impl Into<String>) -> Self {
+    pub fn from_record(
+        record: &SidecarSessionRecord,
+        kind: SidecarSkipKind,
+        reason: impl Into<String>,
+    ) -> Self {
         Self {
             tenant_prefix: record.meta.tenant_prefix.clone(),
             session_id: record.meta.session_id.clone(),
             window_id: record.meta.window_id.clone(),
             incarnation: record.incarnation.clone(),
+            kind,
             reason: reason.into(),
         }
     }
@@ -278,7 +301,12 @@ pub struct SidecarRestoreReport {
 }
 
 impl SidecarRestoreReport {
-    pub fn skip_record(&mut self, record: &SidecarSessionRecord, reason: impl Into<String>) {
+    pub fn skip_record(
+        &mut self,
+        record: &SidecarSessionRecord,
+        kind: SidecarSkipKind,
+        reason: impl Into<String>,
+    ) {
         let reason = reason.into();
         let session_id = if record.meta.session_id.is_empty() {
             "<missing>"
@@ -287,7 +315,7 @@ impl SidecarRestoreReport {
         };
         self.skipped.push(format!("session {session_id}: {reason}"));
         self.skipped_sessions
-            .push(SidecarSkippedSession::from_record(record, reason));
+            .push(SidecarSkippedSession::from_record(record, kind, reason));
     }
 }
 

@@ -3644,7 +3644,11 @@ impl WorkspaceHost {
         let mut report = SidecarRestoreReport::default();
         let Some(registry) = self.window_registry() else {
             for import in imports {
-                report.skip_record(&import.record, "window registry not installed");
+                report.skip_record(
+                    &import.record,
+                    crate::terminal_sessions::SidecarSkipKind::Transient,
+                    "window registry not installed",
+                );
             }
             return report;
         };
@@ -3657,12 +3661,17 @@ impl WorkspaceHost {
             HashMap::new();
         for import in imports {
             let Some(window_id) = import.record.meta.window_id.as_deref() else {
-                report.skip_record(&import.record, "missing window id");
+                report.skip_record(
+                    &import.record,
+                    crate::terminal_sessions::SidecarSkipKind::Permanent,
+                    "missing window id",
+                );
                 continue;
             };
             let Some(row) = rows.get(window_id) else {
                 report.skip_record(
                     &import.record,
+                    crate::terminal_sessions::SidecarSkipKind::Permanent,
                     format!("window {window_id} is no longer persisted"),
                 );
                 continue;
@@ -3674,7 +3683,11 @@ impl WorkspaceHost {
         }
         let Ok(workspaces) = self.workspaces.read() else {
             for (_, import) in by_prefix.into_values().flatten() {
-                report.skip_record(&import.record, "workspace host lock poisoned");
+                report.skip_record(
+                    &import.record,
+                    crate::terminal_sessions::SidecarSkipKind::Transient,
+                    "workspace host lock poisoned",
+                );
             }
             return report;
         };
@@ -3708,7 +3721,11 @@ impl WorkspaceHost {
                         "tenant prefix {} is not mounted and its window {} {why}",
                         import.record.meta.tenant_prefix, row.window_id
                     );
-                    report.skip_record(&import.record, reason);
+                    report.skip_record(
+                        &import.record,
+                        crate::terminal_sessions::SidecarSkipKind::Transient,
+                        reason,
+                    );
                 }
             }
         }
@@ -22711,6 +22728,7 @@ pub(crate) mod tests {
             session_id: "missing-tab".into(),
             window_id: Some(win_id.clone()),
             incarnation: "0000000000000001".into(),
+            kind: crate::terminal_sessions::SidecarSkipKind::Permanent,
             reason: "dead shim".into(),
         }];
 

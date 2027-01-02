@@ -242,8 +242,10 @@ fn endpoint_for_incarnation(_preferred_dir: &Path, _incarnation: &str) -> Result
 }
 
 /// Enumerate candidate live sidecar endpoints under `runtime_dir` (and Unix
-/// fallback dir) for startup orphan discovery and wedged-daemon `stop` sweeps.
-pub fn enumerate_live_endpoints(runtime_dir: &Path) -> Vec<String> {
+/// fallback dir), returning an explicit error when the OS endpoint namespace
+/// cannot be listed (for example Windows `\\.\pipe\` enumeration or user SID
+/// lookup failure) so stop sweeps and upgrade scans fail closed.
+pub(crate) fn try_enumerate_live_endpoints(runtime_dir: &Path) -> Result<Vec<String>> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -261,8 +263,14 @@ pub fn enumerate_live_endpoints(runtime_dir: &Path) -> Vec<String> {
         }
         let mut out = Vec::new();
         for dir in dirs {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("reading sidecar runtime directory {}", dir.display())
+                    });
+                }
             };
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -276,18 +284,16 @@ pub fn enumerate_live_endpoints(runtime_dir: &Path) -> Vec<String> {
         }
         out.sort();
         out.dedup();
-        out
+        Ok(out)
     }
     #[cfg(windows)]
     {
         let _ = runtime_dir;
-        let Ok(sid_hash) = windows_user_sid_hash() else {
-            return Vec::new();
-        };
+        let sid_hash = windows_user_sid_hash()
+            .context("computing current user SID hash for Windows sidecar pipe scan")?;
         let prefix = format!("chan-pty-{sid_hash}-");
-        let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") else {
-            return Vec::new();
-        };
+        let entries = std::fs::read_dir(r"\\.\pipe\")
+            .context(r"enumerating Windows named pipes under \\.\pipe\")?;
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -299,13 +305,19 @@ pub fn enumerate_live_endpoints(runtime_dir: &Path) -> Vec<String> {
         }
         out.sort();
         out.dedup();
-        out
+        Ok(out)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = runtime_dir;
-        Vec::new()
+        Ok(Vec::new())
     }
+}
+
+/// Best-effort wrapper over `try_enumerate_live_endpoints` for callers that
+/// only need a non-failing candidate list.
+pub fn enumerate_live_endpoints(runtime_dir: &Path) -> Vec<String> {
+    try_enumerate_live_endpoints(runtime_dir).unwrap_or_default()
 }
 
 /// Neutral working directory for `__pty-shim` so it never holds `CHAN_HOME` or
@@ -603,6 +615,11 @@ impl PtyWriteQueue {
             return false;
         }
         true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.budget.jobs.load(Ordering::Acquire) == 0
+            && self.budget.bytes.load(Ordering::Acquire) == 0
     }
 }
 
@@ -1494,11 +1511,15 @@ impl ShimRuntime {
                             );
                             match rx.await {
                                 Ok(Some(exit)) => {
-                                    let _ = write_accepted_frame(
+                                    let ok = write_accepted_frame(
                                         &mut stream,
                                         &SidecarFrame::Exit(exit),
                                     )
-                                    .await;
+                                    .await
+                                    .is_ok();
+                                    if ok {
+                                        finish_windows_clean_terminal_stream(stream).await;
+                                    }
                                     break;
                                 }
                                 _ => {
@@ -1507,7 +1528,7 @@ impl ShimRuntime {
                                     // active controller so the shim cannot
                                     // outlive its TTL unboundedly.
                                     detached_since = Some(Instant::now());
-                                    let _ = write_accepted_frame(
+                                    let ok = write_accepted_frame(
                                         &mut stream,
                                         &SidecarFrame::Error {
                                             code: ERR_CLOSE_TIMEOUT,
@@ -1515,7 +1536,11 @@ impl ShimRuntime {
                                                 .into(),
                                         },
                                     )
-                                    .await;
+                                    .await
+                                    .is_ok();
+                                    if ok {
+                                        finish_windows_clean_terminal_stream(stream).await;
+                                    }
                                 }
                             }
                         }
@@ -1764,6 +1789,23 @@ async fn drain_windows_pipe_until_client_close(
     }
 }
 
+async fn finish_windows_clean_terminal_stream(stream: AcceptedStream) {
+    #[cfg(windows)]
+    {
+        let AcceptedStream::Windows(mut pipe) = stream;
+        let _ = tokio::time::timeout(
+            WINDOWS_CLEAN_PIPE_DRAIN_WAIT,
+            drain_windows_pipe_until_client_close(&mut pipe),
+        )
+        .await;
+        drop(pipe);
+    }
+    #[cfg(not(windows))]
+    {
+        drop(stream);
+    }
+}
+
 async fn run_attached_controller(stream: AcceptedStream, ctx: ControllerTaskCtx) {
     let done_tx = ctx.done_tx.clone();
     let shutdown_tx = ctx.shutdown_tx.clone();
@@ -1888,6 +1930,11 @@ where
 
     let read_fut = async move {
         let mut frame_reader = FrameReader::new();
+        // Once a data write hits the backlog ceiling, reject any further
+        // pipelined Input / InputSequence frames until the queue drains empty
+        // so chunked pastes or sequences can never develop missing middle
+        // chunks or execute a trailing Enter after an earlier refusal.
+        let mut input_backlog_rejected = false;
         loop {
             let incoming = tokio::select! {
                 biased;
@@ -1896,17 +1943,30 @@ where
             };
             match incoming {
                 Ok(SidecarFrame::Input(data)) => {
+                    if input_backlog_rejected && !read_write_tx.is_empty() {
+                        let _ = input_err_tx
+                            .send("terminal input backlog full; retry after child reads".into());
+                        continue;
+                    }
+                    input_backlog_rejected = false;
                     read_state
                         .lock()
                         .expect("shim state poisoned")
                         .dsr
                         .observe_input(&data, Instant::now());
                     if !read_write_tx.enqueue(epoch, PtyWriteJob::Input(data)) {
+                        input_backlog_rejected = true;
                         let _ = input_err_tx
                             .send("terminal input backlog full; retry after child reads".into());
                     }
                 }
                 Ok(SidecarFrame::InputSequence { gap_ms, parts }) => {
+                    if input_backlog_rejected && !read_write_tx.is_empty() {
+                        let _ = input_err_tx
+                            .send("terminal input backlog full; retry after child reads".into());
+                        continue;
+                    }
+                    input_backlog_rejected = false;
                     {
                         let now = Instant::now();
                         let mut guard = read_state.lock().expect("shim state poisoned");
@@ -1915,6 +1975,7 @@ where
                         }
                     }
                     if !read_write_tx.enqueue(epoch, PtyWriteJob::InputSequence { gap_ms, parts }) {
+                        input_backlog_rejected = true;
                         let _ = input_err_tx
                             .send("terminal input backlog full; retry after child reads".into());
                     }
@@ -2405,29 +2466,42 @@ pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
 
     #[cfg(windows)]
     {
+        struct KillWindowsChildOnDrop(Option<chan_workspace::daemon_lock::DetachedPipedChild>);
+        impl Drop for KillWindowsChildOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    child.kill_and_wait();
+                }
+            }
+        }
+
         let mut env_remove: Vec<&str> =
             Vec::with_capacity(CHAN_SPAWN_ENV_KEYS.len() + EXTRA_SCRUB.len());
         env_remove.extend_from_slice(&CHAN_SPAWN_ENV_KEYS);
         env_remove.extend_from_slice(EXTRA_SCRUB);
-        let mut child = chan_workspace::daemon_lock::spawn_detached_piped_stdio_only(
+        let child = chan_workspace::daemon_lock::spawn_detached_piped_stdio_only(
             exe,
             &[std::ffi::OsStr::new(PTY_SHIM_SUBCOMMAND)],
             &neutral_shim_cwd(),
             &env_remove,
         )
         .with_context(|| format!("spawning `{}` {PTY_SHIM_SUBCOMMAND}", exe.display()))?;
+        let mut guard = KillWindowsChildOnDrop(Some(child));
 
         {
-            let mut stdin = child.stdin.take().context("taking __pty-shim stdin pipe")?;
-            if let Err(err) = write_bootstrap_json(&mut stdin, spec) {
-                child.kill_and_wait();
-                return Err(err).context("writing SpawnSpec to __pty-shim stdin");
-            }
+            let mut stdin = guard
+                .0
+                .as_mut()
+                .and_then(|c| c.stdin.take())
+                .context("taking __pty-shim stdin pipe")?;
+            write_bootstrap_json(&mut stdin, spec)
+                .context("writing SpawnSpec to __pty-shim stdin")?;
         }
 
-        let mut stdout = child
-            .stdout
-            .take()
+        let mut stdout = guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stdout.take())
             .context("taking __pty-shim stdout pipe")?;
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<ShimReady>>(1);
         std::thread::Builder::new()
@@ -2441,26 +2515,28 @@ pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
         let ready = match ready_rx.recv_timeout(SHIM_READY_TIMEOUT) {
             Ok(Ok(ready)) => ready,
             Ok(Err(err)) => {
-                child.kill_and_wait();
                 return Err(err)
                     .context("reading ShimReady acknowledgement from __pty-shim stdout");
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                child.kill_and_wait();
                 bail!(
                     "timed out after {}s waiting for __pty-shim readiness acknowledgement",
                     SHIM_READY_TIMEOUT.as_secs()
                 );
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                child.kill_and_wait();
                 bail!("__pty-shim readiness reader terminated unexpectedly");
             }
         };
         match ready {
-            ShimReady::Ok { .. } => Ok(ready),
+            ShimReady::Ok { .. } => {
+                let _ = guard.0.take();
+                Ok(ready)
+            }
             ShimReady::Err { message } => {
-                child.wait();
+                if let Some(mut child) = guard.0.take() {
+                    child.wait();
+                }
                 bail!("__pty-shim startup failed: {message}");
             }
         }
@@ -2468,6 +2544,16 @@ pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
 
     #[cfg(not(windows))]
     {
+        struct KillChildOnDrop(Option<std::process::Child>);
+        impl Drop for KillChildOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
         let mut cmd = Command::new(exe);
         cmd.arg(PTY_SHIM_SUBCOMMAND)
             .current_dir(neutral_shim_cwd())
@@ -2480,21 +2566,24 @@ pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
             cmd.env_remove(key);
         }
 
-        let mut child = chan_workspace::daemon_lock::spawn_without_inheriting_stdio(&mut cmd)
+        let child = chan_workspace::daemon_lock::spawn_without_inheriting_stdio(&mut cmd)
             .with_context(|| format!("spawning `{}` {PTY_SHIM_SUBCOMMAND}", exe.display()))?;
+        let mut guard = KillChildOnDrop(Some(child));
 
         {
-            let mut stdin = child.stdin.take().context("taking __pty-shim stdin pipe")?;
-            if let Err(err) = write_bootstrap_json(&mut stdin, spec) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err).context("writing SpawnSpec to __pty-shim stdin");
-            }
+            let mut stdin = guard
+                .0
+                .as_mut()
+                .and_then(|c| c.stdin.take())
+                .context("taking __pty-shim stdin pipe")?;
+            write_bootstrap_json(&mut stdin, spec)
+                .context("writing SpawnSpec to __pty-shim stdin")?;
         }
 
-        let mut stdout = child
-            .stdout
-            .take()
+        let mut stdout = guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stdout.take())
             .context("taking __pty-shim stdout pipe")?;
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<ShimReady>>(1);
         std::thread::Builder::new()
@@ -2508,22 +2597,16 @@ pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
         let ready = match ready_rx.recv_timeout(SHIM_READY_TIMEOUT) {
             Ok(Ok(ready)) => ready,
             Ok(Err(err)) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err(err)
                     .context("reading ShimReady acknowledgement from __pty-shim stdout");
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 bail!(
                     "timed out after {}s waiting for __pty-shim readiness acknowledgement",
                     SHIM_READY_TIMEOUT.as_secs()
                 );
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 bail!("__pty-shim readiness reader terminated unexpectedly");
             }
         };
@@ -2533,12 +2616,18 @@ pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
         // when the parent exits and init/subreaper inherits them).
         match ready {
             ShimReady::Ok { .. } => {
-                #[cfg(unix)]
-                reap_detached_shim_child(child);
+                if let Some(child) = guard.0.take() {
+                    #[cfg(unix)]
+                    reap_detached_shim_child(child);
+                    #[cfg(not(unix))]
+                    let _ = child;
+                }
                 Ok(ready)
             }
             ShimReady::Err { message } => {
-                let _ = child.wait();
+                if let Some(mut child) = guard.0.take() {
+                    let _ = child.wait();
+                }
                 bail!("__pty-shim startup failed: {message}");
             }
         }
@@ -2938,12 +3027,16 @@ async fn pump_client_stream<R, W>(
         Arc::new(Mutex::new(None));
     let pending_close: Arc<Mutex<Option<std::sync::mpsc::SyncSender<Option<ShimExit>>>>> =
         Arc::new(Mutex::new(None));
+    // Incremented whenever the shim returns ERR_INPUT_QUEUE_FULL so an in-flight
+    // chunked paste or oversized InputSequence aborts remaining parts/Enter.
+    let input_reject_gen = Arc::new(AtomicU64::new(0));
     // Latched stop flag so a stop fired while the sibling future is mid-write
     // can never be missed and strand `tokio::join!`.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 
     let read_detach = pending_detach.clone();
     let read_close = pending_close.clone();
+    let read_reject_gen = input_reject_gen.clone();
     let read_stop_tx = stop_tx.clone();
     let mut read_stop_rx = stop_rx.clone();
     let read_event_tx = event_tx.clone();
@@ -2951,6 +3044,7 @@ async fn pump_client_stream<R, W>(
         let mut frame_reader = FrameReader::new();
         let mut vt_tracker = VtModeTracker::new();
         let mut pending_lap: Option<u64> = None;
+        let mut pending_meta: Option<(Option<u32>, Option<bool>)> = None;
 
         async fn flush_pending_lap(
             pending_lap: &mut Option<u64>,
@@ -2990,13 +3084,67 @@ async fn pump_client_stream<R, W>(
             }
         }
 
+        async fn flush_pending_meta(
+            pending_meta: &mut Option<(Option<u32>, Option<bool>)>,
+            event_tx: &tokio::sync::mpsc::Sender<SidecarEvent>,
+            stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+            blocking: bool,
+        ) -> bool {
+            let Some((fg_pgrp, echo)) = *pending_meta else {
+                return true;
+            };
+            let ev = SidecarEvent::PtyMeta { fg_pgrp, echo };
+            if blocking {
+                let ok = tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|v| *v) => false,
+                    res = event_tx.send(ev) => res.is_ok(),
+                };
+                if ok {
+                    *pending_meta = None;
+                }
+                ok
+            } else {
+                match event_tx.try_send(ev) {
+                    Ok(()) => {
+                        *pending_meta = None;
+                        true
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+                }
+            }
+        }
+
         loop {
             if *read_stop_rx.borrow() {
                 break;
             }
+            let has_pending = pending_lap.is_some() || pending_meta.is_some();
             let frame = tokio::select! {
                 biased;
                 _ = read_stop_rx.wait_for(|v| *v) => break,
+                permit = read_event_tx.reserve(), if has_pending => {
+                    match permit {
+                        Ok(permit) => {
+                            if let Some(pty_seq_end) = pending_lap.take() {
+                                permit.send(SidecarEvent::Lapped {
+                                    pty_seq_end,
+                                    alt_screen: vt_tracker.alt_screen(),
+                                    private_modes: vt_tracker.private_modes(),
+                                    vt_tail: vt_tracker.pending_bytes(),
+                                });
+                            } else if let Some((fg_pgrp, echo)) = pending_meta.take() {
+                                permit.send(SidecarEvent::PtyMeta { fg_pgrp, echo });
+                            }
+                            continue;
+                        }
+                        Err(_) => {
+                            let _ = read_stop_tx.send(true);
+                            break;
+                        }
+                    }
+                }
                 res = frame_reader.read_frame(&mut reader) => res,
             };
             match frame {
@@ -3065,6 +3213,18 @@ async fn pump_client_stream<R, W>(
                         }
                         continue;
                     }
+                    if pending_meta.is_some()
+                        && !flush_pending_meta(
+                            &mut pending_meta,
+                            &read_event_tx,
+                            &mut read_stop_rx,
+                            false,
+                        )
+                        .await
+                    {
+                        let _ = read_stop_tx.send(true);
+                        break;
+                    }
                     let ev = SidecarEvent::Output {
                         pty_seq_start,
                         bytes,
@@ -3092,6 +3252,7 @@ async fn pump_client_stream<R, W>(
                     }
                 }
                 Ok(SidecarFrame::PtyMeta { fg_pgrp, echo }) => {
+                    pending_meta = Some((fg_pgrp, echo));
                     if !flush_pending_lap(
                         &mut pending_lap,
                         &vt_tracker,
@@ -3104,7 +3265,18 @@ async fn pump_client_stream<R, W>(
                         let _ = read_stop_tx.send(true);
                         break;
                     }
-                    let _ = read_event_tx.try_send(SidecarEvent::PtyMeta { fg_pgrp, echo });
+                    if pending_lap.is_none()
+                        && !flush_pending_meta(
+                            &mut pending_meta,
+                            &read_event_tx,
+                            &mut read_stop_rx,
+                            false,
+                        )
+                        .await
+                    {
+                        let _ = read_stop_tx.send(true);
+                        break;
+                    }
                 }
                 Ok(SidecarFrame::ResizeAck {
                     rows,
@@ -3136,6 +3308,13 @@ async fn pump_client_stream<R, W>(
                         true,
                     )
                     .await;
+                    let _ = flush_pending_meta(
+                        &mut pending_meta,
+                        &read_event_tx,
+                        &mut read_stop_rx,
+                        true,
+                    )
+                    .await;
                     if let Some(ack) = read_detach.lock().expect("detach lock poisoned").take() {
                         let _ = ack.send(true);
                     }
@@ -3147,6 +3326,13 @@ async fn pump_client_stream<R, W>(
                     let _ = flush_pending_lap(
                         &mut pending_lap,
                         &vt_tracker,
+                        &read_event_tx,
+                        &mut read_stop_rx,
+                        true,
+                    )
+                    .await;
+                    let _ = flush_pending_meta(
+                        &mut pending_meta,
                         &read_event_tx,
                         &mut read_stop_rx,
                         true,
@@ -3207,6 +3393,7 @@ async fn pump_client_stream<R, W>(
                     } else if code == ERR_RESIZE_FAILED {
                         let _ = read_event_tx.send(SidecarEvent::ResizeError(message)).await;
                     } else if code == ERR_INPUT_QUEUE_FULL {
+                        read_reject_gen.fetch_add(1, Ordering::Release);
                         let _ = read_event_tx
                             .send(SidecarEvent::InputRejected(message))
                             .await;
@@ -3247,9 +3434,19 @@ async fn pump_client_stream<R, W>(
 
     let write_detach = pending_detach.clone();
     let write_close = pending_close.clone();
+    let write_reject_gen = input_reject_gen;
     let write_stop_tx = stop_tx.clone();
     let mut write_stop_rx = stop_rx;
     let write_fut = async move {
+        enum WriteStep {
+            Frame(SidecarFrame),
+            Gap(Duration),
+        }
+
+        async fn wait_stop_flag(rx: &mut tokio::sync::watch::Receiver<bool>) {
+            let _ = rx.wait_for(|v| *v).await;
+        }
+
         let mut cmd_closed = false;
         let mut ctrl_closed = false;
         loop {
@@ -3259,25 +3456,30 @@ async fn pump_client_stream<R, W>(
             }
             // Priority biased select: Close / Detach / UpdateMeta always jump
             // ahead of queued data-plane Input frames.
-            let frames: Vec<SidecarFrame> = tokio::select! {
+            let (steps, track_rejection): (Vec<WriteStep>, bool) = tokio::select! {
                 biased;
-                _ = write_stop_rx.wait_for(|v| *v) => break,
+                _ = wait_stop_flag(&mut write_stop_rx) => break,
                 maybe_ctrl = ctrl_rx.recv(), if !ctrl_closed => {
                     let Some(ctrl) = maybe_ctrl else {
                         ctrl_closed = true;
                         continue;
                     };
-                    vec![match ctrl {
-                        SidecarControl::UpdateMeta(meta_json) => SidecarFrame::UpdateMeta(meta_json),
-                        SidecarControl::Detach(ack) => {
-                            *write_detach.lock().expect("detach lock poisoned") = Some(ack);
-                            SidecarFrame::Detach
-                        }
-                        SidecarControl::Close { grace_ms, done } => {
-                            *write_close.lock().expect("close lock poisoned") = Some(done);
-                            SidecarFrame::Close { grace_ms }
-                        }
-                    }]
+                    (
+                        vec![WriteStep::Frame(match ctrl {
+                            SidecarControl::UpdateMeta(meta_json) => {
+                                SidecarFrame::UpdateMeta(meta_json)
+                            }
+                            SidecarControl::Detach(ack) => {
+                                *write_detach.lock().expect("detach lock poisoned") = Some(ack);
+                                SidecarFrame::Detach
+                            }
+                            SidecarControl::Close { grace_ms, done } => {
+                                *write_close.lock().expect("close lock poisoned") = Some(done);
+                                SidecarFrame::Close { grace_ms }
+                            }
+                        })],
+                        false,
+                    )
                 }
                 maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
                     let Some(cmd) = maybe_cmd else {
@@ -3292,60 +3494,184 @@ async fn pump_client_stream<R, W>(
                             if data.is_empty() {
                                 continue;
                             }
-                            data.chunks(MAX_DATA_CHUNK_BYTES)
-                                .map(|chunk| SidecarFrame::Input(chunk.to_vec()))
-                                .collect()
+                            let chunks: Vec<WriteStep> = data
+                                .chunks(MAX_DATA_CHUNK_BYTES)
+                                .map(|chunk| WriteStep::Frame(SidecarFrame::Input(chunk.to_vec())))
+                                .collect();
+                            let multi = chunks.len() > 1;
+                            (chunks, multi)
                         }
                         SidecarCommand::InputSequence { parts, gap } => {
-                            vec![SidecarFrame::InputSequence {
-                                gap_ms: u32::try_from(gap.as_millis()).unwrap_or(u32::MAX),
-                                parts,
-                            }]
+                            let gap_ms = u32::try_from(gap.as_millis()).unwrap_or(u32::MAX);
+                            let wire = SidecarFrame::InputSequence {
+                                gap_ms,
+                                parts: parts.clone(),
+                            };
+                            if encode_frame(&wire).is_ok() {
+                                (vec![WriteStep::Frame(wire)], false)
+                            } else {
+                                // Oversized multi-part sequence (for example
+                                // a >1 MiB paste + Enter): stream bounded
+                                // chunks with inter-part gaps and abort the
+                                // remainder (including trailing Enter) if the
+                                // shim rejects any earlier chunk.
+                                let clamped_gap = gap.min(Duration::from_secs(10));
+                                let mut steps = Vec::new();
+                                for (idx, part) in parts.into_iter().enumerate() {
+                                    if idx > 0 && !clamped_gap.is_zero() {
+                                        steps.push(WriteStep::Gap(clamped_gap));
+                                    }
+                                    for chunk in part.chunks(MAX_DATA_CHUNK_BYTES) {
+                                        steps.push(WriteStep::Frame(SidecarFrame::Input(
+                                            chunk.to_vec(),
+                                        )));
+                                    }
+                                }
+                                if steps.is_empty() {
+                                    continue;
+                                }
+                                (steps, true)
+                            }
                         }
                         SidecarCommand::ProgramStatusReply(bytes) => {
-                            vec![SidecarFrame::ProgramStatusReply(bytes)]
+                            (vec![WriteStep::Frame(SidecarFrame::ProgramStatusReply(bytes))], false)
                         }
-                        SidecarCommand::Resize(size) => vec![SidecarFrame::Resize {
-                            rows: size.rows,
-                            cols: size.cols,
-                            px_w: size.pixel_width,
-                            px_h: size.pixel_height,
-                        }],
-                        SidecarCommand::Redraw => vec![SidecarFrame::Redraw],
+                        SidecarCommand::Resize(size) => (
+                            vec![WriteStep::Frame(SidecarFrame::Resize {
+                                rows: size.rows,
+                                cols: size.cols,
+                                px_w: size.pixel_width,
+                                px_h: size.pixel_height,
+                            })],
+                            false,
+                        ),
+                        SidecarCommand::Redraw => {
+                            (vec![WriteStep::Frame(SidecarFrame::Redraw)], false)
+                        }
                     }
                 }
             };
+            let start_reject_gen = write_reject_gen.load(Ordering::Acquire);
             let mut failed_transport = false;
-            for frame in &frames {
+            let mut abort_sequence = false;
+            for step in &steps {
                 if *write_stop_rx.borrow() {
                     failed_transport = true;
                     break;
                 }
-                match write_frame_checked(&mut writer, frame).await {
-                    FrameWriteOutcome::Sent => {}
-                    FrameWriteOutcome::InvalidFrame(msg) => {
-                        // Unrepresentable frame (for example an oversized
-                        // multi-part InputSequence): report refusal cleanly
-                        // without tearing down the transport or killing the
-                        // healthy shell.
-                        let _ = event_tx.send(SidecarEvent::InputRejected(msg)).await;
-                        break;
+                if track_rejection && write_reject_gen.load(Ordering::Acquire) != start_reject_gen {
+                    break;
+                }
+                match step {
+                    WriteStep::Gap(delay) => {
+                        let sleep = tokio::time::sleep(*delay);
+                        tokio::pin!(sleep);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = wait_stop_flag(&mut write_stop_rx) => {
+                                    failed_transport = true;
+                                    break;
+                                }
+                                maybe_ctrl = ctrl_rx.recv(), if !ctrl_closed => {
+                                    if let Some(ctrl) = maybe_ctrl {
+                                        let stop_sequence =
+                                            !matches!(ctrl, SidecarControl::UpdateMeta(_));
+                                        let ctrl_frame = match ctrl {
+                                            SidecarControl::UpdateMeta(meta_json) => {
+                                                SidecarFrame::UpdateMeta(meta_json)
+                                            }
+                                            SidecarControl::Detach(ack) => {
+                                                *write_detach
+                                                    .lock()
+                                                    .expect("detach lock poisoned") = Some(ack);
+                                                SidecarFrame::Detach
+                                            }
+                                            SidecarControl::Close { grace_ms, done } => {
+                                                *write_close
+                                                    .lock()
+                                                    .expect("close lock poisoned") = Some(done);
+                                                SidecarFrame::Close { grace_ms }
+                                            }
+                                        };
+                                        match write_frame_checked(&mut writer, &ctrl_frame).await {
+                                            FrameWriteOutcome::Sent => {
+                                                if stop_sequence {
+                                                    abort_sequence = true;
+                                                    break;
+                                                }
+                                            }
+                                            FrameWriteOutcome::InvalidFrame(msg) => {
+                                                let _ = event_tx
+                                                    .send(SidecarEvent::InputRejected(msg))
+                                                    .await;
+                                                if stop_sequence {
+                                                    abort_sequence = true;
+                                                    break;
+                                                }
+                                            }
+                                            FrameWriteOutcome::TransportFailed => {
+                                                if let Some(ack) = write_detach
+                                                    .lock()
+                                                    .expect("detach lock poisoned")
+                                                    .take()
+                                                {
+                                                    let _ = ack.send(false);
+                                                }
+                                                if let Some(done) = write_close
+                                                    .lock()
+                                                    .expect("close lock poisoned")
+                                                    .take()
+                                                {
+                                                    let _ = done.send(None);
+                                                }
+                                                let _ = event_tx
+                                                    .send(SidecarEvent::Disconnected(
+                                                        "write failed".into(),
+                                                    ))
+                                                    .await;
+                                                let _ = write_stop_tx.send(true);
+                                                failed_transport = true;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        ctrl_closed = true;
+                                    }
+                                }
+                                _ = &mut sleep => break,
+                            }
+                        }
+                        if failed_transport || abort_sequence {
+                            break;
+                        }
                     }
-                    FrameWriteOutcome::TransportFailed => {
-                        if let Some(ack) = write_detach.lock().expect("detach lock poisoned").take()
-                        {
-                            let _ = ack.send(false);
+                    WriteStep::Frame(frame) => {
+                        match write_frame_checked(&mut writer, frame).await {
+                            FrameWriteOutcome::Sent => {}
+                            FrameWriteOutcome::InvalidFrame(msg) => {
+                                let _ = event_tx.send(SidecarEvent::InputRejected(msg)).await;
+                                break;
+                            }
+                            FrameWriteOutcome::TransportFailed => {
+                                if let Some(ack) =
+                                    write_detach.lock().expect("detach lock poisoned").take()
+                                {
+                                    let _ = ack.send(false);
+                                }
+                                if let Some(done) =
+                                    write_close.lock().expect("close lock poisoned").take()
+                                {
+                                    let _ = done.send(None);
+                                }
+                                let _ = event_tx
+                                    .send(SidecarEvent::Disconnected("write failed".into()))
+                                    .await;
+                                let _ = write_stop_tx.send(true);
+                                failed_transport = true;
+                                break;
+                            }
                         }
-                        if let Some(done) = write_close.lock().expect("close lock poisoned").take()
-                        {
-                            let _ = done.send(None);
-                        }
-                        let _ = event_tx
-                            .send(SidecarEvent::Disconnected("write failed".into()))
-                            .await;
-                        let _ = write_stop_tx.send(true);
-                        failed_transport = true;
-                        break;
                     }
                 }
             }
@@ -5086,5 +5412,268 @@ mod tests {
                 .is_err(),
             "superseded client should observe pipe disconnect"
         );
+    }
+
+    #[tokio::test]
+    async fn idle_shell_flushes_pending_lap_and_pty_meta_without_exit() {
+        let spec = test_spec(512 * 1024);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        let ring_notify = Arc::new(Notify::new());
+        let meta_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let eof_notify = Arc::new(Notify::new());
+        let (write_tx, _write_rx, _write_budget) = PtyWriteQueue::new();
+        let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            hello_meta: (None, None),
+            state: state.clone(),
+            ring_notify: ring_notify.clone(),
+            meta_notify: meta_notify.clone(),
+            exit_notify,
+            eof_notify,
+            write_tx,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            master_fd: None,
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(async move {
+            run_attached_io(&mut srv_r, &mut srv_w, ctx).await;
+        });
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Tiny capacity = 2 so output fills the queue, triggering pending_lap,
+        // and PtyMeta lands while full and must coalesce into pending_meta.
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(2);
+        let retired = Arc::new(AtomicBool::new(false));
+        let cli_task = tokio::spawn(async move {
+            pump_client_stream(cli_r, cli_w, cmd_rx, ctrl_rx, event_tx, retired).await;
+        });
+
+        for i in 0..6 {
+            {
+                let mut g = state.lock().unwrap();
+                if i == 3 {
+                    g.append(b"\x1b[?1049h\x1b[?2004hIDLE_OVERFLOW\n");
+                } else {
+                    g.append(&vec![b'Q'; 512]);
+                }
+            }
+            ring_notify.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // Emit two PtyMeta updates while event_rx is still completely stalled,
+        // then go completely idle (no more output, no Exit).
+        {
+            let mut g = state.lock().unwrap();
+            g.fg_pgrp = Some(333);
+            g.echo = Some(true);
+        }
+        meta_notify.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let mut g = state.lock().unwrap();
+            g.fg_pgrp = Some(444);
+            g.echo = Some(false);
+        }
+        meta_notify.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        // Now start draining event_rx on the idle open connection: both the
+        // coalesced Lapped event and the latest PtyMeta(444, false) MUST arrive
+        // without injecting Exit or any new shell output.
+        let mut saw_lap = false;
+        let mut latest_meta = None;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !saw_lap || latest_meta != Some((Some(444), Some(false))) {
+                match event_rx.recv().await {
+                    Some(SidecarEvent::Lapped {
+                        alt_screen: true,
+                        private_modes,
+                        ..
+                    }) if private_modes.contains(&2004) => {
+                        saw_lap = true;
+                    }
+                    Some(SidecarEvent::PtyMeta { fg_pgrp, echo }) => {
+                        latest_meta = Some((fg_pgrp, echo));
+                    }
+                    Some(SidecarEvent::Disconnected(err)) => {
+                        panic!("idle drain must not disconnect: {err}");
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for idle pending_lap + pending_meta flush");
+        assert!(saw_lap);
+        assert_eq!(latest_meta, Some((Some(444), Some(false))));
+
+        drop(ctrl_tx);
+        drop(cmd_tx);
+        srv_task.await.unwrap();
+        cli_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunked_paste_and_sequence_rejection_never_admits_trailing_chunks_or_enter() {
+        let spec = test_spec(256 * 1024);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        let ring_notify = Arc::new(Notify::new());
+        let meta_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let eof_notify = Arc::new(Notify::new());
+        let (write_tx, mut write_rx, write_budget) = PtyWriteQueue::new();
+        let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        // Pre-fill backlog to within 1 chunk of MAX_PENDING_PTY_WRITE_BYTES while paused.
+        let prefill_chunks = (MAX_PENDING_PTY_WRITE_BYTES / MAX_DATA_CHUNK_BYTES) - 1;
+        for _ in 0..prefill_chunks {
+            assert!(write_tx.enqueue(1, PtyWriteJob::Input(vec![b'P'; MAX_DATA_CHUNK_BYTES])));
+        }
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            hello_meta: (None, None),
+            state,
+            ring_notify,
+            meta_notify,
+            exit_notify,
+            eof_notify,
+            write_tx: write_tx.clone(),
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            master_fd: None,
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(async move {
+            run_attached_io(&mut srv_r, &mut srv_w, ctx).await;
+        });
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let retired = Arc::new(AtomicBool::new(false));
+        let cli_task = tokio::spawn(async move {
+            pump_client_stream(cli_r, cli_w, cmd_rx, ctrl_rx, event_tx, retired).await;
+        });
+
+        // Send a 3-chunk paste + trailing Enter: chunk 0 fills the last 64 KiB
+        // slot, chunk 1 hits MAX_PTY_WRITE_BYTES and latches rejection. Even if
+        // the child reads 1 prefill chunk mid-flight, chunk 2 and trailing
+        // Enter MUST NOT slip through out-of-order.
+        let mut paste = vec![b'A'; MAX_DATA_CHUNK_BYTES];
+        paste.extend(vec![b'B'; MAX_DATA_CHUNK_BYTES]);
+        paste.extend(vec![b'C'; MAX_DATA_CHUNK_BYTES]);
+        cmd_tx.send(SidecarCommand::Input(paste)).await.unwrap();
+        cmd_tx
+            .send(SidecarCommand::Input(b"\r".to_vec()))
+            .await
+            .unwrap();
+
+        // Wait for the first visible refusal, then free one chunk (still non-empty!)
+        // and send another Enter to confirm rejection stays latched until drained.
+        let mut saw_rejection = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = event_rx.recv().await {
+                if matches!(ev, SidecarEvent::InputRejected(_)) {
+                    saw_rejection = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("expected InputRejected");
+        assert!(saw_rejection);
+
+        // Drain ONE prefill chunk (leaving queue non-empty) and send trailing Enter.
+        let (_ep, freed, _job) = write_rx.recv().await.unwrap();
+        write_budget.jobs.fetch_sub(1, Ordering::AcqRel);
+        write_budget.bytes.fetch_sub(freed, Ordering::AcqRel);
+        cmd_tx
+            .send(SidecarCommand::Input(b"\r".to_vec()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Drain everything that was admitted and prove neither 'B', 'C', nor '\r'
+        // slipped in after rejection!
+        let mut admitted = Vec::new();
+        while let Ok((_ep, bytes, job)) = write_rx.try_recv() {
+            write_budget.jobs.fetch_sub(1, Ordering::AcqRel);
+            write_budget.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            if let PtyWriteJob::Input(data) = job {
+                admitted.extend_from_slice(&data);
+            }
+        }
+        assert!(
+            !admitted.contains(&b'B') && !admitted.contains(&b'C') && !admitted.contains(&b'\r'),
+            "rejected paste chunks or trailing Enter must never be admitted with a hole"
+        );
+        assert!(write_tx.is_empty());
+
+        // Once completely drained, a fresh retry succeeds cleanly.
+        cmd_tx
+            .send(SidecarCommand::Input(b"RETRY_OK\n".to_vec()))
+            .await
+            .unwrap();
+        let (_ep, bytes, job) = tokio::time::timeout(Duration::from_secs(3), write_rx.recv())
+            .await
+            .expect("retry after full drain should succeed")
+            .unwrap();
+        write_budget.jobs.fetch_sub(1, Ordering::AcqRel);
+        write_budget.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        assert!(matches!(job, PtyWriteJob::Input(ref d) if d == b"RETRY_OK\n"));
+
+        drop(ctrl_tx);
+        drop(cmd_tx);
+        srv_task.await.unwrap();
+        cli_task.await.unwrap();
     }
 }
