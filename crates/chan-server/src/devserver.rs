@@ -3049,10 +3049,11 @@ impl DevserverState {
         self.startup.inherited_applied();
     }
 
-    /// Take and close any unapplied pending sidecar restore sessions during a
-    /// destructive drain or early shutdown so unmounted tenants' shims do not
-    /// survive stop or `--kill-sessions`. Returns `(closed, unconfirmed)`.
-    async fn drain_pending_sidecar_restore(&self) -> (usize, usize) {
+    /// Drain any unapplied pending sidecar restore sessions together with
+    /// retained unresolved and closing sidecar records in a single serialized
+    /// pass (transferring pending/unresolved rows into retained state BEFORE
+    /// awaiting `Close` so unconfirmed targets are never dropped).
+    async fn drain_sidecar_pending_and_retained(&self) -> sidecar::RetainedDrainOutcome {
         let pending = {
             let mut guard = self
                 .startup
@@ -3069,16 +3070,10 @@ impl DevserverState {
         };
         if let Some(pending) = pending {
             pending.close_all_pending().await
-        } else {
-            (0, 0)
-        }
-    }
-
-    async fn drain_retained_sidecar_records(&self) -> (usize, usize) {
-        if let Some(shared) = &self.sidecar_parker_shared {
+        } else if let Some(shared) = &self.sidecar_parker_shared {
             shared.drain_retained_and_closing().await
         } else {
-            (0, 0)
+            sidecar::RetainedDrainOutcome::default()
         }
     }
 
@@ -3871,18 +3866,20 @@ async fn run_devserver_body(
             parker.stop().await;
         } else {
             parker.begin_destructive_shutdown();
-            let outcome = state.host.drain_terminal_sessions_for_shutdown().await;
-            let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
-            let (retained_closed, retained_unconfirmed) = parker.drain_retained_and_closing().await;
-            let total_closed = outcome.closed + pending_closed + retained_closed;
-            let total_lingering = outcome.lingering.len()
-                + pending_unconfirmed
-                + retained_unconfirmed
-                + outcome.in_flight_incomplete;
+            let mut outcome = state.host.drain_terminal_sessions_for_shutdown().await;
+            let retained = state.drain_sidecar_pending_and_retained().await;
+            let before_lingering = outcome.lingering.len();
+            outcome
+                .lingering
+                .retain(|pid| !retained.confirmed_dead_pids.contains(pid));
+            let reconciled_dead = before_lingering - outcome.lingering.len();
+            let total_closed = outcome.closed + retained.unresolved_closed;
+            let total_dead = outcome.dead + retained.unresolved_closed + reconciled_dead;
+            let total_lingering =
+                outcome.lingering.len() + retained.unconfirmed + outcome.in_flight_incomplete;
             if total_closed > 0 || total_lingering > 0 {
                 eprintln!(
-                    "chan devserver: pty sidecar: closed {total_closed} terminal(s) ({} dead, {total_lingering} lingering)",
-                    outcome.dead + pending_closed + retained_closed,
+                    "chan devserver: pty sidecar: closed {total_closed} terminal(s) ({total_dead} dead, {total_lingering} lingering)",
                 );
             }
             let drain_complete = total_lingering == 0;
@@ -4979,11 +4976,15 @@ async fn handle_terminal_sessions_drain(State(state): State<Arc<DevserverState>>
     let task = tokio::spawn(async move {
         let _fence = state.host.begin_standalone_drain_fence();
         let mut outcome = state.host.drain_terminal_sessions().await;
-        let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
-        let (retained_closed, retained_unconfirmed) = state.drain_retained_sidecar_records().await;
-        outcome.closed += pending_closed + retained_closed;
-        outcome.dead += pending_closed + retained_closed;
-        for _ in 0..(pending_unconfirmed + retained_unconfirmed + outcome.in_flight_incomplete) {
+        let retained = state.drain_sidecar_pending_and_retained().await;
+        let before_lingering = outcome.lingering.len();
+        outcome
+            .lingering
+            .retain(|pid| !retained.confirmed_dead_pids.contains(pid));
+        let reconciled_dead = before_lingering - outcome.lingering.len();
+        outcome.closed += retained.unresolved_closed;
+        outcome.dead += retained.unresolved_closed + reconciled_dead;
+        for _ in 0..(retained.unconfirmed + outcome.in_flight_incomplete) {
             outcome.lingering.push(0);
         }
         crate::devserver_api::DrainedTerminals {

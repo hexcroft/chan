@@ -235,6 +235,7 @@ pub(crate) async fn run_launchd_restart_child(
             || async { run_tool("launchctl", &["kill", "SIGKILL", service.as_str()]).await },
             Duration::from_secs(10),
             Duration::from_secs(5),
+            LAUNCHD_UNLOAD_TIMEOUT,
             4,
         )
         .await;
@@ -357,6 +358,7 @@ async fn ensure_launchd_inactive_before_bootout<PF, PFut, SF, SFut, WF, WFut, KF
     mut run_kill: KF,
     warm_exit_timeout: Duration,
     depart_timeout: Duration,
+    unload_timeout: Duration,
     max_rounds: usize,
 ) -> Result<()>
 where
@@ -369,8 +371,13 @@ where
     KF: FnMut() -> KFut,
     KFut: std::future::Future<Output = Result<std::process::Output>>,
 {
+    let mut next_activity: Option<LaunchdActivity> = None;
     for round in 0..max_rounds.max(1) {
-        match probe_activity().await {
+        let activity = match next_activity.take() {
+            Some(pre_probed) => pre_probed,
+            None => probe_activity().await,
+        };
+        match activity {
             LaunchdActivity::Inactive => return Ok(()),
             LaunchdActivity::Indeterminate(reason) => {
                 anyhow::bail!(
@@ -396,23 +403,95 @@ where
                                 depart_timeout
                             };
                             if wait_warm_exit(a, timeout).await {
-                                continue;
-                            }
-                            if !force {
-                                anyhow::bail!(
-                                    "chan devserver: launchd agent (pid {pid}) on {a} \
-                                     acknowledged warm shutdown but did not exit within {}s; \
-                                     live terminal sessions were left untouched. Retry with \
-                                     --force for a crash-grade bounce or --kill-sessions to \
-                                     close terminals.",
-                                    timeout.as_secs()
+                                // The HTTP health listener closed because `pid`
+                                // accepted warm shutdown and is now sealing
+                                // sidecars before exiting. Poll until that same
+                                // acknowledged PID departs (bounded by
+                                // `unload_timeout`) instead of re-POSTing to its
+                                // closed listener; only re-POST if a DIFFERENT
+                                // active PID respawns.
+                                let depart_deadline = Instant::now() + unload_timeout;
+                                let mut departed_to_other = false;
+                                let mut last_uncertain: Option<LaunchdActivity> = None;
+                                loop {
+                                    match probe_activity().await {
+                                        LaunchdActivity::Inactive => return Ok(()),
+                                        LaunchdActivity::Active(Some(new_pid))
+                                            if new_pid != pid =>
+                                        {
+                                            next_activity =
+                                                Some(LaunchdActivity::Active(Some(new_pid)));
+                                            departed_to_other = true;
+                                            break;
+                                        }
+                                        LaunchdActivity::Active(Some(_)) => {
+                                            last_uncertain = None;
+                                        }
+                                        other => {
+                                            last_uncertain = Some(other);
+                                        }
+                                    }
+                                    if Instant::now() >= depart_deadline {
+                                        break;
+                                    }
+                                    let sleep_for = Duration::from_millis(50).min(
+                                        depart_deadline.saturating_duration_since(Instant::now()),
+                                    );
+                                    tokio::time::sleep(sleep_for).await;
+                                }
+                                if departed_to_other {
+                                    continue;
+                                }
+                                if let Some(LaunchdActivity::Indeterminate(reason)) = last_uncertain
+                                {
+                                    anyhow::bail!(
+                                        "chan devserver: could not verify launchd agent state \
+                                         after warm shutdown ({reason}); refusing to fall through \
+                                         to destructive bootout so live terminal sessions stay \
+                                         intact"
+                                    );
+                                }
+                                if matches!(last_uncertain, Some(LaunchdActivity::Active(None))) {
+                                    anyhow::bail!(
+                                        "chan devserver: launchd agent stayed active without a \
+                                         reported PID after warm shutdown; refusing to fall \
+                                         through to destructive bootout so live terminal sessions \
+                                         stay intact"
+                                    );
+                                }
+                                if !force {
+                                    anyhow::bail!(
+                                        "chan devserver: launchd agent (pid {pid}) on {a} \
+                                         acknowledged warm shutdown but did not exit within {}s; \
+                                         live terminal sessions were left untouched. Retry with \
+                                         --force for a crash-grade bounce or --kill-sessions to \
+                                         close terminals.",
+                                        unload_timeout.as_secs()
+                                    );
+                                }
+                                eprintln!(
+                                    "chan devserver: launchd agent (pid {pid}) on {a} did not \
+                                     depart within {}s after warm shutdown; proceeding with \
+                                     --force crash-grade takeover.",
+                                    unload_timeout.as_secs()
+                                );
+                            } else {
+                                if !force {
+                                    anyhow::bail!(
+                                        "chan devserver: launchd agent (pid {pid}) on {a} \
+                                         acknowledged warm shutdown but did not exit within {}s; \
+                                         live terminal sessions were left untouched. Retry with \
+                                         --force for a crash-grade bounce or --kill-sessions to \
+                                         close terminals.",
+                                        timeout.as_secs()
+                                    );
+                                }
+                                eprintln!(
+                                    "chan devserver: launchd agent (pid {pid}) on {a} did not \
+                                     exit after warm shutdown; proceeding with --force \
+                                     crash-grade takeover."
                                 );
                             }
-                            eprintln!(
-                                "chan devserver: launchd agent (pid {pid}) on {a} did not \
-                                 exit after warm shutdown; proceeding with --force crash-grade \
-                                 takeover."
-                            );
                         }
                         ShutdownRequestOutcome::LegacyUnsupported => {
                             eprintln!(
@@ -1060,6 +1139,7 @@ mod tests {
             },
             Duration::from_millis(50),
             Duration::from_millis(100),
+            Duration::from_millis(200),
             4,
         )
         .await
@@ -1083,6 +1163,7 @@ mod tests {
             },
             Duration::from_millis(50),
             Duration::from_millis(100),
+            Duration::from_millis(200),
             4,
         )
         .await
@@ -1106,11 +1187,70 @@ mod tests {
             },
             Duration::from_millis(50),
             Duration::from_millis(100),
+            Duration::from_millis(200),
             4,
         )
         .await
         .expect_err("Active(None) must fail closed before bootout");
         assert!(err_none.to_string().contains("without a reported PID"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_restart_waits_for_acknowledged_pid_departure_without_reposting() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let addr: SocketAddr = "127.0.0.1:41998".parse().unwrap();
+        let probe_calls = AtomicUsize::new(0);
+        let post_calls = AtomicUsize::new(0);
+        let kill_calls = AtomicUsize::new(0);
+
+        ensure_launchd_inactive_before_bootout(
+            "gui/501/app.chan.devserver",
+            Some(addr),
+            false,
+            || {
+                let n = probe_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0 | 1 => LaunchdActivity::Active(Some(1)),
+                        _ => LaunchdActivity::Inactive,
+                    }
+                }
+            },
+            |_| {
+                let n = post_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        ShutdownRequestOutcome::Accepted
+                    } else {
+                        ShutdownRequestOutcome::Failed("connection refused".into())
+                    }
+                }
+            },
+            |_, _| async { true },
+            || {
+                kill_calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            4,
+        )
+        .await
+        .expect("acknowledged PID sealing after health drop must not re-POST or fail");
+
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
     }
 
     #[cfg(unix)]

@@ -61,14 +61,14 @@ pub use platform::prime_windows_shell;
 #[cfg(unix)]
 pub use platform::user_shell;
 pub use platform::{
-    appimage_host_var, clear_appimage_command_env, hand_appimage_host_env, own_appimage,
-    own_apprun_value, without_apprun_blocks, without_foreign_apprun_blocks, APPRUN_SEARCH_PATHS,
-    CLI_REEXEC_MARKER, GUI_STACK_REEXEC_LIBRARY, GUI_STACK_REEXEC_MARKER, GUI_STACK_REEXEC_MARKERS,
+    appimage_host_var, clear_appimage_command_env, hand_appimage_host_env,
+    openpty_absorbing_transient_refusal, own_appimage, own_apprun_value, without_apprun_blocks,
+    without_foreign_apprun_blocks, APPRUN_SEARCH_PATHS, CLI_REEXEC_MARKER,
+    GUI_STACK_REEXEC_LIBRARY, GUI_STACK_REEXEC_MARKER, GUI_STACK_REEXEC_MARKERS,
 };
 use platform::{
-    clear_appimage_env, command_builder, locale_selects_utf8, mcp_env,
-    openpty_absorbing_transient_refusal, path_inside_root, process_cwd,
-    reject_terminal_spawn_if_fd_pressure, terminal_home_dir,
+    clear_appimage_env, command_builder, locale_selects_utf8, mcp_env, path_inside_root,
+    process_cwd, reject_terminal_spawn_if_fd_pressure, terminal_home_dir,
 };
 #[cfg(test)]
 use platform::{fd_headroom_allows, TERMINAL_SESSION_FD_ESTIMATE};
@@ -2138,24 +2138,16 @@ impl Drop for ChildEndedOnReturn {
 
 /// Sidecar-specific controller drop guard: only records `ended = true` when
 /// actual child/shim retirement was observed (never claiming success when
-/// `Close` failed to send, returned `None`, or timed out).
+/// `Close` failed to send, returned `None`, or timed out), and never fabricates
+/// a `TerminalExit::Unknown` for an unretired disconnect or warm detach so
+/// `reap_exited()` cannot mistake a live disconnected shell for an exited ghost.
 struct SidecarEndedOnReturn {
     session: Arc<Session>,
-    last_exit: Arc<Mutex<Option<TerminalExit>>>,
     confirmed_retired: bool,
 }
 
 impl Drop for SidecarEndedOnReturn {
     fn drop(&mut self) {
-        let detached = self
-            .session
-            .sidecar
-            .as_ref()
-            .is_some_and(|sc| sc.detached.load(Ordering::Acquire));
-        if !self.confirmed_retired && !detached {
-            self.session
-                .record_terminal_exit(TerminalExit::Unknown, &self.last_exit);
-        }
         self.session.ended.record(self.confirmed_retired);
     }
 }
@@ -8344,11 +8336,12 @@ impl Session {
                                     .is_some_and(|sc| sc.detached.load(Ordering::Acquire))
                                     || session.closed.load(Ordering::Acquire);
                                 if !expected {
-                                    // Do NOT send `Close` to a live shim on an
-                                    // unexpected transport drop so a transient
-                                    // stall never kills a healthy shell. Only
-                                    // mark it retired/closed when both shim and
-                                    // child processes are confirmed gone.
+                                    // Do NOT send `Close` or record an exit for a
+                                    // live unretired shim on an unexpected
+                                    // transport drop so neither the disconnect nor
+                                    // a later `reap_exited()` kills a healthy
+                                    // shell. Only mark it exited/closed when both
+                                    // shim and child processes are confirmed gone.
                                     let retired_confirmed =
                                         session.sidecar.as_ref().is_some_and(|sc| {
                                             sc.shim_pid != 0
@@ -8363,19 +8356,19 @@ impl Session {
                                                     )
                                                 })
                                         });
+                                    session.broadcast(SessionEvent::Error(format!(
+                                        "terminal sidecar disconnected: {reason}"
+                                    )));
                                     if retired_confirmed {
                                         stopped_guard.retired = true;
                                         if let Some(sc) = session.sidecar.as_ref() {
                                             sc.launcher.on_session_closed(&sc.incarnation);
                                         }
+                                        session.record_terminal_exit(
+                                            TerminalExit::Unknown,
+                                            &registry_last_exit,
+                                        );
                                     }
-                                    session.broadcast(SessionEvent::Error(format!(
-                                        "terminal sidecar disconnected: {reason}"
-                                    )));
-                                    session.record_terminal_exit(
-                                        TerminalExit::Unknown,
-                                        &registry_last_exit,
-                                    );
                                 }
                                 break;
                             }
@@ -8388,8 +8381,30 @@ impl Session {
                             .is_some_and(|sc| sc.detached.load(Ordering::Acquire))
                             || session.closed.load(Ordering::Acquire);
                         if !expected {
-                            session
-                                .record_terminal_exit(TerminalExit::Unknown, &registry_last_exit);
+                            let retired_confirmed =
+                                session.sidecar.as_ref().is_some_and(|sc| {
+                                    sc.shim_pid != 0
+                                        && chan_workspace::daemon_lock::process_exit_confirmed(
+                                            sc.shim_pid,
+                                            sc.shim_creation_time,
+                                        )
+                                        && session.child_pid.is_none_or(|pid| {
+                                            chan_workspace::daemon_lock::process_exit_confirmed(
+                                                pid,
+                                                sc.child_creation_time,
+                                            )
+                                        })
+                                });
+                            if retired_confirmed {
+                                stopped_guard.retired = true;
+                                if let Some(sc) = session.sidecar.as_ref() {
+                                    sc.launcher.on_session_closed(&sc.incarnation);
+                                }
+                                session.record_terminal_exit(
+                                    TerminalExit::Unknown,
+                                    &registry_last_exit,
+                                );
+                            }
                         }
                     }
                 })?;
@@ -8401,10 +8416,9 @@ impl Session {
                 .spawn(move || {
                     let mut ended_guard = SidecarEndedOnReturn {
                         session: session.clone(),
-                        last_exit: registry_last_exit.clone(),
                         confirmed_retired: false,
                     };
-                    for cmd in command_rx {
+                    while let Ok(cmd) = command_rx.recv() {
                         match cmd {
                             PtyCommand::ProgramStatusReply(reply) => {
                                 let _ = cmd_tx.blocking_send(SidecarCommand::ProgramStatusReply(
@@ -8430,7 +8444,14 @@ impl Session {
                                 let _ = cmd_tx.blocking_send(SidecarCommand::Redraw);
                             }
                             PtyCommand::SidecarReaderEnded { retired } => {
-                                ended_guard.confirmed_retired = retired
+                                // Drop `command_rx` BEFORE checking `session.closed`
+                                // so any concurrent `close()`/`close_for_restart()`
+                                // either observes `try_send(Kill) == false` and
+                                // invokes `close_orphaned_endpoint` itself, OR had
+                                // already published `closed == true` before sending
+                                // `Kill` and is handled right here.
+                                drop(command_rx);
+                                let mut retired_confirmed = retired
                                     || session.sidecar.as_ref().is_some_and(|sc| {
                                         sc.shim_pid != 0
                                             && chan_workspace::daemon_lock::process_exit_confirmed(
@@ -8444,6 +8465,26 @@ impl Session {
                                                 )
                                             })
                                     });
+                                if !retired_confirmed && session.closed.load(Ordering::Acquire) {
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        if !sc.detached.load(Ordering::Acquire) {
+                                            sc.launcher.close_orphaned_endpoint(
+                                                &sc.endpoint,
+                                                &sc.incarnation,
+                                            );
+                                            retired_confirmed = session
+                                                .wait_sidecar_process_retired(
+                                                    Duration::from_millis(500),
+                                                );
+                                        }
+                                    }
+                                }
+                                ended_guard.confirmed_retired = retired_confirmed;
+                                if retired_confirmed {
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        sc.launcher.on_session_closed(&sc.incarnation);
+                                    }
+                                }
                                 return;
                             }
                             PtyCommand::Kill => {
@@ -10164,10 +10205,21 @@ impl Session {
         // (the pid differs), so removing this one's entry cannot touch it.
         self.unpark_fdstore();
         if let Some(sc) = self.sidecar.as_ref() {
-            sc.launcher.on_session_closed(&sc.incarnation);
+            if let Some(record) =
+                self.sidecar_manifest_record_inner(&sc.tenant_prefix, &self.workspace_root, false)
+            {
+                sc.launcher.on_session_closing(record);
+            }
         }
         self.broadcast(SessionEvent::Restarted);
-        self.command_tx.send(PtyCommand::Kill);
+        if !self.command_tx.try_send(PtyCommand::Kill) {
+            if let Some(sc) = self.sidecar.as_ref() {
+                if !sc.detached.load(Ordering::Acquire) {
+                    sc.launcher
+                        .close_orphaned_endpoint(&sc.endpoint, &sc.incarnation);
+                }
+            }
+        }
     }
 
     /// The window (`?w=` label) this session currently belongs to.
@@ -23342,10 +23394,22 @@ mod tests {
         #[test]
         fn warm_detach_does_not_broadcast_exit_and_live_replay_reconciles_on_gen_bump() {
             let registry = Arc::new(Registry::new(test_config(SIDECAR_TEST_RING_BYTES, 8, 600)));
+            type SpawnedChannels = (
+                tokio::sync::mpsc::Sender<SidecarEvent>,
+                tokio::sync::mpsc::Receiver<SidecarCommand>,
+                tokio::sync::mpsc::UnboundedReceiver<SidecarControl>,
+            );
             let orphan_closed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let closed_callbacks = Arc::new(Mutex::new(Vec::<String>::new()));
+            let spawned_senders = Arc::new(Mutex::new(Vec::<SpawnedChannels>::new()));
 
             #[derive(Debug)]
-            struct TrackingLauncher(Arc<Mutex<Vec<(String, String)>>>);
+            struct TrackingLauncher {
+                orphan_closed: Arc<Mutex<Vec<(String, String)>>>,
+                closed_callbacks: Arc<Mutex<Vec<String>>>,
+                spawned_senders: Arc<Mutex<Vec<SpawnedChannels>>>,
+                spawn_seq: AtomicU64,
+            }
             impl SidecarLauncher for TrackingLauncher {
                 fn library_id(&self) -> &str {
                     "lib-detach"
@@ -23355,9 +23419,33 @@ mod tests {
                 }
                 fn spawn_and_attach(
                     &self,
-                    _req: SidecarSpawnRequest,
+                    req: SidecarSpawnRequest,
                 ) -> anyhow::Result<SidecarConnection> {
-                    anyhow::bail!("unused")
+                    let n = self.spawn_seq.fetch_add(1, Ordering::SeqCst);
+                    let inc = format!("inc-spawn-{n}");
+                    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+                    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (event_tx, event_rx) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+                    self.spawned_senders
+                        .lock()
+                        .unwrap()
+                        .push((event_tx, cmd_rx, ctrl_rx));
+                    Ok(SidecarConnection {
+                        incarnation: inc.clone(),
+                        endpoint: format!("/tmp/mock-{inc}.sock"),
+                        shim_pid: std::process::id(),
+                        shim_creation_time: 0,
+                        child_pid: Some(std::process::id()),
+                        child_creation_time: 0,
+                        size: req.size,
+                        initial_pty_seq: 0,
+                        initial_fg_pgrp: None,
+                        initial_echo: None,
+                        cmd_tx,
+                        ctrl_tx,
+                        event_rx,
+                        retired: Arc::new(AtomicBool::new(false)),
+                    })
                 }
                 fn attach_existing(
                     &self,
@@ -23375,9 +23463,14 @@ mod tests {
                     Ok(())
                 }
                 fn on_session_metadata_changed(&self, _incarnation: &str) {}
-                fn on_session_closed(&self, _incarnation: &str) {}
+                fn on_session_closed(&self, incarnation: &str) {
+                    self.closed_callbacks
+                        .lock()
+                        .unwrap()
+                        .push(incarnation.to_string());
+                }
                 fn close_orphaned_endpoint(&self, endpoint: &str, incarnation: &str) {
-                    self.0
+                    self.orphan_closed
                         .lock()
                         .unwrap()
                         .push((endpoint.to_string(), incarnation.to_string()));
@@ -23386,7 +23479,12 @@ mod tests {
 
             registry.install_sidecar_launcher(
                 "/api/ws".into(),
-                Arc::new(TrackingLauncher(orphan_closed.clone())),
+                Arc::new(TrackingLauncher {
+                    orphan_closed: orphan_closed.clone(),
+                    closed_callbacks: closed_callbacks.clone(),
+                    spawned_senders: spawned_senders.clone(),
+                    spawn_seq: AtomicU64::new(1),
+                }),
             );
 
             // 1. Warm detach must NOT broadcast SessionEvent::Exit(Unknown) to
@@ -23410,7 +23508,7 @@ mod tests {
                 "inc-warm-detach",
                 meta.clone(),
                 std::process::id(),
-                1,
+                0,
                 0,
                 true,
                 cmd_tx,
@@ -23489,7 +23587,11 @@ mod tests {
             let detached = registry.detach_sidecar_sessions("/api/ws", std::path::Path::new("/"));
             assert_eq!(detached.len(), 1);
             ack_thread.join().unwrap();
-            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(
+                session.ended.wait(Duration::from_secs(2)),
+                Some(false),
+                "warm-detached controller must unwind without claiming retired"
+            );
             assert!(
                 session.recorded_exit().is_none(),
                 "warm detach must not record TerminalExit::Unknown"
@@ -23506,8 +23608,10 @@ mod tests {
             }
             assert!(saw_parked_close);
 
-            // 2. Explicit close after an unexpected disconnect (controller
-            //    already exited) must invoke `close_orphaned_endpoint`.
+            // 2. Unexpected disconnect on a live unretired sidecar must NOT
+            //    mark the session exited or let `reap_exited()` / subsequent
+            //    tab creation kill it; explicit close must then invoke
+            //    `close_orphaned_endpoint`.
             let (cmd_tx2, _cmd_rx2) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
             let (ctrl_tx2, _ctrl_rx2) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
             let (event_tx2, event_rx2) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
@@ -23520,7 +23624,7 @@ mod tests {
                     vt_tail: vec![],
                 })
                 .unwrap();
-            let mut meta2 = meta;
+            let mut meta2 = meta.clone();
             meta2.session_id = "sid-disc-close".into();
             meta2.tab_name = Some("tab-disc".into());
             let rep2 = registry.restore_sidecar_sessions(vec![sample_import(
@@ -23528,7 +23632,7 @@ mod tests {
                 "inc-disc-close",
                 meta2,
                 std::process::id(),
-                1,
+                0,
                 0,
                 true,
                 cmd_tx2,
@@ -23536,14 +23640,55 @@ mod tests {
                 event_rx2,
             )]);
             assert_eq!(rep2.restored, 1);
+            let disc_session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get("sid-disc-close")
+                .cloned()
+                .unwrap();
             event_tx2
                 .try_send(SidecarEvent::Disconnected("transport drop".into()))
                 .unwrap();
             drop(event_tx2);
-            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(
+                disc_session.ended.wait(Duration::from_secs(2)),
+                Some(false),
+                "controller must stop deterministically after unexpected disconnect"
+            );
+            assert!(
+                disc_session.recorded_exit().is_none(),
+                "live unretired disconnect must not fabricate TerminalExit"
+            );
+            assert_eq!(
+                registry.reap_exited(),
+                0,
+                "reap_exited must preserve live unretired disconnected sidecar"
+            );
+            let sibling = registry
+                .create(CreateOptions {
+                    size: test_size(),
+                    tab_name: Some("tab-sibling".into()),
+                    tab_group: None,
+                    window_id: Some("w-other".into()),
+                    mcp_env: false,
+                    cwd: None,
+                    command: None,
+                    env: Default::default(),
+                    profile: None,
+                })
+                .expect("creating another tab after disconnect must succeed");
             assert!(
                 orphan_closed.lock().unwrap().is_empty(),
-                "transient disconnect alone must not kill live shim"
+                "reap_exited + creating another tab must not orphan-close live shim"
+            );
+            assert!(
+                registry
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .contains_key("sid-disc-close"),
+                "live disconnected sidecar row must survive reap_exited and tab creation"
             );
             assert!(registry.close("sid-disc-close", CloseReason::Explicit));
             assert_eq!(
@@ -23554,6 +23699,73 @@ mod tests {
                 )],
                 "explicit close after unexpected disconnect must close live shim"
             );
+
+            // 3. `close_for_restart` on a disconnected sidecar must keep
+            //    tracking retirement (no premature `on_session_closed`) and
+            //    fall back to `close_orphaned_endpoint`.
+            let (cmd_tx3, _cmd_rx3) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+            let (ctrl_tx3, _ctrl_rx3) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+            let (event_tx3, event_rx3) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+            event_tx3
+                .try_send(SidecarEvent::ReplayEnd {
+                    pty_seq_end: 0,
+                    lossy: false,
+                    alt_screen: false,
+                    private_modes: vec![],
+                    vt_tail: vec![],
+                })
+                .unwrap();
+            let mut meta3 = meta;
+            meta3.session_id = "sid-disc-restart".into();
+            meta3.tab_name = Some("tab-disc-restart".into());
+            let rep3 = registry.restore_sidecar_sessions(vec![sample_import(
+                "lib-detach",
+                "inc-disc-restart",
+                meta3,
+                std::process::id(),
+                0,
+                0,
+                true,
+                cmd_tx3,
+                ctrl_tx3,
+                event_rx3,
+            )]);
+            assert_eq!(rep3.restored, 1);
+            let restart_session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get("sid-disc-restart")
+                .cloned()
+                .unwrap();
+            event_tx3
+                .try_send(SidecarEvent::Disconnected("transport drop".into()))
+                .unwrap();
+            drop(event_tx3);
+            assert_eq!(
+                restart_session.ended.wait(Duration::from_secs(2)),
+                Some(false)
+            );
+            assert!(registry
+                .restart("sid-disc-restart", RestartOverrides::default())
+                .expect("restart on disconnected sidecar should spawn replacement"));
+            assert!(
+                !closed_callbacks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|inc| inc == "inc-disc-restart"),
+                "close_for_restart must not call on_session_closed before retirement"
+            );
+            assert!(
+                orphan_closed.lock().unwrap().iter().any(|(ep, inc)| {
+                    ep == "/tmp/mock-inc-disc-restart.sock" && inc == "inc-disc-restart"
+                }),
+                "close_for_restart after dead controller must invoke close_orphaned_endpoint"
+            );
+
+            drop(sibling);
+            drop(spawned_senders);
         }
     }
 }
