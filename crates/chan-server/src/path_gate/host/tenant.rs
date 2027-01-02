@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use axum::Router;
 use chan_workspace::{Library, ProgressCallback, WatchEvent, Workspace};
-use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -1169,7 +1168,7 @@ pub async fn serve(
     // a large workspace stresses. Logged so a slow boot can be attributed to
     // the bind vs. the router build vs. the watcher registration.
     let boot_t0 = Instant::now();
-    let listener = TcpListener::bind(config.addr).await?;
+    let listener = crate::devserver::bind_non_inheritable_tcp_listener(config.addr).await?;
     let addr = listener.local_addr()?;
     tracing::debug!(
         t_listener_ms = boot_t0.elapsed().as_millis() as u64,

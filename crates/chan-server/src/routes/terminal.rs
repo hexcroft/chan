@@ -1380,6 +1380,7 @@ async fn terminal_ws(
     }
     let mut lifecycle_rx = session.lifecycle_rx.clone();
     let mut recover = false;
+    let mut force_resync = false;
     let mut finish: Option<(u16, &'static str)> = None;
 
     loop {
@@ -1403,6 +1404,7 @@ async fn terminal_ws(
         // it was sent, so the replay never stacks on a stopped page's queue.
         if restarting || ((recover || progress.needs_replay()) && progress.drained()) {
             let next = if restarting {
+                force_resync = false;
                 let Some(next) =
                     state
                         .terminal_sessions
@@ -1421,6 +1423,9 @@ async fn terminal_ws(
                     None
                 };
                 next
+            } else if force_resync {
+                force_resync = false;
+                session.replay_from_resync(progress.seq())
             } else {
                 session.replay_from(progress.seq())
             };
@@ -1602,6 +1607,11 @@ async fn terminal_ws(
                                 // Their retained value survives output eviction.
                                 continue;
                             }
+                            SessionEvent::Resync => {
+                                recover = true;
+                                force_resync = true;
+                                continue;
+                            }
                         }
                         progress.sent_event();
                     }
@@ -1772,7 +1782,11 @@ async fn send_attach_prelude(
                 (declared.cols, declared.rows) == (grid.cols, grid.rows)
             }
         };
-    if !session.continues_view || session.missed_bytes > 0 || !holds_grid {
+    if !session.continues_view
+        || session.missed_bytes > 0
+        || !session.mode_reassert.is_empty()
+        || !holds_grid
+    {
         session.request_redraw();
     }
     let (cwd, cwd_rel) = socket.cwd(session).await?;

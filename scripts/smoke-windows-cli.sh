@@ -93,14 +93,13 @@ echo "windows cli smoke: --version -> $VERSION"
 
 PIPES_BEFORE="$(control_pipes)"
 
-# 2. The DETACHED_PROCESS spawn. `--service=chan` is the self-managed
-#    background backend, so the parent returns while the daemon keeps running
-#    detached -- which is the syscall path under test. Redirect to a FILE, not
-#    a pipe: the detached child inherits these handles, so a pipe would never
-#    reach EOF and the smoke would hang here.
-"$BIN" devserver start --service=chan --bind 127.0.0.1 --port "$PORT" >"$TMP_ROOT/start.log" 2>&1 || {
+# 2. The DETACHED_PROCESS spawn and detached restart without leaking caller
+#    stdio pipes. `--service=chan` starts the background daemon and returns;
+#    capturing output through command substitution (`$(...)`) verifies the
+#    detached daemon does not inherit the caller's pipe handle and hang EOF.
+START_OUT="$("$BIN" devserver start --service=chan --no-tunnel --bind 127.0.0.1 --port "$PORT" 2>&1)" || {
     echo "error: detached devserver start failed" >&2
-    cat "$TMP_ROOT/start.log" >&2
+    printf '%s\n' "$START_OUT" >&2
     exit 1
 }
 
@@ -112,10 +111,29 @@ for ((attempt = 0; attempt < 60; attempt++)); do
 done
 [[ "$BODY" == *'"status":"ok"'* ]] || {
     echo "error: detached devserver did not answer /api/health on $PORT" >&2
-    cat "$TMP_ROOT/start.log" >&2
+    printf '%s\n' "$START_OUT" >&2
     exit 1
 }
 echo "windows cli smoke: DETACHED_PROCESS daemon serving on 127.0.0.1:$PORT"
+
+RESTART_OUT="$("$BIN" devserver restart --service=chan --no-tunnel --bind 127.0.0.1 --port "$PORT" 2>&1)" || {
+    echo "error: detached devserver restart failed" >&2
+    printf '%s\n' "$RESTART_OUT" >&2
+    exit 1
+}
+
+BODY=
+for ((attempt = 0; attempt < 60; attempt++)); do
+    BODY="$(curl -fsS "http://127.0.0.1:$PORT/api/health" 2>/dev/null || true)"
+    [[ "$BODY" == *'"status":"ok"'* ]] && break
+    sleep 1
+done
+[[ "$BODY" == *'"status":"ok"'* ]] || {
+    echo "error: restarted devserver did not answer /api/health on $PORT" >&2
+    printf '%s\n' "$RESTART_OUT" >&2
+    exit 1
+}
+echo "windows cli smoke: detached restart returned cleanly and serves on 127.0.0.1:$PORT"
 
 # 3. The `\\.\pipe\` control-socket discovery and connect. A devserver
 #    publishes one control socket per mounted tenant rather than one per

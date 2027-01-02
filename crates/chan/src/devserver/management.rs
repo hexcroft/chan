@@ -44,6 +44,13 @@ async fn drain_devserver_terminals_with_token(
     token: &str,
 ) -> std::result::Result<(), String> {
     let addr = crate::local_listener::resolve(addr).map_err(|error| error.to_string())?;
+    drain_devserver_terminals_at(addr, token).await
+}
+
+async fn drain_devserver_terminals_at(
+    addr: SocketAddr,
+    token: &str,
+) -> std::result::Result<(), String> {
     let url = format!("http://{addr}/api/devserver/terminal-sessions/drain");
     let client = crate::http_client::local_devserver(Duration::from_secs(10))
         .map_err(|error| error.to_string())?;
@@ -79,6 +86,88 @@ async fn drain_devserver_terminals_with_token(
         ));
     }
     Ok(())
+}
+
+/// Result of `POST /api/devserver/shutdown` against a running devserver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShutdownRequestOutcome {
+    /// The devserver accepted graceful shutdown (`2xx` with `shutting_down: true`).
+    Accepted,
+    /// The devserver answered `404 Not Found` or `405 Method Not Allowed`: a
+    /// pre-sidecar (`v0.140.0`) binary without `/api/devserver/shutdown` and
+    /// with no live sidecar shims. Callers may safely fall back to `SIGTERM`
+    /// or `launchctl bootout` without `--force`.
+    LegacyUnsupported,
+    /// Transport error, timeout, missing token, or unexpected refusal status.
+    Failed(String),
+}
+
+/// POST the shutdown endpoint: ask the running devserver to run its normal
+/// graceful shutdown path (the same signal channel as SIGTERM/Ctrl-C). When
+/// `preserve_sessions` is `true`, sends `{"preserve_sessions": true}` so the
+/// server latches warm sidecar handover before signaling; when `false`, sends
+/// an empty POST (backward-compatible destructive stop). Distinguishes
+/// `404`/`405` from older `v0.140.0` daemons ([`ShutdownRequestOutcome::LegacyUnsupported`])
+/// so one-release upgrades restart cleanly without `--force`.
+pub(crate) async fn request_devserver_shutdown(
+    addr: SocketAddr,
+    preserve_sessions: bool,
+) -> ShutdownRequestOutcome {
+    let Some(token) = chan_server::persisted_devserver_token() else {
+        return ShutdownRequestOutcome::Failed("could not read the devserver token".to_string());
+    };
+    request_devserver_shutdown_with_token(addr, &token, preserve_sessions).await
+}
+
+async fn request_devserver_shutdown_with_token(
+    addr: SocketAddr,
+    token: &str,
+    preserve_sessions: bool,
+) -> ShutdownRequestOutcome {
+    let addr = match crate::local_listener::resolve_exact(addr) {
+        Ok(addr) => addr,
+        Err(error) => return ShutdownRequestOutcome::Failed(error.to_string()),
+    };
+    let url = format!("http://{addr}/api/devserver/shutdown");
+    let client = match crate::http_client::local_devserver(Duration::from_secs(3)) {
+        Ok(client) => client,
+        Err(error) => return ShutdownRequestOutcome::Failed(error.to_string()),
+    };
+    let req = client.post(&url).bearer_auth(token);
+    let req = if preserve_sessions {
+        req.json(&chan_server::devserver_api::ShutdownRequest {
+            preserve_sessions: true,
+        })
+    } else {
+        req
+    };
+    let request = req.send();
+    let response = match tokio::time::timeout(Duration::from_secs(3), request).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => return ShutdownRequestOutcome::Failed(format!("request failed: {e}")),
+        Err(_) => return ShutdownRequestOutcome::Failed("request timed out".to_string()),
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        return ShutdownRequestOutcome::LegacyUnsupported;
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return ShutdownRequestOutcome::Failed(devserver_refusal(
+            status,
+            &body,
+            format!("HTTP {status}: {body}"),
+        ));
+    }
+    let accepted: chan_server::devserver_api::ShutdownAccepted = match response.json().await {
+        Ok(accepted) => accepted,
+        Err(e) => return ShutdownRequestOutcome::Failed(format!("parsing shutdown response: {e}")),
+    };
+    if !accepted.shutting_down {
+        return ShutdownRequestOutcome::Failed("devserver declined graceful shutdown".to_string());
+    }
+    ShutdownRequestOutcome::Accepted
 }
 
 /// `chan devserver rotate-token`: re-mint the devserver bearer. Prefer
@@ -392,6 +481,36 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shutdown_exact_refuses_fallback_to_recorded_port() {
+        use crate::test_env::http_proxy::Route;
+        use crate::test_env::local_listener::{check_without_fallback, Case};
+        check_without_fallback(
+            "devserver::management::tests::shutdown_exact_refuses_fallback_to_recorded_port",
+            Case::Fallback,
+            vec![Route {
+                method: "POST",
+                path: "/api/devserver/shutdown",
+                token: Some("test-token"),
+                body: r#"{"accepted":true}"#,
+            }],
+            |addr| async move {
+                let error =
+                    match request_devserver_shutdown_with_token(addr, "test-token", false).await {
+                        ShutdownRequestOutcome::Failed(err) => err,
+                        other => panic!(
+                        "exact shutdown must not fall back to another recorded port, got {other:?}"
+                    ),
+                    };
+                assert!(
+                    error.contains("no devserver is listening"),
+                    "unexpected shutdown refusal: {error}"
+                );
+            },
+        );
+    }
+
     #[test]
     fn drain_ignores_proxy() {
         use crate::test_env::http_proxy::{check, Route};
@@ -633,5 +752,64 @@ mod tests {
         // caller turns into a loud failure rather than supervising blind.
         let token = resolve_devserver_token(|| None, Duration::from_millis(150)).await;
         assert_eq!(token, None);
+    }
+
+    #[test]
+    fn shutdown_request_ignores_proxy() {
+        use crate::test_env::http_proxy::{check, Route};
+        check(
+            "devserver::management::tests::shutdown_request_ignores_proxy",
+            vec![
+                Route {
+                    method: "POST",
+                    path: "/api/devserver/shutdown",
+                    token: Some("tok-shut"),
+                    body: r#"{"shutting_down":true}"#,
+                },
+                Route {
+                    method: "POST",
+                    path: "/api/devserver/shutdown",
+                    token: Some("tok-shut"),
+                    body: r#"{"shutting_down":true}"#,
+                },
+            ],
+            0,
+            |addr| async move {
+                assert_eq!(
+                    request_devserver_shutdown_with_token(addr, "tok-shut", false).await,
+                    ShutdownRequestOutcome::Accepted,
+                    "valid bearer accepted"
+                );
+                assert_eq!(
+                    request_devserver_shutdown_with_token(addr, "tok-shut", true).await,
+                    ShutdownRequestOutcome::Accepted,
+                    "warm preserve_sessions accepted"
+                );
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_request_maps_404_and_405_to_legacy_unsupported() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status_line in ["HTTP/1.1 404 Not Found", "HTTP/1.1 405 Method Not Allowed"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp =
+                    format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+            let outcome = request_devserver_shutdown_with_token(addr, "tok-legacy", true).await;
+            srv.await.unwrap();
+            assert_eq!(
+                outcome,
+                ShutdownRequestOutcome::LegacyUnsupported,
+                "expected LegacyUnsupported for {status_line}"
+            );
+        }
     }
 }

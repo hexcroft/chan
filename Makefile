@@ -97,7 +97,19 @@ CHAN_SERVER_WINDOWS_TESTS := \
 	path_gate::doc_sessions::tests::vouched_bytes::an_emptying_in_the_same_tick_is_written_over_within_a_bounded_number_of_passes \
 	path_gate::doc_sessions::tests::vouched_bytes::a_change_of_line_ends_in_the_same_tick_is_written_over_at_the_next_flush \
 	path_gate::doc_sessions::tests::vouched_bytes::a_read_of_the_untouched_file_keeps_the_vouch \
-	path_gate::http::files::text_safety_tests::a_moved_source_keeps_its_identity_across_its_rename
+	path_gate::http::files::text_safety_tests::a_moved_source_keeps_its_identity_across_its_rename \
+	pty_shim::tests::dsr_fallback_tracker_handles_grace_frontend_cancel_stale_reply_and_split_reads \
+	pty_shim::tests::neutral_shim_cwd_resolves_to_system_root \
+	pty_shim::tests::windows_locator_enumeration_conpty_dsr_and_blocked_write_supersede \
+	pty_shim::tests::windows_accept_loop_recovers_after_failed_connect \
+	pty_shim::tests::windows_non_inheritable_listener_is_not_held_by_spawned_child \
+	pty_shim::tests::windows_clean_terminal_frame_waits_for_delayed_reader_before_close \
+	pty_shim::tests::bidirectional_flood_output_and_rapid_input_never_corrupts_frames \
+	pty_shim::tests::echoing_large_paste_and_detach_disconnect_never_deadlock_or_false_ack \
+	devserver::sidecar::tests::live_sidecar_shim_pids_reports_live_manifest_shims_and_skips_dead_or_foreign \
+	devserver::sidecar::tests::scan_live_sidecar_shims_reports_incomplete_on_delayed_manifest_free_endpoint \
+	devserver::sidecar::tests::owner_lock_refuses_second_holder_and_corrupt_or_overflow_state_fails_closed \
+	devserver::sidecar::tests::stop_sweep_refuses_when_owner_epoch_advanced
 
 # The chan-workspace tests that drive native rename races, file identity
 # and the judged replace, a promotion's rollback, model cache publication
@@ -221,7 +233,10 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	home_writer_guard::tests::shared_locks_coexist_and_exclusive_ownership_blocks \
 	home_writer_guard::tests::lock_does_not_survive_exec \
 	home_writer_guard::tests::marker_is_bounded_strict_and_never_rewritten \
-	home_writer_guard::tests::special_files_are_refused_at_both_names
+	home_writer_guard::tests::special_files_are_refused_at_both_names \
+	daemon_lock::tests::spawn_without_inheriting_stdio_does_not_leak_caller_pipe_and_restores_flags \
+	daemon_lock::tests::process_exit_confirmed_distinguishes_live_exited_and_reused \
+	daemon_lock::tests::spawn_detached_piped_stdio_only_blocks_inheritable_non_stdio_handle
 
 # Linux chan-desktop build (AppImage/.deb) runs inside an sdme container so a
 # macOS workstation can produce Linux bundles. DISTRO selects the rootfs +
@@ -981,16 +996,19 @@ ci-windows: ## Test the Windows-meaningful crates, build and smoke the NSIS pack
 	# `cargo build --release -p chan` a no-op.
 	$(MAKE) web
 	$(CARGO) build --release -p chan
-	# The `chan` crate's own tests run on no Windows arm (see above), and the
-	# standalone chan.exe is a published release artifact. Most of the crate is
-	# covered on the other arms through its injectable pure cores; what is not
-	# is the two Windows-only syscall wrappers. This smoke drives exactly those
-	# -- the DETACHED_PROCESS daemon spawn and the `\\.\pipe\` control-socket
-	# connect -- plus the plain fact that chan.exe reaches `main` at all. It is
-	# a few seconds and is not the deferred full-suite Windows port.
+	# Most of the `chan` crate is platform-neutral logic covered on the Unix
+	# arms through its injectable pure cores, while the standalone chan.exe is
+	# a published release artifact. The smoke script exercises the release
+	# binary's Windows syscall wrappers (`DETACHED_PROCESS` start/restart
+	# without leaking stdio pipes, and `\\.\pipe\` control-socket connect),
+	# and `devserver_restart` + `devserver_sidecar` pin graceful restart,
+	# env scrubbing, ConPTY-hosted restart survival, warm/crash sidecar
+	# recovery, and clean drain/stop reaping on Windows CI.
 	scripts/smoke-windows-cli.sh target/release/chan.exe
 	$(MAKE) check-chan-server-windows-tests
 	$(MAKE) check-chan-workspace-windows-tests
+	RUSTFLAGS="-D warnings" $(CARGO) test -p chan --test devserver_restart
+	RUSTFLAGS="-D warnings" $(CARGO) test -p chan --test devserver_sidecar
 	RUSTFLAGS="-D warnings" $(CARGO) test \
 		$(foreach crate,$(filter-out chan-server chan-workspace,$(CHAN_WINDOWS_TEST_CRATES)),-p $(crate)) --all-targets
 	$(MAKE) -C desktop ci-windows WEB_ALREADY_BUILT=1

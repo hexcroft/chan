@@ -1377,6 +1377,7 @@ pub(crate) static DEVSERVER: RouteTable = &[
         Local,
         HostAdmin,
     ),
+    (Post, "/api/devserver/shutdown", Local, HostAdmin),
     // `host_dispatch`: routes a request to the mounted tenant that owns its
     // prefix, or to the launcher root, each of which has its own table.
     (Any, FALLBACK, Public, HostAdmin),
@@ -2918,11 +2919,11 @@ mod tests {
     fn host_tables_state_no_workspace_effect() {
         assert_eq!(LAUNCHER.len(), 56);
         assert_eq!(PHONE_LAUNCHER.len(), 54);
-        assert_eq!(DEVSERVER.len(), 9);
+        assert_eq!(DEVSERVER.len(), 10);
         for (name, table, host_admin, read, fallback) in [
             ("launcher", LAUNCHER, 54, 1, RouteEffect::Static),
             ("phone launcher", PHONE_LAUNCHER, 52, 1, RouteEffect::Static),
-            ("devserver", DEVSERVER, 7, 2, RouteEffect::HostAdmin),
+            ("devserver", DEVSERVER, 8, 2, RouteEffect::HostAdmin),
         ] {
             assert_eq!(
                 count(table, |e| e == RouteEffect::HostAdmin),

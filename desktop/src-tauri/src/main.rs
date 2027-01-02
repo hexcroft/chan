@@ -5118,17 +5118,55 @@ fn windows_updater_refusal(installed: bool) -> Option<String> {
 }
 
 /// Windows: a live self-managed devserver daemon (`chan devserver start
-/// --service=chan`) runs from the install's own `chan.exe`, which the NSIS
-/// installer cannot overwrite while that image is mapped, so both update
-/// drivers refuse until it is stopped. Keyed on the pid so a test can flip it.
+/// --service=chan`) or detached `__pty-shim` sidecar runs from the install's
+/// own `chan.exe` / `chan-desktop.exe`, which the NSIS installer cannot
+/// overwrite while mapped, so both update drivers refuse until stopped. Keyed
+/// on the PIDs so tests can flip every combination.
 #[cfg(any(windows, test))]
-fn windows_devserver_daemon_refusal(daemon_pid: Option<u32>) -> Option<String> {
-    daemon_pid.map(|pid| {
-        format!(
-            "a self-managed devserver (pid {pid}) is running from this install and holds its \
-             chan.exe; stop it with `chan devserver stop`, then retry the update"
-        )
-    })
+fn windows_devserver_daemon_refusal(
+    daemon_pid: Option<u32>,
+    live_shims: &chan::LiveSidecarScan,
+) -> Option<String> {
+    let live_shim_pids = &live_shims.pids;
+    if let Some(pid) = daemon_pid {
+        if live_shim_pids.is_empty() {
+            return Some(format!(
+                "a self-managed devserver (pid {pid}) is running from this install and holds its \
+                 chan.exe; stop it with `chan devserver stop`, then retry the update"
+            ));
+        }
+        let shims = live_shim_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "a self-managed devserver (pid {pid}) and {} live terminal sidecar(s) (pid {shims}) \
+             are running from this install and hold its chan.exe; stop them with `chan devserver \
+             stop`, then retry the update",
+            live_shim_pids.len()
+        ));
+    }
+    if !live_shim_pids.is_empty() {
+        let shims = live_shim_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "{} live devserver terminal sidecar(s) (pid {shims}) are running from this install \
+             and hold its chan.exe; stop them with `chan devserver stop`, then retry the update",
+            live_shim_pids.len()
+        ));
+    }
+    if let Some(reason) = live_shims.incomplete_reason.as_deref() {
+        return Some(format!(
+            "could not verify whether detached devserver terminal sidecars are still holding \
+             this install's chan.exe ({reason}); stop any running devserver with `chan devserver \
+             stop`, then retry the update"
+        ));
+    }
+    None
 }
 
 /// The Linux half of [`desktop_updater_refusal`], keyed on the AppImage path
@@ -5402,7 +5440,10 @@ async fn desktop_handle_upgrade(
     if let Some(message) = desktop_updater_refusal() {
         return Response::Error { message };
     }
-    if let Some(message) = windows_devserver_daemon_refusal(chan::self_managed_devserver_pid()) {
+    if let Some(message) = windows_devserver_daemon_refusal(
+        chan::self_managed_devserver_pid(),
+        &chan::self_managed_live_shim_scan(),
+    ) {
         return Response::Error { message };
     }
 
@@ -6015,8 +6056,10 @@ pub(crate) fn request_update_restart_from_launcher(
     }
     #[cfg(windows)]
     {
-        if let Some(message) = windows_devserver_daemon_refusal(chan::self_managed_devserver_pid())
-        {
+        if let Some(message) = windows_devserver_daemon_refusal(
+            chan::self_managed_devserver_pid(),
+            &chan::self_managed_live_shim_scan(),
+        ) {
             emit_system_notice(&app, "warning", message);
             let _ = reply.send(close_preflight::UpdateRestartOutcome::Cancelled);
             return;
@@ -8927,6 +8970,28 @@ async fn run_mcp_proxy(socket: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("running MCP proxy: {e}"))
 }
 
+/// Cross-platform PTY-sidecar short-circuit: when chan-desktop is invoked as
+/// `<exe> __pty-shim`, run the single-threaded sidecar runtime and EXIT before
+/// any Tauri GUI, single-instance lock, or multi-thread CLI runtime setup.
+fn run_hidden_pty_shim_if_requested() -> Result<bool, String> {
+    match chan_server::pty_shim::try_run_from_args() {
+        Some(Ok(())) => Ok(true),
+        Some(Err(err)) => Err(format!("{err:#}")),
+        None => Ok(false),
+    }
+}
+
+/// Internal devserver subcommands launched with `DETACHED_PROCESS` and
+/// file-backed stdio. Re-attaching them to the invoking shell's console would
+/// bind them to the caller's ConPTY so `ClosePseudoConsole` kills them mid-stop.
+#[cfg(any(windows, test))]
+fn is_detached_cli_subcommand(first_arg: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        first_arg.and_then(std::ffi::OsStr::to_str),
+        Some("__devserver-daemon" | "__restart-devserver" | "__pty-shim")
+    )
+}
+
 /// Windows console attach for the `chan` / `cs` CLI dispatch.
 ///
 /// A release `chan-desktop.exe` is built `windows_subsystem = "windows"` (GUI
@@ -8939,7 +9004,8 @@ async fn run_mcp_proxy(socket: PathBuf) -> Result<(), String> {
 /// to it) is what routes the CLI output back to the terminal.
 ///
 /// Gated on the CLI invocation: a normal GUI launch (`argv[0]` stem
-/// "chan-desktop") returns early and stays console-free.
+/// "chan-desktop") returns early and stays console-free, and detached internal
+/// devserver helpers stay detached so ConPTY teardown cannot kill them.
 #[cfg(windows)]
 fn attach_parent_console_for_cli() {
     let arg0 = chan_shell::invoked_arg0();
@@ -8948,6 +9014,9 @@ fn attach_parent_console_for_cli() {
         && !chan::invoked_as_opener(&arg0)
         && !chan::term::invoked_as_term(&arg0)
     {
+        return;
+    }
+    if is_detached_cli_subcommand(std::env::args_os().nth(1).as_deref()) {
         return;
     }
     win_console::attach_parent();
@@ -9229,7 +9298,8 @@ fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
 
 #[cfg(target_os = "linux")]
 fn cli_personality_requested(arg0: &OsStr, args: Vec<std::ffi::OsString>) -> bool {
-    args.first().is_some_and(|arg| arg == "__mcp-proxy")
+    args.first()
+        .is_some_and(|arg| arg == "__mcp-proxy" || arg == "__pty-shim")
         || chan_shell::invoked_as_cs(arg0)
         || chan_shell::invoked_as_chan(arg0)
         || chan::invoked_as_opener(arg0)
@@ -9264,6 +9334,14 @@ fn main() {
     }
 
     match run_hidden_mcp_proxy_if_requested() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+    match run_hidden_pty_shim_if_requested() {
         Ok(true) => return,
         Ok(false) => {}
         Err(e) => {
@@ -18784,6 +18862,7 @@ mod tests {
         assert!(main.find("cs_install::restore_caller_cwd();").unwrap() < prepare);
         for dispatch in [
             "run_hidden_mcp_proxy_if_requested()",
+            "run_hidden_pty_shim_if_requested()",
             "run_as_cs_if_requested()",
             "run_as_chan_if_requested()",
         ] {
@@ -18796,6 +18875,7 @@ mod tests {
         let probe = probe.split_once("\n}\n").unwrap().0;
         for predicate in [
             "__mcp-proxy",
+            "__pty-shim",
             "chan_shell::invoked_as_cs",
             "chan_shell::invoked_as_chan",
             "chan::invoked_as_opener",
@@ -18818,6 +18898,10 @@ mod tests {
         assert!(cli_personality_requested(
             OsStr::new("chan-desktop"),
             vec!["__mcp-proxy".into(), "/tmp/mcp.sock".into()]
+        ));
+        assert!(cli_personality_requested(
+            OsStr::new("chan-desktop"),
+            vec!["__pty-shim".into()]
         ));
         assert!(cli_personality_requested(
             OsStr::new("chan-term"),
@@ -18881,6 +18965,26 @@ mod tests {
             attach.contains("!chan::term::invoked_as_term(&arg0)"),
             "chan-term reattaches it too, for its help and its usage errors"
         );
+        assert!(
+            attach.contains("is_detached_cli_subcommand("),
+            "detached devserver helpers must never reattach to the parent ConPTY"
+        );
+    }
+
+    #[test]
+    fn detached_devserver_helpers_skip_parent_console_attach() {
+        for sub in ["__devserver-daemon", "__restart-devserver", "__pty-shim"] {
+            assert!(
+                is_detached_cli_subcommand(Some(OsStr::new(sub))),
+                "{sub} must stay detached from the parent console"
+            );
+        }
+        for sub in [None, Some("devserver"), Some("serve"), Some("--version")] {
+            assert!(
+                !is_detached_cli_subcommand(sub.map(OsStr::new)),
+                "{sub:?} should attach the parent console for interactive CLI output"
+            );
+        }
     }
 
     /// A desktop a `chan-term` started opens that terminal in the boot, after
@@ -19999,13 +20103,49 @@ mod tests {
 
     #[test]
     fn windows_update_refuses_while_a_self_managed_devserver_runs() {
-        // The daemon runs from the install's own chan.exe; the installer
-        // cannot overwrite a mapped image, so both drivers refuse with the
-        // pid and the command that clears it. No daemon: no refusal.
-        assert_eq!(windows_devserver_daemon_refusal(None), None);
-        let reason = windows_devserver_daemon_refusal(Some(4242)).expect("a live daemon refuses");
+        // The daemon and live __pty-shim sidecars run from the install's own
+        // chan.exe; the installer cannot overwrite a mapped image, so both
+        // drivers refuse with the PIDs and the command that clears them.
+        let empty = chan::LiveSidecarScan::default();
+        assert_eq!(windows_devserver_daemon_refusal(None, &empty), None);
+        let reason =
+            windows_devserver_daemon_refusal(Some(4242), &empty).expect("a live daemon refuses");
         assert!(reason.contains("4242"), "{reason}");
         assert!(reason.contains("chan devserver stop"), "{reason}");
+
+        let shims_scan = chan::LiveSidecarScan {
+            pids: vec![7001, 7002],
+            incomplete_reason: None,
+        };
+        let shims_only =
+            windows_devserver_daemon_refusal(None, &shims_scan).expect("live shims alone refuse");
+        assert!(shims_only.contains("7001, 7002"), "{shims_only}");
+        assert!(shims_only.contains("chan devserver stop"), "{shims_only}");
+
+        let one_shim = chan::LiveSidecarScan {
+            pids: vec![7001],
+            incomplete_reason: None,
+        };
+        let both = windows_devserver_daemon_refusal(Some(4242), &one_shim)
+            .expect("live daemon and shims refuse");
+        assert!(both.contains("4242"), "{both}");
+        assert!(both.contains("7001"), "{both}");
+        assert!(both.contains("chan devserver stop"), "{both}");
+
+        let incomplete = chan::LiveSidecarScan {
+            pids: Vec::new(),
+            incomplete_reason: Some("timed out waiting for Hello".into()),
+        };
+        let unverifiable = windows_devserver_daemon_refusal(None, &incomplete)
+            .expect("incomplete live-shim scan must refuse");
+        assert!(
+            unverifiable.contains("timed out waiting for Hello"),
+            "{unverifiable}"
+        );
+        assert!(
+            unverifiable.contains("chan devserver stop"),
+            "{unverifiable}"
+        );
     }
 
     #[test]

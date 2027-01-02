@@ -108,3 +108,24 @@ test("a suspended message keeps its own dial's session flag when another dial st
   expect(f.machine.receivedSeq).toBe(102);
   expect(f.dial.sawSession).toBe(false);
 });
+
+test("live generation bump with zero missed bytes reconciles alternate screen and clears alternate keyboard", () => {
+  const f = fixture();
+  f.protocol.kitty.alternateFlags = 8;
+  f.protocol.kitty.alternateStack = [0, 2];
+  f.consume(f.machine.session(f.dial, f.frame, { ...f.view, keyboardScreen: "alternate" }));
+  f.consume(f.machine.ready(f.dial, "alternate"));
+
+  const sessionEffects = f.consume(
+    f.machine.session(
+      f.dial,
+      { id: "session", generation: 5, seq: 100, replay_bytes: 0, missed_bytes: 0, replay_screen: "normal" },
+      { ...f.view, keyboardScreen: "alternate" },
+    ),
+  );
+  expect(sessionEffects).toContainEqual({ type: "screen", screen: "normal" });
+  expect(sessionEffects.some((e) => e.type === "clearAlternateKeyboard")).toBe(false);
+
+  const readyEffects = f.consume(f.machine.ready(f.dial, "main"));
+  expect(readyEffects).toContainEqual({ type: "clearAlternateKeyboard" });
+});
