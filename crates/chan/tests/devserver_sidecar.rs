@@ -100,6 +100,7 @@ impl SidecarSandbox {
         #[cfg(unix)]
         {
             cmd.env("HOME", self.home.path())
+                .env("SHELL", "/bin/sh")
                 .env("XDG_RUNTIME_DIR", self.runtime.path())
                 .env("TMPDIR", self.runtime.path());
         }
@@ -178,6 +179,58 @@ impl Drop for SidecarSandbox {
                 .command()
                 .args(["devserver", "stop", "--service=chan"])
                 .output();
+        }
+        // Final hard-kill safety net if a panicking test left a wedged daemon
+        // or sidecar shim behind under this temporary CHAN_HOME.
+        if let Ok(raw) = std::fs::read_to_string(self.daemon_record_path()) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(pid) = val
+                    .get("pid")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u32::try_from(p).ok())
+                {
+                    let ct = val
+                        .get("creation_time")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if !process_exit_confirmed(pid, ct) {
+                        hard_kill_pid(pid);
+                    }
+                }
+            }
+        }
+        if let Some(manifest) = self.read_manifest() {
+            if let Some(sessions) = manifest.get("sessions").and_then(|v| v.as_array()) {
+                for row in sessions {
+                    if let Some(pid) = row
+                        .get("shim_pid")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|p| u32::try_from(p).ok())
+                    {
+                        let ct = row
+                            .get("shim_creation_time")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if pid != 0 && !process_exit_confirmed(pid, ct) {
+                            hard_kill_pid(pid);
+                        }
+                    }
+                    if let Some(pid) = row
+                        .get("meta")
+                        .and_then(|m| m.get("child_pid"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|p| u32::try_from(p).ok())
+                    {
+                        let ct = row
+                            .get("child_creation_time")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if pid != 0 && !process_exit_confirmed(pid, ct) {
+                            hard_kill_pid(pid);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -429,16 +482,22 @@ async fn wait_process_exited(pid: u32, creation_time: u64, timeout: Duration, la
     }
 }
 
+struct WsCapture {
+    binary_output: String,
+    program_title: Option<String>,
+}
+
 /// Connect to `/api/terminal/ws` from `since=0` and collect binary PTY bytes
-/// until `needle` appears (or `timeout` expires), optionally sending an input
+/// (plus parsed `session` / `program` title metadata) until `needle` appears
+/// in binary PTY output or `timeout` expires, optionally sending an input
 /// frame right after attach.
-async fn collect_ws_output_until(
+async fn collect_ws_capture_until(
     addr: SocketAddr,
     term: &WindowedTerminal,
     send_input: Option<&str>,
     needle: &str,
     timeout: Duration,
-) -> String {
+) -> WsCapture {
     let ws_url = format!(
         "ws://{addr}{}/api/terminal/ws?cols=80&rows=24&window_id={}&session={}&since=0&t={}",
         term.prefix, term.window_id, term.session_id, term.token
@@ -459,21 +518,33 @@ async fn collect_ws_output_until(
     }
 
     let deadline = Instant::now() + timeout;
-    let mut collected = String::new();
+    let mut binary_output = String::new();
+    let mut program_title: Option<String> = None;
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining.min(Duration::from_millis(500)), ws.next()).await {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                collected.push_str(&String::from_utf8_lossy(&bytes));
-                if collected.contains(needle) {
+                binary_output.push_str(&String::from_utf8_lossy(&bytes));
+                if binary_output.contains(needle) {
                     let _ = ws.close(None).await;
-                    return collected;
+                    return WsCapture {
+                        binary_output,
+                        program_title,
+                    };
                 }
             }
             Ok(Some(Ok(Message::Text(text)))) => {
-                if collected.contains(needle) || text.contains(needle) {
-                    let _ = ws.close(None).await;
-                    return format!("{collected}\n{text}");
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let kind = val.get("type").and_then(|v| v.as_str());
+                    if matches!(kind, Some("session" | "program")) {
+                        if let Some(title) = val
+                            .get("program")
+                            .and_then(|p| p.get("title"))
+                            .and_then(|t| t.as_str())
+                        {
+                            program_title = Some(title.to_string());
+                        }
+                    }
                 }
             }
             Ok(Some(Ok(_))) => {}
@@ -482,7 +553,21 @@ async fn collect_ws_output_until(
         }
     }
     let _ = ws.close(None).await;
-    panic!("WS output never contained {needle:?}; collected:\n{collected}");
+    panic!(
+        "WS binary output never contained {needle:?} (program_title={program_title:?}); collected:\n{binary_output}"
+    );
+}
+
+async fn collect_ws_output_until(
+    addr: SocketAddr,
+    term: &WindowedTerminal,
+    send_input: Option<&str>,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    collect_ws_capture_until(addr, term, send_input, needle, timeout)
+        .await
+        .binary_output
 }
 
 #[tokio::test]
@@ -496,39 +581,71 @@ async fn warm_restart_preserves_windowed_shell_downtime_output_and_title() {
     let pid_file = sandbox.scratch_file("warm-shell.pid");
     let done_file = sandbox.scratch_file("warm-shell.done");
     let tick_file = sandbox.scratch_file("warm-shell.ticks");
+    let between_trigger = sandbox.scratch_file("warm-shell.between-go");
+    let between_ack = sandbox.scratch_file("warm-shell.between-ack");
 
+    // Build title and output markers dynamically in the shell so none of the
+    // expected strings appear literally in the command text or command echo.
+    // Pre-restart emits an initial OSC 2 title + PRE_MARKER_OK; after pid1
+    // shuts down and before WS reattaches to pid2, `between_trigger` emits a
+    // second OSC 2 title + BETWEEN_SHUTDOWN_AND_ATTACH so reconnect proves
+    // both replay continuity and parsed TitleOnly/foreground title publication.
     #[cfg(windows)]
     let cmd = format!(
         "[System.IO.File]::WriteAllText('{}', \"$PID\"); \
-         [Console]::Write(\"$([char]27)]2;SidecarTitleAlive$([char]7)BEFORE_RESTART`r`n\"); \
-         $i = 0; \
-         while (-not (Test-Path '{}') -and $i -lt 400) {{ \
+         $t_pre = 'Sidecar' + 'Title' + 'Before'; \
+         $t_post = 'Sidecar' + 'Title' + 'Alive'; \
+         $pre = 'PRE_' + 'MARKER_OK'; \
+         $mid = 'BETWEEN_' + 'SHUTDOWN_AND_ATTACH'; \
+         [Console]::Write(\"$([char]27)]2;$t_pre$([char]7)$pre`r`n\"); \
+         $i = 0; $emitted_mid = $false; \
+         while (-not (Test-Path '{}') -and $i -lt 500) {{ \
            $i++; \
-           [Console]::Write(\"TICK_$i`r`n\"); \
+           [Console]::Write(\"TICK_${{i}}_OK`r`n\"); \
            [System.IO.File]::WriteAllText('{}', \"$i\"); \
-           Start-Sleep -Milliseconds 150 \
-         }}; \
-         [Console]::Write(\"AFTER_DONE_SIGNAL`r`n\")",
+           if (-not $emitted_mid -and (Test-Path '{}')) {{ \
+             [Console]::Write(\"$([char]27)]2;$t_post$([char]7)$mid`r`n\"); \
+             [System.IO.File]::WriteAllText('{}', 'done'); \
+             $emitted_mid = $true \
+           }}; \
+           Start-Sleep -Milliseconds 120 \
+         }}",
         ps_single_quote(&pid_file.to_string_lossy()),
         ps_single_quote(&done_file.to_string_lossy()),
         ps_single_quote(&tick_file.to_string_lossy()),
+        ps_single_quote(&between_trigger.to_string_lossy()),
+        ps_single_quote(&between_ack.to_string_lossy()),
     );
     #[cfg(not(windows))]
     let cmd = format!(
         "printf '%s' \"$$\" > '{}'; \
-         printf '\\033]2;SidecarTitleAlive\\007BEFORE_RESTART\\n'; \
-         i=0; \
-         while [ ! -e '{}' ] && [ \"$i\" -lt 400 ]; do \
+         t_pre='Sidecar''Title''Before'; \
+         t_post='Sidecar''Title''Alive'; \
+         pre='PRE_''MARKER_OK'; \
+         mid='BETWEEN_''SHUTDOWN_AND_ATTACH'; \
+         printf '\\033]2;%s\\007%s\\n' \"$t_pre\" \"$pre\"; \
+         i=0; emitted_mid=0; \
+         while [ ! -e '{}' ] && [ \"$i\" -lt 500 ]; do \
            i=$((i + 1)); \
-           printf 'TICK_%s\\n' \"$i\"; \
+           printf 'TICK_%s_OK\\n' \"$i\"; \
            printf '%s' \"$i\" > '{}'; \
-           sleep 0.15; \
-         done; \
-         printf 'AFTER_DONE_SIGNAL\\n'",
+           if [ \"$emitted_mid\" -eq 0 ] && [ -e '{}' ]; then \
+             printf '\\033]2;%s\\007%s\\n' \"$t_post\" \"$mid\"; \
+             printf 'done' > '{}'; \
+             emitted_mid=1; \
+           fi; \
+           sleep 0.12; \
+         done",
         sh_single_quote(&pid_file.to_string_lossy()),
         sh_single_quote(&done_file.to_string_lossy()),
         sh_single_quote(&tick_file.to_string_lossy()),
+        sh_single_quote(&between_trigger.to_string_lossy()),
+        sh_single_quote(&between_ack.to_string_lossy()),
     );
+    assert!(!cmd.contains("SidecarTitleBefore"));
+    assert!(!cmd.contains("SidecarTitleAlive"));
+    assert!(!cmd.contains("PRE_MARKER_OK"));
+    assert!(!cmd.contains("BETWEEN_SHUTDOWN_AND_ATTACH"));
 
     let term =
         open_windowed_terminal(&client, addr, &devserver_token, "warm-sidecar", Some(&cmd)).await;
@@ -578,8 +695,10 @@ async fn warm_restart_preserves_windowed_shell_downtime_output_and_title() {
         "shell pid {shell_pid} should survive warm restart"
     );
 
-    // Wait for ticks to advance past the pre-restart watermark, proving the
-    // shell kept running uninterrupted across devserver restart.
+    // Wait for ticks to advance past the pre-restart watermark, then trigger a
+    // dedicated marker strictly after pid1 shut down and strictly before any
+    // WebSocket reattaches to pid2, so `BETWEEN_SHUTDOWN_AND_ATTACH` is
+    // strictly ordered after `TICK_{target_tick}_OK` regardless of restart speed.
     let advance_deadline = Instant::now() + Duration::from_secs(10);
     let target_tick = ticks_before + 3;
     loop {
@@ -596,24 +715,38 @@ async fn warm_restart_preserves_windowed_shell_downtime_output_and_title() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    std::fs::write(&between_trigger, "go").expect("write between trigger");
+    let _ = wait_for_file_text(&between_ack, Duration::from_secs(10), "between ack").await;
 
     // Reattach over WS on the replacement daemon and verify pre-restart output,
-    // OSC title, and downtime/post-restart output all arrive intact.
-    let replay = collect_ws_output_until(
+    // parsed OSC title metadata (TitleOnly / foreground title), and output
+    // emitted strictly between shutdown and reattachment all arrive intact.
+    // Wait for `BETWEEN_SHUTDOWN_AND_ATTACH` (which is emitted after
+    // `ticks_before` and the restart gap), then assert all three markers.
+    let replay = collect_ws_capture_until(
         addr,
         &term,
         None,
-        &format!("TICK_{target_tick}"),
+        "BETWEEN_SHUTDOWN_AND_ATTACH",
         Duration::from_secs(15),
     )
     .await;
     assert!(
-        replay.contains("BEFORE_RESTART"),
-        "missing pre-restart output in replay:\n{replay}"
+        replay.binary_output.contains("PRE_MARKER_OK"),
+        "missing pre-restart output in binary replay:\n{}",
+        replay.binary_output
     );
     assert!(
-        replay.contains("SidecarTitleAlive"),
-        "missing OSC title in replay:\n{replay}"
+        replay
+            .binary_output
+            .contains(&format!("TICK_{target_tick}_OK")),
+        "missing post-restart tick TICK_{target_tick}_OK in binary replay:\n{}",
+        replay.binary_output
+    );
+    assert_eq!(
+        replay.program_title.as_deref(),
+        Some("SidecarTitleAlive"),
+        "expected restored OSC title in parsed session/program WS frame"
     );
 
     // Stop the devserver and verify both shim and shell are cleanly reaped.
@@ -737,36 +870,62 @@ async fn abrupt_crash_recovery_restart_after_crash_and_server_absent_stop_sweep(
     let tick_file = sandbox.scratch_file("crash-shell.ticks");
     let done_file = sandbox.scratch_file("crash-shell.done");
 
+    let downtime_trigger = sandbox.scratch_file("crash-shell.downtime-go");
+    let downtime_ack = sandbox.scratch_file("crash-shell.downtime-ack");
+
     #[cfg(windows)]
     let cmd = format!(
         "[System.IO.File]::WriteAllText('{}', \"$PID\"); \
-         [Console]::Write(\"CRASH_BEFORE_KILL`r`n\"); \
-         $i = 0; \
+         $pre = 'CRASH_' + 'BEFORE_OK'; \
+         $dt_title = 'Sidecar' + 'Title' + 'Downtime'; \
+         $down = 'STRICT_CRASH_' + 'DOWNTIME_OK'; \
+         [Console]::Write(\"$pre`r`n\"); \
+         $i = 0; $emitted = $false; \
          while (-not (Test-Path '{}') -and $i -lt 500) {{ \
            $i++; \
-           [Console]::Write(\"CRASH_TICK_$i`r`n\"); \
+           [Console]::Write(\"CRASH_TICK_${{i}}_OK`r`n\"); \
            [System.IO.File]::WriteAllText('{}', \"$i\"); \
-           Start-Sleep -Milliseconds 150 \
+           if (-not $emitted -and (Test-Path '{}')) {{ \
+             [Console]::Write(\"$([char]27)]2;$dt_title$([char]7)$down`r`n\"); \
+             [System.IO.File]::WriteAllText('{}', 'done'); \
+             $emitted = $true \
+           }}; \
+           Start-Sleep -Milliseconds 120 \
          }}",
         ps_single_quote(&pid_file.to_string_lossy()),
         ps_single_quote(&done_file.to_string_lossy()),
         ps_single_quote(&tick_file.to_string_lossy()),
+        ps_single_quote(&downtime_trigger.to_string_lossy()),
+        ps_single_quote(&downtime_ack.to_string_lossy()),
     );
     #[cfg(not(windows))]
     let cmd = format!(
         "printf '%s' \"$$\" > '{}'; \
-         printf 'CRASH_BEFORE_KILL\\n'; \
-         i=0; \
+         pre='CRASH_''BEFORE_OK'; \
+         dt_title='Sidecar''Title''Downtime'; \
+         down='STRICT_CRASH_''DOWNTIME_OK'; \
+         printf '%s\\n' \"$pre\"; \
+         i=0; emitted=0; \
          while [ ! -e '{}' ] && [ \"$i\" -lt 500 ]; do \
            i=$((i + 1)); \
-           printf 'CRASH_TICK_%s\\n' \"$i\"; \
+           printf 'CRASH_TICK_%s_OK\\n' \"$i\"; \
            printf '%s' \"$i\" > '{}'; \
-           sleep 0.15; \
+           if [ \"$emitted\" -eq 0 ] && [ -e '{}' ]; then \
+             printf '\\033]2;%s\\007%s\\n' \"$dt_title\" \"$down\"; \
+             printf 'done' > '{}'; \
+             emitted=1; \
+           fi; \
+           sleep 0.12; \
          done",
         sh_single_quote(&pid_file.to_string_lossy()),
         sh_single_quote(&done_file.to_string_lossy()),
         sh_single_quote(&tick_file.to_string_lossy()),
+        sh_single_quote(&downtime_trigger.to_string_lossy()),
+        sh_single_quote(&downtime_ack.to_string_lossy()),
     );
+    assert!(!cmd.contains("SidecarTitleDowntime"));
+    assert!(!cmd.contains("CRASH_BEFORE_OK"));
+    assert!(!cmd.contains("STRICT_CRASH_DOWNTIME_OK"));
 
     let term =
         open_windowed_terminal(&client, addr, &devserver_token, "crash-sidecar", Some(&cmd)).await;
@@ -792,7 +951,10 @@ async fn abrupt_crash_recovery_restart_after_crash_and_server_absent_stop_sweep(
         "killed devserver must not answer /api/health"
     );
 
-    // Let the shell emit ticks while the devserver is completely dead.
+    // Emit a dedicated marker strictly while zero devserver process exists,
+    // plus advance ticks during full downtime.
+    std::fs::write(&downtime_trigger, "go").expect("write crash downtime trigger");
+    let _ = wait_for_file_text(&downtime_ack, Duration::from_secs(10), "crash downtime ack").await;
     let downtime_target = ticks_before + 3;
     let dt_deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -834,17 +996,28 @@ async fn abrupt_crash_recovery_restart_after_crash_and_server_absent_stop_sweep(
     assert!(!process_exit_confirmed(shim_pid, shim_ct));
     assert!(!process_exit_confirmed(shell_pid, shell_ct));
 
-    let recovered = collect_ws_output_until(
+    let recovered = collect_ws_capture_until(
         addr,
         &term,
         None,
-        &format!("CRASH_TICK_{downtime_target}"),
+        &format!("CRASH_TICK_{downtime_target}_OK"),
         Duration::from_secs(15),
     )
     .await;
     assert!(
-        recovered.contains("CRASH_BEFORE_KILL"),
-        "missing pre-crash output after recovery:\n{recovered}"
+        recovered.binary_output.contains("CRASH_BEFORE_OK"),
+        "missing pre-crash output after recovery:\n{}",
+        recovered.binary_output
+    );
+    assert!(
+        recovered.binary_output.contains("STRICT_CRASH_DOWNTIME_OK"),
+        "missing strict-downtime output after recovery:\n{}",
+        recovered.binary_output
+    );
+    assert_eq!(
+        recovered.program_title.as_deref(),
+        Some("SidecarTitleDowntime"),
+        "expected downtime OSC title parsed from sidecar replay after crash recovery"
     );
 
     // 3. Restart-after-crash: warm restart pid2 -> pid3 keeps same shell alive.
@@ -868,8 +1041,34 @@ async fn abrupt_crash_recovery_restart_after_crash_and_server_absent_stop_sweep(
     let pid3 = sandbox.read_daemon_pid().expect("pid3");
     let pid3_ct = process_creation_time(pid3).unwrap_or(0);
     assert_ne!(pid2, pid3);
+    assert!(health_ok(&client, addr).await, "pid3 should be healthy");
     assert!(!process_exit_confirmed(shim_pid, shim_ct));
     assert!(!process_exit_confirmed(shell_pid, shell_ct));
+
+    // Prove pid3 actually adopted and serves the surviving session (not just
+    // that the processes are still alive): wait for ticks to advance further
+    // and attach over WS to pid3.
+    let ticks_on_pid3: u64 = wait_for_file_text(&tick_file, Duration::from_secs(10), "pid3 ticks")
+        .await
+        .parse()
+        .expect("parse pid3 ticks");
+    let pid3_target = ticks_on_pid3 + 2;
+    let pid3_output = collect_ws_output_until(
+        addr,
+        &term,
+        None,
+        &format!("CRASH_TICK_{pid3_target}_OK"),
+        Duration::from_secs(15),
+    )
+    .await;
+    assert!(
+        pid3_output.contains("CRASH_BEFORE_OK"),
+        "missing pre-crash output after restart-after-crash adoption on pid3:\n{pid3_output}"
+    );
+    assert!(
+        pid3_output.contains("STRICT_CRASH_DOWNTIME_OK"),
+        "missing downtime output after restart-after-crash adoption on pid3:\n{pid3_output}"
+    );
 
     // 4. Stop-with-server-absent: hard-kill pid3, then run `devserver stop`
     //    and prove the fallback sweep closes the orphaned shim and shell.
@@ -1009,9 +1208,15 @@ async fn kill_sessions_restart_and_flooding_drain_reap_cleanly() {
         "drain failed ({drain_status}): {drain_body}"
     );
     let drain_json: serde_json::Value = serde_json::from_str(&drain_body).expect("drain json");
+    let closed_count = drain_json["closed"].as_u64().unwrap_or(0);
+    let dead_count = drain_json["dead"].as_u64().unwrap_or(0);
     assert!(
-        drain_json["closed"].as_u64().unwrap_or(0) >= 1,
+        closed_count >= 1,
         "drain should close the flooding sidecar session: {drain_body}"
+    );
+    assert!(
+        dead_count >= 1 && dead_count == closed_count,
+        "drain must confirm dead == closed ({dead_count} vs {closed_count}): {drain_body}"
     );
     assert_eq!(
         drain_json["lingering"].as_array().map(Vec::len),

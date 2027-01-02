@@ -75,8 +75,8 @@ mod fdstore;
 mod sidecar;
 
 pub use sidecar::{
-    live_sidecar_shim_pids, read_sidecar_owner_epoch, sweep_orphaned_sidecars_for_stop,
-    SidecarConfig,
+    read_sidecar_owner_epoch, scan_live_sidecar_shims, sweep_orphaned_sidecars_for_stop,
+    LiveSidecarScan, SidecarConfig,
 };
 
 /// Inputs the CLI resolves for `chan devserver`. The `--service=systemd`
@@ -874,7 +874,7 @@ impl StartupInner {
 /// no other. A start whose inherited sessions name a tenant no startup
 /// attempt mounts opens none of them before `Ready`.
 enum InheritedTerminals {
-    FdStore(fdstore::StartupRestore),
+    FdStore(Box<fdstore::StartupRestore>),
     Sidecar(Box<sidecar::StartupRestore>),
 }
 
@@ -938,7 +938,7 @@ impl StartupCoordinator {
     /// by its window, among every mounted one, so such a start opens no
     /// tenant before `Ready`.
     fn hold_inherited(&self, inherited: fdstore::StartupRestore) {
-        self.hold_inherited_inner(InheritedTerminals::FdStore(inherited));
+        self.hold_inherited_inner(InheritedTerminals::FdStore(Box::new(inherited)));
     }
 
     fn hold_inherited_sidecar(&self, inherited: sidecar::StartupRestore) {

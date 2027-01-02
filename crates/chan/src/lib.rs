@@ -89,7 +89,8 @@ mod help;
 /// guarded by a single-instance pidfile + flock (the systemd/launchd analog
 /// where there is no OS supervisor, and the portable choice everywhere).
 mod devserver_daemon;
-pub use devserver_daemon::{self_managed_devserver_pid, self_managed_live_shim_pids};
+pub use chan_server::LiveSidecarScan;
+pub use devserver_daemon::{self_managed_devserver_pid, self_managed_live_shim_scan};
 
 /// Serialized ambient-`CHAN_*` isolation for env-reading tests. An
 /// integration test links the library built without it and mounts

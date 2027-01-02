@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(not(windows), test))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,6 +57,8 @@ const CLIENT_EVENT_QUEUE_CAP: usize = 256;
 const DSR_CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const DSR_CURSOR_REPORT: &[u8] = b"\x1b[1;1R";
 const DSR_ANSWER_GRACE: Duration = Duration::from_millis(150);
+#[cfg(windows)]
+const WINDOWS_CLEAN_PIPE_DRAIN_WAIT: Duration = Duration::from_secs(2);
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
@@ -1729,24 +1732,90 @@ struct ControllerTaskCtx {
     cancel_rx: oneshot::Receiver<()>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachOutcome {
+    /// Cleanly wrote a terminal reply (`DetachAck`, `Exit`, or close-timeout
+    /// `Error`); Windows must let the client finish consuming buffered pipe
+    /// bytes before tearing down the server pipe handle.
+    CleanTerminalFrame,
+    /// Superseded by a newer controller, aborted, or transport failed; Windows
+    /// should explicitly `disconnect()` so wedged client pipe I/O fails
+    /// promptly.
+    AbortedOrSuperseded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AttachExit {
+    outcome: AttachOutcome,
+    trigger_shutdown: bool,
+}
+
+#[cfg(windows)]
+async fn drain_windows_pipe_until_client_close(
+    pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 256];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 async fn run_attached_controller(stream: AcceptedStream, ctx: ControllerTaskCtx) {
-    match stream {
+    let done_tx = ctx.done_tx.clone();
+    let shutdown_tx = ctx.shutdown_tx.clone();
+    let active_epoch = ctx.active_epoch.clone();
+    let epoch = ctx.epoch;
+    let exit = match stream {
         #[cfg(unix)]
         AcceptedStream::Unix(stream) => {
             let (mut read_half, mut write_half) = tokio::io::split(stream);
-            run_attached_io(&mut read_half, &mut write_half, ctx).await;
+            let (exit, _cancel_rx) = run_attached_io(&mut read_half, &mut write_half, ctx).await;
+            exit
         }
         #[cfg(windows)]
         AcceptedStream::Windows(stream) => {
-            // Reunite and explicitly disconnect() the named-pipe server
-            // instance on exit/supersede so any wedged client pipe I/O fails
-            // promptly instead of lingering until drop/GC.
             let (mut read_half, mut write_half) = tokio::io::split(stream);
-            run_attached_io(&mut read_half, &mut write_half, ctx).await;
-            let pipe = read_half.unsplit(write_half);
-            let _ = pipe.disconnect();
+            let (exit, mut cancel_rx) = run_attached_io(&mut read_half, &mut write_half, ctx).await;
+            let mut pipe = read_half.unsplit(write_half);
+            match exit.outcome {
+                AttachOutcome::CleanTerminalFrame => {
+                    // Wait boundedly for the client to read the final buffered
+                    // frame (`DetachAck` / `Exit`) and close its handle before
+                    // dropping the server pipe. Calling `disconnect()` here
+                    // would discard unread kernel pipe bytes. If a newer
+                    // controller supersedes during the drain, disconnect
+                    // immediately.
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancel_rx => {
+                            let _ = pipe.disconnect();
+                        }
+                        _ = tokio::time::timeout(
+                            WINDOWS_CLEAN_PIPE_DRAIN_WAIT,
+                            drain_windows_pipe_until_client_close(&mut pipe),
+                        ) => {}
+                    }
+                }
+                AttachOutcome::AbortedOrSuperseded => {
+                    // Explicitly disconnect() on supersede/error so any wedged
+                    // client pipe I/O fails promptly instead of lingering.
+                    let _ = pipe.disconnect();
+                }
+            }
+            drop(pipe);
+            exit
+        }
+    };
+    if exit.trigger_shutdown && active_epoch.load(Ordering::Acquire) == epoch {
+        if let Some(tx) = shutdown_tx.lock().expect("shutdown tx poisoned").take() {
+            let _ = tx.send(());
         }
     }
+    let _ = done_tx.send(epoch);
 }
 
 enum FrameWriteOutcome {
@@ -1788,12 +1857,15 @@ enum ControlReply {
     ReaderClosed,
 }
 
-async fn run_attached_io<R, W>(reader: &mut R, writer: &mut W, mut ctx: ControllerTaskCtx)
+async fn run_attached_io<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    mut ctx: ControllerTaskCtx,
+) -> (AttachExit, oneshot::Receiver<()>)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let done_tx = ctx.done_tx.clone();
     let epoch = ctx.epoch;
     let stop_read = Arc::new(Notify::new());
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ControlReply>();
@@ -1909,12 +1981,10 @@ where
     };
 
     let write_state = ctx.state.clone();
-    let write_active_epoch = ctx.active_epoch.clone();
     let write_ring_notify = ctx.ring_notify.clone();
     let write_meta_notify = ctx.meta_notify.clone();
     let write_exit_notify = ctx.exit_notify.clone();
     let write_eof_notify = ctx.eof_notify.clone();
-    let write_shutdown_tx = ctx.shutdown_tx.clone();
     #[cfg(unix)]
     let write_master_fd = ctx.master_fd.clone();
     let replay = ctx.replay;
@@ -1955,25 +2025,33 @@ where
             writer: &mut W,
             state: &Arc<Mutex<ShimRingState>>,
             cursor: &mut u64,
-            epoch: u64,
-            active_epoch: &Arc<AtomicU64>,
-            shutdown_tx: &Arc<Mutex<Option<oneshot::Sender<()>>>>,
-        ) {
+        ) -> AttachExit {
             match reply {
                 ControlReply::DetachAck => {
-                    let _ = write_frame_bounded(writer, &SidecarFrame::DetachAck).await;
+                    let ok = write_frame_bounded(writer, &SidecarFrame::DetachAck).await;
+                    AttachExit {
+                        outcome: if ok {
+                            AttachOutcome::CleanTerminalFrame
+                        } else {
+                            AttachOutcome::AbortedOrSuperseded
+                        },
+                        trigger_shutdown: false,
+                    }
                 }
                 ControlReply::ExitAndShutdown(Some(exit)) => {
                     flush_final_output(writer, state, cursor).await;
-                    let _ = write_frame_bounded(writer, &SidecarFrame::Exit(exit)).await;
-                    if active_epoch.load(Ordering::Acquire) == epoch {
-                        if let Some(tx) = shutdown_tx.lock().expect("shutdown tx poisoned").take() {
-                            let _ = tx.send(());
-                        }
+                    let ok = write_frame_bounded(writer, &SidecarFrame::Exit(exit)).await;
+                    AttachExit {
+                        outcome: if ok {
+                            AttachOutcome::CleanTerminalFrame
+                        } else {
+                            AttachOutcome::AbortedOrSuperseded
+                        },
+                        trigger_shutdown: true,
                     }
                 }
                 ControlReply::ExitAndShutdown(None) => {
-                    let _ = write_frame_bounded(
+                    let ok = write_frame_bounded(
                         writer,
                         &SidecarFrame::Error {
                             code: ERR_CLOSE_TIMEOUT,
@@ -1981,10 +2059,26 @@ where
                         },
                     )
                     .await;
+                    AttachExit {
+                        outcome: if ok {
+                            AttachOutcome::CleanTerminalFrame
+                        } else {
+                            AttachOutcome::AbortedOrSuperseded
+                        },
+                        trigger_shutdown: false,
+                    }
                 }
-                ControlReply::ReaderClosed => {}
+                ControlReply::ReaderClosed => AttachExit {
+                    outcome: AttachOutcome::AbortedOrSuperseded,
+                    trigger_shutdown: false,
+                },
             }
         }
+
+        let aborted = AttachExit {
+            outcome: AttachOutcome::AbortedOrSuperseded,
+            trigger_shutdown: false,
+        };
 
         // 1. Emit bounded <=64 KiB Replay chunks followed by explicit ReplayEnd
         //    (even when replay bytes are empty), yielding to urgent Close/Detach.
@@ -1992,18 +2086,9 @@ where
         let mut cursor = replay.end;
         for chunk in replay.bytes.chunks(MAX_DATA_CHUNK_BYTES) {
             if let Ok(reply) = ctrl_rx.try_recv() {
-                finish_ctrl(
-                    reply,
-                    writer,
-                    &write_state,
-                    &mut cursor,
-                    epoch,
-                    &write_active_epoch,
-                    &write_shutdown_tx,
-                )
-                .await;
+                let exit = finish_ctrl(reply, writer, &write_state, &mut cursor).await;
                 stop_read_tx.notify_one();
-                return;
+                return exit;
             }
             let frame = SidecarFrame::Replay {
                 pty_seq_start: seq,
@@ -2011,7 +2096,7 @@ where
             };
             if !write_frame_bounded(writer, &frame).await {
                 stop_read_tx.notify_one();
-                return;
+                return aborted;
             }
             seq = seq.saturating_add(chunk.len() as u64);
         }
@@ -2024,7 +2109,7 @@ where
         };
         if !write_frame_bounded(writer, &replay_end).await {
             stop_read_tx.notify_one();
-            return;
+            return aborted;
         }
 
         let mut last_sent_meta = ctx.hello_meta;
@@ -2036,18 +2121,9 @@ where
             // Priority 1: Handle urgent Close / Detach / ReaderClosed immediately
             // so sustained PTY output can never starve control replies.
             if let Ok(reply) = ctrl_rx.try_recv() {
-                finish_ctrl(
-                    reply,
-                    writer,
-                    &write_state,
-                    &mut cursor,
-                    epoch,
-                    &write_active_epoch,
-                    &write_shutdown_tx,
-                )
-                .await;
+                let exit = finish_ctrl(reply, writer, &write_state, &mut cursor).await;
                 stop_read_tx.notify_one();
-                return;
+                return exit;
             }
 
             // Priority 2: Flush any pending ResizeAck / input backlog refusal frames.
@@ -2066,7 +2142,7 @@ where
                 };
                 if !write_frame_bounded(writer, &frame).await {
                     stop_read_tx.notify_one();
-                    return;
+                    return aborted;
                 }
             }
             while let Ok(message) = input_err_rx.try_recv() {
@@ -2080,7 +2156,7 @@ where
                 .await
                 {
                     stop_read_tx.notify_one();
-                    return;
+                    return aborted;
                 }
             }
 
@@ -2119,7 +2195,7 @@ where
                 .await
                 {
                     stop_read_tx.notify_one();
-                    return;
+                    return aborted;
                 }
             }
 
@@ -2151,18 +2227,16 @@ where
                 }
             };
             if let Some(exit) = maybe_exit {
-                let _ = write_frame_bounded(writer, &SidecarFrame::Exit(exit)).await;
-                if write_active_epoch.load(Ordering::Acquire) == epoch {
-                    if let Some(tx) = write_shutdown_tx
-                        .lock()
-                        .expect("shutdown tx poisoned")
-                        .take()
-                    {
-                        let _ = tx.send(());
-                    }
-                }
+                let ok = write_frame_bounded(writer, &SidecarFrame::Exit(exit)).await;
                 stop_read_tx.notify_one();
-                return;
+                return AttachExit {
+                    outcome: if ok {
+                        AttachOutcome::CleanTerminalFrame
+                    } else {
+                        AttachOutcome::AbortedOrSuperseded
+                    },
+                    trigger_shutdown: true,
+                };
             }
 
             // Priority 5: Emit at most ONE live output chunk per loop turn so
@@ -2191,7 +2265,7 @@ where
                     };
                     if !write_frame_bounded(writer, &frame).await {
                         stop_read_tx.notify_one();
-                        return;
+                        return aborted;
                     }
                     cursor = start.saturating_add(len);
                     tokio::task::yield_now().await;
@@ -2221,7 +2295,7 @@ where
                     };
                     if !write_frame_bounded(writer, &err_frame).await {
                         stop_read_tx.notify_one();
-                        return;
+                        return aborted;
                     }
                     continue;
                 }
@@ -2242,20 +2316,11 @@ where
                 maybe_reply = ctrl_rx.recv() => {
                     let Some(reply) = maybe_reply else {
                         stop_read_tx.notify_one();
-                        return;
+                        return aborted;
                     };
-                    finish_ctrl(
-                        reply,
-                        writer,
-                        &write_state,
-                        &mut cursor,
-                        epoch,
-                        &write_active_epoch,
-                        &write_shutdown_tx,
-                    )
-                    .await;
+                    let exit = finish_ctrl(reply, writer, &write_state, &mut cursor).await;
                     stop_read_tx.notify_one();
-                    return;
+                    return exit;
                 }
                 Some(resize_res) = resize_res_rx.recv() => {
                     let frame = match resize_res {
@@ -2272,7 +2337,7 @@ where
                     };
                     if !write_frame_bounded(writer, &frame).await {
                         stop_read_tx.notify_one();
-                        return;
+                        return aborted;
                     }
                 }
                 Some(message) = input_err_rx.recv() => {
@@ -2286,7 +2351,7 @@ where
                     .await
                     {
                         stop_read_tx.notify_one();
-                        return;
+                        return aborted;
                     }
                 }
                 _ = ring_wait => {}
@@ -2309,14 +2374,17 @@ where
         }
     };
 
-    tokio::select! {
+    let exit = tokio::select! {
         biased;
-        _ = &mut ctx.cancel_rx => {}
-        _ = async {
-            tokio::join!(read_fut, write_fut);
-        } => {}
-    }
-    let _ = done_tx.send(epoch);
+        _ = &mut ctx.cancel_rx => AttachExit {
+            outcome: AttachOutcome::AbortedOrSuperseded,
+            trigger_shutdown: false,
+        },
+        (_, exit) = async {
+            tokio::join!(read_fut, write_fut)
+        } => exit,
+    };
+    (exit, ctx.cancel_rx)
 }
 
 // ---------------------------------------------------------------------------
@@ -2326,90 +2394,153 @@ where
 /// Spawn a detached `chan __pty-shim` process, send `SpawnSpec` over stdin, and
 /// wait for `ShimReady` on stdout.
 pub fn spawn_shim_process(exe: &Path, spec: &SpawnSpec) -> Result<ShimReady> {
-    let mut cmd = Command::new(exe);
-    cmd.arg(PTY_SHIM_SUBCOMMAND)
-        .current_dir(neutral_shim_cwd())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Scrub inherited ARGV0 / CHAN_* session variables so Windows desktop alias
-    // shims and parent terminal state never alter `__pty-shim` dispatch.
-    for key in CHAN_SPAWN_ENV_KEYS {
-        cmd.env_remove(key);
-    }
-    cmd.env_remove("CHAN_AGENT");
-    cmd.env_remove("CHAN_DESKTOP_HANDOFF");
-    cmd.env_remove("ARGV0");
-    cmd.env_remove("CHAN_TUNNEL_TOKEN");
-    cmd.env_remove("CHAN_DEVSERVER_TOKEN");
-    cmd.env_remove("CHAN_TUNNEL_URL");
+    const EXTRA_SCRUB: &[&str] = &[
+        "CHAN_AGENT",
+        "CHAN_DESKTOP_HANDOFF",
+        "ARGV0",
+        "CHAN_TUNNEL_TOKEN",
+        "CHAN_DEVSERVER_TOKEN",
+        "CHAN_TUNNEL_URL",
+    ];
+
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-
-    let mut child = chan_workspace::daemon_lock::spawn_without_inheriting_stdio(&mut cmd)
+        let mut env_remove: Vec<&str> =
+            Vec::with_capacity(CHAN_SPAWN_ENV_KEYS.len() + EXTRA_SCRUB.len());
+        env_remove.extend_from_slice(&CHAN_SPAWN_ENV_KEYS);
+        env_remove.extend_from_slice(EXTRA_SCRUB);
+        let mut child = chan_workspace::daemon_lock::spawn_detached_piped_stdio_only(
+            exe,
+            &[std::ffi::OsStr::new(PTY_SHIM_SUBCOMMAND)],
+            &neutral_shim_cwd(),
+            &env_remove,
+        )
         .with_context(|| format!("spawning `{}` {PTY_SHIM_SUBCOMMAND}", exe.display()))?;
 
-    {
-        let mut stdin = child.stdin.take().context("taking __pty-shim stdin pipe")?;
-        if let Err(err) = write_bootstrap_json(&mut stdin, spec) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err).context("writing SpawnSpec to __pty-shim stdin");
+        {
+            let mut stdin = child.stdin.take().context("taking __pty-shim stdin pipe")?;
+            if let Err(err) = write_bootstrap_json(&mut stdin, spec) {
+                child.kill_and_wait();
+                return Err(err).context("writing SpawnSpec to __pty-shim stdin");
+            }
+        }
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("taking __pty-shim stdout pipe")?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<ShimReady>>(1);
+        std::thread::Builder::new()
+            .name("pty-shim-ready".into())
+            .spawn(move || {
+                let res = read_bootstrap_json(&mut stdout);
+                let _ = ready_tx.send(res);
+            })
+            .context("spawning __pty-shim readiness reader thread")?;
+
+        let ready = match ready_rx.recv_timeout(SHIM_READY_TIMEOUT) {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(err)) => {
+                child.kill_and_wait();
+                return Err(err)
+                    .context("reading ShimReady acknowledgement from __pty-shim stdout");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                child.kill_and_wait();
+                bail!(
+                    "timed out after {}s waiting for __pty-shim readiness acknowledgement",
+                    SHIM_READY_TIMEOUT.as_secs()
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                child.kill_and_wait();
+                bail!("__pty-shim readiness reader terminated unexpectedly");
+            }
+        };
+        match ready {
+            ShimReady::Ok { .. } => Ok(ready),
+            ShimReady::Err { message } => {
+                child.wait();
+                bail!("__pty-shim startup failed: {message}");
+            }
         }
     }
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("taking __pty-shim stdout pipe")?;
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<ShimReady>>(1);
-    std::thread::Builder::new()
-        .name("pty-shim-ready".into())
-        .spawn(move || {
-            let res = read_bootstrap_json(&mut stdout);
-            let _ = ready_tx.send(res);
-        })
-        .context("spawning __pty-shim readiness reader thread")?;
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(exe);
+        cmd.arg(PTY_SHIM_SUBCOMMAND)
+            .current_dir(neutral_shim_cwd())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Scrub inherited ARGV0 / CHAN_* session variables so parent terminal
+        // state never alters `__pty-shim` dispatch.
+        for key in CHAN_SPAWN_ENV_KEYS.iter().chain(EXTRA_SCRUB.iter()) {
+            cmd.env_remove(key);
+        }
 
-    let ready = match ready_rx.recv_timeout(SHIM_READY_TIMEOUT) {
-        Ok(Ok(ready)) => ready,
-        Ok(Err(err)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err).context("reading ShimReady acknowledgement from __pty-shim stdout");
+        let mut child = chan_workspace::daemon_lock::spawn_without_inheriting_stdio(&mut cmd)
+            .with_context(|| format!("spawning `{}` {PTY_SHIM_SUBCOMMAND}", exe.display()))?;
+
+        {
+            let mut stdin = child.stdin.take().context("taking __pty-shim stdin pipe")?;
+            if let Err(err) = write_bootstrap_json(&mut stdin, spec) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err).context("writing SpawnSpec to __pty-shim stdin");
+            }
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "timed out after {}s waiting for __pty-shim readiness acknowledgement",
-                SHIM_READY_TIMEOUT.as_secs()
-            );
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("__pty-shim readiness reader terminated unexpectedly");
-        }
-    };
-    // Reap direct Unix shim children asynchronously on a single background
-    // reaper thread so closed shims never accumulate as zombies while the
-    // devserver stays alive (leaving live shims untouched across warm restarts
-    // when the parent exits and init/subreaper inherits them).
-    match ready {
-        ShimReady::Ok { .. } => {
-            #[cfg(unix)]
-            reap_detached_shim_child(child);
-            Ok(ready)
-        }
-        ShimReady::Err { message } => {
-            let _ = child.wait();
-            bail!("__pty-shim startup failed: {message}");
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("taking __pty-shim stdout pipe")?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<ShimReady>>(1);
+        std::thread::Builder::new()
+            .name("pty-shim-ready".into())
+            .spawn(move || {
+                let res = read_bootstrap_json(&mut stdout);
+                let _ = ready_tx.send(res);
+            })
+            .context("spawning __pty-shim readiness reader thread")?;
+
+        let ready = match ready_rx.recv_timeout(SHIM_READY_TIMEOUT) {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(err)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err)
+                    .context("reading ShimReady acknowledgement from __pty-shim stdout");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "timed out after {}s waiting for __pty-shim readiness acknowledgement",
+                    SHIM_READY_TIMEOUT.as_secs()
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("__pty-shim readiness reader terminated unexpectedly");
+            }
+        };
+        // Reap direct Unix shim children asynchronously on a single background
+        // reaper thread so closed shims never accumulate as zombies while the
+        // devserver stays alive (leaving live shims untouched across warm restarts
+        // when the parent exits and init/subreaper inherits them).
+        match ready {
+            ShimReady::Ok { .. } => {
+                #[cfg(unix)]
+                reap_detached_shim_child(child);
+                Ok(ready)
+            }
+            ShimReady::Err { message } => {
+                let _ = child.wait();
+                bail!("__pty-shim startup failed: {message}");
+            }
         }
     }
 }
@@ -3854,7 +3985,7 @@ mod tests {
             "-NoLogo".into(),
             "-NoProfile".into(),
             "-Command".into(),
-            "[Console]::WriteLine('WIN_SHIM_READY'); while ($true) { [Console]::WriteLine('WIN_TICK'); Start-Sleep -Milliseconds 100 }".into(),
+            "$pad = 'X' * 2048; [Console]::WriteLine('WIN_SHIM_READY'); $i = 0; while ($true) { $i++; [Console]::WriteLine(\"WIN_TICK_${i}_$pad\"); Start-Sleep -Milliseconds 15 }".into(),
         ];
         spec.cwd = dir.path().to_path_buf();
         spec.endpoint = ep1.clone();
@@ -3892,24 +4023,45 @@ mod tests {
             incarnation: Some(inc1.clone()),
         };
 
-        // Epoch 1 attaches and receives WIN_SHIM_READY (proving single-owner
-        // 150ms ConPTY DSR answered ConPTY's startup ESC[6n without a frontend).
-        let (mut conn1, _hello1) =
-            connect_and_attach_blocking(&tokio::runtime::Handle::current(), &ep1, &expected, 1, 0)
-                .expect("epoch 1 attach");
+        // Epoch 1 attaches directly over a raw named-pipe client (no
+        // background pump draining the pipe) and reads until WIN_SHIM_READY
+        // (proving single-owner 150ms ConPTY DSR answered ConPTY's startup
+        // ESC[6n without a frontend), then wedges completely without reading
+        // while the child floods >128 KiB to fill the pipe buffer.
+        let ClientStream::Windows(mut raw_cli1) = connect_verified_client(&ep1)
+            .await
+            .expect("epoch 1 raw connect");
+        let mut reader1 = FrameReader::new();
+        let hello1 = reader1
+            .read_frame(&mut raw_cli1)
+            .await
+            .expect("epoch 1 hello");
+        assert!(matches!(hello1, SidecarFrame::Hello(_)));
+        write_frame_async(
+            &mut raw_cli1,
+            &SidecarFrame::Attach {
+                version: SIDECAR_PROTOCOL_VERSION,
+                epoch: 1,
+                since_pty_seq: 0,
+            },
+        )
+        .await
+        .expect("epoch 1 attach");
+
         let mut seen1 = String::new();
         let got_ready = tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(ev) = conn1.event_rx.recv().await {
-                if let SidecarEvent::Output { bytes, .. }
-                | SidecarEvent::ReplayChunk { bytes, .. } = ev
-                {
-                    seen1.push_str(&String::from_utf8_lossy(&bytes));
-                    if seen1.contains("WIN_SHIM_READY") {
-                        return true;
+            loop {
+                match reader1.read_frame(&mut raw_cli1).await {
+                    Ok(SidecarFrame::Output { bytes, .. } | SidecarFrame::Replay { bytes, .. }) => {
+                        seen1.push_str(&String::from_utf8_lossy(&bytes));
+                        if seen1.contains("WIN_SHIM_READY") {
+                            return true;
+                        }
                     }
+                    Ok(_) => {}
+                    Err(_) => return false,
                 }
             }
-            false
         })
         .await;
         assert!(
@@ -3917,9 +4069,12 @@ mod tests {
             "expected WIN_SHIM_READY via ConPTY DSR fallback, got: {seen1:?}"
         );
 
-        // Leave conn1 open WITHOUT draining conn1.event_rx (stalled epoch 1),
-        // then attach epoch 2 on the standby named-pipe instance to verify
-        // clean supersession + explicit disconnect() of epoch 1.
+        // Stop reading `raw_cli1` so the ConPTY flood fills the Windows pipe
+        // buffer and genuinely blocks the shim's write future on epoch 1.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        // Attach epoch 2 on the standby named-pipe instance and verify prompt
+        // supersession + explicit disconnect() of wedged epoch 1.
         let (mut conn2, _hello2) =
             connect_and_attach_blocking(&tokio::runtime::Handle::current(), &ep1, &expected, 2, 0)
                 .expect("epoch 2 supersede attach");
@@ -3931,7 +4086,7 @@ mod tests {
                 | SidecarEvent::ReplayChunk { bytes, .. } = ev
                 {
                     seen2.push_str(&String::from_utf8_lossy(&bytes));
-                    if seen2.contains("WIN_TICK") {
+                    if seen2.contains("WIN_TICK_") {
                         return true;
                     }
                 }
@@ -3941,8 +4096,24 @@ mod tests {
         .await;
         assert!(
             matches!(got_tick, Ok(true)),
-            "epoch 2 did not receive live WIN_TICK after superseding epoch 1: {seen2:?}"
+            "epoch 2 did not receive live WIN_TICK after superseding wedged epoch 1: {seen2:?}"
         );
+
+        // Verify wedged epoch 1 observes broken/disconnected pipe promptly.
+        let wedged_err = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match reader1.read_frame(&mut raw_cli1).await {
+                    Ok(_) => continue,
+                    Err(err) => return err,
+                }
+            }
+        })
+        .await;
+        assert!(
+            wedged_err.is_ok(),
+            "wedged epoch 1 client should observe pipe disconnect promptly after supersede"
+        );
+        drop(raw_cli1);
 
         // Close via priority control lane and verify real Exit + shim shutdown.
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
@@ -3959,7 +4130,6 @@ mod tests {
         .await
         .unwrap();
         assert!(exit.is_some(), "expected real Exit on Windows Close");
-        drop(conn1);
         drop(conn2);
         tokio::time::timeout(Duration::from_secs(8), rt_task)
             .await
@@ -4743,5 +4913,178 @@ mod tests {
             .await
             .expect("detached exit grace must retire exited shim")
             .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_clean_terminal_frame_waits_for_delayed_reader_before_close() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        // 1. Clean Exit with a delayed Windows pipe reader: the server must
+        //    NOT call DisconnectNamedPipe immediately after writing Exit, so a
+        //    reader that wakes 200ms later still receives both ReplayEnd and
+        //    Exit cleanly and shutdown fires only after the client closes.
+        let dir = tempfile::tempdir().unwrap();
+        let (_inc, endpoint) = allocate_incarnation_endpoint(dir.path()).unwrap();
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(true).reject_remote_clients(true);
+        let server = chan_winpipe::create_owner_only(&opts, &endpoint).unwrap();
+
+        let ep_cli = endpoint.clone();
+        let connect_task = tokio::spawn(async move { connect_verified_client(&ep_cli).await });
+        server.connect().await.unwrap();
+        let ClientStream::Windows(mut client) = connect_task.await.unwrap().unwrap();
+
+        let spec = test_spec(MAX_DATA_CHUNK_BYTES);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.append(b"FINAL_EXIT_BYTES");
+            guard.exited = Some(ShimExit {
+                code: Some(0),
+                signal: None,
+                signal_name: None,
+            });
+            guard.exited_at = Some(Instant::now() - FINAL_EOF_DRAIN_WAIT);
+            guard.reader_eof = true;
+        }
+        let (write_tx, _write_rx, _write_budget) = PtyWriteQueue::new();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            hello_meta: (None, None),
+            state,
+            ring_notify: Arc::new(Notify::new()),
+            meta_notify: Arc::new(Notify::new()),
+            exit_notify: Arc::new(Notify::new()),
+            eof_notify: Arc::new(Notify::new()),
+            write_tx,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(run_attached_controller(
+            AcceptedStream::Windows(server),
+            ctx,
+        ));
+
+        // Delay the client reader so the server has already written Output +
+        // Exit into the pipe buffer before the client begins consuming.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            shutdown_rx.try_recv().is_err(),
+            "shim shutdown must wait for client consumption or drain bound"
+        );
+
+        let mut reader = FrameReader::new();
+        let mut saw_output = Vec::new();
+        let mut saw_exit = None;
+        for _ in 0..8 {
+            let frame =
+                tokio::time::timeout(Duration::from_secs(3), reader.read_frame(&mut client))
+                    .await
+                    .expect("delayed client read timed out")
+                    .expect("delayed client must not hit DisconnectNamedPipe");
+            match frame {
+                SidecarFrame::ReplayEnd { .. } => {}
+                SidecarFrame::Output { bytes, .. } => saw_output.extend_from_slice(&bytes),
+                SidecarFrame::Exit(exit) => {
+                    saw_exit = Some(exit);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(saw_output, b"FINAL_EXIT_BYTES");
+        assert_eq!(saw_exit.and_then(|e| e.code), Some(0));
+
+        // Dropping the client pipe releases the server drain immediately and
+        // fires shutdown + done_tx.
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), srv_task)
+            .await
+            .expect("server controller finishes after client closes")
+            .unwrap();
+        assert!(shutdown_rx.try_recv().is_ok());
+        assert_eq!(done_rx.try_recv().ok(), Some(1));
+
+        // 2. Forced supersession via cancel_rx disconnects immediately without
+        //    waiting the 2s clean-drain window.
+        let (_inc2, endpoint2) = allocate_incarnation_endpoint(dir.path()).unwrap();
+        let mut opts2 = ServerOptions::new();
+        opts2.first_pipe_instance(true).reject_remote_clients(true);
+        let server2 = chan_winpipe::create_owner_only(&opts2, &endpoint2).unwrap();
+        let ep_cli2 = endpoint2.clone();
+        let connect_task2 = tokio::spawn(async move { connect_verified_client(&ep_cli2).await });
+        server2.connect().await.unwrap();
+        let ClientStream::Windows(mut client2) = connect_task2.await.unwrap().unwrap();
+
+        let state2 = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        let (write_tx2, _write_rx2, _write_budget2) = PtyWriteQueue::new();
+        let (done_tx2, _done_rx2) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx2, _shutdown_rx2) = oneshot::channel();
+        let (cancel_tx2, cancel_rx2) = oneshot::channel();
+        let ctx2 = ControllerTaskCtx {
+            epoch: 2,
+            active_epoch: Arc::new(AtomicU64::new(2)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            hello_meta: (None, None),
+            state: state2,
+            ring_notify: Arc::new(Notify::new()),
+            meta_notify: Arc::new(Notify::new()),
+            exit_notify: Arc::new(Notify::new()),
+            eof_notify: Arc::new(Notify::new()),
+            write_tx: write_tx2,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            done_tx: done_tx2,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx2))),
+            cancel_rx: cancel_rx2,
+        };
+        let srv_task2 = tokio::spawn(run_attached_controller(
+            AcceptedStream::Windows(server2),
+            ctx2,
+        ));
+        let mut reader2 = FrameReader::new();
+        let first = reader2.read_frame(&mut client2).await.unwrap();
+        assert!(matches!(first, SidecarFrame::ReplayEnd { .. }));
+        let _ = cancel_tx2.send(());
+        tokio::time::timeout(Duration::from_millis(500), srv_task2)
+            .await
+            .expect("superseded controller disconnects immediately")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), reader2.read_frame(&mut client2))
+                .await
+                .expect("disconnected client read returns promptly")
+                .is_err(),
+            "superseded client should observe pipe disconnect"
+        );
     }
 }

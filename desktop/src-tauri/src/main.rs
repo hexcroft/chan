@@ -5125,8 +5125,9 @@ fn windows_updater_refusal(installed: bool) -> Option<String> {
 #[cfg(any(windows, test))]
 fn windows_devserver_daemon_refusal(
     daemon_pid: Option<u32>,
-    live_shim_pids: &[u32],
+    live_shims: &chan::LiveSidecarScan,
 ) -> Option<String> {
+    let live_shim_pids = &live_shims.pids;
     if let Some(pid) = daemon_pid {
         if live_shim_pids.is_empty() {
             return Some(format!(
@@ -5156,6 +5157,13 @@ fn windows_devserver_daemon_refusal(
             "{} live devserver terminal sidecar(s) (pid {shims}) are running from this install \
              and hold its chan.exe; stop them with `chan devserver stop`, then retry the update",
             live_shim_pids.len()
+        ));
+    }
+    if let Some(reason) = live_shims.incomplete_reason.as_deref() {
+        return Some(format!(
+            "could not verify whether detached devserver terminal sidecars are still holding \
+             this install's chan.exe ({reason}); stop any running devserver with `chan devserver \
+             stop`, then retry the update"
         ));
     }
     None
@@ -5434,7 +5442,7 @@ async fn desktop_handle_upgrade(
     }
     if let Some(message) = windows_devserver_daemon_refusal(
         chan::self_managed_devserver_pid(),
-        &chan::self_managed_live_shim_pids(),
+        &chan::self_managed_live_shim_scan(),
     ) {
         return Response::Error { message };
     }
@@ -6050,7 +6058,7 @@ pub(crate) fn request_update_restart_from_launcher(
     {
         if let Some(message) = windows_devserver_daemon_refusal(
             chan::self_managed_devserver_pid(),
-            &chan::self_managed_live_shim_pids(),
+            &chan::self_managed_live_shim_scan(),
         ) {
             emit_system_notice(&app, "warning", message);
             let _ = reply.send(close_preflight::UpdateRestartOutcome::Cancelled);
@@ -20098,22 +20106,46 @@ mod tests {
         // The daemon and live __pty-shim sidecars run from the install's own
         // chan.exe; the installer cannot overwrite a mapped image, so both
         // drivers refuse with the PIDs and the command that clears them.
-        assert_eq!(windows_devserver_daemon_refusal(None, &[]), None);
+        let empty = chan::LiveSidecarScan::default();
+        assert_eq!(windows_devserver_daemon_refusal(None, &empty), None);
         let reason =
-            windows_devserver_daemon_refusal(Some(4242), &[]).expect("a live daemon refuses");
+            windows_devserver_daemon_refusal(Some(4242), &empty).expect("a live daemon refuses");
         assert!(reason.contains("4242"), "{reason}");
         assert!(reason.contains("chan devserver stop"), "{reason}");
 
+        let shims_scan = chan::LiveSidecarScan {
+            pids: vec![7001, 7002],
+            incomplete_reason: None,
+        };
         let shims_only =
-            windows_devserver_daemon_refusal(None, &[7001, 7002]).expect("live shims alone refuse");
+            windows_devserver_daemon_refusal(None, &shims_scan).expect("live shims alone refuse");
         assert!(shims_only.contains("7001, 7002"), "{shims_only}");
         assert!(shims_only.contains("chan devserver stop"), "{shims_only}");
 
-        let both = windows_devserver_daemon_refusal(Some(4242), &[7001])
+        let one_shim = chan::LiveSidecarScan {
+            pids: vec![7001],
+            incomplete_reason: None,
+        };
+        let both = windows_devserver_daemon_refusal(Some(4242), &one_shim)
             .expect("live daemon and shims refuse");
         assert!(both.contains("4242"), "{both}");
         assert!(both.contains("7001"), "{both}");
         assert!(both.contains("chan devserver stop"), "{both}");
+
+        let incomplete = chan::LiveSidecarScan {
+            pids: Vec::new(),
+            incomplete_reason: Some("timed out waiting for Hello".into()),
+        };
+        let unverifiable = windows_devserver_daemon_refusal(None, &incomplete)
+            .expect("incomplete live-shim scan must refuse");
+        assert!(
+            unverifiable.contains("timed out waiting for Hello"),
+            "{unverifiable}"
+        );
+        assert!(
+            unverifiable.contains("chan devserver stop"),
+            "{unverifiable}"
+        );
     }
 
     #[test]

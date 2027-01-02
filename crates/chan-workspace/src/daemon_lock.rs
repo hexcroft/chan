@@ -586,6 +586,9 @@ pub fn signal_kill(_pid: u32) -> bool {
     false
 }
 
+#[cfg(windows)]
+static WINDOWS_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Spawn a detached background child without leaking this process's
 /// inherited `stdin`/`stdout`/`stderr` handles into it.
 ///
@@ -605,14 +608,12 @@ pub fn spawn_without_inheriting_stdio(
     cmd: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
     use std::os::windows::io::AsRawHandle;
-    use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{
         GetHandleInformation, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
         INVALID_HANDLE_VALUE,
     };
 
-    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
-    let _lock = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = WINDOWS_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     struct RestoreGuard {
         handles: Vec<HANDLE>,
@@ -664,6 +665,283 @@ pub fn spawn_without_inheriting_stdio(
     cmd: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
     cmd.spawn()
+}
+
+/// Handle to a detached Windows child spawned with piped `stdin`/`stdout`,
+/// `NUL` `stderr`, and an explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so no
+/// other inheritable handle in the parent (such as `mio` / tunnel sockets)
+/// can leak into the child.
+#[cfg(windows)]
+pub struct DetachedPipedChild {
+    process: std::os::windows::io::OwnedHandle,
+    pub stdin: Option<std::io::PipeWriter>,
+    pub stdout: Option<std::io::PipeReader>,
+}
+
+#[cfg(windows)]
+impl DetachedPipedChild {
+    /// Terminate the child process (best-effort) and wait for it to exit.
+    pub fn kill_and_wait(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{
+            TerminateProcess, WaitForSingleObject, INFINITE,
+        };
+        let handle = self.process.as_raw_handle();
+        // SAFETY: `self.process` is a valid owned process handle with full
+        // access from `CreateProcessW`.
+        unsafe {
+            let _ = TerminateProcess(handle, 1);
+            let _ = WaitForSingleObject(handle, INFINITE);
+        }
+    }
+
+    /// Wait for the child process to exit.
+    pub fn wait(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        let handle = self.process.as_raw_handle();
+        // SAFETY: `self.process` is a valid owned process handle.
+        unsafe {
+            let _ = WaitForSingleObject(handle, INFINITE);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn encode_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn push_windows_quoted_arg(out: &mut Vec<u16>, arg: &std::ffi::OsStr, force_quote: bool) {
+    use std::os::windows::ffi::OsStrExt;
+    let units: Vec<u16> = arg.encode_wide().collect();
+    let needs_quotes = force_quote
+        || units.is_empty()
+        || units
+            .iter()
+            .any(|&u| u == b' ' as u16 || u == b'\t' as u16 || u == b'"' as u16);
+    if !needs_quotes {
+        out.extend_from_slice(&units);
+        return;
+    }
+    out.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for u in units {
+        if u == b'\\' as u16 {
+            backslashes += 1;
+        } else if u == b'"' as u16 {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push(b'\\' as u16);
+            }
+            out.push(b'"' as u16);
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push(b'\\' as u16);
+            }
+            backslashes = 0;
+            out.push(u);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push(b'\\' as u16);
+    }
+    out.push(b'"' as u16);
+}
+
+#[cfg(windows)]
+fn build_windows_env_block(env_remove: &[&str]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut entries: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let k_lossy = k.to_string_lossy();
+            if env_remove.iter().any(|rm| k_lossy.eq_ignore_ascii_case(rm)) {
+                return None;
+            }
+            let k_units: Vec<u16> = k.encode_wide().collect();
+            let v_units: Vec<u16> = v.encode_wide().collect();
+            if k_units.is_empty()
+                || k_units.contains(&0)
+                || k_units.contains(&(b'=' as u16))
+                || v_units.contains(&0)
+            {
+                return None;
+            }
+            let k_upper: Vec<u16> = k_lossy.to_uppercase().encode_utf16().collect();
+            Some((k_upper, k_units, v_units))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut block = Vec::new();
+    for (_, k, v) in entries {
+        block.extend_from_slice(&k);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&v);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Spawn a detached Windows process with piped `stdin` and `stdout`, `NUL`
+/// `stderr`, scrubbed environment keys, and an explicit
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` restricted strictly to those three
+/// stdio handles. No other inheritable handle in the parent process (such as
+/// `mio` / outbound tunnel sockets or caller pipes) can leak into the child.
+#[cfg(windows)]
+pub fn spawn_detached_piped_stdio_only(
+    exe: &Path,
+    args: &[&std::ffi::OsStr],
+    cwd: &Path,
+    env_remove: &[&str],
+) -> std::io::Result<DetachedPipedChild> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+        UpdateProcThreadAttribute, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
+        DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW,
+    };
+
+    let (stdin_read, stdin_write) = std::io::pipe()?;
+    let (stdout_read, stdout_write) = std::io::pipe()?;
+    let stderr_nul = std::fs::OpenOptions::new().write(true).open("NUL")?;
+
+    let app_w = encode_wide_nul(exe.as_os_str());
+    let mut cmdline_w = Vec::new();
+    push_windows_quoted_arg(&mut cmdline_w, exe.as_os_str(), true);
+    for arg in args {
+        cmdline_w.push(b' ' as u16);
+        push_windows_quoted_arg(&mut cmdline_w, arg, false);
+    }
+    cmdline_w.push(0);
+    let cwd_w = encode_wide_nul(cwd.as_os_str());
+    let env_block = build_windows_env_block(env_remove);
+
+    // Serialize with `spawn_without_inheriting_stdio` while the three child
+    // stdio handles carry `HANDLE_FLAG_INHERIT` across `CreateProcessW`.
+    let _lock = WINDOWS_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut handle_list: [HANDLE; 3] = [
+        stdin_read.as_raw_handle() as HANDLE,
+        stdout_write.as_raw_handle() as HANDLE,
+        stderr_nul.as_raw_handle() as HANDLE,
+    ];
+    for &h in &handle_list {
+        // SAFETY: `h` is a freshly created handle owned by this function.
+        if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    let mut attr_size: usize = 0;
+    // SAFETY: first call with null buffer queries required attribute list size.
+    unsafe {
+        let _ = InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+    }
+    if attr_size == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let words = attr_size.div_ceil(std::mem::size_of::<usize>());
+    let mut attr_buf = vec![0usize; words];
+    let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+    // SAFETY: `attr_buf` is pointer-aligned and at least `attr_size` bytes.
+    if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was initialized by `InitializeProcThreadAttributeList`.
+            unsafe {
+                DeleteProcThreadAttributeList(self.0);
+            }
+        }
+    }
+    let _attr_guard = AttrListGuard(attr_list);
+
+    // SAFETY: `handle_list` stays alive on the stack past `CreateProcessW` and
+    // `_attr_guard` drop; all three handles are distinct and inheritable.
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handle_list.as_mut_ptr().cast(),
+            std::mem::size_of_val(&handle_list),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: zero-initialized Win32 structs with `cb` set to `STARTUPINFOEXW`.
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = handle_list[0];
+    si.StartupInfo.hStdOutput = handle_list[1];
+    si.StartupInfo.hStdError = handle_list[2];
+    si.lpAttributeList = attr_list;
+
+    // SAFETY: plain output struct for `CreateProcessW`.
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let flags = DETACHED_PROCESS
+        | CREATE_NEW_PROCESS_GROUP
+        | EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_UNICODE_ENVIRONMENT;
+    // SAFETY: all pointers remain valid for the duration of `CreateProcessW`,
+    // `cmdline_w` is writable NUL-terminated UTF-16, and `si.StartupInfo.cb`
+    // matches `STARTUPINFOEXW` with `EXTENDED_STARTUPINFO_PRESENT`.
+    let ok = unsafe {
+        CreateProcessW(
+            app_w.as_ptr(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            flags,
+            env_block.as_ptr().cast(),
+            cwd_w.as_ptr(),
+            &si.StartupInfo,
+            &mut pi,
+        )
+    };
+    let create_err = (ok == 0).then(std::io::Error::last_os_error);
+    // Delete the attribute list and drop the three inheritable child-side stdio
+    // handles before releasing `WINDOWS_SPAWN_LOCK` so no concurrent spawn can
+    // see them.
+    drop(_attr_guard);
+    drop(stdin_read);
+    drop(stdout_write);
+    drop(stderr_nul);
+
+    if let Some(err) = create_err {
+        return Err(err);
+    }
+    // SAFETY: `CreateProcessW` succeeded and returned valid thread + process
+    // handles; we close `hThread` immediately and take ownership of `hProcess`.
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
+    Ok(DetachedPipedChild {
+        process,
+        stdin: Some(stdin_write),
+        stdout: Some(stdout_read),
+    })
 }
 
 /// Detach this process's standard input and output descriptors onto `/dev/null`
@@ -1259,6 +1537,93 @@ mod tests {
         assert!(
             process_exit_confirmed(child_pid, child_ct),
             "reaped child pid {child_pid} must report exited"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "invoked as a detached child by spawn_detached_piped_stdio_only_blocks_inheritable_non_stdio_handle"]
+    fn spawn_detached_piped_stdio_only_child() {
+        use std::io::{Read, Write};
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .expect("child read stdin");
+        let mut out = std::io::stdout().lock();
+        write!(out, "ECHO:{input}").expect("child write stdout");
+        out.flush().expect("child flush stdout");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_detached_piped_stdio_only_blocks_inheritable_non_stdio_handle() {
+        use std::ffi::OsStr;
+        use std::io::{Read, Write};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+
+        // Create an explicitly inheritable non-stdio pipe (standing in for an
+        // inheritable `mio` / outbound tunnel socket handle in the parent).
+        let (mut leaked_read, leaked_write) = std::io::pipe().expect("create probe pipe");
+        // SAFETY: `leaked_write` is owned by this test.
+        let ok = unsafe {
+            SetHandleInformation(
+                leaked_write.as_raw_handle() as HANDLE,
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        };
+        assert_ne!(ok, 0, "failed to mark probe handle inheritable");
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let cwd = std::env::temp_dir();
+        let mut child = spawn_detached_piped_stdio_only(
+            &exe,
+            &[
+                OsStr::new("--exact"),
+                OsStr::new("daemon_lock::tests::spawn_detached_piped_stdio_only_child"),
+                OsStr::new("--ignored"),
+                OsStr::new("--nocapture"),
+            ],
+            &cwd,
+            &["CHAN_DEVSERVER_TOKEN"],
+        )
+        .expect("spawn detached child with PROC_THREAD_ATTRIBUTE_HANDLE_LIST");
+
+        // Drop parent's copy of the inheritable probe handle while the child
+        // is still alive and blocked reading stdin. If the child had inherited
+        // it, reading `leaked_read` would hang instead of observing EOF.
+        drop(leaked_write);
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let res = leaked_read.read(&mut buf);
+            let _ = eof_tx.send(res);
+        });
+        let eof = eof_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("inheritable non-stdio handle leaked into detached child");
+        assert_eq!(eof.expect("read probe pipe"), 0);
+
+        // Verify the child is still alive and its own stdio pipes work cleanly.
+        let mut child_in = child.stdin.take().expect("child stdin");
+        let mut child_out = child.stdout.take().expect("child stdout");
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = String::new();
+            let res = child_out.read_to_string(&mut output).map(|_| output);
+            let _ = out_tx.send(res);
+        });
+        child_in.write_all(b"HANDLE_LIST_OK").unwrap();
+        drop(child_in);
+        let output = out_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("timed out reading child stdout")
+            .expect("read child stdout");
+        child.wait();
+        assert!(
+            output.contains("ECHO:HANDLE_LIST_OK"),
+            "expected child stdio round-trip, got: {output:?}"
         );
     }
 }
