@@ -17,12 +17,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chan_library::terminal_sessions::sidecar_proto::{
-    decode_frame, decode_hello_prefix, read_bootstrap_json, read_frame_async, read_raw_frame_async,
-    write_bootstrap_json, write_frame_async, FrameReader, HelloBody, HelloFrame, HelloPrefix,
-    ShimExit, ShimReady, SidecarFrame, SpawnSpec, DEFAULT_EXIT_GRACE_SECS, DEFAULT_ORPHAN_TTL_SECS,
-    ERR_BAD_FRAME, ERR_CLOSE_TIMEOUT, ERR_CURSOR_PAST_TAIL, ERR_LAPPED, ERR_RESIZE_FAILED,
-    ERR_STALE_EPOCH, ERR_UNSUPPORTED_VERSION, MAX_DATA_CHUNK_BYTES, MAX_META_JSON_BYTES,
-    SIDECAR_PROTOCOL_VERSION, TAG_HELLO,
+    decode_frame, decode_hello_prefix, encode_frame, read_bootstrap_json, read_frame_async,
+    read_raw_frame_async, write_bootstrap_json, write_frame_async, FrameReader, HelloBody,
+    HelloFrame, HelloPrefix, ShimExit, ShimReady, SidecarFrame, SpawnSpec, DEFAULT_EXIT_GRACE_SECS,
+    DEFAULT_ORPHAN_TTL_SECS, ERR_BAD_FRAME, ERR_CLOSE_TIMEOUT, ERR_CURSOR_PAST_TAIL,
+    ERR_INPUT_QUEUE_FULL, ERR_LAPPED, ERR_RESIZE_FAILED, ERR_STALE_EPOCH, ERR_UNSUPPORTED_VERSION,
+    MAX_DATA_CHUNK_BYTES, MAX_META_JSON_BYTES, SIDECAR_PROTOCOL_VERSION, TAG_HELLO,
 };
 use chan_library::terminal_sessions::{
     SidecarCommand, SidecarConnection, SidecarControl, SidecarEvent, SidecarExpectedIdentity,
@@ -40,7 +40,7 @@ pub const PTY_SHIM_SUBCOMMAND: &str = "__pty-shim";
 #[cfg(unix)]
 const MAX_UNIX_SUN_PATH_BYTES: usize = 103;
 const PTY_READ_BUF_BYTES: usize = 16 * 1024;
-const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const PTY_META_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -515,7 +515,7 @@ enum PtyWriteJob {
     DsrReport(&'static [u8]),
     Resize {
         size: PtySize,
-        ack: oneshot::Sender<std::result::Result<PtySize, String>>,
+        ack: tokio::sync::mpsc::UnboundedSender<std::result::Result<PtySize, String>>,
     },
     Redraw,
 }
@@ -1465,6 +1465,7 @@ impl ShimRuntime {
                         .lock()
                         .expect("shim state poisoned")
                         .hello_frame(&self.prefix, self.child_pid, self.child_creation_time);
+                    let hello_meta = (hello.body.fg_pgrp, hello.body.echo);
                     match handshake_connection(
                         stream,
                         hello,
@@ -1498,6 +1499,11 @@ impl ShimRuntime {
                                     break;
                                 }
                                 _ => {
+                                    // Re-arm the orphan TTL if a pre-Attach
+                                    // Close timed out after cancelling any
+                                    // active controller so the shim cannot
+                                    // outlive its TTL unboundedly.
+                                    detached_since = Some(Instant::now());
                                     let _ = write_accepted_frame(
                                         &mut stream,
                                         &SidecarFrame::Error {
@@ -1530,6 +1536,7 @@ impl ShimRuntime {
                                 epoch,
                                 active_epoch: self.active_epoch.clone(),
                                 replay,
+                                hello_meta,
                                 state: self.state.clone(),
                                 ring_notify: self.ring_notify.clone(),
                                 meta_notify: self.meta_notify.clone(),
@@ -1704,6 +1711,7 @@ struct ControllerTaskCtx {
     epoch: u64,
     active_epoch: Arc<AtomicU64>,
     replay: ReplaySnapshot,
+    hello_meta: (Option<u32>, Option<bool>),
     state: Arc<Mutex<ShimRingState>>,
     ring_notify: Arc<Notify>,
     meta_notify: Arc<Notify>,
@@ -1741,10 +1749,36 @@ async fn run_attached_controller(stream: AcceptedStream, ctx: ControllerTaskCtx)
     }
 }
 
+enum FrameWriteOutcome {
+    Sent,
+    InvalidFrame(String),
+    TransportFailed,
+}
+
+async fn write_frame_checked<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &SidecarFrame,
+) -> FrameWriteOutcome {
+    let encoded = match encode_frame(frame) {
+        Ok(buf) => buf,
+        Err(err) => return FrameWriteOutcome::InvalidFrame(err.to_string()),
+    };
+    use tokio::io::AsyncWriteExt;
+    match tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+        writer.write_all(&encoded).await?;
+        writer.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => FrameWriteOutcome::Sent,
+        _ => FrameWriteOutcome::TransportFailed,
+    }
+}
+
 async fn write_frame_bounded<W: AsyncWrite + Unpin>(writer: &mut W, frame: &SidecarFrame) -> bool {
     matches!(
-        tokio::time::timeout(IPC_WRITE_TIMEOUT, write_frame_async(writer, frame)).await,
-        Ok(Ok(()))
+        write_frame_checked(writer, frame).await,
+        FrameWriteOutcome::Sent
     )
 }
 
@@ -1765,6 +1799,7 @@ where
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ControlReply>();
     let (resize_res_tx, mut resize_res_rx) =
         tokio::sync::mpsc::unbounded_channel::<std::result::Result<PtySize, String>>();
+    let (input_err_tx, mut input_err_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
     // Split reader and writer concurrently on the same task so full-duplex
     // traffic can never deadlock on a full pipe/socket buffer, and Close /
@@ -1795,7 +1830,8 @@ where
                         .dsr
                         .observe_input(&data, Instant::now());
                     if !read_write_tx.enqueue(epoch, PtyWriteJob::Input(data)) {
-                        tracing::warn!("__pty-shim PTY write queue saturated; dropping Input");
+                        let _ = input_err_tx
+                            .send("terminal input backlog full; retry after child reads".into());
                     }
                 }
                 Ok(SidecarFrame::InputSequence { gap_ms, parts }) => {
@@ -1807,9 +1843,8 @@ where
                         }
                     }
                     if !read_write_tx.enqueue(epoch, PtyWriteJob::InputSequence { gap_ms, parts }) {
-                        tracing::warn!(
-                            "__pty-shim PTY write queue saturated; dropping InputSequence"
-                        );
+                        let _ = input_err_tx
+                            .send("terminal input backlog full; retry after child reads".into());
                     }
                 }
                 Ok(SidecarFrame::ProgramStatusReply(bytes)) => {
@@ -1827,15 +1862,13 @@ where
                         pixel_width: px_w,
                         pixel_height: px_h,
                     };
-                    let (ack_tx, ack_rx) = oneshot::channel();
-                    if read_write_tx.enqueue(epoch, PtyWriteJob::Resize { size, ack: ack_tx }) {
-                        let tx = resize_res_tx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(res) = ack_rx.await {
-                                let _ = tx.send(res);
-                            }
-                        });
-                    } else {
+                    if !read_write_tx.enqueue(
+                        epoch,
+                        PtyWriteJob::Resize {
+                            size,
+                            ack: resize_res_tx.clone(),
+                        },
+                    ) {
                         let _ = resize_res_tx.send(Err("PTY writer queue full".into()));
                     }
                 }
@@ -1994,10 +2027,8 @@ where
             return;
         }
 
-        let mut last_sent_meta = {
-            let g = write_state.lock().expect("shim state poisoned");
-            (g.fg_pgrp, g.echo)
-        };
+        let mut last_sent_meta = ctx.hello_meta;
+        let mut exit_frontier: Option<u64> = None;
         let mut meta_tick = tokio::time::interval(PTY_META_POLL_INTERVAL);
         meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -2019,7 +2050,7 @@ where
                 return;
             }
 
-            // Priority 2: Flush any pending ResizeAck frames.
+            // Priority 2: Flush any pending ResizeAck / input backlog refusal frames.
             while let Ok(resize_res) = resize_res_rx.try_recv() {
                 let frame = match resize_res {
                     Ok(size) => SidecarFrame::ResizeAck {
@@ -2038,9 +2069,40 @@ where
                     return;
                 }
             }
+            while let Ok(message) = input_err_rx.try_recv() {
+                if !write_frame_bounded(
+                    writer,
+                    &SidecarFrame::Error {
+                        code: ERR_INPUT_QUEUE_FULL,
+                        message,
+                    },
+                )
+                .await
+                {
+                    stop_read_tx.notify_one();
+                    return;
+                }
+            }
+
+            // Register notification waiters BEFORE inspecting ring, metadata,
+            // and exit state so a concurrent update cannot be missed and stall
+            // until the next 250ms metadata poll.
+            let ring_wait = write_ring_notify.notified();
+            tokio::pin!(ring_wait);
+            ring_wait.as_mut().enable();
+            let meta_wait = write_meta_notify.notified();
+            tokio::pin!(meta_wait);
+            meta_wait.as_mut().enable();
+            let exit_wait = write_exit_notify.notified();
+            tokio::pin!(exit_wait);
+            exit_wait.as_mut().enable();
+            let eof_wait = write_eof_notify.notified();
+            tokio::pin!(eof_wait);
+            eof_wait.as_mut().enable();
 
             // Priority 3: Forward metadata changes comparing against the last
-            // value sent to THIS controller (never lost when ring wakes first).
+            // value delivered to THIS controller (seeded from Hello so a fg
+            // change during attachment is never missed).
             let current_meta = {
                 let g = write_state.lock().expect("shim state poisoned");
                 (g.fg_pgrp, g.echo)
@@ -2061,56 +2123,10 @@ where
                 }
             }
 
-            // Priority 4: Emit at most ONE live output chunk per loop turn so
-            // control frames stay interleaved with sustained output bursts.
-            let next_read = write_state
-                .lock()
-                .expect("shim state poisoned")
-                .read_from(cursor);
-            match next_read {
-                LiveRead::Chunk { start, bytes } => {
-                    let len = bytes.len() as u64;
-                    let frame = SidecarFrame::Output {
-                        pty_seq_start: start,
-                        bytes,
-                    };
-                    if !write_frame_bounded(writer, &frame).await {
-                        stop_read_tx.notify_one();
-                        return;
-                    }
-                    cursor = start.saturating_add(len);
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                LiveRead::Lapped {
-                    new_cursor,
-                    alt_screen,
-                    private_modes,
-                    vt_tail,
-                } => {
-                    cursor = new_cursor;
-                    let err_frame = SidecarFrame::Error {
-                        code: ERR_LAPPED,
-                        message: serde_json::json!({
-                            "pty_seq_end": new_cursor,
-                            "alt_screen": alt_screen,
-                            "private_modes": private_modes,
-                            "vt_tail": vt_tail,
-                        })
-                        .to_string(),
-                    };
-                    if !write_frame_bounded(writer, &err_frame).await {
-                        stop_read_tx.notify_one();
-                        return;
-                    }
-                    continue;
-                }
-                LiveRead::CaughtUp => {}
-            }
-
-            // Priority 5: Natural child exit after ring is caught up and either
-            // reader EOF arrived or the bounded post-exit drain window elapsed
-            // (so a retained slave fd cannot keep an exited terminal open forever).
+            // Priority 4: Freeze a bounded final output frontier on natural
+            // child exit once reader EOF arrives or FINAL_EOF_DRAIN_WAIT
+            // elapses, so a background descendant continuously writing through
+            // a retained slave fd cannot delay Exit indefinitely.
             let (maybe_exit, eof_deadline) = {
                 let guard = write_state.lock().expect("shim state poisoned");
                 if let Some(exit) = guard.exited.clone() {
@@ -2118,9 +2134,15 @@ where
                         .exited_at
                         .map(|t| t + FINAL_EOF_DRAIN_WAIT)
                         .unwrap_or_else(Instant::now);
-                    if cursor >= guard.tail_seq && (guard.reader_eof || Instant::now() >= deadline)
-                    {
-                        (Some(exit), None)
+                    if exit_frontier.is_none() && (guard.reader_eof || Instant::now() >= deadline) {
+                        exit_frontier = Some(guard.tail_seq);
+                    }
+                    if let Some(frontier) = exit_frontier {
+                        if cursor >= frontier {
+                            (Some(exit), None)
+                        } else {
+                            (None, None)
+                        }
                     } else {
                         (None, Some(deadline))
                     }
@@ -2143,10 +2165,69 @@ where
                 return;
             }
 
-            let ring_wait = write_ring_notify.notified();
-            let meta_wait = write_meta_notify.notified();
-            let exit_wait = write_exit_notify.notified();
-            let eof_wait = write_eof_notify.notified();
+            // Priority 5: Emit at most ONE live output chunk per loop turn so
+            // control frames and natural-exit bounds stay interleaved with
+            // sustained output bursts.
+            let next_read = write_state
+                .lock()
+                .expect("shim state poisoned")
+                .read_from(cursor);
+            match next_read {
+                LiveRead::Chunk { start, mut bytes } => {
+                    if let Some(frontier) = exit_frontier {
+                        let allowed = frontier.saturating_sub(start) as usize;
+                        if allowed == 0 {
+                            cursor = frontier;
+                            continue;
+                        }
+                        if bytes.len() > allowed {
+                            bytes.truncate(allowed);
+                        }
+                    }
+                    let len = bytes.len() as u64;
+                    let frame = SidecarFrame::Output {
+                        pty_seq_start: start,
+                        bytes,
+                    };
+                    if !write_frame_bounded(writer, &frame).await {
+                        stop_read_tx.notify_one();
+                        return;
+                    }
+                    cursor = start.saturating_add(len);
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                LiveRead::Lapped {
+                    new_cursor,
+                    alt_screen,
+                    private_modes,
+                    vt_tail,
+                } => {
+                    cursor = new_cursor;
+                    if let Some(frontier) = exit_frontier {
+                        if cursor >= frontier {
+                            cursor = frontier;
+                        }
+                    }
+                    let err_frame = SidecarFrame::Error {
+                        code: ERR_LAPPED,
+                        message: serde_json::json!({
+                            "pty_seq_end": new_cursor,
+                            "alt_screen": alt_screen,
+                            "private_modes": private_modes,
+                            "vt_tail": vt_tail,
+                        })
+                        .to_string(),
+                    };
+                    if !write_frame_bounded(writer, &err_frame).await {
+                        stop_read_tx.notify_one();
+                        return;
+                    }
+                    continue;
+                }
+                LiveRead::CaughtUp => {}
+            }
+
             let eof_timer = async {
                 match eof_deadline {
                     Some(dl) => {
@@ -2190,6 +2271,20 @@ where
                         },
                     };
                     if !write_frame_bounded(writer, &frame).await {
+                        stop_read_tx.notify_one();
+                        return;
+                    }
+                }
+                Some(message) = input_err_rx.recv() => {
+                    if !write_frame_bounded(
+                        writer,
+                        &SidecarFrame::Error {
+                            code: ERR_INPUT_QUEUE_FULL,
+                            message,
+                        },
+                    )
+                    .await
+                    {
                         stop_read_tx.notify_one();
                         return;
                     }
@@ -2701,29 +2796,76 @@ async fn pump_client_stream<R, W>(
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    /// Maximum time the client pump blocks waiting for downstream `event_rx`
+    /// capacity on a live `Output` frame before absorbing overflow into a
+    /// client-side `VtModeTracker` and coalescing into a `SidecarEvent::Lapped`
+    /// recovery. Staying well below `IPC_WRITE_TIMEOUT` (5s) guarantees a slow
+    /// view never causes transport timeout teardown of a healthy shell.
+    const CLIENT_OUTPUT_PACE_BUDGET: Duration = Duration::from_millis(200);
+
     let pending_detach: Arc<Mutex<Option<std::sync::mpsc::SyncSender<bool>>>> =
         Arc::new(Mutex::new(None));
     let pending_close: Arc<Mutex<Option<std::sync::mpsc::SyncSender<Option<ShimExit>>>>> =
         Arc::new(Mutex::new(None));
-    let stop = Arc::new(Notify::new());
+    // Latched stop flag so a stop fired while the sibling future is mid-write
+    // can never be missed and strand `tokio::join!`.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 
     let read_detach = pending_detach.clone();
     let read_close = pending_close.clone();
-    let read_stop = stop.clone();
+    let read_stop_tx = stop_tx.clone();
+    let mut read_stop_rx = stop_rx.clone();
     let read_event_tx = event_tx.clone();
     let read_fut = async move {
         let mut frame_reader = FrameReader::new();
-        let send_event = async |event: SidecarEvent| -> bool {
-            tokio::select! {
-                biased;
-                _ = read_stop.notified() => false,
-                res = read_event_tx.send(event) => res.is_ok(),
+        let mut vt_tracker = VtModeTracker::new();
+        let mut pending_lap: Option<u64> = None;
+
+        async fn flush_pending_lap(
+            pending_lap: &mut Option<u64>,
+            vt_tracker: &VtModeTracker,
+            event_tx: &tokio::sync::mpsc::Sender<SidecarEvent>,
+            stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+            blocking: bool,
+        ) -> bool {
+            let Some(pty_seq_end) = *pending_lap else {
+                return true;
+            };
+            let ev = SidecarEvent::Lapped {
+                pty_seq_end,
+                alt_screen: vt_tracker.alt_screen(),
+                private_modes: vt_tracker.private_modes(),
+                vt_tail: vt_tracker.pending_bytes(),
+            };
+            if blocking {
+                let ok = tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|v| *v) => false,
+                    res = event_tx.send(ev) => res.is_ok(),
+                };
+                if ok {
+                    *pending_lap = None;
+                }
+                ok
+            } else {
+                match event_tx.try_send(ev) {
+                    Ok(()) => {
+                        *pending_lap = None;
+                        true
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+                }
             }
-        };
+        }
+
         loop {
+            if *read_stop_rx.borrow() {
+                break;
+            }
             let frame = tokio::select! {
                 biased;
-                _ = read_stop.notified() => break,
+                _ = read_stop_rx.wait_for(|v| *v) => break,
                 res = frame_reader.read_frame(&mut reader) => res,
             };
             match frame {
@@ -2731,13 +2873,17 @@ async fn pump_client_stream<R, W>(
                     pty_seq_start,
                     bytes,
                 }) => {
-                    if !send_event(SidecarEvent::ReplayChunk {
-                        pty_seq_start,
-                        bytes,
-                    })
-                    .await
-                    {
-                        read_stop.notify_waiters();
+                    vt_tracker.feed(&bytes);
+                    let ok = tokio::select! {
+                        biased;
+                        _ = read_stop_rx.wait_for(|v| *v) => false,
+                        res = read_event_tx.send(SidecarEvent::ReplayChunk {
+                            pty_seq_start,
+                            bytes,
+                        }) => res.is_ok(),
+                    };
+                    if !ok {
+                        let _ = read_stop_tx.send(true);
                         break;
                     }
                 }
@@ -2748,16 +2894,21 @@ async fn pump_client_stream<R, W>(
                     private_modes,
                     vt_tail,
                 }) => {
-                    if !send_event(SidecarEvent::ReplayEnd {
-                        pty_seq_end,
-                        lossy,
-                        alt_screen,
-                        private_modes,
-                        vt_tail,
-                    })
-                    .await
-                    {
-                        read_stop.notify_waiters();
+                    vt_tracker.reset_to(alt_screen, &private_modes, &vt_tail);
+                    pending_lap = None;
+                    let ok = tokio::select! {
+                        biased;
+                        _ = read_stop_rx.wait_for(|v| *v) => false,
+                        res = read_event_tx.send(SidecarEvent::ReplayEnd {
+                            pty_seq_end,
+                            lossy,
+                            alt_screen,
+                            private_modes,
+                            vt_tail,
+                        }) => res.is_ok(),
+                    };
+                    if !ok {
+                        let _ = read_stop_tx.send(true);
                         break;
                     }
                 }
@@ -2765,21 +2916,64 @@ async fn pump_client_stream<R, W>(
                     pty_seq_start,
                     bytes,
                 }) => {
-                    if !send_event(SidecarEvent::Output {
+                    let end_seq = pty_seq_start.saturating_add(bytes.len() as u64);
+                    vt_tracker.feed(&bytes);
+                    if pending_lap.is_some() {
+                        pending_lap = Some(end_seq);
+                        if !flush_pending_lap(
+                            &mut pending_lap,
+                            &vt_tracker,
+                            &read_event_tx,
+                            &mut read_stop_rx,
+                            false,
+                        )
+                        .await
+                        {
+                            let _ = read_stop_tx.send(true);
+                            break;
+                        }
+                        continue;
+                    }
+                    let ev = SidecarEvent::Output {
                         pty_seq_start,
                         bytes,
-                    })
-                    .await
-                    {
-                        read_stop.notify_waiters();
-                        break;
+                    };
+                    match tokio::select! {
+                        biased;
+                        _ = read_stop_rx.wait_for(|v| *v) => Err(None),
+                        res = tokio::time::timeout(CLIENT_OUTPUT_PACE_BUDGET, read_event_tx.send(ev)) => match res {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(_)) => Err(None),
+                            Err(_) => Err(Some(())),
+                        },
+                    } {
+                        Ok(()) => {}
+                        Err(Some(())) => {
+                            // Slow downstream consumer: absorb into client-side
+                            // VtModeTracker and coalesce into a Lapped event
+                            // instead of stalling socket reads past shim timeout.
+                            pending_lap = Some(end_seq);
+                        }
+                        Err(None) => {
+                            let _ = read_stop_tx.send(true);
+                            break;
+                        }
                     }
                 }
                 Ok(SidecarFrame::PtyMeta { fg_pgrp, echo }) => {
-                    if !send_event(SidecarEvent::PtyMeta { fg_pgrp, echo }).await {
-                        read_stop.notify_waiters();
+                    if !flush_pending_lap(
+                        &mut pending_lap,
+                        &vt_tracker,
+                        &read_event_tx,
+                        &mut read_stop_rx,
+                        false,
+                    )
+                    .await
+                    {
+                        let _ = read_stop_tx.send(true);
                         break;
                     }
+                    let _ = read_event_tx.try_send(SidecarEvent::PtyMeta { fg_pgrp, echo });
                 }
                 Ok(SidecarFrame::ResizeAck {
                     rows,
@@ -2787,32 +2981,54 @@ async fn pump_client_stream<R, W>(
                     px_w,
                     px_h,
                 }) => {
-                    if !send_event(SidecarEvent::ResizeApplied(PtySize {
-                        rows,
-                        cols,
-                        pixel_width: px_w,
-                        pixel_height: px_h,
-                    }))
-                    .await
-                    {
-                        read_stop.notify_waiters();
+                    let ok = tokio::select! {
+                        biased;
+                        _ = read_stop_rx.wait_for(|v| *v) => false,
+                        res = read_event_tx.send(SidecarEvent::ResizeApplied(PtySize {
+                            rows,
+                            cols,
+                            pixel_width: px_w,
+                            pixel_height: px_h,
+                        })) => res.is_ok(),
+                    };
+                    if !ok {
+                        let _ = read_stop_tx.send(true);
                         break;
                     }
                 }
                 Ok(SidecarFrame::DetachAck) => {
+                    let _ = flush_pending_lap(
+                        &mut pending_lap,
+                        &vt_tracker,
+                        &read_event_tx,
+                        &mut read_stop_rx,
+                        true,
+                    )
+                    .await;
                     if let Some(ack) = read_detach.lock().expect("detach lock poisoned").take() {
                         let _ = ack.send(true);
                     }
-                    read_stop.notify_waiters();
+                    let _ = read_stop_tx.send(true);
                     break;
                 }
                 Ok(SidecarFrame::Exit(exit)) => {
                     retired.store(true, Ordering::Release);
+                    let _ = flush_pending_lap(
+                        &mut pending_lap,
+                        &vt_tracker,
+                        &read_event_tx,
+                        &mut read_stop_rx,
+                        true,
+                    )
+                    .await;
                     if let Some(done) = read_close.lock().expect("close lock poisoned").take() {
                         let _ = done.send(Some(exit.clone()));
                     }
-                    let _ = read_event_tx.try_send(SidecarEvent::Exit(exit));
-                    read_stop.notify_waiters();
+                    // Reliable terminal delivery: wait for consumer to drain
+                    // any queued output rather than discarding Exit on a full
+                    // channel.
+                    let _ = read_event_tx.send(SidecarEvent::Exit(exit)).await;
+                    let _ = read_stop_tx.send(true);
                     break;
                 }
                 Ok(SidecarFrame::Error { code, message }) => {
@@ -2820,7 +3036,7 @@ async fn pump_client_stream<R, W>(
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&message) {
                             let pty_seq_end = v["pty_seq_end"].as_u64().unwrap_or(0);
                             let alt_screen = v["alt_screen"].as_bool().unwrap_or(false);
-                            let private_modes = v["private_modes"]
+                            let private_modes: Vec<u16> = v["private_modes"]
                                 .as_array()
                                 .map(|a| {
                                     a.iter()
@@ -2830,7 +3046,7 @@ async fn pump_client_stream<R, W>(
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            let vt_tail = v["vt_tail"]
+                            let vt_tail: Vec<u8> = v["vt_tail"]
                                 .as_array()
                                 .map(|a| {
                                     a.iter()
@@ -2840,20 +3056,29 @@ async fn pump_client_stream<R, W>(
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            if !send_event(SidecarEvent::Lapped {
-                                pty_seq_end,
-                                alt_screen,
-                                private_modes,
-                                vt_tail,
-                            })
-                            .await
-                            {
-                                read_stop.notify_waiters();
+                            vt_tracker.reset_to(alt_screen, &private_modes, &vt_tail);
+                            pending_lap = None;
+                            let ok = tokio::select! {
+                                biased;
+                                _ = read_stop_rx.wait_for(|v| *v) => false,
+                                res = read_event_tx.send(SidecarEvent::Lapped {
+                                    pty_seq_end,
+                                    alt_screen,
+                                    private_modes,
+                                    vt_tail,
+                                }) => res.is_ok(),
+                            };
+                            if !ok {
+                                let _ = read_stop_tx.send(true);
                                 break;
                             }
                         }
                     } else if code == ERR_RESIZE_FAILED {
-                        let _ = read_event_tx.try_send(SidecarEvent::ResizeError(message));
+                        let _ = read_event_tx.send(SidecarEvent::ResizeError(message)).await;
+                    } else if code == ERR_INPUT_QUEUE_FULL {
+                        let _ = read_event_tx
+                            .send(SidecarEvent::InputRejected(message))
+                            .await;
                     } else {
                         if let Some(ack) = read_detach.lock().expect("detach lock poisoned").take()
                         {
@@ -2862,10 +3087,12 @@ async fn pump_client_stream<R, W>(
                         if let Some(done) = read_close.lock().expect("close lock poisoned").take() {
                             let _ = done.send(None);
                         }
-                        let _ = read_event_tx.try_send(SidecarEvent::Disconnected(format!(
-                            "shim error {code}: {message}"
-                        )));
-                        read_stop.notify_waiters();
+                        let _ = read_event_tx
+                            .send(SidecarEvent::Disconnected(format!(
+                                "shim error {code}: {message}"
+                            )))
+                            .await;
+                        let _ = read_stop_tx.send(true);
                         break;
                     }
                 }
@@ -2877,8 +3104,10 @@ async fn pump_client_stream<R, W>(
                     if let Some(done) = read_close.lock().expect("close lock poisoned").take() {
                         let _ = done.send(None);
                     }
-                    let _ = read_event_tx.try_send(SidecarEvent::Disconnected(err.to_string()));
-                    read_stop.notify_waiters();
+                    let _ = read_event_tx
+                        .send(SidecarEvent::Disconnected(err.to_string()))
+                        .await;
+                    let _ = read_stop_tx.send(true);
                     break;
                 }
             }
@@ -2887,26 +3116,27 @@ async fn pump_client_stream<R, W>(
 
     let write_detach = pending_detach.clone();
     let write_close = pending_close.clone();
-    let write_stop = stop.clone();
+    let write_stop_tx = stop_tx.clone();
+    let mut write_stop_rx = stop_rx;
     let write_fut = async move {
         let mut cmd_closed = false;
         let mut ctrl_closed = false;
         loop {
-            if cmd_closed && ctrl_closed {
-                write_stop.notify_waiters();
+            if *write_stop_rx.borrow() || (cmd_closed && ctrl_closed) {
+                let _ = write_stop_tx.send(true);
                 break;
             }
             // Priority biased select: Close / Detach / UpdateMeta always jump
             // ahead of queued data-plane Input frames.
-            let frame = tokio::select! {
+            let frames: Vec<SidecarFrame> = tokio::select! {
                 biased;
-                _ = write_stop.notified() => break,
+                _ = write_stop_rx.wait_for(|v| *v) => break,
                 maybe_ctrl = ctrl_rx.recv(), if !ctrl_closed => {
                     let Some(ctrl) = maybe_ctrl else {
                         ctrl_closed = true;
                         continue;
                     };
-                    match ctrl {
+                    vec![match ctrl {
                         SidecarControl::UpdateMeta(meta_json) => SidecarFrame::UpdateMeta(meta_json),
                         SidecarControl::Detach(ack) => {
                             *write_detach.lock().expect("detach lock poisoned") = Some(ack);
@@ -2916,7 +3146,7 @@ async fn pump_client_stream<R, W>(
                             *write_close.lock().expect("close lock poisoned") = Some(done);
                             SidecarFrame::Close { grace_ms }
                         }
-                    }
+                    }]
                 }
                 maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
                     let Some(cmd) = maybe_cmd else {
@@ -2924,35 +3154,71 @@ async fn pump_client_stream<R, W>(
                         continue;
                     };
                     match cmd {
-                        SidecarCommand::Input(data) => SidecarFrame::Input(data),
+                        // Chunk raw pastes into bounded <= 64 KiB wire frames
+                        // in order so ordinary large (>1 MiB) pastes never hit
+                        // the 1 MiB frame ceiling or tear down a healthy shell.
+                        SidecarCommand::Input(data) => {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            data.chunks(MAX_DATA_CHUNK_BYTES)
+                                .map(|chunk| SidecarFrame::Input(chunk.to_vec()))
+                                .collect()
+                        }
                         SidecarCommand::InputSequence { parts, gap } => {
-                            SidecarFrame::InputSequence {
+                            vec![SidecarFrame::InputSequence {
                                 gap_ms: u32::try_from(gap.as_millis()).unwrap_or(u32::MAX),
                                 parts,
-                            }
+                            }]
                         }
                         SidecarCommand::ProgramStatusReply(bytes) => {
-                            SidecarFrame::ProgramStatusReply(bytes)
+                            vec![SidecarFrame::ProgramStatusReply(bytes)]
                         }
-                        SidecarCommand::Resize(size) => SidecarFrame::Resize {
+                        SidecarCommand::Resize(size) => vec![SidecarFrame::Resize {
                             rows: size.rows,
                             cols: size.cols,
                             px_w: size.pixel_width,
                             px_h: size.pixel_height,
-                        },
-                        SidecarCommand::Redraw => SidecarFrame::Redraw,
+                        }],
+                        SidecarCommand::Redraw => vec![SidecarFrame::Redraw],
                     }
                 }
             };
-            if !write_frame_bounded(&mut writer, &frame).await {
-                if let Some(ack) = write_detach.lock().expect("detach lock poisoned").take() {
-                    let _ = ack.send(false);
+            let mut failed_transport = false;
+            for frame in &frames {
+                if *write_stop_rx.borrow() {
+                    failed_transport = true;
+                    break;
                 }
-                if let Some(done) = write_close.lock().expect("close lock poisoned").take() {
-                    let _ = done.send(None);
+                match write_frame_checked(&mut writer, frame).await {
+                    FrameWriteOutcome::Sent => {}
+                    FrameWriteOutcome::InvalidFrame(msg) => {
+                        // Unrepresentable frame (for example an oversized
+                        // multi-part InputSequence): report refusal cleanly
+                        // without tearing down the transport or killing the
+                        // healthy shell.
+                        let _ = event_tx.send(SidecarEvent::InputRejected(msg)).await;
+                        break;
+                    }
+                    FrameWriteOutcome::TransportFailed => {
+                        if let Some(ack) = write_detach.lock().expect("detach lock poisoned").take()
+                        {
+                            let _ = ack.send(false);
+                        }
+                        if let Some(done) = write_close.lock().expect("close lock poisoned").take()
+                        {
+                            let _ = done.send(None);
+                        }
+                        let _ = event_tx
+                            .send(SidecarEvent::Disconnected("write failed".into()))
+                            .await;
+                        let _ = write_stop_tx.send(true);
+                        failed_transport = true;
+                        break;
+                    }
                 }
-                let _ = event_tx.try_send(SidecarEvent::Disconnected("write failed".into()));
-                write_stop.notify_waiters();
+            }
+            if failed_transport {
                 break;
             }
         }
@@ -3064,6 +3330,7 @@ mod tests {
                 vt_tail: vec![],
                 bytes: vec![],
             },
+            hello_meta: (None, None),
             state: state.clone(),
             ring_notify: ring_notify.clone(),
             meta_notify: meta_notify.clone(),
@@ -3134,7 +3401,7 @@ mod tests {
             }
         });
 
-        // Concurrent rapid input burst from client (300 frames, exceeding old 64-slot cap).
+        // Concurrent rapid input burst from client (300 frames).
         let total_inputs = 300usize;
         let input_task = tokio::spawn(async move {
             for i in 0..total_inputs {
@@ -3239,6 +3506,7 @@ mod tests {
                 vt_tail: vec![],
                 bytes: vec![],
             },
+            hello_meta: (None, None),
             state: state.clone(),
             ring_notify: ring_notify.clone(),
             meta_notify: meta_notify.clone(),
@@ -3792,5 +4060,688 @@ mod tests {
             "spawned child must not inherit devserver TcpListener handle on {addr}: {:?}",
             rebound.err()
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_paste_over_1mib_chunks_cleanly_without_disconnecting_shell() {
+        let spec = test_spec(2 * 1024 * 1024);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        let ring_notify = Arc::new(Notify::new());
+        let meta_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let eof_notify = Arc::new(Notify::new());
+        let (write_tx, mut write_rx, write_budget) = PtyWriteQueue::new();
+        let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            hello_meta: (None, None),
+            state: state.clone(),
+            ring_notify: ring_notify.clone(),
+            meta_notify,
+            exit_notify,
+            eof_notify,
+            write_tx,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            master_fd: None,
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(async move {
+            run_attached_io(&mut srv_r, &mut srv_w, ctx).await;
+        });
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let retired = Arc::new(AtomicBool::new(false));
+        let cli_task = tokio::spawn(async move {
+            pump_client_stream(cli_r, cli_w, cmd_rx, ctrl_rx, event_tx, retired).await;
+        });
+
+        let paste_len = 1_200_000usize;
+        let marker = b"AFTER_LARGE_PASTE_OK\n";
+        let expected_total = paste_len + marker.len();
+
+        let collector = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(expected_total);
+            while got.len() < expected_total {
+                let (_epoch, bytes, job) = write_rx.recv().await.expect("write_rx open");
+                write_budget.jobs.fetch_sub(1, Ordering::AcqRel);
+                write_budget.bytes.fetch_sub(bytes, Ordering::AcqRel);
+                if let PtyWriteJob::Input(data) = job {
+                    got.extend_from_slice(&data);
+                }
+            }
+            got
+        });
+
+        cmd_tx
+            .send(SidecarCommand::Input(vec![b'X'; paste_len]))
+            .await
+            .expect("send >1MiB paste");
+        cmd_tx
+            .send(SidecarCommand::Input(marker.to_vec()))
+            .await
+            .expect("send follow-up command");
+
+        let received = tokio::time::timeout(Duration::from_secs(10), collector)
+            .await
+            .expect("timed out collecting >1MiB paste")
+            .unwrap();
+        assert_eq!(received.len(), expected_total);
+        assert!(received[..paste_len].iter().all(|&b| b == b'X'));
+        assert_eq!(&received[paste_len..], marker);
+
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        ctrl_tx.send(SidecarControl::Detach(ack_tx)).unwrap();
+        let acked = tokio::task::spawn_blocking(move || {
+            ack_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(acked, "connection must stay healthy after >1MiB paste");
+
+        drop(ctrl_tx);
+        drop(cmd_tx);
+        srv_task.await.unwrap();
+        cli_task.await.unwrap();
+        while let Ok(ev) = event_rx.try_recv() {
+            assert!(
+                !matches!(ev, SidecarEvent::Disconnected(_)),
+                "unexpected disconnect after >1MiB paste: {ev:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_input_queue_emits_visible_rejection_while_close_remains_independent() {
+        let spec = test_spec(256 * 1024);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        let ring_notify = Arc::new(Notify::new());
+        let meta_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let eof_notify = Arc::new(Notify::new());
+        // Intentionally hold `_write_rx` without draining to simulate a paused child.
+        let (write_tx, _write_rx, _write_budget) = PtyWriteQueue::new();
+        let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            hello_meta: (None, None),
+            state: state.clone(),
+            ring_notify,
+            meta_notify,
+            exit_notify: exit_notify.clone(),
+            eof_notify: eof_notify.clone(),
+            write_tx,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            master_fd: None,
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(async move {
+            run_attached_io(&mut srv_r, &mut srv_w, ctx).await;
+        });
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(128);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
+        let retired = Arc::new(AtomicBool::new(false));
+        let cli_task = tokio::spawn(async move {
+            pump_client_stream(cli_r, cli_w, cmd_rx, ctrl_rx, event_tx, retired).await;
+        });
+
+        // Push >4 MiB (> MAX_PTY_WRITE_BYTES) while write_rx is stalled.
+        for _ in 0..72 {
+            cmd_tx
+                .send(SidecarCommand::Input(vec![b'Z'; MAX_DATA_CHUNK_BYTES]))
+                .await
+                .unwrap();
+        }
+
+        let mut saw_rejection = false;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = event_rx.recv().await {
+                match ev {
+                    SidecarEvent::InputRejected(_) => {
+                        saw_rejection = true;
+                        break;
+                    }
+                    SidecarEvent::Disconnected(err) => {
+                        panic!("saturation must reject visibly without disconnecting: {err}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            saw_rejection,
+            "expected visible SidecarEvent::InputRejected on backlog > 4 MiB"
+        );
+
+        // Close must remain independent even while the PTY write queue is saturated.
+        let exit_state = state.clone();
+        let exit_n = exit_notify.clone();
+        let eof_n = eof_notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            {
+                let mut g = exit_state.lock().unwrap();
+                g.exited = Some(ShimExit {
+                    code: Some(0),
+                    signal: None,
+                    signal_name: None,
+                });
+                g.reader_eof = true;
+            }
+            exit_n.notify_waiters();
+            eof_n.notify_waiters();
+        });
+        let (close_tx, close_rx) = std::sync::mpsc::sync_channel(1);
+        ctrl_tx
+            .send(SidecarControl::Close {
+                grace_ms: 500,
+                done: close_tx,
+            })
+            .unwrap();
+        let exit = tokio::task::spawn_blocking(move || {
+            close_rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+        })
+        .await
+        .unwrap();
+        assert!(
+            exit.is_some(),
+            "Close must complete while write queue is saturated"
+        );
+        let _ = shutdown_rx.await;
+        drop(ctrl_tx);
+        drop(cmd_tx);
+        srv_task.await.unwrap();
+        cli_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_event_queue_delivers_exit_reliably_and_slow_consumer_laps_without_disconnect() {
+        let spec = test_spec(512 * 1024);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        let ring_notify = Arc::new(Notify::new());
+        let meta_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let eof_notify = Arc::new(Notify::new());
+        let (write_tx, _write_rx, _write_budget) = PtyWriteQueue::new();
+        let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            hello_meta: (None, None),
+            state: state.clone(),
+            ring_notify: ring_notify.clone(),
+            meta_notify,
+            exit_notify: exit_notify.clone(),
+            eof_notify: eof_notify.clone(),
+            write_tx,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            master_fd: None,
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(async move {
+            run_attached_io(&mut srv_r, &mut srv_w, ctx).await;
+        });
+
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (_ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Tiny capacity = 2 so output fills every slot while the consumer stalls.
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(2);
+        let retired = Arc::new(AtomicBool::new(false));
+        let cli_task = tokio::spawn(async move {
+            pump_client_stream(cli_r, cli_w, cmd_rx, ctrl_rx, event_tx, retired).await;
+        });
+
+        // Push multiple output chunks including alt-screen + bracketed paste while
+        // the consumer is stalled > CLIENT_OUTPUT_PACE_BUDGET (200ms).
+        for i in 0..8 {
+            {
+                let mut g = state.lock().unwrap();
+                if i == 4 {
+                    g.append(b"\x1b[?1049h\x1b[?2004hMODE_IN_OVERFLOW\n");
+                } else {
+                    g.append(&vec![b'O'; 1024]);
+                }
+            }
+            ring_notify.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        // Emit natural Exit while the bounded event queue is completely full.
+        {
+            let mut g = state.lock().unwrap();
+            g.exited = Some(ShimExit {
+                code: Some(7),
+                signal: None,
+                signal_name: None,
+            });
+            g.reader_eof = true;
+        }
+        exit_notify.notify_waiters();
+        eof_notify.notify_waiters();
+
+        let mut saw_lapped_modes = false;
+        let mut exit_code = None;
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = event_rx.recv().await {
+                match ev {
+                    SidecarEvent::Lapped {
+                        alt_screen: true,
+                        private_modes,
+                        ..
+                    } if private_modes.contains(&2004) => {
+                        saw_lapped_modes = true;
+                    }
+                    SidecarEvent::Exit(info) => {
+                        exit_code = info.code;
+                        break;
+                    }
+                    SidecarEvent::Disconnected(err) => {
+                        panic!("slow consumer must lap and resync, not disconnect: {err}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "timed out waiting for Exit on full event queue"
+        );
+        assert!(
+            saw_lapped_modes,
+            "expected SidecarEvent::Lapped carrying alt_screen=true and mode 2004"
+        );
+        assert_eq!(
+            exit_code,
+            Some(7),
+            "Exit must be delivered reliably on full queue"
+        );
+        srv_task.await.unwrap();
+        cli_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn initial_fg_pgrp_change_resize_fifo_and_concurrent_detach_work() {
+        let spec = test_spec(256 * 1024);
+        let state = Arc::new(Mutex::new(ShimRingState::new(&spec)));
+        {
+            let mut g = state.lock().unwrap();
+            // Simulate a foreground change that happened after Hello was sampled.
+            g.fg_pgrp = Some(222);
+            g.echo = Some(false);
+        }
+        let ring_notify = Arc::new(Notify::new());
+        let meta_notify = Arc::new(Notify::new());
+        let exit_notify = Arc::new(Notify::new());
+        let eof_notify = Arc::new(Notify::new());
+        let (write_tx, mut write_rx, write_budget) = PtyWriteQueue::new();
+        let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (mut srv_r, mut srv_w) = tokio::io::split(server_io);
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+
+        let ctx = ControllerTaskCtx {
+            epoch: 1,
+            active_epoch: Arc::new(AtomicU64::new(1)),
+            replay: ReplaySnapshot {
+                start: 0,
+                end: 0,
+                lossy: false,
+                alt_screen: false,
+                private_modes: vec![],
+                vt_tail: vec![],
+                bytes: vec![],
+            },
+            // Hello delivered earlier metadata (111, true).
+            hello_meta: (Some(111), Some(true)),
+            state,
+            ring_notify,
+            meta_notify,
+            exit_notify,
+            eof_notify,
+            write_tx,
+            child_pid: None,
+            child_creation_time: 0,
+            child_killer: Arc::new(Mutex::new(None)),
+            master_holder: Arc::new(Mutex::new(None)),
+            #[cfg(unix)]
+            master_fd: None,
+            done_tx,
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            cancel_rx,
+        };
+        let srv_task = tokio::spawn(async move {
+            run_attached_io(&mut srv_r, &mut srv_w, ctx).await;
+        });
+
+        let writer_task = tokio::spawn(async move {
+            while let Some((_epoch, bytes, job)) = write_rx.recv().await {
+                write_budget.jobs.fetch_sub(1, Ordering::AcqRel);
+                write_budget.bytes.fetch_sub(bytes, Ordering::AcqRel);
+                if let PtyWriteJob::Resize { size, ack } = job {
+                    let _ = ack.send(Ok(size));
+                }
+            }
+        });
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let retired = Arc::new(AtomicBool::new(false));
+        let cli_task = tokio::spawn(async move {
+            pump_client_stream(cli_r, cli_w, cmd_rx, ctrl_rx, event_tx, retired).await;
+        });
+
+        // Send a burst of 6 resizes and check strict FIFO acknowledgement order.
+        let expected_sizes: Vec<PtySize> = (0..6)
+            .map(|i| PtySize {
+                rows: 24 + i,
+                cols: 80 + i * 2,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .collect();
+        for size in &expected_sizes {
+            cmd_tx.send(SidecarCommand::Resize(*size)).await.unwrap();
+        }
+
+        let mut got_meta = None;
+        let mut got_sizes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while got_meta.is_none() || got_sizes.len() < expected_sizes.len() {
+                match event_rx.recv().await {
+                    Some(SidecarEvent::PtyMeta { fg_pgrp, echo }) => {
+                        got_meta = Some((fg_pgrp, echo));
+                    }
+                    Some(SidecarEvent::ResizeApplied(size)) => {
+                        got_sizes.push(size);
+                    }
+                    Some(SidecarEvent::ReplayEnd { .. }) => {}
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial PtyMeta and FIFO ResizeApplied");
+
+        assert_eq!(got_meta, Some((Some(222), Some(false))));
+        assert_eq!(got_sizes, expected_sizes);
+
+        // Concurrent input stream while Detach fires must never strand pump_client_stream.
+        let spam_tx = cmd_tx.clone();
+        let spam_task = tokio::spawn(async move {
+            for _ in 0..40 {
+                if spam_tx
+                    .send(SidecarCommand::Input(b"abc".to_vec()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        ctrl_tx.send(SidecarControl::Detach(ack_tx)).unwrap();
+        let acked = tokio::task::spawn_blocking(move || {
+            ack_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(acked, "expected DetachAck during concurrent input");
+
+        tokio::time::timeout(Duration::from_secs(3), cli_task)
+            .await
+            .expect("pump_client_stream must exit promptly after DetachAck")
+            .unwrap();
+        srv_task.await.unwrap();
+        let _ = spam_task.await;
+        writer_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn natural_exit_with_continuously_writing_descendant_completes_within_bounded_frontier() {
+        let dir = tempfile::Builder::new()
+            .prefix("chan-flood-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_dir = dir.path().join("rt");
+        let (incarnation, endpoint) = allocate_incarnation_endpoint(&sock_dir).unwrap();
+        let mut spec = test_spec(256 * 1024);
+        spec.argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "(i=0; while [ $i -lt 350 ]; do printf SPAM; sleep 0.01; i=$((i+1)); done) & echo BYE_FLOOD; exit 0".into(),
+        ];
+        spec.cwd = dir.path().to_path_buf();
+        spec.endpoint = endpoint.clone();
+        spec.incarnation = incarnation.clone();
+
+        let (_ready, runtime) = setup_shim_runtime(spec)
+            .await
+            .expect("spawn writing-descendant shim");
+        let rt_task = tokio::spawn(async move {
+            runtime.run().await;
+        });
+
+        let expected = SidecarExpectedIdentity {
+            library_id: "lib-test".into(),
+            tenant_id: Some("/api/ws".into()),
+            session_id: Some("sid-test".into()),
+            incarnation: Some(incarnation),
+        };
+        let (mut conn, _hello) = connect_and_attach_blocking(
+            &tokio::runtime::Handle::current(),
+            &endpoint,
+            &expected,
+            1,
+            0,
+        )
+        .expect("attach to writing-descendant shim");
+
+        let started = Instant::now();
+        let mut exit_seen = None;
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = conn.event_rx.recv().await {
+                if let SidecarEvent::Exit(exit) = ev {
+                    exit_seen = Some(exit);
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            outcome.is_ok(),
+            "continuously writing descendant defeated bounded natural-exit frontier"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "expected natural exit well before 3.5s flood finished, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(exit_seen.and_then(|e| e.code), Some(0));
+        tokio::time::timeout(Duration::from_secs(3), rt_task)
+            .await
+            .expect("shim runtime exits cleanly after bounded frontier")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_epoch_is_fenced_and_detached_exit_grace_and_orphan_ttl_retire_shim() {
+        // 1. Stale controller epoch is rejected while newer epoch takes over cleanly.
+        let dir = tempfile::Builder::new()
+            .prefix("chan-ep-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock_dir = dir.path().join("rt");
+        let (incarnation, endpoint) = allocate_incarnation_endpoint(&sock_dir).unwrap();
+        let mut spec = test_spec(256 * 1024);
+        spec.argv = vec!["/bin/sh".into(), "-c".into(), "cat".into()];
+        spec.cwd = dir.path().to_path_buf();
+        spec.endpoint = endpoint.clone();
+        spec.incarnation = incarnation.clone();
+        spec.orphan_ttl_secs = 1;
+        spec.exit_grace_secs = 1;
+
+        let (_ready, runtime) = setup_shim_runtime(spec).await.expect("spawn shim");
+        let rt_task = tokio::spawn(async move {
+            runtime.run().await;
+        });
+
+        let expected = SidecarExpectedIdentity {
+            library_id: "lib-test".into(),
+            tenant_id: Some("/api/ws".into()),
+            session_id: Some("sid-test".into()),
+            incarnation: Some(incarnation),
+        };
+        let (conn2, _hello2) = connect_and_attach_blocking(
+            &tokio::runtime::Handle::current(),
+            &endpoint,
+            &expected,
+            2,
+            0,
+        )
+        .expect("epoch 2 attach");
+
+        // Epoch 1 (stale) must be fenced by epoch 2 (either failing during
+        // connect or receiving an immediate stale-epoch Disconnected before ReplayEnd).
+        match connect_and_attach_blocking(
+            &tokio::runtime::Handle::current(),
+            &endpoint,
+            &expected,
+            1,
+            0,
+        ) {
+            Err(_) => {}
+            Ok((mut stale_conn, _)) => {
+                let first =
+                    tokio::time::timeout(Duration::from_secs(3), stale_conn.event_rx.recv())
+                        .await
+                        .expect("timed out waiting for stale-epoch refusal");
+                assert!(
+                    matches!(first, Some(SidecarEvent::Disconnected(ref msg)) if msg.contains("stale")),
+                    "stale epoch 1 must receive stale-epoch Disconnected, got {first:?}"
+                );
+            }
+        }
+
+        // Detach epoch 2 and verify orphan TTL (1s) retires the detached shim.
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        conn2.ctrl_tx.send(SidecarControl::Detach(ack_tx)).unwrap();
+        let acked = tokio::task::spawn_blocking(move || {
+            ack_rx.recv_timeout(Duration::from_secs(3)).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(acked);
+        drop(conn2);
+        tokio::time::timeout(Duration::from_secs(4), rt_task)
+            .await
+            .expect("orphan TTL must retire unattached shim")
+            .unwrap();
+
+        // 2. Child exiting while detached stays alive briefly for exit grace,
+        //    then retires cleanly once exit_grace_secs expires.
+        let (inc2, ep2) = allocate_incarnation_endpoint(&sock_dir).unwrap();
+        let mut spec2 = test_spec(256 * 1024);
+        spec2.argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo DONE_FAST; exit 0".into(),
+        ];
+        spec2.cwd = dir.path().to_path_buf();
+        spec2.endpoint = ep2;
+        spec2.incarnation = inc2;
+        spec2.orphan_ttl_secs = 30;
+        spec2.exit_grace_secs = 1;
+
+        let (_ready2, runtime2) = setup_shim_runtime(spec2)
+            .await
+            .expect("spawn fast-exit shim");
+        let rt_task2 = tokio::spawn(async move {
+            runtime2.run().await;
+        });
+        tokio::time::timeout(Duration::from_secs(4), rt_task2)
+            .await
+            .expect("detached exit grace must retire exited shim")
+            .unwrap();
     }
 }

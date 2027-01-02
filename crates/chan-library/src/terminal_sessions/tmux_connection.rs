@@ -1009,6 +1009,7 @@ impl TmuxConnection {
                 let bytes = reply.query_bytes();
                 self.input(pane, bytes.to_vec(), &mut steps);
             }
+            PtyCommand::SidecarReaderEnded { .. } => {}
         }
         steps
     }

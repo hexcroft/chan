@@ -60,6 +60,7 @@ pub const ERR_LAPPED: u16 = 6;
 pub const ERR_NOT_ATTACHED: u16 = 7;
 pub const ERR_IO: u16 = 8;
 pub const ERR_CLOSE_TIMEOUT: u16 = 9;
+pub const ERR_INPUT_QUEUE_FULL: u16 = 10;
 
 /// Child exit status reported by `__pty-shim`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1091,5 +1092,17 @@ mod tests {
             "expected select! to cancel mid-frame reads"
         );
         assert_eq!(decoded, frames);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_rejects_oversize_payload_before_allocating() {
+        let oversize = (MAX_FRAME_BYTES as u32) + 1;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&oversize.to_le_bytes());
+        raw.push(TAG_INPUT);
+        let mut cursor = std::io::Cursor::new(raw);
+        let mut reader = FrameReader::new();
+        let err = reader.read_raw(&mut cursor).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

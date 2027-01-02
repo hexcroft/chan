@@ -139,14 +139,44 @@ pub(super) async fn launchctl(args: &[&str]) -> Result<()> {
 
 /// Three-valued result of probing whether the launchd agent is running.
 ///
-/// Unlike [`launchd_is_active`], transient `launchctl print` failures or
-/// non-definitive exit codes are reported as [`LaunchdActivity::Indeterminate`]
+/// Unlike [`launchd_is_active`], transient `launchctl print` failures,
+/// non-definitive exit codes, or unrecognized stdout (neither `state = running`
+/// nor `state = not running`) are reported as [`LaunchdActivity::Indeterminate`]
 /// so warm restarts never skip the preserve-sessions shutdown request and fall
 /// through to destructive `bootout`.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum LaunchdActivity {
-    Active,
+    Active(Option<u32>),
     Inactive,
     Indeterminate(String),
+}
+
+/// Classify a `launchctl print` result into [`LaunchdActivity`].
+pub(super) fn classify_launchd_print(
+    success: bool,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> LaunchdActivity {
+    if success {
+        if launchd_print_running(stdout) {
+            LaunchdActivity::Active(launchd_print_pid(stdout))
+        } else if launchd_print_not_running(stdout) {
+            LaunchdActivity::Inactive
+        } else {
+            LaunchdActivity::Indeterminate(
+                "launchctl print succeeded without reporting a known service state".into(),
+            )
+        }
+    } else if launchd_print_is_unloaded(code, stderr) {
+        LaunchdActivity::Inactive
+    } else {
+        LaunchdActivity::Indeterminate(format!(
+            "launchctl print exited {:?}: {}",
+            code,
+            stderr.trim()
+        ))
+    }
 }
 
 /// Probe launchd agent state, distinguishing a confirmed inactive/unloaded
@@ -154,32 +184,22 @@ pub(super) enum LaunchdActivity {
 pub(super) async fn probe_launchd_activity(uid: u32) -> LaunchdActivity {
     let service = launchd_service_target(uid);
     match run_tool("launchctl", &["print", service.as_str()]).await {
-        Ok(output) if output.status.success() => {
-            if launchd_print_running(&String::from_utf8_lossy(&output.stdout)) {
-                LaunchdActivity::Active
-            } else {
-                LaunchdActivity::Inactive
-            }
-        }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if launchd_print_is_unloaded(output.status.code(), &stderr) {
-                LaunchdActivity::Inactive
-            } else {
-                LaunchdActivity::Indeterminate(format!(
-                    "launchctl print exited {:?}: {}",
-                    output.status.code(),
-                    stderr.trim()
-                ))
-            }
-        }
+        Ok(output) => classify_launchd_print(
+            output.status.success(),
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
         Err(err) => LaunchdActivity::Indeterminate(format!("running launchctl print: {err}")),
     }
 }
 
 /// Whether the agent is loaded AND running.
 pub(super) async fn launchd_is_active(uid: u32) -> bool {
-    matches!(probe_launchd_activity(uid).await, LaunchdActivity::Active)
+    matches!(
+        probe_launchd_activity(uid).await,
+        LaunchdActivity::Active(_)
+    )
 }
 
 /// Whether the agent is loaded, not running, and last exited non-zero.
@@ -196,6 +216,30 @@ pub(super) async fn launchd_is_failed(uid: u32) -> bool {
 /// Parse `launchctl print` output for a running service (`state = running`).
 fn launchd_print_running(out: &str) -> bool {
     out.lines().any(|l| l.trim() == "state = running")
+}
+
+/// Parse `launchctl print` output for an explicitly stopped service
+/// (`state = not running`).
+fn launchd_print_not_running(out: &str) -> bool {
+    out.lines().any(|l| l.trim() == "state = not running")
+}
+
+/// Parse `launchctl print` output for the current service PID (`pid = <N>`).
+fn launchd_print_pid(out: &str) -> Option<u32> {
+    out.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("pid = ")
+            .and_then(|v| v.parse::<u32>().ok())
+    })
+}
+
+/// Whether a failed `launchctl bootout` or `launchctl kill` definitively
+/// indicates the service was already unloaded / absent rather than a real error.
+pub(super) fn launchd_service_absent(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(LAUNCHCTL_SERVICE_NOT_FOUND_CODE)
+        || code == Some(3)
+        || stderr.contains("Could not find service")
+        || stderr.contains("No such process")
 }
 
 /// Parse `launchctl print` output for a failed service: not running with a
@@ -439,5 +483,34 @@ mod tests {
             "Operation not permitted\n"
         ));
         assert!(!launchd_print_is_unloaded(None, ""));
+    }
+
+    #[test]
+    fn classify_launchd_print_treats_unknown_output_as_indeterminate() {
+        assert_eq!(
+            classify_launchd_print(true, Some(0), "\tstate = running\n\tpid = 4242\n", ""),
+            LaunchdActivity::Active(Some(4242))
+        );
+        assert_eq!(
+            classify_launchd_print(true, Some(0), "\tstate = not running\n", ""),
+            LaunchdActivity::Inactive
+        );
+        assert!(matches!(
+            classify_launchd_print(true, Some(0), "\tstate = spawning\n", ""),
+            LaunchdActivity::Indeterminate(_)
+        ));
+        assert!(matches!(
+            classify_launchd_print(true, Some(0), "", ""),
+            LaunchdActivity::Indeterminate(_)
+        ));
+        assert_eq!(
+            classify_launchd_print(
+                false,
+                Some(LAUNCHCTL_SERVICE_NOT_FOUND_CODE),
+                "",
+                "Could not find service"
+            ),
+            LaunchdActivity::Inactive
+        );
     }
 }

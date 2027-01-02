@@ -280,16 +280,28 @@ struct ParkerShared {
     manifest_path: PathBuf,
     phase: Mutex<ParkerPhase>,
     sealing: AtomicBool,
-    /// Incarnations closed/retired locally, excluded immediately from any
-    /// manifest write without needing a registry lock on the closing thread.
+    was_active_before_shutdown: AtomicBool,
+    /// Incarnations confirmed closed/retired locally, excluded immediately
+    /// from any manifest write.
     closed_incarnations: Mutex<HashSet<String>>,
+    /// Sidecar sessions currently closing/draining whose Exit + process
+    /// retirement has not yet been confirmed, preserved in the manifest so a
+    /// background write cannot erase lingering shims during a drain wait.
+    closing_records: Mutex<HashMap<String, SidecarSessionRecord>>,
+    /// Recoverable sidecar records skipped for transient or version-skew
+    /// reasons during startup restore, preserved across activation and
+    /// subsequent live manifest rewrites so a later boot can still adopt them.
+    retained_unresolved: Mutex<Vec<SidecarSessionRecord>>,
     /// Durable per-session committed incarnation markers (`"{prefix}\0{sid}" -> incarnation`).
     committed_incarnations: Mutex<BTreeMap<String, String>>,
+    /// Closed to new cleanup tasks once `drain_cleanup_tasks` begins so no
+    /// task can be admitted after or outlive `SidecarOwnerLock` release.
+    cleanup_closed: AtomicBool,
     /// Background failed-spawn cleanup tasks tracked so `SidecarParker` awaits
-    /// or cancels them before releasing `SidecarOwnerLock`.
+    /// or aborts+joins them before releasing `SidecarOwnerLock`.
     cleanup_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// Immediate rewrite requested (on session close) vs debounced metadata
-    /// rewrite.
+    /// Immediate rewrite requested (on confirmed session close) vs debounced
+    /// metadata rewrite.
     urgent: AtomicBool,
     dirty: tokio::sync::Notify,
 }
@@ -311,11 +323,54 @@ impl ParkerShared {
             .lock()
             .expect("sidecar closed set poisoned")
             .clone();
-        self.host
+        let mut records: Vec<SidecarSessionRecord> = self
+            .host
             .sidecar_manifest_sessions(seal)
             .into_iter()
             .filter(|rec| !closed.contains(&rec.incarnation))
-            .collect()
+            .collect();
+        let mut seen: HashSet<String> = records.iter().map(|r| r.incarnation.clone()).collect();
+        {
+            let closing = self
+                .closing_records
+                .lock()
+                .expect("sidecar closing map poisoned");
+            for (inc, rec) in closing.iter() {
+                if !closed.contains(inc) && seen.insert(inc.clone()) {
+                    records.push(rec.clone());
+                }
+            }
+        }
+        {
+            let unresolved = self
+                .retained_unresolved
+                .lock()
+                .expect("sidecar unresolved vec poisoned");
+            for rec in unresolved.iter() {
+                if !closed.contains(&rec.incarnation) && seen.insert(rec.incarnation.clone()) {
+                    records.push(rec.clone());
+                }
+            }
+        }
+        records
+    }
+
+    fn retain_unresolved(&self, records: Vec<SidecarSessionRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .retained_unresolved
+            .lock()
+            .expect("sidecar unresolved vec poisoned");
+        for rec in records {
+            if !guard
+                .iter()
+                .any(|existing| existing.incarnation == rec.incarnation)
+            {
+                guard.push(rec);
+            }
+        }
     }
 
     fn write_entries_locked(
@@ -364,25 +419,87 @@ impl ParkerShared {
         self.write_entries_locked(&phase, entries)
     }
 
+    /// Persist a committed session record synchronously whether the parker is
+    /// already `Active` or still `Disabled` (the pre-activation window after
+    /// `READY` at the bound), merging into any inherited manifest rows while
+    /// `Disabled` so a pre-activation replacement never retires an old winner
+    /// without durable commit evidence on disk.
+    fn write_committed_record(&self, record: SidecarSessionRecord) -> Result<()> {
+        if self.sealing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let phase = self.phase.lock().expect("sidecar parker poisoned");
+        if self.sealing.load(Ordering::SeqCst) || *phase == ParkerPhase::Sealed {
+            return Ok(());
+        }
+        match *phase {
+            ParkerPhase::Active => {
+                let entries = self.snapshot_live_records(false);
+                self.write_entries_locked(&phase, entries)
+            }
+            ParkerPhase::Disabled => {
+                let mut entries: Vec<SidecarSessionRecord> = std::fs::read(&self.manifest_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<SidecarRestartManifest>(&bytes).ok())
+                    .filter(|m| m.version == MANIFEST_VERSION && m.library_id == self.library_id)
+                    .map(|m| m.sessions)
+                    .unwrap_or_default();
+                let key = (
+                    record.meta.tenant_prefix.clone(),
+                    record.meta.session_id.clone(),
+                );
+                entries.retain(|existing| {
+                    (
+                        existing.meta.tenant_prefix.as_str(),
+                        existing.meta.session_id.as_str(),
+                    ) != (key.0.as_str(), key.1.as_str())
+                        && existing.incarnation != record.incarnation
+                });
+                entries.push(record);
+                self.write_entries_locked(&phase, entries)
+            }
+            ParkerPhase::Sealed => Ok(()),
+        }
+    }
+
     fn track_cleanup(&self, handle: tokio::task::JoinHandle<()>) {
         let mut tasks = self
             .cleanup_tasks
             .lock()
             .expect("sidecar cleanup tasks poisoned");
+        if self.cleanup_closed.load(Ordering::Acquire) {
+            handle.abort();
+            return;
+        }
         tasks.retain(|h| !h.is_finished());
         tasks.push(handle);
     }
 
     async fn drain_cleanup_tasks(&self) {
-        let tasks = {
-            let mut guard = self
-                .cleanup_tasks
-                .lock()
-                .expect("sidecar cleanup tasks poisoned");
-            std::mem::take(&mut *guard)
-        };
-        for task in tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        // Close admission BEFORE draining so no late caller can push another
+        // task while we wait, and abort+join any task that exceeds the budget
+        // so no stale Close can ever outlive `SidecarOwnerLock` release.
+        self.cleanup_closed.store(true, Ordering::SeqCst);
+        loop {
+            let tasks = {
+                let mut guard = self
+                    .cleanup_tasks
+                    .lock()
+                    .expect("sidecar cleanup tasks poisoned");
+                std::mem::take(&mut *guard)
+            };
+            if tasks.is_empty() {
+                break;
+            }
+            for mut task in tasks {
+                if tokio::time::timeout(Duration::from_secs(3), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
         }
     }
 }
@@ -507,15 +624,10 @@ impl SidecarLauncher for ParkerLauncher {
                 .expect("sidecar committed map poisoned")
                 .insert(
                     committed_session_key(&record.meta.tenant_prefix, &record.meta.session_id),
-                    record.incarnation,
+                    record.incarnation.clone(),
                 );
         }
-        // Synchronous additive manifest write when Active so a newly created
-        // or replaced terminal is durably committed before reporting success
-        // or retiring a predecessor. During boot (Disabled), leave the
-        // inherited manifest untouched until activate() writes the reconciled
-        // set; boot-time spawns stay discoverable via live endpoint scan.
-        shared.write_if_active()
+        shared.write_committed_record(record)
     }
 
     fn on_session_metadata_changed(&self, _incarnation: &str) {
@@ -524,8 +636,29 @@ impl SidecarLauncher for ParkerLauncher {
         }
     }
 
+    fn on_session_closing(&self, record: SidecarSessionRecord) {
+        if let Some(shared) = self.shared.upgrade() {
+            let closed = shared
+                .closed_incarnations
+                .lock()
+                .expect("sidecar closed set poisoned");
+            if !closed.contains(&record.incarnation) {
+                shared
+                    .closing_records
+                    .lock()
+                    .expect("sidecar closing map poisoned")
+                    .insert(record.incarnation.clone(), record);
+            }
+        }
+    }
+
     fn on_session_closed(&self, incarnation: &str) {
         if let Some(shared) = self.shared.upgrade() {
+            shared
+                .closing_records
+                .lock()
+                .expect("sidecar closing map poisoned")
+                .retain(|key, _| key != incarnation);
             shared
                 .closed_incarnations
                 .lock()
@@ -598,8 +731,12 @@ impl SidecarParker {
             manifest_path: manifest_path.clone(),
             phase: Mutex::new(ParkerPhase::Disabled),
             sealing: AtomicBool::new(false),
+            was_active_before_shutdown: AtomicBool::new(false),
             closed_incarnations: Mutex::new(HashSet::new()),
+            closing_records: Mutex::new(HashMap::new()),
+            retained_unresolved: Mutex::new(Vec::new()),
             committed_incarnations: Mutex::new(BTreeMap::new()),
+            cleanup_closed: AtomicBool::new(false),
             cleanup_tasks: Mutex::new(Vec::new()),
             urgent: AtomicBool::new(false),
             dirty: tokio::sync::Notify::new(),
@@ -632,8 +769,14 @@ impl SidecarParker {
             }
         });
 
-        let restore =
-            StartupRestore::take(manifest_path, runtime_dir, library_id, launcher.clone()).await;
+        let restore = StartupRestore::take(
+            manifest_path,
+            runtime_dir,
+            library_id,
+            launcher.clone(),
+            shared.clone(),
+        )
+        .await;
         Ok((
             Self {
                 shared,
@@ -704,21 +847,31 @@ impl SidecarParker {
         drop(self.owner_lock.take());
     }
 
+    /// Fence background manifest rewrites BEFORE destructive shutdown drain
+    /// begins so an urgent close rewrite cannot erase `sidecar-restart.json`
+    /// while `drain_terminal_sessions_for_shutdown` is still waiting on
+    /// lingering shims.
+    pub(crate) fn begin_destructive_shutdown(&self) {
+        self.shared.sealing.store(true, Ordering::SeqCst);
+        let mut phase = self.shared.phase.lock().expect("sidecar parker poisoned");
+        if *phase == ParkerPhase::Active {
+            self.shared
+                .was_active_before_shutdown
+                .store(true, Ordering::SeqCst);
+        }
+        *phase = ParkerPhase::Sealed;
+    }
+
     /// Destructive shutdown (`stop`, `SIGTERM`, Ctrl-C, `--kill-sessions`):
     /// seal against new writes, remove `sidecar-restart.json` ONLY when
-    /// `drain_complete` confirmed every live and pending session closed (and
-    /// the parker was Active), finish cleanup closes, and release
-    /// `SidecarOwnerLock`.
+    /// `drain_complete` confirmed every live and pending session closed,
+    /// finish/cancel cleanup closes, and release `SidecarOwnerLock`.
     pub(crate) async fn clear_manifest_and_stop(mut self, drain_complete: bool) {
         self.shared.sealing.store(true, Ordering::SeqCst);
         {
             let mut phase = self.shared.phase.lock().expect("sidecar parker poisoned");
-            // Only remove the manifest when drain confirmed all sessions closed
-            // and the parker was Active (or early shutdown explicitly drained
-            // all pending inherited sessions too).
-            let was_active = *phase == ParkerPhase::Active;
             *phase = ParkerPhase::Sealed;
-            if drain_complete && was_active {
+            if drain_complete {
                 let _ = std::fs::remove_file(&self.shared.manifest_path);
             }
         }
@@ -749,15 +902,21 @@ pub(crate) struct StartupRestore {
     manifest_path: PathBuf,
     library_id: String,
     launcher: Arc<dyn SidecarLauncher>,
+    shared: Arc<ParkerShared>,
     pending: Vec<PendingCandidate>,
     skipped: Vec<String>,
+    /// ONLY provably dead / identity-mismatched / library-mismatched sessions
+    /// eligible for standalone window cleanup. Transiently unreachable or
+    /// version-skewed sessions stay in `unresolved_records` so their persisted
+    /// standalone windows and manifest entries survive for a subsequent boot.
     skipped_sessions: Vec<SidecarSkippedSession>,
+    unresolved_records: Vec<SidecarSessionRecord>,
+    unresolved_windows: HashSet<String>,
     /// Confirmed duplicate/unparseable live shims owned by our `library_id`
     /// that must be closed in `apply()`.
     endpoints_to_close: Vec<(String, Option<String>)>,
     /// Whether any live session belonging to our library was skipped for a
-    /// transient/version-skew reason and intentionally left detached (in which
-    /// case `apply()` preserves `sidecar-restart.json` when `restored == 0`).
+    /// transient/version-skew reason and intentionally left detached.
     retained_unresolved: bool,
     remove_stale_manifest: bool,
     restored: usize,
@@ -769,10 +928,14 @@ impl StartupRestore {
         runtime_dir: PathBuf,
         library_id: String,
         launcher: Arc<dyn SidecarLauncher>,
+        shared: Arc<ParkerShared>,
     ) -> Self {
         let local_boot = current_boot_id();
         let mut skipped = Vec::new();
         let mut skipped_sessions = Vec::new();
+        let mut unresolved_records = Vec::new();
+        let mut unresolved_windows = HashSet::new();
+        let mut unresolved_winner_keys: HashSet<(String, String)> = HashSet::new();
         let mut endpoints_to_close: Vec<(String, Option<String>)> = Vec::new();
         let mut retained_unresolved = false;
         let mut remove_stale_manifest = false;
@@ -788,15 +951,15 @@ impl StartupRestore {
         if let Some(manifest) = raw_manifest {
             if manifest.version != MANIFEST_VERSION {
                 retained_unresolved = true;
-                for rec in &manifest.sessions {
+                for rec in manifest.sessions {
                     skipped.push(format!(
                         "session {}: unsupported sidecar manifest version {}",
                         rec.meta.session_id, manifest.version
                     ));
-                    skipped_sessions.push(SidecarSkippedSession::from_record(
-                        rec,
-                        "unsupported sidecar manifest version",
-                    ));
+                    if let Some(win) = rec.meta.window_id.clone() {
+                        unresolved_windows.insert(win);
+                    }
+                    unresolved_records.push(rec);
                 }
             } else if manifest.library_id != library_id {
                 for rec in &manifest.sessions {
@@ -823,7 +986,29 @@ impl StartupRestore {
                 remove_stale_manifest = true;
             } else {
                 committed_incarnations = manifest.committed_incarnations;
+                // Seed ParkerShared with inherited committed winners so any
+                // pre-activation manifest write preserves them.
+                {
+                    let mut guard = shared
+                        .committed_incarnations
+                        .lock()
+                        .expect("sidecar committed map poisoned");
+                    for (k, v) in &committed_incarnations {
+                        guard.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
                 for rec in manifest.sessions {
+                    if !is_valid_sidecar_endpoint_for_runtime_dir(&rec.endpoint, &runtime_dir) {
+                        skipped.push(format!(
+                            "session {}: refusing manifest endpoint outside sidecar runtime directory: {}",
+                            rec.meta.session_id, rec.endpoint
+                        ));
+                        skipped_sessions.push(SidecarSkippedSession::from_record(
+                            &rec,
+                            "manifest endpoint outside sidecar runtime directory",
+                        ));
+                        continue;
+                    }
                     manifest_by_endpoint.insert(rec.endpoint.clone(), (rec, manifest.sealed));
                 }
             }
@@ -846,9 +1031,9 @@ impl StartupRestore {
             let manifest_entry = manifest_by_endpoint.remove(&endpoint);
             match probe_endpoint_hello(&endpoint).await {
                 Ok(HelloProbe::VersionSkew(prefix)) => {
-                    // Never unlink or kill a live version-skewed shim: keep it
-                    // detached and retain unresolved rows so a compatible
-                    // binary or explicit `devserver stop` can handle it.
+                    // Never unlink, kill, or delete the standalone window of a
+                    // live version-skewed shim: keep it unresolved so a
+                    // compatible binary or explicit `devserver stop` can act.
                     if prefix.library_id == library_id {
                         retained_unresolved = true;
                         if let Some((rec, _)) = manifest_entry {
@@ -857,7 +1042,17 @@ impl StartupRestore {
                                 prefix.version
                             );
                             skipped.push(format!("session {}: {reason}", rec.meta.session_id));
-                            skipped_sessions.push(SidecarSkippedSession::from_record(&rec, reason));
+                            let key = (rec.meta.tenant_prefix.clone(), rec.meta.session_id.clone());
+                            if committed_incarnations
+                                .get(&committed_session_key(&key.0, &key.1))
+                                .is_some_and(|inc| inc == &rec.incarnation)
+                            {
+                                unresolved_winner_keys.insert(key);
+                            }
+                            if let Some(win) = rec.meta.window_id.clone() {
+                                unresolved_windows.insert(win);
+                            }
+                            unresolved_records.push(rec);
                         }
                     }
                 }
@@ -876,7 +1071,7 @@ impl StartupRestore {
                         }
                         continue;
                     }
-                    if let Some((mut rec, sealed_manifest)) = manifest_entry {
+                    if let Some((mut rec, mut sealed_manifest)) = manifest_entry {
                         let identity_ok = hello.prefix.session_id == rec.meta.session_id
                             && hello.prefix.incarnation == rec.incarnation
                             && (rec.shim_pid == 0 || hello.prefix.shim_pid == rec.shim_pid)
@@ -901,7 +1096,21 @@ impl StartupRestore {
                                 &rec.meta.session_id,
                             ))
                             .is_some_and(|inc| inc == &rec.incarnation);
-                        let since_pty_seq = rec.meta.pty_seq.min(hello.body.pty_seq_tail);
+                        // Do NOT silently clamp a past-tail cursor: if the
+                        // persisted cursor lies ahead of the shim's tail, force
+                        // unsealed lossy recovery from 0 so the shim never
+                        // accepts a bogus checkpoint.
+                        let since_pty_seq = if rec.meta.pty_seq > hello.body.pty_seq_tail {
+                            sealed_manifest = false;
+                            rec.meta.sealed = false;
+                            rec.meta.pty_seq = 0;
+                            rec.meta.ring_seq = 0;
+                            rec.meta.displayed_replay_b64.clear();
+                            rec.meta.program_status = None;
+                            0
+                        } else {
+                            rec.meta.pty_seq
+                        };
                         rec.shim_pid = hello.prefix.shim_pid;
                         rec.shim_creation_time = hello.prefix.shim_creation_time;
                         rec.child_creation_time = hello.body.child_creation_time;
@@ -970,34 +1179,62 @@ impl StartupRestore {
                     }
                 }
                 Err(err) => {
-                    #[cfg(unix)]
-                    let confirmed_dead = is_definitive_dead_unix_socket_error(&err);
-                    #[cfg(not(unix))]
-                    let confirmed_dead = false;
+                    let confirmed_dead = is_definitive_dead_endpoint_error(&err);
                     #[cfg(unix)]
                     if manifest_entry.is_some()
-                        && confirmed_dead
+                        && is_definitive_dead_unix_socket_error(&err)
                         && is_owned_socket_under_runtime_dir(&endpoint, &runtime_dir)
                     {
                         let _ = std::fs::remove_file(&endpoint);
                     }
                     if let Some((rec, _)) = manifest_entry {
-                        if !confirmed_dead {
-                            retained_unresolved = true;
-                        }
                         let reason = format!("sidecar unreachable at {endpoint}: {err}");
                         skipped.push(format!("session {}: {reason}", rec.meta.session_id));
-                        skipped_sessions.push(SidecarSkippedSession::from_record(&rec, reason));
+                        if confirmed_dead {
+                            skipped_sessions.push(SidecarSkippedSession::from_record(&rec, reason));
+                        } else {
+                            // Transient probe error (for example timeout): keep
+                            // record and standalone window unresolved instead
+                            // of deleting them.
+                            retained_unresolved = true;
+                            let key = (rec.meta.tenant_prefix.clone(), rec.meta.session_id.clone());
+                            if committed_incarnations
+                                .get(&committed_session_key(&key.0, &key.1))
+                                .is_some_and(|inc| inc == &rec.incarnation)
+                            {
+                                unresolved_winner_keys.insert(key);
+                            }
+                            if let Some(win) = rec.meta.window_id.clone() {
+                                unresolved_windows.insert(win);
+                            }
+                            unresolved_records.push(rec);
+                        }
                     }
                 }
             }
         }
 
-        // 4. Same-session replacement winner rule: if two live incarnations
-        //    answer for the same `(tenant_prefix, session_id)`, keep ONE
-        //    deterministic winner (durable committed marker first) and close
-        //    every loser immediately.
-        let (winners, losers) = select_same_session_winners(live_candidates);
+        // 4. Same-session replacement winner rule: never promote an uncommitted
+        //    loser while its durably committed winner is transiently unresolved;
+        //    otherwise keep ONE deterministic winner (durable committed marker
+        //    first) and close every loser immediately.
+        let mut eligible = Vec::with_capacity(live_candidates.len());
+        for cand in live_candidates {
+            let key = (
+                cand.record.meta.tenant_prefix.clone(),
+                cand.record.meta.session_id.clone(),
+            );
+            if !cand.committed_winner && unresolved_winner_keys.contains(&key) {
+                retained_unresolved = true;
+                if let Some(win) = cand.record.meta.window_id.clone() {
+                    unresolved_windows.insert(win);
+                }
+                unresolved_records.push(cand.record);
+            } else {
+                eligible.push(cand);
+            }
+        }
+        let (winners, losers) = select_same_session_winners(eligible);
         for loser in losers {
             let _ = probe_and_close_endpoint(
                 &loser.record.endpoint,
@@ -1012,9 +1249,12 @@ impl StartupRestore {
             manifest_path,
             library_id,
             launcher,
+            shared,
             pending: winners,
             skipped,
             skipped_sessions,
+            unresolved_records,
+            unresolved_windows,
             endpoints_to_close,
             retained_unresolved,
             remove_stale_manifest,
@@ -1029,14 +1269,19 @@ impl StartupRestore {
             .collect()
     }
 
-    /// Close every still-pending (not yet adopted) live shim during a
-    /// destructive shutdown or `--kill-sessions` drain so unmounted tenants do
-    /// not survive stop. Returns `(closed, unconfirmed)`.
+    /// Close every still-pending (not yet adopted), unresolved, and duplicate
+    /// live shim during a destructive shutdown or `--kill-sessions` drain so
+    /// unmounted tenants do not survive stop. Verifies both `Exit` and process
+    /// retirement before counting confirmed. Returns `(closed, unconfirmed)`.
     pub(crate) async fn close_all_pending(mut self) -> (usize, usize) {
         let mut closed = 0usize;
         let mut unconfirmed = 0usize;
         let pending = std::mem::take(&mut self.pending);
         for item in pending {
+            let shim_pid = item.hello.prefix.shim_pid;
+            let shim_ctime = item.hello.prefix.shim_creation_time;
+            let child_pid = item.hello.body.child_pid;
+            let child_ctime = item.hello.body.child_creation_time;
             match probe_and_close_endpoint(
                 &item.record.endpoint,
                 &self.library_id,
@@ -1045,13 +1290,51 @@ impl StartupRestore {
             )
             .await
             {
-                Ok(Some(_)) => closed += 1,
+                Ok(Some(_))
+                    if wait_process_retired(
+                        shim_pid,
+                        shim_ctime,
+                        child_pid,
+                        child_ctime,
+                        Duration::from_millis(500),
+                    )
+                    .await =>
+                {
+                    closed += 1;
+                }
+                _ => unconfirmed += 1,
+            }
+        }
+        let unresolved = std::mem::take(&mut self.unresolved_records);
+        for rec in unresolved {
+            match probe_and_close_endpoint(
+                &rec.endpoint,
+                &self.library_id,
+                Some(&rec.incarnation),
+                CLOSE_GRACE_MS,
+            )
+            .await
+            {
+                Ok(Some(_))
+                    if rec.shim_pid == 0
+                        || wait_process_retired(
+                            rec.shim_pid,
+                            rec.shim_creation_time,
+                            rec.meta.child_pid,
+                            rec.child_creation_time,
+                            Duration::from_millis(500),
+                        )
+                        .await =>
+                {
+                    closed += 1;
+                }
+                Err(err) if is_definitive_dead_endpoint_error(&err) => {}
                 _ => unconfirmed += 1,
             }
         }
         let extra = std::mem::take(&mut self.endpoints_to_close);
         for (endpoint, inc) in extra {
-            if let Ok(Some(_)) = probe_and_close_endpoint(
+            match probe_and_close_endpoint(
                 &endpoint,
                 &self.library_id,
                 inc.as_deref(),
@@ -1059,7 +1342,9 @@ impl StartupRestore {
             )
             .await
             {
-                closed += 1;
+                Ok(Some(_)) => closed += 1,
+                Err(err) if is_definitive_dead_endpoint_error(&err) => {}
+                _ => unconfirmed += 1,
             }
         }
         (closed, unconfirmed)
@@ -1084,13 +1369,16 @@ impl StartupRestore {
     /// Final startup apply once all startup mounts have settled (or late_apply
     /// after READY at the bound): restores any remaining pending sessions,
     /// closes confirmed duplicate/orphan shims asynchronously without blocking
-    /// the calling executor, cleans up standalone terminal windows only when
-    /// no sibling survives, and removes the manifest only when no unresolved
-    /// live shims were retained.
+    /// the calling executor, cleans up standalone terminal windows ONLY for
+    /// provably dead sessions with no live/pending/unresolved sibling, hands
+    /// unresolved records to `ParkerShared` so `activate()` and later writes
+    /// retain them, and removes the manifest only when no unresolved live
+    /// shims were retained.
     pub(crate) async fn apply(mut self, state: &DevserverState) {
         if self.pending.is_empty()
             && self.skipped.is_empty()
             && self.skipped_sessions.is_empty()
+            && self.unresolved_records.is_empty()
             && self.endpoints_to_close.is_empty()
             && !self.remove_stale_manifest
             && self.restored == 0
@@ -1132,18 +1420,28 @@ impl StartupRestore {
             }
         }
 
-        let pending_windows: HashSet<String> = self
+        // Preserve any standalone window that still has a pending OR
+        // transiently unresolved record so a failed first attach never deletes
+        // a recoverable single-tab standalone window.
+        let mut preserved_windows: HashSet<String> = self
             .pending
             .iter()
             .filter_map(|item| item.record.meta.window_id.clone())
             .collect();
+        preserved_windows.extend(self.unresolved_windows.iter().cloned());
         self.skipped.extend(
             state
                 .host
-                .cleanup_skipped_sidecar_sessions(&self.skipped_sessions, &pending_windows),
+                .cleanup_skipped_sidecar_sessions(&self.skipped_sessions, &preserved_windows),
         );
 
-        if (self.restored == 0 && !self.retained_unresolved) || self.remove_stale_manifest {
+        let has_unresolved = self.retained_unresolved || !self.unresolved_records.is_empty();
+        if !self.unresolved_records.is_empty() {
+            self.shared
+                .retain_unresolved(std::mem::take(&mut self.unresolved_records));
+        }
+
+        if (self.restored == 0 && !has_unresolved) || self.remove_stale_manifest {
             let _ = std::fs::remove_file(&self.manifest_path);
         }
         if self.restored > 0 || !self.skipped.is_empty() {
@@ -1166,6 +1464,7 @@ impl StartupRestore {
 
     fn attach_and_restore(&mut self, state: &DevserverState, batch: Vec<PendingCandidate>) {
         let mut imports = Vec::with_capacity(batch.len());
+        let mut records_by_incarnation: HashMap<String, SidecarSessionRecord> = HashMap::new();
         for item in batch {
             let expected = SidecarExpectedIdentity {
                 library_id: self.library_id.clone(),
@@ -1179,6 +1478,8 @@ impl StartupRestore {
                 item.since_pty_seq,
             ) {
                 Ok((connection, hello)) => {
+                    records_by_incarnation
+                        .insert(item.record.incarnation.clone(), item.record.clone());
                     imports.push(SidecarSessionImport {
                         record: item.record,
                         connection,
@@ -1187,15 +1488,18 @@ impl StartupRestore {
                     });
                 }
                 Err(err) => {
-                    // Keep the live shim detached rather than killing it on a
-                    // transient attach failure or version skew.
+                    // Keep the live shim, its manifest record, and its
+                    // standalone window unresolved rather than deleting them
+                    // on a transient attach failure or version skew.
                     self.retained_unresolved = true;
                     let reason =
                         format!("attaching sidecar {} failed: {err}", item.record.endpoint);
                     self.skipped
                         .push(format!("session {}: {reason}", item.record.meta.session_id));
-                    self.skipped_sessions
-                        .push(SidecarSkippedSession::from_record(&item.record, reason));
+                    if let Some(win) = item.record.meta.window_id.clone() {
+                        self.unresolved_windows.insert(win);
+                    }
+                    self.unresolved_records.push(item.record);
                 }
             }
         }
@@ -1205,10 +1509,25 @@ impl StartupRestore {
         let report = state.host.restore_sidecar_terminal_sessions(imports);
         self.restored += report.restored;
         self.skipped.extend(report.skipped);
-        if !report.skipped_sessions.is_empty() {
-            self.retained_unresolved = true;
+        for skipped in report.skipped_sessions {
+            // Distinguish permanent skips (missing window/tenant or cap/dup)
+            // from transient skips (draining/replay error): preserve transient
+            // records and windows so a subsequent boot can still recover them.
+            let permanent = skipped.reason.contains("window already closed")
+                || skipped.reason.contains("no longer exists")
+                || skipped.reason.contains("already exists");
+            if permanent {
+                self.skipped_sessions.push(skipped);
+            } else {
+                self.retained_unresolved = true;
+                if let Some(win) = skipped.window_id.clone() {
+                    self.unresolved_windows.insert(win);
+                }
+                if let Some(rec) = records_by_incarnation.get(&skipped.incarnation).cloned() {
+                    self.unresolved_records.push(rec);
+                }
+            }
         }
-        self.skipped_sessions.extend(report.skipped_sessions);
     }
 }
 
@@ -1245,6 +1564,40 @@ fn is_definitive_dead_endpoint_error(err: &anyhow::Error) -> bool {
                 )
             })
     })
+}
+
+/// Validate that an endpoint path read from `sidecar-restart.json` resides in
+/// the expected sidecar socket directory (Unix) or `\\.\pipe\chan-pty-*`
+/// namespace (Windows) before probing or connecting to it.
+fn is_valid_sidecar_endpoint_for_runtime_dir(endpoint: &str, runtime_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let path = Path::new(endpoint);
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if !name.starts_with("chan-pty-") || !name.ends_with(".sock") {
+            return false;
+        }
+        let fallback = chan_shell::control_socket_fallback_dir_at(Path::new("/tmp"));
+        parent == runtime_dir || parent == fallback.as_path()
+    }
+    #[cfg(windows)]
+    {
+        let _ = runtime_dir;
+        const PREFIX: &str = r"\\.\pipe\chan-pty-";
+        endpoint
+            .strip_prefix(PREFIX)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('\\') && !rest.contains('/'))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (endpoint, runtime_dir);
+        false
+    }
 }
 
 /// Confirm via `symlink_metadata` that `endpoint` is a real Unix socket owned
@@ -1348,6 +1701,36 @@ pub fn read_sidecar_owner_epoch(chan_home: &Path) -> Option<u64> {
     }
 }
 
+/// Bounded poll verifying that both shim and child processes actually retired
+/// after receiving `Exit` (never treating an `Exit` frame alone as death while
+/// either process still lingers).
+async fn wait_process_retired(
+    shim_pid: u32,
+    shim_ctime: u64,
+    child_pid: Option<u32>,
+    child_ctime: u64,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let shim_gone = shim_pid == 0
+            || chan_workspace::daemon_lock::process_exit_confirmed(shim_pid, shim_ctime);
+        let child_gone = child_pid.is_none_or(|pid| {
+            chan_workspace::daemon_lock::process_exit_confirmed(pid, child_ctime)
+        });
+        if shim_gone && child_gone {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(
+            Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
+    }
+}
+
 /// Sweep orphaned live sidecars belonging to `chan_home` during `chan devserver
 /// stop` (or `--kill-sessions`) when the devserver process is absent or wedged.
 ///
@@ -1373,11 +1756,12 @@ pub async fn sweep_orphaned_sidecars_for_stop(
     let state_path = owner_state_path(chan_home);
     let manifest_path = manifest_path_in(chan_home);
 
-    // Acquire HomeWriterGuard BEFORE SidecarOwnerLock when the home is
-    // compatible and writable (never inverting lock order). On a read-only or
-    // incompatible home, `home_writer` is `None`: we still sweep live shims
-    // under the existing flock and skip removing `sidecar-restart.json`.
-    let home_writer = HomeWriterGuard::acquire_shared_in(chan_home).ok();
+    // Hold any existing HomeWriterGuard WITHOUT creating `devserver/` or
+    // `instance.lock` on an absent or incompatible home (never inverting lock
+    // order). When compatible, `home_writer` is `Some`; on an incompatible
+    // home, we still sweep live shims under the existing flock and skip
+    // removing `sidecar-restart.json`.
+    let home_writer = HomeWriterGuard::try_acquire_shared_existing_in(chan_home).ok();
     let Some(_owner_guard) = SidecarOwnerLock::try_acquire_existing(&lock_path)? else {
         return Ok(0);
     };
@@ -1402,7 +1786,13 @@ pub async fn sweep_orphaned_sidecars_for_stop(
         .ok()
         .and_then(|bytes| serde_json::from_slice::<SidecarRestartManifest>(&bytes).ok())
         .filter(|m| m.library_id == library_id)
-        .map(|m| m.sessions.into_iter().map(|s| s.endpoint).collect())
+        .map(|m| {
+            m.sessions
+                .into_iter()
+                .map(|s| s.endpoint)
+                .filter(|ep| is_valid_sidecar_endpoint_for_runtime_dir(ep, &runtime_dir))
+                .collect()
+        })
         .unwrap_or_default();
     let mut endpoints: Vec<String> = manifest_endpoints.iter().cloned().collect();
     endpoints.extend(enumerate_live_endpoints(&runtime_dir));
@@ -1410,33 +1800,76 @@ pub async fn sweep_orphaned_sidecars_for_stop(
     endpoints.dedup();
 
     let mut closed = 0usize;
-    let mut unconfirmed = 0usize;
+    let mut unconfirmed: Vec<String> = Vec::new();
     for endpoint in endpoints {
         if read_controller_epoch_strict(&state_path)? != epoch_before {
             bail!("a new devserver took sidecar ownership during stop sweep");
         }
-        let owned_by_us = match probe_endpoint_hello(&endpoint).await {
-            Ok(HelloProbe::Compatible(hello)) => hello.prefix.library_id == library_id,
-            Ok(HelloProbe::VersionSkew(prefix)) => prefix.library_id == library_id,
+        let target_ids = match probe_endpoint_hello(&endpoint).await {
+            Ok(HelloProbe::Compatible(hello)) if hello.prefix.library_id == library_id => Some((
+                hello.prefix.shim_pid,
+                hello.prefix.shim_creation_time,
+                hello.body.child_pid,
+                hello.body.child_creation_time,
+            )),
+            Ok(HelloProbe::VersionSkew(prefix)) if prefix.library_id == library_id => {
+                Some((prefix.shim_pid, prefix.shim_creation_time, None, 0))
+            }
+            Ok(_) => None,
             Err(err) => {
                 if manifest_endpoints.contains(&endpoint)
                     && !is_definitive_dead_endpoint_error(&err)
                 {
-                    unconfirmed += 1;
+                    unconfirmed.push(format!("{endpoint} (probe failed: {err})"));
                 }
-                false
+                None
             }
         };
-        if !owned_by_us {
+        let Some((shim_pid, shim_ctime, child_pid, child_ctime)) = target_ids else {
             continue;
-        }
+        };
         match probe_and_close_endpoint(&endpoint, &library_id, None, CLOSE_GRACE_MS).await {
-            Ok(Some(_exit)) => closed += 1,
-            _ => unconfirmed += 1,
+            Ok(Some(_exit))
+                if wait_process_retired(
+                    shim_pid,
+                    shim_ctime,
+                    child_pid,
+                    child_ctime,
+                    Duration::from_millis(500),
+                )
+                .await =>
+            {
+                closed += 1;
+            }
+            Ok(Some(_exit)) => {
+                unconfirmed.push(format!(
+                    "{endpoint} (shim pid {shim_pid} still running after Exit)"
+                ));
+            }
+            Ok(None) => {
+                unconfirmed.push(format!(
+                    "{endpoint} (shim pid {shim_pid} did not confirm Exit)"
+                ));
+            }
+            Err(err) if is_definitive_dead_endpoint_error(&err) => {
+                // Already exited between probe and close.
+                closed += 1;
+            }
+            Err(err) => {
+                unconfirmed.push(format!("{endpoint} (shim pid {shim_pid}: {err})"));
+            }
         }
     }
 
-    if unconfirmed == 0 && home_writer.is_some() {
+    if !unconfirmed.is_empty() {
+        bail!(
+            "{} orphaned sidecar terminal(s) could not be confirmed stopped: {}",
+            unconfirmed.len(),
+            unconfirmed.join(", ")
+        );
+    }
+
+    if home_writer.is_some() {
         let _ = std::fs::remove_file(&manifest_path);
     }
     Ok(closed)
@@ -1797,5 +2230,523 @@ mod tests {
 
         let found = live_sidecar_shim_pids_in(dir.path(), Some(rt.path()));
         assert_eq!(found, vec![my_pid]);
+    }
+
+    struct DummyBuilder;
+
+    #[async_trait::async_trait]
+    impl chan_library::TenantBuilder for DummyBuilder {
+        async fn build_workspace(
+            &self,
+            _library: chan_workspace::Library,
+            _workspace: Arc<chan_workspace::Workspace>,
+            _config: &chan_library::ServeConfig,
+            _desktop: chan_library::desktop_window_ops::DesktopBridge,
+            _unserve: chan_library::UnserveMode,
+            _control_identity: Option<String>,
+        ) -> Result<chan_library::TenantArtifacts, chan_library::Error> {
+            unreachable!("unit test never mounts a workspace")
+        }
+
+        async fn build_terminal(
+            &self,
+            _library: chan_workspace::Library,
+            _config: &chan_library::ServeConfig,
+            _desktop: chan_library::desktop_window_ops::DesktopBridge,
+            _unserve: chan_library::UnserveMode,
+            _options: chan_library::TerminalTenantOptions,
+            _control_identity: Option<String>,
+        ) -> Result<chan_library::TenantArtifacts, chan_library::Error> {
+            unreachable!("unit test never mounts a terminal tenant")
+        }
+    }
+
+    fn test_host_and_shared(home: &std::path::Path) -> (Arc<WorkspaceHost>, Arc<ParkerShared>) {
+        let library = chan_workspace::Library::open_at(home.join("config.toml")).unwrap();
+        let host = Arc::new(WorkspaceHost::new(library, Arc::new(DummyBuilder)));
+        let shared = Arc::new(ParkerShared {
+            library_id: "lib-test".into(),
+            controller_epoch: 1,
+            manifest_path: manifest_path_in(home),
+            host: host.clone(),
+            phase: Mutex::new(ParkerPhase::Disabled),
+            sealing: AtomicBool::new(false),
+            was_active_before_shutdown: AtomicBool::new(false),
+            closed_incarnations: Mutex::new(HashSet::new()),
+            closing_records: Mutex::new(HashMap::new()),
+            retained_unresolved: Mutex::new(Vec::new()),
+            committed_incarnations: Mutex::new(BTreeMap::new()),
+            cleanup_closed: AtomicBool::new(false),
+            cleanup_tasks: Mutex::new(Vec::new()),
+            urgent: AtomicBool::new(false),
+            dirty: tokio::sync::Notify::new(),
+        });
+        (host, shared)
+    }
+
+    #[tokio::test]
+    async fn stop_sweep_against_absent_or_incompatible_home_creates_no_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tempfile::tempdir().unwrap();
+
+        let absent = tmp.path().join("absent-home");
+        let closed = sweep_orphaned_sidecars_for_stop(&absent, Some(rt.path()), None)
+            .await
+            .expect("sweep on absent home should succeed");
+        assert_eq!(closed, 0);
+        assert!(!absent.exists());
+        assert!(!absent.join("devserver").exists());
+
+        let newer = tmp.path().join("newer-home");
+        std::fs::create_dir_all(newer.join("devserver")).unwrap();
+        std::fs::write(
+            newer.join("devserver/writer-version.json"),
+            r#"{"schema":1,"min_writer_version":99}"#,
+        )
+        .unwrap();
+        let closed = sweep_orphaned_sidecars_for_stop(&newer, Some(rt.path()), None)
+            .await
+            .expect("sweep on incompatible home without owner lock should succeed");
+        assert_eq!(closed, 0);
+        assert!(
+            !newer.join("devserver/instance.lock").exists(),
+            "sweep must not create instance.lock on incompatible home"
+        );
+        assert!(
+            !owner_lock_path(&newer).exists(),
+            "sweep must not create sidecar-owner.lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_cleanup_tasks_aborts_timed_out_task_and_refuses_late_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_host, shared) = test_host_and_shared(tmp.path());
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let slow = tokio::spawn(async move {
+            let _guard = DropFlag(flag);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        shared.track_cleanup(slow);
+
+        let started = Instant::now();
+        shared.drain_cleanup_tasks().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "cleanup drain should abort within bounded timeout"
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "timed-out cleanup task must be aborted and joined before returning"
+        );
+
+        // Late admission after close must abort immediately instead of running detached.
+        let late_dropped = Arc::new(AtomicBool::new(false));
+        let late_flag = late_dropped.clone();
+        let late = tokio::spawn(async move {
+            let _guard = DropFlag(late_flag);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        // Yield once so `late` enters its body and arms `DropFlag` before admission.
+        tokio::task::yield_now().await;
+        shared.track_cleanup(late);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            late_dropped.load(Ordering::SeqCst),
+            "late cleanup task admitted after drain must be aborted immediately"
+        );
+    }
+
+    #[test]
+    fn destructive_shutdown_preserves_closing_record_until_confirmed_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_host, shared) = test_host_and_shared(tmp.path());
+        *shared.phase.lock().unwrap() = ParkerPhase::Active;
+
+        let cand = sample_candidate("s-linger", "0000000000000044", true, true, 10, 1);
+        shared
+            .closing_records
+            .lock()
+            .unwrap()
+            .insert(cand.record.incarnation.clone(), cand.record.clone());
+
+        // Active manifest write must preserve the still-closing session record.
+        shared.write_if_active().unwrap();
+        let raw = std::fs::read(&shared.manifest_path).unwrap();
+        let parsed: SidecarRestartManifest = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed.sessions.len(), 1);
+        assert_eq!(parsed.sessions[0].incarnation, "0000000000000044");
+
+        // Fencing destructive shutdown prevents a subsequent urgent write from
+        // erasing the manifest while drain waits for retirement.
+        shared.sealing.store(true, Ordering::SeqCst);
+        *shared.phase.lock().unwrap() = ParkerPhase::Sealed;
+        shared.closing_records.lock().unwrap().clear();
+        shared.write_if_active().unwrap();
+        assert!(
+            shared.manifest_path.exists(),
+            "fenced destructive shutdown must not erase manifest prematurely"
+        );
+    }
+
+    #[test]
+    fn pre_activation_commit_persists_winner_while_disabled_and_retains_unresolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_host, shared) = test_host_and_shared(tmp.path());
+        std::fs::create_dir_all(shared.manifest_path.parent().unwrap()).unwrap();
+
+        let old_rec = sample_candidate("s1", "0000000000000001", true, true, 100, 1).record;
+        let other_rec = sample_candidate("s2", "0000000000000009", true, true, 100, 1).record;
+        let mut initial_committed = BTreeMap::new();
+        initial_committed.insert(
+            committed_session_key(&old_rec.meta.tenant_prefix, &old_rec.meta.session_id),
+            old_rec.incarnation.clone(),
+        );
+        let initial = SidecarRestartManifest {
+            version: MANIFEST_VERSION,
+            library_id: "lib-test".into(),
+            boot_id: current_boot_id(),
+            controller_epoch: 1,
+            sealed: false,
+            committed_incarnations: initial_committed,
+            sessions: vec![old_rec, other_rec.clone()],
+        };
+        write_json_atomic(&shared.manifest_path, &initial).unwrap();
+
+        // While Disabled (pre-activation window), committing replacement s1
+        // must durably replace old s1 while keeping unrelated s2 intact.
+        let new_rec = sample_candidate("s1", "0000000000000002", true, true, 200, 2).record;
+        shared.committed_incarnations.lock().unwrap().insert(
+            committed_session_key(&new_rec.meta.tenant_prefix, &new_rec.meta.session_id),
+            new_rec.incarnation.clone(),
+        );
+        shared.write_committed_record(new_rec.clone()).unwrap();
+
+        let on_disk: SidecarRestartManifest =
+            serde_json::from_slice(&std::fs::read(&shared.manifest_path).unwrap()).unwrap();
+        let incarnations: Vec<&str> = on_disk
+            .sessions
+            .iter()
+            .map(|r| r.incarnation.as_str())
+            .collect();
+        assert!(incarnations.contains(&"0000000000000002"));
+        assert!(incarnations.contains(&"0000000000000009"));
+        assert!(!incarnations.contains(&"0000000000000001"));
+        assert_eq!(
+            on_disk
+                .committed_incarnations
+                .get(&committed_session_key(&new_rec.meta.tenant_prefix, "s1"))
+                .map(String::as_str),
+            Some("0000000000000002")
+        );
+
+        // Retaining an unresolved record keeps it on disk across activation
+        // even when no live registry sessions exist yet.
+        shared
+            .retained_unresolved
+            .lock()
+            .unwrap()
+            .push(other_rec.clone());
+        *shared.phase.lock().unwrap() = ParkerPhase::Active;
+        shared.write_if_active().unwrap();
+        let after_activate: SidecarRestartManifest =
+            serde_json::from_slice(&std::fs::read(&shared.manifest_path).unwrap()).unwrap();
+        assert_eq!(after_activate.sessions.len(), 1);
+        assert_eq!(after_activate.sessions[0].incarnation, "0000000000000009");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn past_tail_cursor_forces_lossy_recovery_and_unresolved_winner_blocks_loser() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("chan-sc-t-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let rt_dir = dir.path().join("rt");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("devserver")).unwrap();
+        let (_host, shared) = test_host_and_shared(&home);
+        let launcher: Arc<dyn SidecarLauncher> = Arc::new(ParkerLauncher {
+            library_id: "lib-test".into(),
+            controller_epoch: 2,
+            exe: PathBuf::from("/bin/true"),
+            runtime_dir: rt_dir.clone(),
+            rt_handle: tokio::runtime::Handle::current(),
+            shared: Arc::downgrade(&shared),
+        });
+
+        // 1. Live mock shim for s-past reporting pty_seq_tail = 10 while the
+        //    manifest claims pty_seq = 99 (past tail).
+        let ep_past = rt_dir.join("chan-pty-00000000000000aa.sock");
+        let past_listener = UnixListener::bind(&ep_past).unwrap();
+        let mut past_cand = sample_candidate("s-past", "00000000000000aa", true, true, 10, 0);
+        past_cand.record.endpoint = ep_past.to_string_lossy().into_owned();
+        past_cand.record.shim_pid = 0;
+        past_cand.record.shim_creation_time = 0;
+        past_cand.record.meta.pty_seq = 99;
+        past_cand.record.meta.ring_seq = 99;
+        past_cand.record.meta.displayed_replay_b64 = "QUJD".into();
+        past_cand.record.meta.sealed = true;
+        past_cand.hello.prefix.shim_pid = 0;
+        past_cand.hello.prefix.shim_creation_time = 0;
+        past_cand.hello.body.pty_seq_tail = 10;
+        let past_hello = past_cand.hello.clone();
+        let past_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = past_listener.accept().await {
+                let _ = chan_library::terminal_sessions::sidecar_proto::write_frame_async(
+                    &mut s,
+                    &chan_library::terminal_sessions::sidecar_proto::SidecarFrame::Hello(Box::new(
+                        past_hello,
+                    )),
+                )
+                .await;
+            }
+        });
+
+        // 2. Unresponsive mock shim for committed winner s-race (accepts TCP/Unix
+        //    but never writes Hello, causing a transient probe timeout), while
+        //    a live uncommitted loser for the same session responds cleanly.
+        let ep_win = rt_dir.join("chan-pty-00000000000000bb.sock");
+        let win_listener = UnixListener::bind(&ep_win).unwrap();
+        let win_srv = tokio::spawn(async move {
+            if let Ok((_held, _)) = win_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let mut win_cand = sample_candidate("s-race", "00000000000000bb", true, true, 20, 0);
+        win_cand.record.endpoint = ep_win.to_string_lossy().into_owned();
+        win_cand.record.meta.window_id = Some("w-solo".into());
+        win_cand.record.shim_pid = 0;
+        win_cand.record.shim_creation_time = 0;
+
+        let ep_lose = rt_dir.join("chan-pty-00000000000000cc.sock");
+        let lose_listener = UnixListener::bind(&ep_lose).unwrap();
+        let mut lose_cand = sample_candidate("s-race", "00000000000000cc", false, true, 10, 0);
+        lose_cand.record.endpoint = ep_lose.to_string_lossy().into_owned();
+        lose_cand.record.meta.window_id = Some("w-solo".into());
+        lose_cand.record.shim_pid = 0;
+        lose_cand.record.shim_creation_time = 0;
+        lose_cand.hello.prefix.shim_pid = 0;
+        lose_cand.hello.prefix.shim_creation_time = 0;
+        let lose_hello = lose_cand.hello.clone();
+        let lose_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = lose_listener.accept().await {
+                let _ = chan_library::terminal_sessions::sidecar_proto::write_frame_async(
+                    &mut s,
+                    &chan_library::terminal_sessions::sidecar_proto::SidecarFrame::Hello(Box::new(
+                        lose_hello,
+                    )),
+                )
+                .await;
+            }
+        });
+
+        let mut committed = BTreeMap::new();
+        committed.insert(
+            committed_session_key(&win_cand.record.meta.tenant_prefix, "s-race"),
+            "00000000000000bb".into(),
+        );
+        let manifest = SidecarRestartManifest {
+            version: MANIFEST_VERSION,
+            library_id: "lib-test".into(),
+            boot_id: current_boot_id(),
+            controller_epoch: 1,
+            sealed: true,
+            committed_incarnations: committed,
+            sessions: vec![past_cand.record, win_cand.record, lose_cand.record],
+        };
+        write_json_atomic(&shared.manifest_path, &manifest).unwrap();
+
+        let restore = StartupRestore::take(
+            shared.manifest_path.clone(),
+            rt_dir.clone(),
+            "lib-test".into(),
+            launcher,
+            shared,
+        )
+        .await;
+
+        past_srv.abort();
+        win_srv.abort();
+        lose_srv.abort();
+
+        // Past-tail cursor candidate must be demoted to unsealed lossy recovery.
+        assert_eq!(
+            restore.pending.len(),
+            1,
+            "only s-past should be pending; uncommitted loser s-race must NOT be promoted"
+        );
+        let past = &restore.pending[0];
+        assert_eq!(past.record.meta.session_id, "s-past");
+        assert!(!past.sealed_manifest);
+        assert!(!past.record.meta.sealed);
+        assert_eq!(past.since_pty_seq, 0);
+        assert_eq!(past.record.meta.ring_seq, 0);
+        assert!(past.record.meta.displayed_replay_b64.is_empty());
+
+        // Transiently unreachable committed winner keeps its record + window
+        // unresolved, and the uncommitted loser is NOT promoted into `pending`.
+        assert!(restore.retained_unresolved);
+        assert!(restore.unresolved_windows.contains("w-solo"));
+        assert!(restore
+            .unresolved_records
+            .iter()
+            .any(|r| r.incarnation == "00000000000000bb"));
+        assert!(!restore
+            .pending
+            .iter()
+            .any(|p| p.record.incarnation == "00000000000000cc"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_sweep_fails_and_preserves_manifest_when_live_shim_does_not_retire() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("chan-swp-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let rt_dir = dir.path().join("rt");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("devserver")).unwrap();
+
+        // Create and release sidecar-owner.lock so sweep engages.
+        let holder =
+            SidecarOwnerLock::acquire(&owner_lock_path(&home), Duration::from_millis(50)).unwrap();
+        drop(holder);
+
+        // Bind a mock shim that serves valid Hello with our own live PID
+        // (so process_exit_confirmed stays false) and replies Exit without
+        // actually exiting.
+        let ep = rt_dir.join("chan-pty-00000000000000dd.sock");
+        let listener = UnixListener::bind(&ep).unwrap();
+        let my_pid = std::process::id();
+        let my_ct = chan_workspace::daemon_lock::process_creation_time(my_pid).unwrap_or(0);
+        let mut cand = sample_candidate("s-stuck", "00000000000000dd", true, true, 1, my_ct);
+        cand.record.endpoint = ep.to_string_lossy().into_owned();
+        cand.record.shim_pid = my_pid;
+        cand.record.shim_creation_time = my_ct;
+        cand.hello.prefix.shim_pid = my_pid;
+        cand.hello.prefix.shim_creation_time = my_ct;
+        let hello = cand.hello.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let _ = chan_library::terminal_sessions::sidecar_proto::write_frame_async(
+                        &mut s,
+                        &chan_library::terminal_sessions::sidecar_proto::SidecarFrame::Hello(
+                            Box::new(hello.clone()),
+                        ),
+                    )
+                    .await;
+                    // Read Close request if sent, then reply Exit immediately
+                    // while our test PID stays alive so retirement check fails.
+                    let mut reader =
+                        chan_library::terminal_sessions::sidecar_proto::FrameReader::new();
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(200), reader.read_frame(&mut s))
+                            .await;
+                    let _ = chan_library::terminal_sessions::sidecar_proto::write_frame_async(
+                        &mut s,
+                        &chan_library::terminal_sessions::sidecar_proto::SidecarFrame::Exit(
+                            chan_library::terminal_sessions::sidecar_proto::ShimExit {
+                                code: Some(0),
+                                signal: None,
+                                signal_name: None,
+                            },
+                        ),
+                    )
+                    .await;
+                }
+            }
+        });
+
+        let manifest_path = manifest_path_in(&home);
+        let manifest = SidecarRestartManifest {
+            version: MANIFEST_VERSION,
+            library_id: "lib-test".into(),
+            boot_id: current_boot_id(),
+            controller_epoch: 1,
+            sealed: false,
+            committed_incarnations: BTreeMap::new(),
+            sessions: vec![cand.record],
+        };
+        write_json_atomic(&manifest_path, &manifest).unwrap();
+
+        let err = sweep_orphaned_sidecars_for_stop(&home, Some(&rt_dir), None)
+            .await
+            .expect_err("non-retiring live shim must cause stop sweep to fail");
+        srv.abort();
+        assert!(
+            err.to_string().contains("could not be confirmed stopped"),
+            "unexpected sweep error: {err}"
+        );
+        assert!(
+            manifest_path.exists(),
+            "manifest must be preserved when a live shim failed to retire"
+        );
+    }
+
+    #[test]
+    fn manifest_endpoint_validator_rejects_foreign_paths() {
+        let rt = PathBuf::from("/tmp/chan-rt-test");
+        #[cfg(unix)]
+        {
+            assert!(is_valid_sidecar_endpoint_for_runtime_dir(
+                "/tmp/chan-rt-test/chan-pty-0123456789abcdef.sock",
+                &rt
+            ));
+            assert!(!is_valid_sidecar_endpoint_for_runtime_dir(
+                "/tmp/other/chan-pty-0123456789abcdef.sock",
+                &rt
+            ));
+            assert!(!is_valid_sidecar_endpoint_for_runtime_dir(
+                "/tmp/chan-rt-test/chan-control-123.sock",
+                &rt
+            ));
+            assert!(!is_valid_sidecar_endpoint_for_runtime_dir(
+                "/tmp/chan-rt-test/../chan-pty-0123456789abcdef.sock",
+                &rt
+            ));
+        }
+        #[cfg(windows)]
+        {
+            assert!(is_valid_sidecar_endpoint_for_runtime_dir(
+                r"\\.\pipe\chan-pty-0123456789abcdef",
+                &rt
+            ));
+            assert!(!is_valid_sidecar_endpoint_for_runtime_dir(
+                r"\\.\pipe\other-service",
+                &rt
+            ));
+            assert!(!is_valid_sidecar_endpoint_for_runtime_dir(
+                r"\\.\pipe\chan-pty-foo\bar",
+                &rt
+            ));
+        }
     }
 }

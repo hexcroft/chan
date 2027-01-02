@@ -320,8 +320,8 @@ pub(super) enum Command {
         /// Port to bind.
         #[arg(long)]
         port: u16,
-        /// Force replacement when starting the new daemon (`--service=chan`)
-        /// or allow crash-grade takeover if warm shutdown is unacknowledged.
+        /// Allow crash-grade takeover if warm shutdown is unacknowledged or
+        /// times out (consumed once during the stop phase).
         #[arg(long)]
         force: bool,
         /// Close live sidecar terminal sessions instead of preserving them

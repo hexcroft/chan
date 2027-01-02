@@ -104,9 +104,20 @@ impl HomeWriterGuard {
         chan_home: &Path,
         f: impl FnOnce() -> T,
     ) -> Result<T, Error> {
+        let _guard = Self::try_acquire_shared_existing_in(chan_home)?;
+        Ok(f())
+    }
+
+    /// Hold an existing shared `devserver/instance.lock` (if present) and
+    /// verify `writer-version.json` compatibility WITHOUT creating `devserver/`
+    /// or `instance.lock`. Intended for async cleanup paths (such as
+    /// read-only/absent-home `devserver stop`) that need to hold the shared
+    /// lock across `.await` points without mutating an absent or incompatible
+    /// home directory.
+    pub fn try_acquire_shared_existing_in(chan_home: &Path) -> Result<ExistingHomeGuard, Error> {
         let dir = chan_home.join("devserver");
         let path = dir.join("instance.lock");
-        let _lock = match regular_file(&path, false) {
+        let lock = match regular_file(&path, false) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             file => Some(
                 file.and_then(FileLock::try_shared)
@@ -114,8 +125,14 @@ impl HomeWriterGuard {
             ),
         };
         check_marker(&dir)?;
-        Ok(f())
+        Ok(ExistingHomeGuard { _lock: lock })
     }
+}
+
+/// Non-creating shared guard returned by
+/// [`HomeWriterGuard::try_acquire_shared_existing_in`].
+pub struct ExistingHomeGuard {
+    _lock: Option<FileLock>,
 }
 
 fn check_marker(dir: &Path) -> Result<(), Error> {
@@ -449,5 +466,51 @@ mod tests {
                 tmp.path()
             ));
         }
+    }
+
+    #[test]
+    fn try_acquire_shared_existing_in_never_creates_state_on_absent_or_incompatible_home() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Absent home directory: succeeds without creating `devserver/` or `instance.lock`.
+        let absent = tmp.path().join("absent-home");
+        let guard = HomeWriterGuard::try_acquire_shared_existing_in(&absent)
+            .expect("absent home should succeed without creating writer state");
+        assert!(!absent.exists());
+        assert!(!absent.join("devserver").exists());
+        assert!(!absent.join("devserver/instance.lock").exists());
+        drop(guard);
+
+        // Incompatible marker without an existing lock file: fails closed and
+        // creates no `instance.lock`.
+        let newer = tmp.path().join("newer-home");
+        fs::create_dir_all(newer.join("devserver")).unwrap();
+        fs::write(
+            newer.join("devserver/writer-version.json"),
+            r#"{"schema":1,"min_writer_version":99}"#,
+        )
+        .unwrap();
+        let err = HomeWriterGuard::try_acquire_shared_existing_in(&newer)
+            .err()
+            .expect("newer marker must be refused");
+        assert!(matches!(err, Error::NewerVersion { required: 99, .. }));
+        assert!(
+            !newer.join("devserver/instance.lock").exists(),
+            "non-creating shared guard must not create instance.lock on incompatible home"
+        );
+
+        // Existing compatible home: holds the existing shared lock.
+        let compat = tmp.path().join("compat-home");
+        let initial = HomeWriterGuard::acquire_shared_in(&compat).unwrap();
+        drop(initial);
+        assert!(compat.join("devserver/instance.lock").exists());
+        let shared = HomeWriterGuard::try_acquire_shared_existing_in(&compat)
+            .expect("compatible home with existing lock should acquire shared");
+        let lock_file = regular_file(&compat.join("devserver/instance.lock"), false).unwrap();
+        assert!(
+            FileLock::try_exclusive(lock_file).is_err(),
+            "shared existing guard must block exclusive writer lock"
+        );
+        drop(shared);
     }
 }

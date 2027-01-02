@@ -875,7 +875,7 @@ impl StartupInner {
 /// attempt mounts opens none of them before `Ready`.
 enum InheritedTerminals {
     FdStore(fdstore::StartupRestore),
-    Sidecar(sidecar::StartupRestore),
+    Sidecar(Box<sidecar::StartupRestore>),
 }
 
 impl InheritedTerminals {
@@ -942,7 +942,7 @@ impl StartupCoordinator {
     }
 
     fn hold_inherited_sidecar(&self, inherited: sidecar::StartupRestore) {
-        self.hold_inherited_inner(InheritedTerminals::Sidecar(inherited));
+        self.hold_inherited_inner(InheritedTerminals::Sidecar(Box::new(inherited)));
     }
 
     fn hold_inherited_inner(&self, inherited: InheritedTerminals) {
@@ -3557,11 +3557,12 @@ async fn run_devserver_body(
         std::env::var_os("NOTIFY_SOCKET").is_some_and(|value| !value.is_empty());
     let fd_parker =
         under_systemd_notify.then(|| fdstore::DevserverParker::install(&host, library_id.clone()));
-    // Bind the local TCP listener up front (BEFORE installing sidecars or
-    // acquiring `sidecar-owner.lock` / adopting live shims), so a busy bind
-    // address fails cleanly without stealing sidecar ownership or detaching a
-    // running devserver's live sessions.
-    let listener = if config.listen {
+    // When explicitly opted into per-PTY sidecars (never under systemd notify),
+    // bind the local TCP listener BEFORE acquiring `sidecar-owner.lock` and
+    // adopting live shims so a busy address fails cleanly without stealing
+    // ownership from an already-running devserver. Under systemd notify or
+    // non-sidecar runs, keep the original bind order after `build_devserver_app`.
+    let early_listener = if config.listen && !under_systemd_notify && config.sidecar.is_some() {
         // Bind intent, printed BEFORE the bind: on failure the journal names
         // the attempted address (port 0 = the OS assigns a free port).
         println!("chan devserver: binding {}", config.addr);
@@ -3665,6 +3666,22 @@ async fn run_devserver_body(
     }
 
     let (app, serve_addr_cell) = build_devserver_app(state.clone(), host.clone());
+
+    let listener = match early_listener {
+        Some(listener) => Some(listener),
+        None if config.listen => {
+            // Bind intent, printed BEFORE the bind: on failure the journal
+            // names the attempted address (port 0 = the OS assigns a free
+            // port).
+            println!("chan devserver: binding {}", config.addr);
+            Some(
+                bind_non_inheritable_tcp_listener(config.addr)
+                    .await
+                    .with_context(|| format!("binding devserver on {}", config.addr))?,
+            )
+        }
+        None => None,
+    };
 
     state
         .startup
@@ -3840,10 +3857,12 @@ async fn run_devserver_body(
             }
             parker.stop().await;
         } else {
+            parker.begin_destructive_shutdown();
             let outcome = state.host.drain_terminal_sessions_for_shutdown().await;
             let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
             let total_closed = outcome.closed + pending_closed;
-            let total_lingering = outcome.lingering.len() + pending_unconfirmed;
+            let total_lingering =
+                outcome.lingering.len() + pending_unconfirmed + outcome.in_flight_incomplete;
             if total_closed > 0 || total_lingering > 0 {
                 eprintln!(
                     "chan devserver: pty sidecar: closed {total_closed} terminal(s) ({} dead, {total_lingering} lingering)",
@@ -4936,19 +4955,33 @@ async fn handle_set_workspace_on(
 /// its destructive bounce; the response never claims completion for a child
 /// that is still running (`lingering`).
 async fn handle_terminal_sessions_drain(State(state): State<Arc<DevserverState>>) -> Response {
-    let mut outcome = state.host.drain_terminal_sessions().await;
-    let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
-    outcome.closed += pending_closed;
-    outcome.dead += pending_closed;
-    for _ in 0..pending_unconfirmed {
-        outcome.lingering.push(0);
+    // Spawn and shield the drain task so an HTTP client disconnect (for
+    // example when a caller inside a hosted terminal triggers drain or
+    // hits Ctrl-C) cannot cancel the drain mid-way. The scoped RAII
+    // `DrainFenceGuard` inside guarantees every registry unfences on
+    // completion or panic.
+    let task = tokio::spawn(async move {
+        let _fence = state.host.begin_standalone_drain_fence();
+        let mut outcome = state.host.drain_terminal_sessions().await;
+        let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
+        outcome.closed += pending_closed;
+        outcome.dead += pending_closed;
+        for _ in 0..(pending_unconfirmed + outcome.in_flight_incomplete) {
+            outcome.lingering.push(0);
+        }
+        crate::devserver_api::DrainedTerminals {
+            closed: outcome.closed,
+            dead: outcome.dead,
+            lingering: outcome.lingering,
+        }
+    });
+    match task.await {
+        Ok(drained) => Json(drained).into_response(),
+        Err(err) => crate::error::err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("terminal drain task failed: {err}"),
+        ),
     }
-    Json(crate::devserver_api::DrainedTerminals {
-        closed: outcome.closed,
-        dead: outcome.dead,
-        lingering: outcome.lingering,
-    })
-    .into_response()
 }
 
 /// Request graceful shutdown of the devserver process. Fires the same
@@ -12053,6 +12086,7 @@ mod tests {
         for bad in [
             "   ",
             "\n",
+            "{}",
             "{not-json",
             r#"{"preserve_sessions":"yes"}"#,
             r#"{"preserve_session":true}"#,
