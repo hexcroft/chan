@@ -103,9 +103,11 @@ CHAN_SERVER_WINDOWS_TESTS := \
 	pty_shim::tests::windows_locator_enumeration_conpty_dsr_and_blocked_write_supersede \
 	pty_shim::tests::windows_accept_loop_recovers_after_failed_connect \
 	pty_shim::tests::windows_non_inheritable_listener_is_not_held_by_spawned_child \
+	pty_shim::tests::windows_clean_terminal_frame_waits_for_delayed_reader_before_close \
 	pty_shim::tests::bidirectional_flood_output_and_rapid_input_never_corrupts_frames \
 	pty_shim::tests::echoing_large_paste_and_detach_disconnect_never_deadlock_or_false_ack \
 	devserver::sidecar::tests::live_sidecar_shim_pids_reports_live_manifest_shims_and_skips_dead_or_foreign \
+	devserver::sidecar::tests::scan_live_sidecar_shims_reports_incomplete_on_delayed_manifest_free_endpoint \
 	devserver::sidecar::tests::owner_lock_refuses_second_holder_and_corrupt_or_overflow_state_fails_closed \
 	devserver::sidecar::tests::stop_sweep_refuses_when_owner_epoch_advanced
 
@@ -233,7 +235,8 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	home_writer_guard::tests::marker_is_bounded_strict_and_never_rewritten \
 	home_writer_guard::tests::special_files_are_refused_at_both_names \
 	daemon_lock::tests::spawn_without_inheriting_stdio_does_not_leak_caller_pipe_and_restores_flags \
-	daemon_lock::tests::process_exit_confirmed_distinguishes_live_exited_and_reused
+	daemon_lock::tests::process_exit_confirmed_distinguishes_live_exited_and_reused \
+	daemon_lock::tests::spawn_detached_piped_stdio_only_blocks_inheritable_non_stdio_handle
 
 # Linux chan-desktop build (AppImage/.deb) runs inside an sdme container so a
 # macOS workstation can produce Linux bundles. DISTRO selects the rootfs +

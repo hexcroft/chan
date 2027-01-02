@@ -1875,29 +1875,92 @@ pub async fn sweep_orphaned_sidecars_for_stop(
     Ok(closed)
 }
 
-/// Return PIDs of live `__pty-shim` processes belonging to `chan_home` (from
+/// Result of scanning for live detached `__pty-shim` sidecar processes under
+/// a `CHAN_HOME` (used by Windows self-update and `chan upgrade` before
+/// replacing `chan.exe` / `chan-desktop.exe`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveSidecarScan {
+    /// Confirmed or indeterminate live shim PIDs belonging to this `CHAN_HOME`.
+    pub pids: Vec<u32>,
+    /// Populated whenever the scan could not verify every live endpoint or
+    /// read persisted sidecar metadata (for example a manifest-free shim timed
+    /// out or failed handshake after bounded retries, or a present manifest
+    /// could not be parsed). Callers guarding an in-place binary upgrade must
+    /// refuse installation while this is `Some`.
+    pub incomplete_reason: Option<String>,
+}
+
+const LIVE_SHIM_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const LIVE_SHIM_PROBE_ATTEMPTS: usize = 2;
+const LIVE_SHIM_PROBE_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+/// Scan for live `__pty-shim` processes belonging to `chan_home` (from
 /// `sidecar-restart.json` plus any live endpoints discovered in the runtime
 /// namespace whose authenticated `Hello` matches this home's `library_id`).
 ///
-/// Used by Windows desktop self-update and `chan upgrade` to refuse replacing
-/// `chan.exe` / `chan-desktop.exe` while live sidecars map the image.
-pub fn live_sidecar_shim_pids(chan_home: &Path) -> Vec<u32> {
-    live_sidecar_shim_pids_in(chan_home, None)
+/// Distinguishes a verified clean scan from an incomplete scan (timed-out or
+/// unprobeable manifest-free endpoint, unreadable manifest, or worker failure)
+/// so Windows desktop self-update and `chan upgrade` never treat an
+/// unavailable responder as absent.
+pub fn scan_live_sidecar_shims(chan_home: &Path) -> LiveSidecarScan {
+    scan_live_sidecar_shims_in(
+        chan_home,
+        None,
+        LIVE_SHIM_PROBE_TIMEOUT,
+        LIVE_SHIM_PROBE_ATTEMPTS,
+    )
 }
 
-fn live_sidecar_shim_pids_in(chan_home: &Path, runtime_dir_override: Option<&Path>) -> Vec<u32> {
-    let Some(library_id) = read_library_id_for_sweep(chan_home) else {
-        return Vec::new();
-    };
+fn scan_live_sidecar_shims_in(
+    chan_home: &Path,
+    runtime_dir_override: Option<&Path>,
+    probe_timeout: Duration,
+    probe_attempts: usize,
+) -> LiveSidecarScan {
     let manifest_path = manifest_path_in(chan_home);
+    let cfg_path = chan_home.join("devserver").join("config.json");
     let mut pids: Vec<u32> = Vec::new();
     let mut seen_endpoints: HashSet<String> = HashSet::new();
+    let mut incomplete_reason: Option<String> = None;
 
-    if let Some(manifest) = std::fs::read(&manifest_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<SidecarRestartManifest>(&bytes).ok())
-        .filter(|m| m.library_id == library_id)
-    {
+    let manifest_opt = match std::fs::read(&manifest_path) {
+        Ok(bytes) => match serde_json::from_slice::<SidecarRestartManifest>(&bytes) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                incomplete_reason = Some(format!(
+                    "could not parse {}: {err}",
+                    manifest_path.display()
+                ));
+                None
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            incomplete_reason = Some(format!("could not read {}: {err}", manifest_path.display()));
+            None
+        }
+    };
+
+    let library_id = manifest_opt
+        .as_ref()
+        .map(|m| m.library_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| read_library_id_for_sweep(chan_home));
+
+    let Some(library_id) = library_id else {
+        if incomplete_reason.is_none() && (manifest_path.exists() || cfg_path.exists()) {
+            incomplete_reason = Some(format!(
+                "could not read devserver library_id under {}",
+                chan_home.display()
+            ));
+        }
+        return LiveSidecarScan {
+            pids,
+            incomplete_reason,
+        };
+    };
+
+    if let Some(manifest) = manifest_opt.filter(|m| m.library_id == library_id) {
         for rec in manifest.sessions {
             seen_endpoints.insert(rec.endpoint);
             if rec.shim_pid != 0
@@ -1920,52 +1983,108 @@ fn live_sidecar_shim_pids_in(chan_home: &Path, runtime_dir_override: Option<&Pat
         .collect();
     if !extra_endpoints.is_empty() {
         let expected_lib = library_id;
-        let probed = std::thread::Builder::new()
+        let attempts = probe_attempts.max(1);
+        let probe_res = std::thread::Builder::new()
             .name("chan-sidecar-pid-probe".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return Vec::new();
-                };
-                rt.block_on(async move {
-                    let mut found = Vec::new();
-                    for endpoint in extra_endpoints {
-                        let Ok(Ok(probe)) = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            probe_endpoint_hello(&endpoint),
-                        )
-                        .await
-                        else {
-                            continue;
-                        };
-                        let prefix = match probe {
-                            HelloProbe::Compatible(hello) => hello.prefix,
-                            HelloProbe::VersionSkew(prefix) => prefix,
-                        };
-                        if prefix.library_id == expected_lib
-                            && prefix.shim_pid != 0
-                            && !chan_workspace::daemon_lock::process_exit_confirmed(
-                                prefix.shim_pid,
-                                prefix.shim_creation_time,
-                            )
-                        {
-                            found.push(prefix.shim_pid);
+            .spawn(
+                move || -> std::result::Result<(Vec<u32>, Option<String>), String> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|err| format!("failed to build sidecar probe runtime: {err}"))?;
+                    Ok(rt.block_on(async move {
+                        let mut found = Vec::new();
+                        let mut first_incomplete: Option<String> = None;
+                        for endpoint in extra_endpoints {
+                            let mut settled = false;
+                            let mut last_err: Option<String> = None;
+                            for attempt in 0..attempts {
+                                match tokio::time::timeout(
+                                    probe_timeout,
+                                    probe_endpoint_hello(&endpoint),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(probe)) => {
+                                        let prefix = match probe {
+                                            HelloProbe::Compatible(hello) => hello.prefix,
+                                            HelloProbe::VersionSkew(prefix) => prefix,
+                                        };
+                                        if prefix.library_id == expected_lib
+                                            && prefix.shim_pid != 0
+                                            && !chan_workspace::daemon_lock::process_exit_confirmed(
+                                                prefix.shim_pid,
+                                                prefix.shim_creation_time,
+                                            )
+                                        {
+                                            found.push(prefix.shim_pid);
+                                        }
+                                        settled = true;
+                                        break;
+                                    }
+                                    Ok(Err(err)) if is_definitive_dead_endpoint_error(&err) => {
+                                        settled = true;
+                                        break;
+                                    }
+                                    Ok(Err(err)) => {
+                                        last_err = Some(err.to_string());
+                                    }
+                                    Err(_) => {
+                                        last_err = Some(format!(
+                                            "timed out after {}ms waiting for Hello",
+                                            probe_timeout.as_millis()
+                                        ));
+                                    }
+                                }
+                                if attempt + 1 < attempts {
+                                    tokio::time::sleep(LIVE_SHIM_PROBE_RETRY_DELAY).await;
+                                }
+                            }
+                            if !settled && first_incomplete.is_none() {
+                                first_incomplete = Some(format!(
+                                    "could not verify live sidecar endpoint {endpoint}: {}",
+                                    last_err.unwrap_or_else(|| "probe failed".into())
+                                ));
+                            }
                         }
+                        (found, first_incomplete)
+                    }))
+                },
+            );
+        match probe_res {
+            Ok(handle) => match handle.join() {
+                Ok(Ok((found, probe_incomplete))) => {
+                    pids.extend(found);
+                    if incomplete_reason.is_none() {
+                        incomplete_reason = probe_incomplete;
                     }
-                    found
-                })
-            })
-            .ok()
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
-        pids.extend(probed);
+                }
+                Ok(Err(err)) => {
+                    if incomplete_reason.is_none() {
+                        incomplete_reason = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if incomplete_reason.is_none() {
+                        incomplete_reason = Some("sidecar probe worker panicked".into());
+                    }
+                }
+            },
+            Err(err) => {
+                if incomplete_reason.is_none() {
+                    incomplete_reason =
+                        Some(format!("failed to spawn sidecar probe worker: {err}"));
+                }
+            }
+        }
     }
 
     pids.sort_unstable();
     pids.dedup();
-    pids
+    LiveSidecarScan {
+        pids,
+        incomplete_reason,
+    }
 }
 
 #[cfg(test)]
@@ -2169,8 +2288,11 @@ mod tests {
         );
     }
 
+    static SCAN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn live_sidecar_shim_pids_reports_live_manifest_shims_and_skips_dead_or_foreign() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let rt = tempfile::tempdir().unwrap();
         let manifest_path = manifest_path_in(dir.path());
@@ -2228,8 +2350,216 @@ mod tests {
         };
         write_json_atomic(&manifest_path, &manifest).unwrap();
 
-        let found = live_sidecar_shim_pids_in(dir.path(), Some(rt.path()));
-        assert_eq!(found, vec![my_pid]);
+        let scan =
+            scan_live_sidecar_shims_in(dir.path(), Some(rt.path()), Duration::from_millis(300), 1);
+        assert_eq!(scan.incomplete_reason, None);
+        assert_eq!(scan.pids, vec![my_pid]);
+    }
+
+    #[test]
+    fn scan_live_sidecar_shims_reports_incomplete_on_delayed_manifest_free_endpoint() {
+        let _scan_guard = SCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use chan_library::terminal_sessions::sidecar_proto::{
+            write_frame_async, SidecarFrame, SIDECAR_PROTOCOL_VERSION,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt_dir = tempfile::tempdir().unwrap();
+        let devserver_dir = dir.path().join("devserver");
+        std::fs::create_dir_all(&devserver_dir).unwrap();
+        let lib_id = format!("lib-scan-{:016x}", rand::random::<u64>());
+        std::fs::write(
+            devserver_dir.join("config.json"),
+            serde_json::json!({ "library_id": lib_id }).to_string(),
+        )
+        .unwrap();
+
+        let (inc, endpoint) = allocate_incarnation_endpoint(rt_dir.path()).unwrap();
+        let my_pid = std::process::id();
+        let my_ct = chan_workspace::daemon_lock::process_creation_time(my_pid).unwrap_or(0);
+
+        // 1. A manifest-free responder that stalls beyond the probe timeout
+        //    must mark the scan incomplete rather than reporting absent.
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let ep_stall = endpoint.clone();
+        let stall_server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                #[cfg(unix)]
+                {
+                    let listener = tokio::net::UnixListener::bind(&ep_stall).unwrap();
+                    let _ = ready_tx.send(());
+                    let mut held = Vec::new();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if stop_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        if let Ok(Ok((stream, _))) =
+                            tokio::time::timeout(Duration::from_millis(25), listener.accept()).await
+                        {
+                            held.push(stream);
+                        }
+                    }
+                    drop(held);
+                    let _ = std::fs::remove_file(&ep_stall);
+                }
+                #[cfg(windows)]
+                {
+                    use tokio::net::windows::named_pipe::ServerOptions;
+                    let mut opts = ServerOptions::new();
+                    opts.first_pipe_instance(true).reject_remote_clients(true);
+                    let mut next = chan_winpipe::create_owner_only(&opts, &ep_stall).unwrap();
+                    let _ = ready_tx.send(());
+                    let mut held = Vec::new();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if stop_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        if let Ok(Ok(())) =
+                            tokio::time::timeout(Duration::from_millis(25), next.connect()).await
+                        {
+                            let mut next_opts = ServerOptions::new();
+                            next_opts
+                                .first_pipe_instance(false)
+                                .reject_remote_clients(true);
+                            let standby =
+                                chan_winpipe::create_owner_only(&next_opts, &ep_stall).unwrap();
+                            let connected = std::mem::replace(&mut next, standby);
+                            held.push(connected);
+                        }
+                    }
+                    drop(held);
+                }
+            });
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let stalled = scan_live_sidecar_shims_in(
+            dir.path(),
+            Some(rt_dir.path()),
+            Duration::from_millis(120),
+            2,
+        );
+        let _ = stop_tx.send(());
+        stall_server.join().unwrap();
+        assert!(
+            stalled.incomplete_reason.is_some(),
+            "stalled manifest-free endpoint must report incomplete_reason: {stalled:?}"
+        );
+
+        // 2. A manifest-free responder that fails the first probe and answers
+        //    Hello on the bounded retry must recover cleanly and report its PID.
+        let (inc2, endpoint2) = allocate_incarnation_endpoint(rt_dir.path()).unwrap();
+        let (ready2_tx, ready2_rx) = std::sync::mpsc::channel::<()>();
+        let ep_retry = endpoint2.clone();
+        let lib_for_hello = lib_id.clone();
+        let retry_server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let hello = HelloFrame {
+                    prefix: HelloPrefix {
+                        version: SIDECAR_PROTOCOL_VERSION,
+                        library_id: lib_for_hello,
+                        tenant_id: "/api/terminal".into(),
+                        session_id: "sid-retry".into(),
+                        incarnation: inc2,
+                        shim_pid: my_pid,
+                        shim_creation_time: my_ct,
+                    },
+                    body: HelloBody {
+                        child_pid: Some(my_pid),
+                        child_creation_time: my_ct,
+                        rows: 24,
+                        cols: 80,
+                        px_w: 0,
+                        px_h: 0,
+                        exited: None,
+                        pty_seq_head: 0,
+                        pty_seq_tail: 0,
+                        fg_pgrp: None,
+                        echo: None,
+                        alt_screen: false,
+                        private_modes: vec![],
+                        vt_tail: vec![],
+                        meta_json: String::new(),
+                    },
+                };
+                #[cfg(unix)]
+                {
+                    let listener = tokio::net::UnixListener::bind(&ep_retry).unwrap();
+                    let _ = ready2_tx.send(());
+                    // Attempt 1: accept and drop immediately without Hello.
+                    if let Ok(Ok((first, _))) =
+                        tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+                    {
+                        drop(first);
+                    }
+                    // Attempt 2: answer Hello cleanly.
+                    if let Ok(Ok((mut second, _))) =
+                        tokio::time::timeout(Duration::from_secs(3), listener.accept()).await
+                    {
+                        let _ =
+                            write_frame_async(&mut second, &SidecarFrame::Hello(Box::new(hello)))
+                                .await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    let _ = std::fs::remove_file(&ep_retry);
+                }
+                #[cfg(windows)]
+                {
+                    use tokio::net::windows::named_pipe::ServerOptions;
+                    let mut opts = ServerOptions::new();
+                    opts.first_pipe_instance(true).reject_remote_clients(true);
+                    let first = chan_winpipe::create_owner_only(&opts, &ep_retry).unwrap();
+                    let mut standby_opts = ServerOptions::new();
+                    standby_opts
+                        .first_pipe_instance(false)
+                        .reject_remote_clients(true);
+                    let mut second =
+                        chan_winpipe::create_owner_only(&standby_opts, &ep_retry).unwrap();
+                    let _ = ready2_tx.send(());
+                    // Attempt 1: accept and disconnect without Hello.
+                    if tokio::time::timeout(Duration::from_secs(3), first.connect())
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        let _ = first.disconnect();
+                    }
+                    drop(first);
+                    // Attempt 2: accept and write Hello cleanly.
+                    if tokio::time::timeout(Duration::from_secs(3), second.connect())
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        let _ =
+                            write_frame_async(&mut second, &SidecarFrame::Hello(Box::new(hello)))
+                                .await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            });
+        });
+        let _ = inc;
+        ready2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let retried = scan_live_sidecar_shims_in(
+            dir.path(),
+            Some(rt_dir.path()),
+            Duration::from_millis(500),
+            2,
+        );
+        retry_server.join().unwrap();
+        assert_eq!(retried.incomplete_reason, None);
+        assert_eq!(retried.pids, vec![my_pid]);
     }
 
     struct DummyBuilder;
