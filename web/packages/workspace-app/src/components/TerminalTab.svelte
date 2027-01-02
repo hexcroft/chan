@@ -8,6 +8,7 @@
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import FileText from "@lucide/svelte/icons/file-text";
   import LinkIcon from "@lucide/svelte/icons/link";
+  import Monitor from "@lucide/svelte/icons/monitor";
   import Pencil from "@lucide/svelte/icons/pencil";
   import Radio from "@lucide/svelte/icons/radio";
   import Search from "@lucide/svelte/icons/search";
@@ -395,11 +396,9 @@
         /// Set when this session shows a tmux pane: its connection and tmux's
         /// pane id. A window with such a tab is a tmux window.
         tmux_pane?: TmuxPaneRef;
-        /// The `prompt_id`s still in THIS session's write queue, FIFO order,
-        /// one per tail-bearing message. Lets a reloaded SPA re-prove its
-        /// restored pending Rich Prompt message is still queued at position
-        /// `index+1` (vs the anonymous `queue_depth`, which may count pokes
-        /// from other windows). Always present (`[]` when none).
+        /// Queued Rich Prompt ids in FIFO order. After a reload the SPA
+        /// uses these to find its pending message because `queue_depth`
+        /// also counts untagged writes from other windows.
         queued_prompt_ids?: string[];
         /// Spawn-derived submit identity. Omitted by old servers and for
         /// shells or unknown launch commands.
@@ -449,7 +448,6 @@
     text: string;
     source: "cs_write" | "rich_prompt";
     prompt_id: string | null;
-    awaiting_submit: boolean;
   };
 
   type CloseReason = "idle" | "workspace" | "parked" | "shutdown" | "explicit" | "capped" | "error";
@@ -2127,11 +2125,11 @@
   /// session's write queue (shared FIFO with `cs terminal write`) and applies
   /// the submit encoding when the agent is idle. Deliberately NOT `sendInput`
   /// (the raw keystroke path bypasses the queue). `agent` picks
-  /// the encoding (claude CSI, agy/codex/kimi/muse/opencode bracketed paste
-  /// + CR, gemini split CR); omitted defaults to claude server-side, and a name
-  /// the server does not know as an agent ("none") gets no chord. A Rich
-  /// Prompt is its own agent turn: the notification batcher never folds it
-  /// into a batch.
+  /// the template (claude CSI or bracketed paste + CR for agy, codex, grok,
+  /// kimi, muse and opencode by default). Without DECSET 2004, "plain"
+  /// requests unbracketed text followed by Enter. The server defaults an
+  /// omitted agent to claude and sends no chord for "none".
+  /// Each Rich Prompt gets its own turn.
   /// `id` tags the message for prompt-ack / prompt-delivered tracking; omitted
   /// = fire-and-forget (the orchestrator's lead-identity prompt stays so).
   /// Both Rich Prompt and deliverLeadIdentity reveal the submitted input;
@@ -3474,7 +3472,7 @@
              ends. A refused entry stays in place, disabled, with its reason. -->
         {@const linkMenu = links.menu}
         {@const link = linkMenu.link}
-        {@const target = link.kind === "web" ? link.url : link.path}
+        {@const target = link.kind === "file" ? link.path : link.url}
         {@const clickChord = currentOS() === "mac" ? "\u2318 Click" : "Ctrl+Click"}
         <div class="action-list" use:takeLinkMenuFocus>
           {#if link.kind === "web" && link.host}
@@ -3484,7 +3482,7 @@
             </div>
           {/if}
           <div class="terminal-link-target">
-            <span>{link.kind === "web" ? "Link" : "Path"}</span>
+            <span>{link.kind === "file" ? "Path" : "Link"}</span>
             <span
               class="terminal-link-value"
               data-terminal-link-target={target}
@@ -3501,6 +3499,26 @@
             >
               <span class="mbtn-icon"><ExternalLink size={16} strokeWidth={1.75} aria-hidden="true" /></span>
               <span class="mbtn-label">Open in browser</span>
+              <span class="mbtn-chord">{clickChord}</span>
+            </button>
+            {#if link.refusal}
+              <div class="terminal-link-reason" data-terminal-link-reason>{link.refusal}</div>
+            {/if}
+            <button class="mbtn" role="menuitem" data-terminal-link-action="copy-link" onclick={() => links.copyTarget()}>
+              <span class="mbtn-icon"><LinkIcon size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <span class="mbtn-label">Copy link</span>
+              <span class="mbtn-chord"></span>
+            </button>
+          {:else if link.kind === "vnc"}
+            <button
+              class="mbtn"
+              role="menuitem"
+              data-terminal-link-action="open-vnc"
+              disabled={link.refusal !== null}
+              onclick={() => links.openInVnc()}
+            >
+              <span class="mbtn-icon"><Monitor size={16} strokeWidth={1.75} aria-hidden="true" /></span>
+              <span class="mbtn-label">Open in VNC</span>
               <span class="mbtn-chord">{clickChord}</span>
             </button>
             {#if link.refusal}
@@ -3864,11 +3882,7 @@
               {#each queuedMessages as message}
                 <li>
                   <div class="queue-source">{message.source === "rich_prompt" ? "Rich Prompt" : "Terminal write"}</div>
-                  {#if message.awaiting_submit}
-                    <p>Text delivered; waiting to submit.</p>
-                  {:else}
-                    <pre>{message.text}</pre>
-                  {/if}
+                  <pre>{message.text}</pre>
                 </li>
               {/each}
             </ol>
@@ -3902,7 +3916,13 @@
        steals the keyboard. Toggled by Cmd+Shift+P / the right-click menu. -->
   {#if isRichPromptVisible(tab.id)}
     <div class="terminal-composer" bind:this={composerEl}>
-      <RichPrompt bind:this={composer} {tab} {focused} shown={active} />
+      <RichPrompt
+        bind:this={composer}
+        {tab}
+        {focused}
+        shown={active}
+        bracketedPaste={() => opened?.term.getMode(2004) ?? false}
+      />
     </div>
   {/if}
   <!-- Per-terminal survey overlay: a survey raised on THIS terminal

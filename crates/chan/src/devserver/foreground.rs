@@ -3,7 +3,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::registry::library;
+use chan_workspace::home_writer_guard::HomeWriterGuard;
+
 use crate::DEFAULT_PORT;
 
 /// Devserver twin of [`devserver_port_collision_hint`]: an actionable message
@@ -127,15 +128,30 @@ pub(super) const GATEWAY_NEEDS_TOKEN: &str = "chan devserver: --tunnel-gateway n
 pub(super) const GATEWAY_CONFLICTS_WITH_WIREGUARD: &str =
     "chan devserver: --tunnel-gateway cannot be combined with --tunnel-wireguard";
 
+fn absolutize_wireguard_path(path: &Path, cwd: &Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
 /// Read the wg-quick file behind `--tunnel-wireguard` through the crate's
 /// reader, which refuses a file the group or others can read before reading
 /// it and names the path, the line and the key in a refusal, never a value.
 /// The flag is named here so the refusal reads as the command's.
 pub(crate) fn read_wireguard_config(path: &Path) -> Result<chan_server::DevserverWireguard> {
-    let config = chan_wireguard::config::read_file(path)
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .context("reading the working directory for a relative --tunnel-wireguard path")?;
+        absolutize_wireguard_path(path, &cwd)
+    };
+    let config = chan_wireguard::config::read_file(&abs_path)
         .map_err(|e| anyhow::anyhow!("chan devserver: --tunnel-wireguard {e}"))?;
     Ok(chan_server::DevserverWireguard::File {
-        path: path.to_path_buf(),
+        path: abs_path,
         config: Box::new(config),
     })
 }
@@ -299,23 +315,70 @@ pub(super) fn resolve_devserver_port(
     }
 }
 
+#[cfg(any(windows, test))]
+fn is_valid_windows_sidecar_exe(exe: &Path) -> bool {
+    exe.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// Resolve an explicit [`chan_server::SidecarConfig`] for supervised
+/// non-systemd devserver backends (`__devserver-daemon` and `launchd`
+/// `devserver run --sidecar`). Returns `None` on Linux AppImage (ephemeral
+/// mount; falls back to direct PTYs) or when no real executable binary can be
+/// resolved (on Windows, requires a real `.exe` and refuses `.cmd`/`.bat`/`.ps1`
+/// wrappers).
+pub(crate) fn sidecar_config_for_supervised() -> Option<chan_server::SidecarConfig> {
+    if chan_server::own_appimage().is_some() {
+        eprintln!(
+            "chan devserver: running from a Linux AppImage without systemd; \
+             PTY sidecars disabled (using direct PTYs)."
+        );
+        return None;
+    }
+    let exe = match crate::devserver::relaunch::resolve_relaunchable_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            tracing::warn!(%err, "could not resolve relaunchable exe for pty-shim; sidecar disabled");
+            return None;
+        }
+    };
+    #[cfg(windows)]
+    if !is_valid_windows_sidecar_exe(&exe) {
+        tracing::warn!(
+            exe = %exe.display(),
+            "refusing non-.exe path as Windows pty-shim executable; sidecar disabled"
+        );
+        return None;
+    }
+    Some(chan_server::SidecarConfig {
+        exe,
+        runtime_dir: None,
+    })
+}
+
 /// Run the devserver in the foreground. The no-supervisor default and the
 /// systemd unit's `ExecStart` / launchd agent's `ProgramArguments` all land
-/// here. `tunnel` carries the gateway registration when `--tunnel-token` is
-/// set; the supervised backends never pass it (tunnel mode is foreground-only).
+/// here. `sidecar` is `None` for plain foreground `chan devserver run` and
+/// `Some(...)` only for supervised non-systemd backends (`__devserver-daemon`
+/// and `devserver run --sidecar`).
 pub(crate) async fn run_devserver_foreground(
+    writer: &HomeWriterGuard,
     addr: SocketAddr,
     tunnel: Option<chan_server::DevserverTunnel>,
     listen: bool,
+    sidecar: Option<chan_server::SidecarConfig>,
 ) -> Result<()> {
-    let lib = library()?;
+    let lib = chan_workspace::Library::open().context("opening chan registry")?;
     let result = chan_server::run_devserver(
+        writer,
         lib,
         chan_server::DevserverConfig {
             addr,
             host_label: devserver_host_label(),
             tunnel,
             listen,
+            sidecar,
         },
     )
     .await;
@@ -657,5 +720,39 @@ mod tests {
         tricky.push('é'); // 2 bytes: 63 + 2 > 64
         let resolved = resolve_tunnel_devserver_name(Some(&tricky));
         assert_eq!(resolved, "x".repeat(63));
+    }
+
+    #[test]
+    fn relative_wireguard_path_is_absolutized_against_caller_cwd() {
+        let cwd = Path::new("/tmp/caller-dir");
+        assert_eq!(
+            absolutize_wireguard_path(Path::new("wg/chan.conf"), cwd),
+            Path::new("/tmp/caller-dir/wg/chan.conf")
+        );
+        assert_eq!(
+            absolutize_wireguard_path(Path::new("/etc/chan/wg.conf"), cwd),
+            Path::new("/etc/chan/wg.conf")
+        );
+    }
+
+    #[test]
+    fn windows_sidecar_exe_accepts_only_real_exe_binaries() {
+        assert!(is_valid_windows_sidecar_exe(Path::new(
+            r"C:\Users\u\AppData\Local\chan\chan.exe"
+        )));
+        assert!(is_valid_windows_sidecar_exe(Path::new(
+            r"C:\Program Files\Chan\chan-desktop.EXE"
+        )));
+        for rejected in [
+            r"C:\Users\u\AppData\Local\chan\bin\chan.cmd",
+            r"C:\Users\u\AppData\Local\chan\bin\chan.bat",
+            r"C:\Users\u\AppData\Local\chan\bin\chan.ps1",
+            r"C:\Users\u\AppData\Local\chan\bin\chan",
+        ] {
+            assert!(
+                !is_valid_windows_sidecar_exe(Path::new(rejected)),
+                "must reject {rejected} as Windows pty-shim exe"
+            );
+        }
     }
 }

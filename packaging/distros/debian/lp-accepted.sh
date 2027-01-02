@@ -17,7 +17,7 @@
 # Env:   LP_API_BASE  API origin (default https://api.launchpad.net);
 #                     override points the query at a local mock
 #                     (scripts/e2e/lp-skip-test.sh).
-#        PPA          archive as ppa:owner/name (default ppa:fiorix/chan);
+#        PPA          archive as ppa:owner/name (default ppa:hexcroft/chan);
 #                     owner and name derive from it.
 
 set -uo pipefail
@@ -31,7 +31,7 @@ VERSION="$2"
 SERIES="$3"
 
 LP_API_BASE="${LP_API_BASE:-https://api.launchpad.net}"
-PPA="${PPA:-ppa:fiorix/chan}"
+PPA="${PPA:-ppa:hexcroft/chan}"
 ppa_path="${PPA#ppa:}"
 case "$ppa_path" in
 */*)

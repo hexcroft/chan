@@ -66,7 +66,6 @@ pub struct ProgramStatusSnapshot {
 
 /// Program records and framing captured at the restart manifest's byte position.
 /// Chan-owned requests, foreground attribution and query state are not persisted.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct StoredProgramStatus {
     revision: u64,
@@ -75,7 +74,6 @@ pub struct StoredProgramStatus {
     framing: Framing,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct StoredProgramRecord {
     id: Option<String>,
@@ -89,7 +87,6 @@ struct StoredProgramRecord {
     update_order: u64,
 }
 
-#[cfg(target_os = "linux")]
 impl From<ProgramStatusRecord> for StoredProgramRecord {
     fn from(record: ProgramStatusRecord) -> Self {
         Self {
@@ -106,7 +103,6 @@ impl From<ProgramStatusRecord> for StoredProgramRecord {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl From<StoredProgramRecord> for ProgramStatusRecord {
     fn from(record: StoredProgramRecord) -> Self {
         Self {
@@ -798,12 +794,10 @@ impl ProgramStatus {
         self.publish_if_changed(before);
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn seal(&mut self) {
         self.sealed = true;
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn stored(&self) -> StoredProgramStatus {
         StoredProgramStatus {
             revision: self.revision,
@@ -818,7 +812,6 @@ impl ProgramStatus {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn restored(stored: StoredProgramStatus) -> Self {
         let Some(revision) = stored.revision.checked_add(1) else {
             return Self::default();
@@ -829,6 +822,7 @@ impl ProgramStatus {
                 .into_iter()
                 .map(|record| StoredRecord {
                     record: record.into(),
+                    #[cfg(unix)]
                     foreground_group: None,
                 })
                 .collect(),

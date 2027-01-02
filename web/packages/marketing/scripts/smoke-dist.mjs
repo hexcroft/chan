@@ -113,12 +113,15 @@ const checks = [
   { path: "/manual/tmux/", status: 200, includes: 'src="/assets/manual/tmux-card.webp"' },
   { path: "/manual/computers/", status: 200, includes: 'src="/assets/manual/videos/computers-carousel.mp4"' },
   { path: "/manual/computers/", status: 200, includes: 'src="/assets/manual/computers-this-machine.webp"' },
+  { path: "/manual/vnc/", status: 200, includes: 'src="/assets/manual/videos/vnc-client.mp4"' },
   { path: "/assets/manual/videos/tmux-connect.mp4", status: 200 },
   { path: "/assets/manual/video-posters/tmux-connect.jpg", status: 200 },
   { path: "/assets/manual/tmux-card.webp", status: 200 },
   { path: "/assets/manual/videos/computers-carousel.mp4", status: 200 },
   { path: "/assets/manual/video-posters/computers-carousel.jpg", status: 200 },
   { path: "/assets/manual/computers-this-machine.webp", status: 200 },
+  { path: "/assets/manual/videos/vnc-client.mp4", status: 200 },
+  { path: "/assets/manual/video-posters/vnc-client.jpg", status: 200 },
 ];
 
 let requests = 0;
@@ -129,6 +132,13 @@ function get(port, route) {
 }
 
 async function main() {
+  // The build and the route checks share packageChannels, so pin the defaults independently.
+  assert.deepEqual(packageChannels({}), {
+    homebrewTap: "hexcroft/tap",
+    launchpadPpa: "ppa:hexcroft/chan",
+    coprProject: "hexcroft/chan",
+    dockerNamespace: "hexcroft",
+  });
   await assertDistReady();
   const server = createServer(handleRequest);
   await listen(server);

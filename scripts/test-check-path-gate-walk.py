@@ -106,6 +106,7 @@ ROOT_DECLARATIONS = (
     "mod path_gate;",
     "mod path_locks;",
     "mod preferences;",
+    "pub mod pty_shim;",
     "mod round_trip_bus;",
     "pub(crate) mod routes;",
     "mod standalone_mutations;",
@@ -195,6 +196,8 @@ GATEWAY_RS = f"{SERVER}/devserver_gateway.rs"
 WIREGUARD_RS = f"{SERVER}/wireguard_connector.rs"
 DEVSERVER_RS = f"{SERVER}/devserver.rs"
 FDSTORE_RS = f"{SERVER}/devserver/fdstore.rs"
+SIDECAR_RS = f"{SERVER}/devserver/sidecar.rs"
+PTY_SHIM_RS = f"{SERVER}/pty_shim.rs"
 DEVSERVER_HANDOFF_RS = f"{SERVER}/devserver_handoff.rs"
 HANDOFF_RS = f"{SERVER}/handoff.rs"
 CONTROL_SOCKET_RS = f"{SERVER}/control_socket.rs"
@@ -543,6 +546,7 @@ impl EnrolledWireguardConnector {
         walk.CLASS_WALKED,
         """\
 mod fdstore;
+mod sidecar;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -783,6 +787,192 @@ mod linux {
         let bytes = manifest.entries.join("\\n").into_bytes();
         crate::atomic_file::write(path, &bytes, Some(0o600)).map_err(|e| e.to_string())
     }
+}
+""",
+    ),
+    FixtureFile(
+        SIDECAR_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub(crate) struct SidecarOwnerLock {
+    file: File,
+}
+
+impl SidecarOwnerLock {
+    fn acquire(lock_path: &Path, _timeout: Duration) -> std::io::Result<Self> {
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .open(lock_path)?
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(lock_path)?;
+        Ok(Self { file })
+    }
+
+    fn try_acquire_existing(lock_path: &Path) -> std::io::Result<Option<Self>> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(false)
+            .open(lock_path)?;
+        Ok(Some(Self { file }))
+    }
+}
+
+fn owner_lock_path(chan_home: &Path) -> PathBuf {
+    chan_home.join("devserver").join("sidecar-owner.lock")
+}
+
+fn owner_state_path(chan_home: &Path) -> PathBuf {
+    chan_home.join("devserver").join("sidecar-owner.json")
+}
+
+fn manifest_path_in(chan_home: &Path) -> PathBuf {
+    chan_home.join("devserver").join("sidecar-restart.json")
+}
+
+fn bump_controller_epoch(
+    state_path: &Path,
+    _manifest_floor: u64,
+    _lock: &SidecarOwnerLock,
+) -> std::io::Result<u64> {
+    write_json_atomic(state_path, &1u64)?;
+    Ok(1)
+}
+
+fn write_json_atomic<T>(path: &Path, value: &T) -> std::io::Result<()> {
+    let _ = value;
+    crate::atomic_file::write(path, b"{}", Some(0o600))
+}
+
+struct ParkerShared {
+    manifest_path: PathBuf,
+}
+
+impl ParkerShared {
+    fn write_entries_locked(&self, entries: Vec<String>) -> std::io::Result<()> {
+        if entries.is_empty() {
+            let _ = std::fs::remove_file(&self.manifest_path);
+            return Ok(());
+        }
+        write_json_atomic(&self.manifest_path, &entries)
+    }
+}
+
+pub(crate) struct SidecarParker {
+    shared: ParkerShared,
+}
+
+impl SidecarParker {
+    pub(crate) async fn install(host: &crate::devserver::WorkspaceHost) -> std::io::Result<Self> {
+        let chan_home = host.config_path();
+        let lock_path = owner_lock_path(&chan_home);
+        let state_path = owner_state_path(&chan_home);
+        let manifest_path = manifest_path_in(&chan_home);
+        let lock = SidecarOwnerLock::acquire(&lock_path, Duration::from_secs(5))?;
+        let _epoch = bump_controller_epoch(&state_path, 0, &lock)?;
+        Ok(Self {
+            shared: ParkerShared { manifest_path },
+        })
+    }
+
+    pub(crate) async fn clear_manifest_and_stop(self) {
+        let _ = std::fs::remove_file(&self.shared.manifest_path);
+    }
+}
+
+pub(crate) struct StartupRestore {
+    manifest_path: PathBuf,
+    restored: usize,
+}
+
+impl StartupRestore {
+    async fn take(
+        manifest_path: PathBuf,
+        mut manifest_by_endpoint: HashMap<String, String>,
+        endpoints: Vec<String>,
+    ) -> Self {
+        for endpoint in endpoints {
+            let entry = manifest_by_endpoint.remove(&endpoint);
+            #[cfg(unix)]
+            if entry.is_some() {
+                let _ = std::fs::remove_file(&endpoint);
+            }
+        }
+        Self {
+            manifest_path,
+            restored: 0,
+        }
+    }
+
+    pub(crate) fn apply(self) {
+        if self.restored == 0 {
+            let _ = std::fs::remove_file(&self.manifest_path);
+        }
+    }
+}
+
+pub async fn sweep_orphaned_sidecars_for_stop(
+    chan_home: &Path,
+    _runtime_dir_override: Option<&Path>,
+    _expected_epoch: Option<u64>,
+) -> std::io::Result<usize> {
+    let lock_path = owner_lock_path(chan_home);
+    let manifest_path = manifest_path_in(chan_home);
+    let _owner_guard = SidecarOwnerLock::try_acquire_existing(&lock_path)?;
+    let _ = std::fs::remove_file(&manifest_path);
+    Ok(0)
+}
+""",
+    ),
+    FixtureFile(
+        PTY_SHIM_RS,
+        walk.CLASS_WALKED,
+        """\
+use std::path::PathBuf;
+
+#[cfg(unix)]
+struct UnixEndpointGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for UnixEndpointGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub struct SpawnSpec {
+    endpoint: String,
+}
+
+async fn setup_shim_runtime(spec: SpawnSpec) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = PathBuf::from(&spec.endpoint);
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _guard = UnixEndpointGuard(path);
+    }
+    let _ = spec;
+    Ok(())
 }
 """,
     ),
@@ -5336,6 +5526,11 @@ WRAPPER_ARGUMENTS = {
     ("terminal_blob.rs", "put"): '{call}({dest}, "k", b"")',
     ("terminal_blob.rs", "delete"): '{call}({dest}, "k")',
     ("devserver/fdstore.rs", "write_manifest"): "{call}({dest}, &manifest)",
+    ("devserver/sidecar.rs", "SidecarOwnerLock::acquire"): "{call}({dest}, std::time::Duration::from_secs(1))",
+    ("devserver/sidecar.rs", "SidecarOwnerLock::try_acquire_existing"): "{call}({dest})",
+    ("devserver/sidecar.rs", "write_json_atomic"): "{call}({dest}, &0u8)",
+    ("devserver/sidecar.rs", "bump_controller_epoch"): "{call}({dest}, 0, &lock)",
+    ("devserver/sidecar.rs", "sweep_orphaned_sidecars_for_stop"): "{call}({dest}, None, None)",
     ("devserver_gateway.rs", "PersistedGatewayEnrollment::save"): "{call}({dest})",
     ("devserver_gateway.rs", "write_preshared_key_file"): "{call}({dest}, None)",
     ("control_socket.rs", "bind"): "{call}({dest})",
@@ -5374,6 +5569,13 @@ WRAPPER_CALLEES = {
     ("terminal_blob.rs", "put"): "crate::terminal_blob::put",
     ("terminal_blob.rs", "delete"): "crate::terminal_blob::delete",
     ("devserver/fdstore.rs", "write_manifest"): "crate::devserver::fdstore::linux::write_manifest",
+    ("devserver/sidecar.rs", "SidecarOwnerLock::acquire"): "crate::devserver::sidecar::SidecarOwnerLock::acquire",
+    ("devserver/sidecar.rs", "SidecarOwnerLock::try_acquire_existing"):
+        "crate::devserver::sidecar::SidecarOwnerLock::try_acquire_existing",
+    ("devserver/sidecar.rs", "write_json_atomic"): "crate::devserver::sidecar::write_json_atomic",
+    ("devserver/sidecar.rs", "bump_controller_epoch"): "crate::devserver::sidecar::bump_controller_epoch",
+    ("devserver/sidecar.rs", "sweep_orphaned_sidecars_for_stop"):
+        "crate::devserver::sidecar::sweep_orphaned_sidecars_for_stop",
     ("devserver_gateway.rs", "PersistedGatewayEnrollment::save"): "enrollment.save",
     ("devserver_gateway.rs", "write_preshared_key_file"): "crate::devserver_gateway::write_preshared_key_file",
     ("control_socket.rs", "bind"): "crate::control_socket::transport::bind",
@@ -5430,6 +5632,8 @@ UNDERIVED_BY_CALL = {
     ("atomic_file.rs", "write"): "write",
     ("atomic_file.rs", "write_inner"): "write_inner",
     ("devserver/fdstore.rs", "write_manifest"): "write_manifest",
+    ("devserver/sidecar.rs", "write_json_atomic"): "write_json_atomic",
+    ("devserver/sidecar.rs", "bump_controller_epoch"): "bump_controller_epoch",
     ("devserver_gateway.rs", "PersistedGatewayEnrollment::save"): "PersistedGatewayEnrollment::save",
     ("terminal_blob.rs", "put"): "put",
     ("control_socket.rs", "start"): "start",
@@ -5446,6 +5650,7 @@ UNDERIVED_BY_CALL = {
 UNDERIVED_BY_EXCEPTION = {
     ("control_socket.rs", "take_stable_lock"),
     ("devserver.rs", "start_registry_reload_watcher"),
+    ("devserver/sidecar.rs", "SidecarOwnerLock::try_acquire_existing"),
     ("routes/index.rs", "create_model_cache"),
     ("terminal_blob.rs", "delete"),
 }
@@ -5648,7 +5853,7 @@ class PinGreenControlTests(PinCase):
         policy = walk.DEFAULT_POLICY
         self.assertEqual(
             (len(policy.collision_sites), len(policy.output_exceptions), len(policy.wrappers), len(policy.wrapper_calls)),
-            (59, 38, 34, 43),
+            (60, 48, 39, 49),
         )
         # Every listed wrapper has a way in for the seeds below.
         self.assertEqual({wrapper_key(entry) for entry in policy.wrappers}, set(WRAPPER_ARGUMENTS))
@@ -5864,6 +6069,7 @@ class WrapperTests(PinCase):
             {
                 ("config.rs", "ServerConfig::store_terminal_background_opacity"),
                 ("auth.rs", "load_or_create_token"),
+                ("devserver/sidecar.rs", "sweep_orphaned_sidecars_for_stop"),
                 ("devserver_gateway.rs", "write_preshared_key_file"),
                 ("mcp_bridge.rs", "start"),
                 ("handoff.rs", "start_listener"),

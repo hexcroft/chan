@@ -100,12 +100,26 @@ pub(crate) fn check<F: Future<Output = ()>>(
                     Some(token) => assert!(head.contains(&format!("authorization: bearer {token}\r\n"))),
                     None => assert!(!head.contains("authorization:")),
                 }
+                let content_length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                assert!(
+                    content_length <= 16384,
+                    "request body exceeds fixture limit ({content_length})"
+                );
+                if content_length > 0 {
+                    let mut req_body = vec![0u8; content_length];
+                    socket.read_exact(&mut req_body).await.unwrap();
+                }
                 eprintln!("stand-in received {} {}", route.method, route.path);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     route.body.len(), route.body
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
             }
         });
         tokio::time::timeout(Duration::from_secs(15), run(addr))

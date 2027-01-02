@@ -135,7 +135,10 @@ function makeTab(over: Partial<TerminalTab> = {}): TerminalTab {
   return tab as TerminalTab;
 }
 
-async function composer(tab: TerminalTab): Promise<{ target: HTMLElement; view: EditorView; content: HTMLElement }> {
+async function composer(
+  tab: TerminalTab,
+  bracketedPaste?: () => boolean,
+): Promise<{ target: HTMLElement; view: EditorView; content: HTMLElement }> {
   unregister.push(
     registerTerminalPromptSink(tab.id, (data, agent, id) => {
       sent.push({ data, agent, id });
@@ -149,7 +152,7 @@ async function composer(tab: TerminalTab): Promise<{ target: HTMLElement; view: 
   showRichPromptForTab(tab.id);
   const target = document.createElement("div");
   document.body.append(target);
-  mounted.push(mount(RichPrompt, { target, props: { tab } }) as Record<string, unknown>);
+  mounted.push(mount(RichPrompt, { target, props: { tab, bracketedPaste } }) as Record<string, unknown>);
   for (let i = 0; i < 20 && !target.querySelector(".cm-content"); i += 1) {
     await tick();
     await Promise.resolve();
@@ -495,6 +498,17 @@ describe("a submit", () => {
     );
     submit(inferred.content);
     expect(sent.map((s) => s.agent)).toEqual(["codex", "claude"]);
+  });
+
+  test.each([
+    [false, "plain"],
+    [true, "codex"],
+  ] as const)("paste mode %s sends %s with unchanged text", async (paste, agent) => {
+    const data = "first line\nsecond line";
+    drafts.content = data;
+    const { content } = await composer(makeTab({ richPromptDraftPath: draftPath("rp") }), () => paste);
+    submit(content);
+    expect(sent).toEqual([{ data, agent, id: expect.any(String) }]);
   });
 
   test("keeps the text as a greyed card, saved, and a second submit sends nothing", async () => {

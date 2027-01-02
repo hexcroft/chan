@@ -10,12 +10,13 @@ This is unusual enough that it can look confusing without context. Hence this do
 
 ## Roles
 
-A team uses four role types:
+A team divides the work among five roles.
 
-* **Host**: the project owner. Sets scope, answers decision surveys, runs external-host readings, tests releases, and is the only one who acts outside the team.
-* **Lead**: plans the round, cuts scoped tasks, runs pre-code contract checks, sequences the work, triages reviews, integrates into `main`, and aggregates the workers' questions into focused surveys for the host.
-* **Workers**: each build lane owns a file-disjoint code surface (for example core workspace, web editor, desktop shell, or gateway) and delegates focused subtasks to subagents. On heavy or multi-platform rounds, a dedicated **TestOps** worker owns heavy benches, guests, VMs, emulators, and isolated full-tree gates so build lanes stay on scoped coding and the lead stays lean.
-* **Reviewer**: an independent cross-model seat that reviews ranges and runs mutation probes in a read-only checkout without implementing the work it reviews.
+* The **host** owns the project, sets scope, answers surveys, runs external-host checks, tests releases and authorizes pushes and tags. Only the host acts outside the team.
+* The **lead** plans and sequences tasks, checks contracts before coding, triages reviews, integrates commits into `main` and brings decisions to the host. The lead owns records and release pins, leaving implementation to the build lanes.
+* Each **build lane** owns a distinct set of files, implements its changes and verifies the committed result with scoped checks.
+* **TestOps** runs heavy benchmarks, guests, emulators and full gates in isolation. On small teams the lead can launch these checks in detached units.
+* The **reviewer** comes from a different model family, inspects commits in a read-only checkout and runs independent mutation probes. Reviewers never implement changes in the range they review.
 
 Teams are provisioned by the `cs terminal team` tooling: a config declares the members, and a generated `bootstrap.md` carries the process so every member starts from the same page. Members are identified by `@@`-prefixed tab handles; the handles are per-team and carry no meaning outside it.
 
@@ -78,7 +79,7 @@ The round at a glance: the owner's scope flows down through the lead into owned 
 * **The owner decides**: scope calls and trade-offs route to the host as focused surveys with concrete options; workers don't improvise project decisions.
 * **Real commits, real CI**: every member's work lands in `main` with normal commit hygiene, behind the same pre-push gate a human contributor runs.
 
-The operational lessons behind these rules, each cited to the release that taught it, are in [`../.agents/playbook.md`](../.agents/playbook.md), and the day-to-day round execution runbook (Wave 0 setup, CLI-calibrated recycling, `systemd-run` survivability, shared `scripts/round/` helpers, and cross-model review routing) is in [`../.agents/orchestration/rounds.md`](../.agents/orchestration/rounds.md).
+The [playbook](../.agents/playbook.md) explains these rules. The [round runbook](../.agents/orchestration/rounds.md) covers setup, execution and review.
 
 ## External contributors
 

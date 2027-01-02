@@ -1,11 +1,19 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use chan_workspace::home_writer_guard::HomeWriterGuard;
 use chan_workspace::{KnownWorkspace, Library};
 use serde::Serialize;
 
-pub(super) fn library() -> Result<Library> {
-    Library::open().context("opening chan registry")
+/// Bind the guard first so the library and any workspace drop before it.
+pub(super) fn writer_library() -> Result<(HomeWriterGuard, Library)> {
+    let writer = HomeWriterGuard::acquire_shared()?;
+    let library = Library::open().context("opening chan registry")?;
+    Ok((writer, library))
+}
+
+pub(super) fn read_only_library() -> Result<Library> {
+    Library::open_read_only().context("opening chan registry")
 }
 
 pub(super) fn same_path(a: &Path, b: &Path) -> bool {
@@ -23,6 +31,7 @@ pub(super) fn ensure_workspace_registered(
 }
 
 pub(super) fn cmd_add(path: PathBuf, semantic_search: bool, reports: bool) -> Result<()> {
+    let (_writer, lib) = writer_library()?;
     // Mirror `chan serve`'s behavior: create the directory if it
     // doesn't exist yet. Single verb covers both "register an
     // existing dir" and "make a fresh workspace here". A separate
@@ -32,7 +41,6 @@ pub(super) fn cmd_add(path: PathBuf, semantic_search: bool, reports: bool) -> Re
         std::fs::create_dir_all(&path)
             .with_context(|| format!("creating workspace root {}", path.display()))?;
     }
-    let lib = library()?;
     let entry = ensure_workspace_registered(&lib, &path)?;
     // Opt-in feature flags. Persist before
     // boot-time activation so a `chan workspace add --reports` lands the
@@ -66,7 +74,7 @@ pub(super) fn cmd_add(path: PathBuf, semantic_search: bool, reports: bool) -> Re
 }
 
 pub(super) fn cmd_list(json: bool) -> Result<()> {
-    let workspaces = library()?.list_workspaces();
+    let workspaces = read_only_library()?.list_workspaces();
     if json {
         let out = WorkspaceListOutput {
             workspaces: workspaces.iter().map(WorkspaceListEntry::from).collect(),

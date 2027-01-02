@@ -7,7 +7,7 @@ describe("agentForCommand (loose derivation)", () => {
     expect(agentForCommand("agy")).toBe("agy");
     expect(agentForCommand("claude")).toBe("claude");
     expect(agentForCommand("codex")).toBe("codex");
-    expect(agentForCommand("gemini")).toBe("gemini");
+    expect(agentForCommand("grok")).toBe("grok");
     expect(agentForCommand("kimi")).toBe("kimi");
     expect(agentForCommand("opencode")).toBe("opencode");
   });
@@ -16,16 +16,19 @@ describe("agentForCommand (loose derivation)", () => {
     expect(agentForCommand("claude --resume")).toBe("claude");
     expect(agentForCommand("/usr/local/bin/codex-cli")).toBe("codex");
     expect(agentForCommand("my-claude.sh --flag")).toBe("claude");
-    expect(agentForCommand("env FOO=1 gemini chat")).toBe("gemini");
+    expect(agentForCommand("/home/user/.local/bin/grok")).toBe("grok");
+    expect(agentForCommand("/home/user/.grok/bin/grok")).toBe("grok");
+    expect(agentForCommand("env FOO=1 grok --permission-mode plan")).toBe("grok");
     expect(agentForCommand("/usr/local/bin/opencode-ai")).toBe("opencode");
-    expect(agentForCommand("/home/fiorix/.kimi-code/bin/kimi")).toBe("kimi");
+    expect(agentForCommand("/home/user/.kimi-code/bin/kimi")).toBe("kimi");
     expect(agentForCommand("kimi --yolo")).toBe("kimi");
-    expect(agentForCommand("/home/fiorix/.local/bin/agy")).toBe("agy");
+    expect(agentForCommand("/home/user/.local/bin/agy")).toBe("agy");
     expect(agentForCommand("agy --continue")).toBe("agy");
   });
 
   test("is case-insensitive", () => {
     expect(agentForCommand("CLAUDE")).toBe("claude");
+    expect(agentForCommand("GROK")).toBe("grok");
     expect(agentForCommand("OPENCODE")).toBe("opencode");
     expect(agentForCommand("KIMI")).toBe("kimi");
     expect(agentForCommand("AGY")).toBe("agy");
@@ -34,6 +37,10 @@ describe("agentForCommand (loose derivation)", () => {
   test("word boundaries keep near-misses from matching", () => {
     expect(agentForCommand("claudette")).toBe("none");
     expect(agentForCommand("codexterous")).toBe("none");
+    expect(agentForCommand("grokking")).toBe("none");
+    expect(agentForCommand("grokked")).toBe("none");
+    expect(agentForCommand("regrok")).toBe("none");
+    expect(agentForCommand("ngroks")).toBe("none");
     expect(agentForCommand("myopencode")).toBe("none");
     expect(agentForCommand("opencoded")).toBe("none");
     expect(agentForCommand("kimiko")).toBe("none");
@@ -42,6 +49,8 @@ describe("agentForCommand (loose derivation)", () => {
   });
 
   test("an unrecognized command falls back to none (a shell)", () => {
+    expect(agentForCommand("agent")).toBe("none");
+    expect(agentForCommand("gemini")).toBe("none");
     expect(agentForCommand("bash")).toBe("none");
     expect(agentForCommand("zsh -l")).toBe("none");
     expect(agentForCommand("")).toBe("none");
@@ -53,7 +62,8 @@ describe("agentForMember (CHAN_AGENT override)", () => {
     // command sniffs as codex, env forces claude
     expect(agentForMember("codex", "CHAN_AGENT=claude")).toBe("claude");
     // an unorthodox launcher the command can't reveal
-    expect(agentForMember("./run-my-agent.sh", "CHAN_AGENT=gemini")).toBe("gemini");
+    expect(agentForMember("./run-my-agent.sh", "CHAN_AGENT=grok")).toBe("grok");
+    expect(agentForMember("claude", "CHAN_AGENT=GROK")).toBe("grok");
     expect(agentForMember("claude", "CHAN_AGENT=opencode")).toBe("opencode");
     expect(agentForMember("bash", "CHAN_AGENT=kimi")).toBe("kimi");
     expect(agentForMember("kimi", "CHAN_AGENT=codex")).toBe("codex");
@@ -71,6 +81,8 @@ describe("agentForMember (CHAN_AGENT override)", () => {
   });
 
   test("an unrecognized CHAN_AGENT value falls through to the command", () => {
+    expect(agentForMember("bash", "CHAN_AGENT=gemini")).toBe("none");
+    expect(agentForMember("grok", "CHAN_AGENT=gemini")).toBe("grok");
     expect(agentForMember("claude", "CHAN_AGENT=banana")).toBe("claude");
     expect(agentForMember("bash", "CHAN_AGENT=banana")).toBe("none");
   });

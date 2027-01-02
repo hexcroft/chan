@@ -722,6 +722,31 @@ mod tests {
         (dir, Arc::new(AppState::with_store(store)))
     }
 
+    #[tokio::test]
+    async fn failed_launcher_retires_to_native_computers_once() {
+        let (_dir, state) = test_state();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let page = url("https://retired.example/notes");
+        let main = crate::runtime_capability::tests::window_at(&app, "main", page.as_str());
+        state.set_committed_url_for_test(Some(page.clone()));
+        state.listeners_proved.store(true, Ordering::Release);
+        let generation = state.committed_gen();
+        state.navigation_lock.lock().unwrap().deferred_retirement = Some(generation);
+        retry_deferred_retirement(app.handle(), generation + 1, true);
+        assert_eq!(state.committed_url(), Some(page));
+        retry_deferred_retirement(app.handle(), generation, true);
+        assert_eq!(
+            state.committed_url(),
+            Some(crate::computers_unavailable_url())
+        );
+        assert_eq!(main.url().unwrap(), crate::computers_unavailable_url());
+        assert!(state.listener_recovery.lock().unwrap().is_some());
+        state.cancel_listener_recovery();
+        retry_deferred_retirement(app.handle(), generation, true);
+        assert!(state.listener_recovery.lock().unwrap().is_none());
+    }
+
     fn gateway_devserver(proxy_origin: &str) -> DevserverConn {
         let proxy = url(proxy_origin);
         DevserverConn {

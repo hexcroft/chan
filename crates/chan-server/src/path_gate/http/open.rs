@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use chan_shell::GRAPH_LINK_PREFIX;
+use chan_shell::{is_vnc_uri, parse_vnc_uri, VncTarget, GRAPH_LINK_PREFIX};
 
 use super::super::control::{self, OpenError, OpenInput, OpenRoutingError, Probe, RoutedOpen};
 use super::super::op::{Admit, Admitted, OpenPath};
@@ -39,6 +39,12 @@ pub(crate) enum OpenArms {
     /// The target is a graph link: the asking window and the link, for the
     /// handler to queue.
     GraphLink { window_id: String, link: String },
+    /// The target is a VNC URI: the asking window and parsed target, for the
+    /// handler to queue.
+    Vnc {
+        window_id: String,
+        target: VncTarget,
+    },
     /// The target lies outside the workspace: what the host answered the
     /// forward, which has already run.
     HostOpen(Result<RoutedOpen, OpenRoutingError>),
@@ -86,6 +92,21 @@ impl Resolver for PostOpen {
                 Ok(()) => OpenArms::GraphLink {
                     window_id,
                     link: target,
+                },
+                Err(refused) => OpenArms::Refused(*refused),
+            };
+        }
+        if is_vnc_uri(&target) {
+            let parsed = match parse_vnc_uri(&target) {
+                Ok(parsed) => parsed,
+                Err(message) => {
+                    return OpenArms::Refused(err(StatusCode::BAD_REQUEST, message));
+                }
+            };
+            return match row.leave(Branch::VncUri) {
+                Ok(()) => OpenArms::Vnc {
+                    window_id,
+                    target: parsed,
                 },
                 Err(refused) => OpenArms::Refused(*refused),
             };

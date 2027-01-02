@@ -30,7 +30,7 @@
 #   AUR_SSH_PRIVATE_KEY           private half of the key registered
 #                                 on the maintainer's AUR account
 #   CACHIX_AUTH_TOKEN             write token for the public `chan` cache
-#   HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64  base64 (single line) of the
+#   HOMEBREW_TAP_DEPLOY_KEY_BASE64  base64 (single line) of the
 #                                 private half of the write deploy key on
 #                                 the tap repository; base64 because a
 #                                 multiline key does not survive every
@@ -38,7 +38,8 @@
 #                                 precedent)
 #   DOCKERHUB_USERNAME            Docker Hub account name
 #   DOCKERHUB_TOKEN               scoped Docker Hub access token
-# Variables (each moves one channel; unset keeps the fiorix namespace):
+# Channel owners default to hexcroft. Docker publishing requires
+# DOCKERHUB_NAMESPACE.
 #   DOCKERHUB_NAMESPACE           Docker Hub organization/user namespace;
 #                                 must match the image prefix default in
 #                                 packaging/compose/compose.yaml
@@ -49,10 +50,8 @@
 #   COPR_OWNER                    COPR owner of `<owner>/chan`; a Fedora
 #                                 group is spelled @group
 #
-# CANONICAL marks a run in chan's own repository, where an absent
-# publication secret is an error rather than a fork's no-op. Both
-# hexcroft/chan and fiorix/chan, the same repository under its previous
-# owner, count as canonical.
+# CANONICAL marks a run in hexcroft/chan. Missing publication secrets
+# fail the job there and skip publication on forks.
 
 name: publish-downstream
 
@@ -106,9 +105,9 @@ concurrency:
 # The channel namespaces the variables above select, for every step and
 # for the scripts they run.
 env:
-  HOMEBREW_TAP_OWNER: ${{ vars.HOMEBREW_TAP_OWNER || 'fiorix' }}
-  PPA: ppa:${{ vars.LAUNCHPAD_PPA_OWNER || 'fiorix' }}/chan
-  COPR_OWNER: ${{ vars.COPR_OWNER || 'fiorix' }}
+  HOMEBREW_TAP_OWNER: ${{ vars.HOMEBREW_TAP_OWNER || 'hexcroft' }}
+  PPA: ppa:${{ vars.LAUNCHPAD_PPA_OWNER || 'hexcroft' }}/chan
+  COPR_OWNER: ${{ vars.COPR_OWNER || 'hexcroft' }}
 
 # release.yml runs only on tag pushes and workflow_dispatch, so a
 # workflow_run whose triggering event is `push` is necessarily a
@@ -274,7 +273,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
           POSTED_AT: ${{ needs.copr-chan-trigger.outputs.posted_at }}
           WEBHOOK_PRESENT: ${{ needs.copr-chan-trigger.outputs.webhook_present }}
-          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
+          CANONICAL: ${{ github.repository == 'hexcroft/chan' }}
         run: packaging/distros/copr/verify-copr-publication.sh
 
   copr-desktop-trigger:
@@ -345,7 +344,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
           POSTED_AT: ${{ needs.copr-desktop-trigger.outputs.posted_at }}
           WEBHOOK_PRESENT: ${{ needs.copr-desktop-trigger.outputs.webhook_present }}
-          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
+          CANONICAL: ${{ github.repository == 'hexcroft/chan' }}
         run: packaging/distros/copr/verify-copr-publication.sh
 
   # Source-package assembly compiles nothing (the vendored tarball is a
@@ -509,7 +508,7 @@ jobs:
       - name: Report the PPA dry run
         if: ${{ !cancelled() && env.PUBLISH != 'true' }}
         env:
-          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
+          CANONICAL: ${{ github.repository == 'hexcroft/chan' }}
         run: |
           if [ "${SIGNED:-}" = "1" ]; then
             echo "publish=false; the source packages were built and signed but not uploaded."
@@ -682,7 +681,7 @@ jobs:
       - name: Report the AUR dry run
         if: env.PUBLISH != 'true' || env.PUSHABLE != 'true'
         env:
-          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
+          CANONICAL: ${{ github.repository == 'hexcroft/chan' }}
         run: packaging/distros/arch/publish-aur.sh report /tmp/generated
 
       - name: Push to the AUR
@@ -833,7 +832,7 @@ jobs:
       - name: Report the AUR dry run
         if: env.PUBLISH != 'true' || env.PUSHABLE != 'true'
         env:
-          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
+          CANONICAL: ${{ github.repository == 'hexcroft/chan' }}
         run: packaging/distros/arch/publish-aur.sh report /tmp/generated
 
       - name: Publish the release asset
@@ -845,16 +844,10 @@ jobs:
           url="$(sed -n 's/^[[:space:]]*source = //p' /tmp/generated/.SRCINFO)"
           pinned="$(sed -n 's/^[[:space:]]*sha256sums = //p' /tmp/generated/.SRCINFO)"
           asset="$(basename "$url")"
-          # A tag cut before the move to hexcroft/chan renders fiorix/chan,
-          # the same repository under the name GitHub redirects from.
-          case "$url" in
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$asset" | \
-            "https://github.com/fiorix/chan/releases/download/$RELEASE_TAG/$asset") ;;
-            *)
-              echo "::error::the recipe sources $url, not an asset of $RELEASE_TAG"
-              exit 1
-              ;;
-          esac
+          if [ "$url" != "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$asset" ]; then
+            echo "::error::expected a $GITHUB_REPOSITORY asset for $RELEASE_TAG, got $url"
+            exit 1
+          fi
           if [ ! -f "/tmp/asset/$asset" ]; then
             echo "::error::aur-bin-validate retained no $asset"
             exit 1
@@ -943,7 +936,7 @@ jobs:
       - name: Verify Cachix publication credential
         env:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
+          CANONICAL: ${{ github.repository == 'hexcroft/chan' }}
           PUBLISH: ${{ needs.context.outputs.publish }}
         run: |
           set -euo pipefail
@@ -1010,7 +1003,7 @@ jobs:
     needs: [context, cachix-build]
     if: >-
       always() &&
-      contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) &&
+      github.repository == 'hexcroft/chan' &&
       needs.context.result == 'success' &&
       needs.cachix-build.result == 'success' &&
       needs.context.outputs.publish == 'true' &&
@@ -1073,11 +1066,11 @@ jobs:
       - name: Probe the tap deploy key
         id: probe
         env:
-          TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 }}
+          TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY_BASE64 }}
         run: |
           set -euo pipefail
           if [ -z "$TAP_SSH_KEY_B64" ]; then
-            echo "::warning::HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 not set; the tap push will be skipped."
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY_BASE64 not set; the tap push will be skipped."
             echo "credential=absent" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -1103,7 +1096,7 @@ jobs:
               ;;
             *)
               echo "$greeting"
-              echo "::error::github.com did not accept HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 as the $HOMEBREW_TAP_OWNER/homebrew-tap deploy key; register its public half as a write deploy key on that repository and store the private half base64-encoded"
+              echo "::error::github.com did not accept HOMEBREW_TAP_DEPLOY_KEY_BASE64 as the $HOMEBREW_TAP_OWNER/homebrew-tap deploy key; register its public half as a write deploy key on that repository and store the private half base64-encoded"
               exit 1
               ;;
           esac
@@ -1213,22 +1206,21 @@ jobs:
       - name: Report the Homebrew dry run
         if: env.PUBLISH != 'true' || env.PUSHABLE != 'true'
         env:
-          CANONICAL: ${{ contains(fromJSON('["fiorix/chan","hexcroft/chan"]'), github.repository) }}
+          CANONICAL: ${{ github.repository == 'hexcroft/chan' }}
         run: |
           echo "Validated the rendered tap definitions for $RELEASE_TAG and pushed nothing."
           echo "publish=$PUBLISH credential-usable=$PUSHABLE"
           cat /tmp/generated/Casks/chan-desktop.rb /tmp/generated/Formula/chan.rb
           if [ "$PUBLISH" != "true" ] && [ "$PUSHABLE" != "true" ] && [ "$CANONICAL" = "true" ]; then
-            echo "::error::HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 is absent on the canonical repository; the definitions validated but the tap credential is unproven."
+            echo "::error::HOMEBREW_TAP_DEPLOY_KEY_BASE64 is absent on the canonical repository; the definitions validated but the tap credential is unproven."
             exit 1
           fi
 
-      # The tap's own update workflow commits to the same branch, so the
-      # script rebases a rejected push onto it and retries; see the script.
+      # If another commit lands first, the script rebases and retries.
       - name: Push to the tap
         if: env.PUBLISH == 'true' && env.PUSHABLE == 'true'
         env:
-          TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_FIORIX_TAP_DEPLOY_KEY_BASE64 }}
+          TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY_BASE64 }}
         run: packaging/distros/homebrew/publish-homebrew.sh push /tmp/generated
 
       - name: Verify the tap content

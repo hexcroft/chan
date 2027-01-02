@@ -18,7 +18,7 @@ import {
   validateReleaseTag,
   versionFromTag,
 } from "./release-version.mjs";
-import { releaseRepo } from "./repo.mjs";
+import { githubRepo, releaseRepo } from "./repo.mjs";
 
 // The asset name lists (CLI, desktop, gateway .debs, Windows, updater) are
 // single-sourced in release-assets.mjs and must stay in sync with the download
@@ -110,9 +110,8 @@ Collects uploaded GitHub Release assets into the manifest consumed by
 generate-release-metadata.mjs. The script downloads asset bytes to compute
 SHA256 values (unless the GitHub API already reports a "sha256:<hex>" digest
 for the asset) and reads updater signature assets for signed platform entries.
-The releases are read from --repo, else from GITHUB_REPOSITORY (set by
-GitHub Actions), else from fiorix/chan, the local fallback in
-scripts/repo.mjs, which GitHub redirects once the repository has moved.
+The repository comes from --repo, then GITHUB_REPOSITORY (set by GitHub
+Actions), and defaults to ${githubRepo}.
 
 With --latest-count N the output is an array of manifests, newest first: the
 requested tag (or the latest GA release) plus its GA predecessors, so /dl

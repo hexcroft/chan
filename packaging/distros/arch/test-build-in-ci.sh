@@ -70,7 +70,7 @@ run_wrapper() {
 }
 
 assert_docker_args() {
-    local name="$1" jobs="$2" github_repo="${3:-fiorix/chan}" i
+    local name="$1" jobs="$2" github_repo="${3:-hexcroft/chan}" i
     local -a args expected
     mapfile -t args < "$work/state/docker.args"
     printf '%s\n' "${args[@]}" | grep -Fxq -- "CARGO_BUILD_JOBS=$jobs" || \
@@ -96,8 +96,8 @@ run_wrapper default || fail 'default wrapper invocation failed'
 assert_docker_args default 2
 run_wrapper override AUR_CARGO_JOBS=3 || fail 'override wrapper invocation failed'
 assert_docker_args override 3
-run_wrapper repository GITHUB_REPOSITORY=hexcroft/chan || fail 'repository wrapper invocation failed'
-assert_docker_args repository 2 hexcroft/chan
+run_wrapper repository GITHUB_REPOSITORY=example/fork || fail 'repository wrapper invocation failed'
+assert_docker_args repository 2 example/fork
 
 for invalid in 0 -2 word ''; do
     if run_wrapper invalid "AUR_CARGO_JOBS=$invalid"; then

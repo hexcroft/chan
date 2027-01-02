@@ -538,9 +538,9 @@
         <legend>Members</legend>
         <p class="team-field-hint team-agent-hint">
           Commands auto-detect <code>agy</code>, <code>claude</code>,
-          <code>codex</code>, <code>gemini</code>, <code>kimi</code>,
+          <code>codex</code>, <code>grok</code>, <code>kimi</code>,
           <code>muse</code>, and <code>opencode</code>. Set
-          <code>CHAN_AGENT</code> for a custom launcher; <code>none</code> or
+          <code>CHAN_AGENT</code> for a custom launcher. <code>none</code> or
           <code>shell</code> forces shell behavior.
         </p>
         {#each config.members as member, idx (idx)}
@@ -572,7 +572,7 @@
               autocomplete="off"
             />
             <!-- Submit-encoding agent is auto-detected from the command
-                 (agy/claude/codex/gemini/kimi/muse/opencode), overridable with
+                 (agy/claude/codex/grok/kimi/muse/opencode), overridable with
                  CHAN_AGENT in the env below - no manual picker. -->
             <input
               class="team-member-env"

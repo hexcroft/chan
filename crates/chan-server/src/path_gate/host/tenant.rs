@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use axum::Router;
 use chan_workspace::{Library, ProgressCallback, WatchEvent, Workspace};
-use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -778,6 +777,9 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         standalone_files,
         tenant_stop: Arc::clone(&tenant_stop),
         editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
+        vnc_permits: Arc::new(tokio::sync::Semaphore::new(
+            crate::routes::vnc::MAX_VNC_CONNECTIONS_PER_TENANT,
+        )),
         #[cfg(test)]
         test_fixture: Default::default(),
     });
@@ -1166,7 +1168,7 @@ pub async fn serve(
     // a large workspace stresses. Logged so a slow boot can be attributed to
     // the bind vs. the router build vs. the watcher registration.
     let boot_t0 = Instant::now();
-    let listener = TcpListener::bind(config.addr).await?;
+    let listener = crate::devserver::bind_non_inheritable_tcp_listener(config.addr).await?;
     let addr = listener.local_addr()?;
     tracing::debug!(
         t_listener_ms = boot_t0.elapsed().as_millis() as u64,

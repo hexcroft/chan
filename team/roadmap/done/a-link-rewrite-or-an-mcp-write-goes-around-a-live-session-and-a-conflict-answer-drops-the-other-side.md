@@ -22,7 +22,7 @@ Every change to a workspace path's bytes or name goes through one gate in the se
 - Server, with the core's link-rewrite split. No permit crosses crates: `chan-workspace` stays the synchronous bottom crate, and `chan-llm` and the CLI keep writing through it with no server, as outside authors.
 - The tree lock is what [a renamed file's editor compares versions of two different documents](a-renamed-files-editor-compares-versions-of-two-different-documents.md) holds for a move.
 - A stated cost kept from today: an outside program that saves an old copy of a file replaces chan's newer text in that file, now as a visible change by the disk author.
-- Owner scope ruling (2026-12-21): non-destructive conflict-answer drafts and no-snapshot resolution apply to documents only; drawing conflict preservation and snapshot semantics stay with parked [a drawing's version does not identify which session issued it](../v0.141.0/a-drawings-version-does-not-identify-which-session-issued-it.md).
+- Owner scope ruling (2026-12-21): non-destructive conflict-answer drafts and no-snapshot resolution apply to documents only; drawing conflict preservation and snapshot semantics stay with parked [a drawing's version does not identify which session issued it](../v0.143.0/a-drawings-version-does-not-identify-which-session-issued-it.md).
 
 ## Acceptance
 

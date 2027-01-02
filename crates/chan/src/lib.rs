@@ -89,7 +89,8 @@ mod help;
 /// guarded by a single-instance pidfile + flock (the systemd/launchd analog
 /// where there is no OS supervisor, and the portable choice everywhere).
 mod devserver_daemon;
-pub use devserver_daemon::self_managed_devserver_pid;
+pub use chan_server::LiveSidecarScan;
+pub use devserver_daemon::{self_managed_devserver_pid, self_managed_live_shim_scan};
 
 /// Serialized ambient-`CHAN_*` isolation for env-reading tests. An
 /// integration test links the library built without it and mounts
@@ -358,6 +359,7 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
             tunnel_wireguard,
             tunnel_gateway,
         } => {
+            let writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()?;
             let addr = SocketAddr::new(bind, port);
             let tunnel = build_devserver_tunnel_from_env(
                 tunnel_url,
@@ -366,7 +368,52 @@ async fn run_cli(cli: cli::Cli, personality: Personality) -> Result<()> {
                 tunnel_gateway,
             )
             .await?;
-            devserver_daemon::run_devserver_daemon_child(addr, tunnel).await
+            devserver_daemon::run_devserver_daemon_child(writer, addr, tunnel).await
+        }
+        Command::RestartDevserver {
+            backend,
+            bind,
+            port,
+            force,
+            kill_sessions,
+            old_addr,
+            tunnel_url,
+            tunnel_devserver_name,
+            tunnel_wireguard,
+            tunnel_gateway,
+        } => match backend {
+            cli::RestartBackend::Chan => {
+                let writer = chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared()?;
+                let addr = SocketAddr::new(bind, port);
+                let tunnel = build_devserver_tunnel_from_env(
+                    tunnel_url,
+                    tunnel_devserver_name,
+                    tunnel_wireguard.as_deref(),
+                    tunnel_gateway,
+                )
+                .await?;
+                devserver_daemon::run_devserver_restart_child(
+                    writer,
+                    addr,
+                    force,
+                    kill_sessions,
+                    tunnel,
+                )
+                .await
+            }
+            cli::RestartBackend::Launchd => {
+                let addr = SocketAddr::new(bind, port);
+                devserver::launchd::run_launchd_restart_child(addr, old_addr, force, kill_sessions)
+                    .await
+            }
+        },
+        Command::PtyShim => {
+            // Normally short-circuited pre-tokio in `chan` and pre-GUI in
+            // `chan-desktop`; kept here as a safe fallback if invoked via
+            // `chan::run` directly.
+            tokio::task::spawn_blocking(chan_server::pty_shim::run_shim_process)
+                .await
+                .map_err(|e| anyhow::anyhow!("joining pty-shim fallback thread: {e}"))?
         }
         Command::Config { action } => cmd_config(action),
         Command::Upgrade {

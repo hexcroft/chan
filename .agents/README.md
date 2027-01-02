@@ -20,7 +20,7 @@ Subsystem guides: [desktop.md](desktop.md) (chan-desktop), [gateway.md](gateway.
 
 ## Layout
 
-The repository layout, a line per top-level directory, is in the root [`README.md`](../README.md#repository-layout). One directory is missing from it because git never sees it: `web-launcher/` is the gitignored build output of `web/packages/launcher` (the launcher SPA's rust-embed input, not a source tree). The whole-system architecture (crate boundaries, runtime topology, bind vs tunnel, the devserver) lives in [`../design.md`](../design.md), and the per-crate design-doc index, by category, is in the root [`README.md`](../README.md#design-documents); do not duplicate any of the three here.
+See the root README for the [repository layout](../README.md#repository-layout) and [design document index](../README.md#design-documents). The gitignored `web-launcher/dist/` holds the build output of `web/packages/launcher` for rust-embed. Keep crate boundaries, runtime topology, bind vs tunnel and the devserver in [design.md](../design.md). Link to these references here to avoid duplicating them.
 
 ## Build & Test
 

@@ -55,6 +55,8 @@ pub mod metrics;
 mod path_gate;
 mod path_locks;
 mod preferences;
+/// Per-session detached PTY sidecar (`chan __pty-shim`) and client transport.
+pub mod pty_shim;
 #[cfg(test)]
 mod refusal_check;
 mod round_trip_bus;
@@ -98,7 +100,6 @@ pub use chan_library::desktop_window_ops::{
     CloseOpPolicy, CloseOutcome, DesktopBridge, DesktopWindowOp, DesktopWindowSender,
     NewWindowKind, SetWorkspaceOnOutcome, WireguardKeyOutcome, NO_DESKTOP,
 };
-pub use chan_library::terminal_sessions::TerminalExit;
 /// AppImage environment policy for CLI and desktop child commands: host
 /// programs get the terminal scrub; new AppImage launches get the hand-down.
 pub use chan_library::terminal_sessions::{
@@ -106,6 +107,7 @@ pub use chan_library::terminal_sessions::{
     own_apprun_value, without_apprun_blocks, without_foreign_apprun_blocks, APPRUN_SEARCH_PATHS,
     CLI_REEXEC_MARKER, GUI_STACK_REEXEC_LIBRARY, GUI_STACK_REEXEC_MARKER, GUI_STACK_REEXEC_MARKERS,
 };
+pub use chan_library::terminal_sessions::{TerminalExit, CHAN_SPAWN_ENV_KEYS};
 pub use chan_library::terminal_sessions::{
     TmuxOrigin, TmuxRequest, TmuxRequestError, TmuxSessionStatus, TmuxWindowStatus,
 };
@@ -133,10 +135,11 @@ pub use chan_library::{
     WorkspaceStatus, CONNECTION_SAMPLE_CAP, WIREGUARD_NOT_OFFERED,
 };
 pub use devserver::{
-    persisted_devserver_port, persisted_devserver_token, rotate_persisted_devserver_token,
-    run_devserver, spawn_root_health_probe, DevserverConfig, DevserverTunnel, DevserverWireguard,
-    DEVSERVER_TOKEN_MARKER, DEVSERVER_TOKEN_MAX_AGE_SECS, ROOT_HEALTH_PROBE_INTERVAL,
-    WORKSPACE_MOUNT_TIMEOUT,
+    persisted_devserver_port, persisted_devserver_token, read_sidecar_owner_epoch,
+    rotate_persisted_devserver_token, run_devserver, scan_live_sidecar_shims,
+    spawn_root_health_probe, sweep_orphaned_sidecars_for_stop, DevserverConfig, DevserverTunnel,
+    DevserverWireguard, LiveSidecarScan, SidecarConfig, DEVSERVER_TOKEN_MARKER,
+    DEVSERVER_TOKEN_MAX_AGE_SECS, ROOT_HEALTH_PROBE_INTERVAL, WORKSPACE_MOUNT_TIMEOUT,
 };
 pub use devserver_gateway::{EnrolledIngress, EnrolledWireguard, PersistedGatewayEnrollment};
 pub use error::{mount_timed_out, Error, WORKSPACE_OPEN_ELSEWHERE, WORKSPACE_STILL_RELEASING};

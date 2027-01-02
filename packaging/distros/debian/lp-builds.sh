@@ -3,7 +3,7 @@
 # Exit 0: every build succeeds; 1: missing publication or failed build;
 # 2: usage, network or API-shape error; 3: builds still in progress.
 # Usage: lp-builds.sh [--verbose] <source-name> <full-debian-version> <series>
-# PPA defaults to ppa:fiorix/chan; LP_API_BASE defaults to the public API.
+# PPA defaults to ppa:hexcroft/chan; LP_API_BASE defaults to the public API.
 
 set -euo pipefail
 
@@ -21,7 +21,7 @@ version=$2
 series=$3
 LP_API_BASE=${LP_API_BASE:-https://api.launchpad.net}
 LP_API_BASE=${LP_API_BASE%/}
-PPA=${PPA:-ppa:fiorix/chan}
+PPA=${PPA:-ppa:hexcroft/chan}
 
 fail() { echo "lp-builds: $*" >&2; exit 2; }
 [[ $PPA =~ ^ppa:([a-zA-Z0-9.+-]+)/([a-zA-Z0-9.+-]+)$ ]] || fail 'PPA must be ppa:owner/name'

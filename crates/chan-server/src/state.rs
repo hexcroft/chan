@@ -190,6 +190,8 @@ pub struct AppState {
     /// is in flight (`path_gate::lifecycle::metadata::HoldClaim`): one runs
     /// at a time, and a close that comes meanwhile is answered at once.
     pub(crate) editor_hold_in_flight: std::sync::atomic::AtomicBool,
+    /// Per-tenant concurrency cap for live `/api/vnc/ws` bridges.
+    pub(crate) vnc_permits: Arc<tokio::sync::Semaphore>,
     /// The tenant's workspace as the path gate's own code holds it: the cell
     /// that carries the live workspace and its indexer, the gate, both editor
     /// registries, the provisional folders, the flag an owed reopen raises
@@ -435,6 +437,9 @@ pub(crate) mod test_support {
             instance_id: "test-instance".to_string(),
             tenant_stop: Arc::default(),
             editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
+            vnc_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::routes::vnc::MAX_VNC_CONNECTIONS_PER_TENANT,
+            )),
             standalone_files: None,
             test_fixture: TestFixture {
                 _registry_dir: None,

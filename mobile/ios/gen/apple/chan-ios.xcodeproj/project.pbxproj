@@ -211,7 +211,7 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					4E580652E691BECAD864CEDA = {
-						DevelopmentTeam = W73XV5CK3N;
+						DevelopmentTeam = VRU9BJ9R6G;
 					};
 				};
 			};
@@ -293,7 +293,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "chan-ios_iOS/chan-ios_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				DEVELOPMENT_TEAM = "W73XV5CK3N";
+				DEVELOPMENT_TEAM = "VRU9BJ9R6G";
 				CODE_SIGN_STYLE = Automatic;
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
@@ -389,7 +389,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "chan-ios_iOS/chan-ios_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				DEVELOPMENT_TEAM = "W73XV5CK3N";
+				DEVELOPMENT_TEAM = "VRU9BJ9R6G";
 				CODE_SIGN_STYLE = Automatic;
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;

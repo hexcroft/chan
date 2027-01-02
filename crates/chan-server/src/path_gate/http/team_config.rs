@@ -1633,8 +1633,8 @@ mod tests {
         // CHAN_AGENT in the env overrides the command sniff.
         config.members[1]
             .env
-            .insert("CHAN_AGENT".into(), "gemini".into());
-        assert_eq!(member_agent(&config.members[1]), Some("gemini"));
+            .insert("CHAN_AGENT".into(), "grok".into());
+        assert_eq!(member_agent(&config.members[1]), Some("grok"));
         config.members[1]
             .env
             .insert("CHAN_AGENT".into(), "opencode".into());
@@ -1687,6 +1687,18 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_derives_grok_and_documents_its_submit_encoding() {
+        let mut config = sample_config();
+        config.members[1].command = "/home/user/.grok/bin/grok".into();
+        let bootstrap = generate_bootstrap_md("new-team-1", &config, None);
+        assert_eq!(member_agent(&config.members[1]), Some("grok"));
+        assert!(
+            bootstrap.contains("- grok: --submit=grok (chord bracketed-paste + \\r)"),
+            "a grok member's chord line names grok and the bracketed-paste wrap:\n{bootstrap}"
+        );
+    }
+
+    #[test]
     fn bootstrap_derives_muse_and_documents_its_submit_encoding() {
         let mut config = sample_config();
         config.members[1].command = "/usr/local/bin/muse --resume".into();
@@ -1701,7 +1713,7 @@ mod tests {
     #[test]
     fn bootstrap_derives_kimi_and_documents_its_submit_encoding() {
         let mut config = sample_config();
-        config.members[1].command = "/home/fiorix/.kimi-code/bin/kimi".into();
+        config.members[1].command = "/home/user/.kimi-code/bin/kimi".into();
         let bootstrap = generate_bootstrap_md("new-team-1", &config, None);
         assert_eq!(member_agent(&config.members[1]), Some("kimi"));
         assert!(bootstrap.contains("kimi"), "kimi member in roster");
@@ -1714,7 +1726,7 @@ mod tests {
     #[test]
     fn bootstrap_derives_agy_and_documents_its_submit_encoding() {
         let mut config = sample_config();
-        config.members[1].command = "/home/fiorix/.local/bin/agy".into();
+        config.members[1].command = "/home/user/.local/bin/agy".into();
         let bootstrap = generate_bootstrap_md("new-team-1", &config, None);
         assert_eq!(member_agent(&config.members[1]), Some("agy"));
         assert!(bootstrap.contains("agy"), "agy member in roster");

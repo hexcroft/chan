@@ -151,6 +151,7 @@
     Editor: FileText,
     "File Browser": Folder,
     Terminal,
+    VNC: Monitor,
     Dashboard: ChartNoAxesColumn,
     Graph: Network,
   };
@@ -165,6 +166,7 @@
     settings: Settings2,
     tabs: FilePlus,
     terminal: Terminal,
+    vnc: Monitor,
   };
   const surfaceIcons: Record<CommandSurface, IconComponent> = {
     file: FileText,
@@ -173,6 +175,7 @@
     graph: Network,
     dashboard: ChartNoAxesColumn,
     extension: Puzzle,
+    vnc: Monitor,
   };
 
   let direction: "forward" | "back" | "still" = $state("still");

@@ -1,5 +1,5 @@
 // The receiving PTY sees one cleaned paste, then its submit key. A private
-// server owns the Gemini/Muse overrides so this check cannot change another
+// server owns the Grok/Muse overrides so this check cannot change another
 // check's encoding. The raw stand-ins record actual PTY input; read boundaries
 // are not treated as evidence of write boundaries.
 
@@ -89,7 +89,7 @@ async function richPrompt(ctx, page, host, text, label) {
 export default {
   name: "delivered-bracket-end",
   async run(ctx) {
-    for (const agent of ["CODEX", "GEMINI", "MUSE"]) {
+    for (const agent of ["CODEX", "GROK", "MUSE"]) {
       if (process.env[`CHAN_SUBMIT_${agent}`] !== undefined) {
         throw new Error(`Unset CHAN_SUBMIT_${agent}: the check owns its private submit.toml`);
       }
@@ -97,7 +97,7 @@ export default {
     const workspaceDir = seedWorkspace();
     const dir = mkdtempSync(join(tmpdir(), "chan-pastend-990-"));
     const logs = [];
-    const config = `[gemini]\ntemplate = '${TEMPLATE}'\n\n[muse]\ntemplate = '${TEMPLATE}'\n`;
+    const config = `[grok]\ntemplate = '${TEMPLATE}'\n\n[muse]\ntemplate = '${TEMPLATE}'\n`;
     const server = launchServer(ctx.chanBin, workspaceDir, (line) => logs.push(maskTokens(line)), {
       prepareChanHome(chanHome) { writeFileSync(join(chanHome, "submit.toml"), config); },
     });
@@ -137,7 +137,7 @@ export default {
         catch (error) { if (Date.now() > liveDeadline) throw error; await sleep(200); }
       }
       const localCtx = { ...ctx, page, serverUrl, workspaceDir };
-      for (const agent of ["codex", "gemini", "muse"]) {
+      for (const agent of ["codex", "grok", "muse"]) {
         const name = `PasteEnd990-${agent}`;
         const file = join(dir, `${agent}.bytes`);
         const ready = join(dir, `${agent}.ready`);

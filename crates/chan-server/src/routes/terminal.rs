@@ -224,12 +224,10 @@ enum ClientFrame {
     /// queue -- the SAME FIFO the control socket's `cs terminal write` feeds
     /// -- so bubble prompts and CLI pokes serialize through one drain and
     /// submit one after another when the agent is idle. The server resolves
-    /// the submit template for `agent` (agy / claude / codex / gemini /
-    /// kimi / muse / opencode)
-    /// and the queue applies it at drain time; `agent` is optional and
-    /// DEFAULTS to claude when the SPA does not know the terminal's launch
-    /// command. A Rich Prompt is always its own agent turn: it is a boundary
-    /// the notification batcher never crosses.
+    /// a known agent's template at enqueue and applies it at drain. Omitting
+    /// `agent` selects Claude. `plain` ends the text with one Enter, while
+    /// `none` and unknown names send the bytes verbatim. A Rich Prompt always
+    /// takes its own turn, separate from notification batches.
     #[serde(rename = "prompt")]
     Prompt {
         data: String,
@@ -369,9 +367,8 @@ enum ServerFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         ack_window: Option<u64>,
         bytes_since_focus: u64,
-        /// MESSAGE depth of the shared write queue at attach time (a gemini
-        /// text+chord pair counts once), so every (re)attach re-syncs the
-        /// SPA's queue badge.
+        /// Number of queued messages at attach time, so every (re)attach
+        /// re-syncs the SPA's queue badge.
         queue_depth: usize,
         /// The `prompt_id`s of Rich Prompt messages still in this session's
         /// write queue, in FIFO order (one per message; `cs terminal write`
@@ -1383,6 +1380,7 @@ async fn terminal_ws(
     }
     let mut lifecycle_rx = session.lifecycle_rx.clone();
     let mut recover = false;
+    let mut force_resync = false;
     let mut finish: Option<(u16, &'static str)> = None;
 
     loop {
@@ -1406,6 +1404,7 @@ async fn terminal_ws(
         // it was sent, so the replay never stacks on a stopped page's queue.
         if restarting || ((recover || progress.needs_replay()) && progress.drained()) {
             let next = if restarting {
+                force_resync = false;
                 let Some(next) =
                     state
                         .terminal_sessions
@@ -1424,6 +1423,9 @@ async fn terminal_ws(
                     None
                 };
                 next
+            } else if force_resync {
+                force_resync = false;
+                session.replay_from_resync(progress.seq())
             } else {
                 session.replay_from(progress.seq())
             };
@@ -1605,6 +1607,11 @@ async fn terminal_ws(
                                 // Their retained value survives output eviction.
                                 continue;
                             }
+                            SessionEvent::Resync => {
+                                recover = true;
+                                force_resync = true;
+                                continue;
+                            }
                         }
                         progress.sent_event();
                     }
@@ -1775,7 +1782,11 @@ async fn send_attach_prelude(
                 (declared.cols, declared.rows) == (grid.cols, grid.rows)
             }
         };
-    if !session.continues_view || session.missed_bytes > 0 || !holds_grid {
+    if !session.continues_view
+        || session.missed_bytes > 0
+        || !session.mode_reassert.is_empty()
+        || !holds_grid
+    {
         session.request_redraw();
     }
     let (cwd, cwd_rel) = socket.cwd(session).await?;

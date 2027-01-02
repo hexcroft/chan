@@ -67,6 +67,11 @@
               "slug": "teams",
               "title": "Agent teams",
               "description": "Start a lead and worker agents in named terminals from a dialog or cs, and give agents the workspace over MCP."
+            },
+            {
+              "slug": "vnc",
+              "title": "VNC client",
+              "description": "Open VNC servers and QEMU Unix sockets as tabs, send modifiers and special keys from the key bar, and arrange them beside terminals."
             }
           ]
         },

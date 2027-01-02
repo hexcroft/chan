@@ -487,14 +487,10 @@ export async function runTeamBootstrap(
     root,
     config.teamDir,
   );
-  // The lead is a normal terminal. Auto-deliver its
-  // identity prompt through the write queue - the same prompt-frame path every
-  // terminal uses - with the lead's agent so the server appends the right
-  // submit chord (claude CSI; agy/codex/kimi/muse/opencode bracketed paste + CR;
-  // gemini CR in a later write). The freshly-spawned
-  // lead's WS may not be open yet, so retry until
-  // the send goes out (the server then enqueues + drains when the agent is
-  // idle). This is what makes the lead read bootstrap.md + drive the workers.
+  // Send the lead's identity through the terminal queue so the server
+  // applies its submit template (claude CSI or bracketed paste + CR for
+  // agy, codex, grok, kimi, muse and opencode by default). The socket may
+  // still be opening after spawn, so retry until the send goes out.
   // Derive the lead's submit agent from its DIALOG command (+ a CHAN_AGENT
   // env override), the same algorithm the server uses (SubmitAgent::derive);
   // the wire carries command and env instead. A lead that derives no agent (a

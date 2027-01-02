@@ -159,7 +159,7 @@ function runVerify(label, names, releaseTag = tag) {
     tag_name: releaseTag,
     assets: names.map((name) => ({
       name,
-      browser_download_url: `https://github.com/fiorix/chan/releases/download/${releaseTag}/${encodeURIComponent(name)}`,
+      browser_download_url: `https://github.com/hexcroft/chan/releases/download/${releaseTag}/${encodeURIComponent(name)}`,
     })),
   };
   writeFileSync(releaseJson, `${JSON.stringify(release, null, 2)}\n`);

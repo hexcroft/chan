@@ -62,13 +62,10 @@ pub enum SubmitAgent {
     // codex-cli 0.136.0.
     /// OpenAI codex: bracketed paste, then CR
     Codex,
-    // Submits on a CR, but ONLY when the CR arrives as a DISTINCT write.
-    // Gemini 0.51 converts a closely following Return into Shift+Return,
-    // including after bracketed paste. A 2026-07-20 live sweep on Gemini 0.51
-    // found no fixed sub-idle gap safe for 64 KiB input, so the terminal queue
-    // keeps the body and chord as separately idle-gated entries.
-    /// Google gemini: a CR in its own separate write
-    Gemini,
+    // Accepts bracketed paste followed by CR in the same write, including
+    // a 65536-byte framed batch. Live-probed 2027-01-01 against grok 2.0.31.
+    /// Grok Build: bracketed paste, then CR
+    Grok,
     // Kimi treats a plain CR as an editor newline. Bracketed paste followed
     // by CR submits the compose buffer, including multiline input. Keep this
     // template distinct from codex even though their bytes are identical, so
@@ -79,10 +76,9 @@ pub enum SubmitAgent {
     // Submits on a CR whether it shares the body's write or follows it: a
     // framed batch of up to 63896 bytes arrived as exactly one turn with the
     // CR in the body's write, 50 or 200 ms after it, after 800 ms of quiet
-    // output, and after bracketed paste in the same write or 50 ms later, so
-    // it does not share Gemini 0.51's Return fault. The bracketed form is the
-    // default because it keeps a body's control bytes from acting as keys,
-    // and its one write lets the queue batch muse as it batches opencode.
+    // output, and after bracketed paste in the same write or 50 ms later.
+    // The bracketed form keeps a body's control bytes from acting as keys
+    // and lets the queue batch muse in one write as it batches opencode.
     // Live-probed 2026-11-20 against Muse Code 1.4.24.
     /// Muse: bracketed paste and CR in one write
     Muse,
@@ -128,19 +124,18 @@ impl ResolvedSubmit {
         }
     }
 
-    /// Whether this resolved shape is proven for chronological notification
-    /// batching. Gemini remains a singleton boundary.
+    /// Only built-in templates proven with live notification batches qualify.
     pub fn is_batchable(&self) -> bool {
         self.source == SubmitTemplateSource::BuiltIn
-            && matches!(
-                self.agent,
+            && match self.agent {
                 SubmitAgent::Agy
-                    | SubmitAgent::Claude
-                    | SubmitAgent::Codex
-                    | SubmitAgent::Kimi
-                    | SubmitAgent::Muse
-                    | SubmitAgent::OpenCode
-            )
+                | SubmitAgent::Claude
+                | SubmitAgent::Codex
+                | SubmitAgent::Grok
+                | SubmitAgent::Kimi
+                | SubmitAgent::Muse
+                | SubmitAgent::OpenCode => true,
+            }
     }
 }
 
@@ -152,7 +147,7 @@ pub struct PtyInputPlan {
 }
 
 impl SubmitAgent {
-    /// Resolve an agent NAME ("agy" | "claude" | "codex" | "gemini" | "kimi"
+    /// Resolve an agent NAME ("agy" | "claude" | "codex" | "grok" | "kimi"
     /// | "muse" | "opencode") to its variant without clap's
     /// `ValueEnum::from_str` (so a caller that only has the string does not
     /// have to pull clap in). Returns `None` for an unknown name.
@@ -161,7 +156,7 @@ impl SubmitAgent {
             "agy" => Some(SubmitAgent::Agy),
             "claude" => Some(SubmitAgent::Claude),
             "codex" => Some(SubmitAgent::Codex),
-            "gemini" => Some(SubmitAgent::Gemini),
+            "grok" => Some(SubmitAgent::Grok),
             "kimi" => Some(SubmitAgent::Kimi),
             "muse" => Some(SubmitAgent::Muse),
             "opencode" => Some(SubmitAgent::OpenCode),
@@ -175,7 +170,7 @@ impl SubmitAgent {
             SubmitAgent::Agy => "agy",
             SubmitAgent::Claude => "claude",
             SubmitAgent::Codex => "codex",
-            SubmitAgent::Gemini => "gemini",
+            SubmitAgent::Grok => "grok",
             SubmitAgent::Kimi => "kimi",
             SubmitAgent::Muse => "muse",
             SubmitAgent::OpenCode => "opencode",
@@ -188,11 +183,11 @@ impl SubmitAgent {
     /// (teamDialog.svelte.ts).
     ///
     /// `CHAN_AGENT` wins when it names a known agent ("agy"/"claude"/"codex"/
-    /// "gemini"/"kimi"/"muse"/"opencode") or an explicit shell ("none"/"shell"
+    /// "grok"/"kimi"/"muse"/"opencode") or an explicit shell ("none"/"shell"
     /// -> `None`); an unrecognized value falls through to the command sniff
     /// (the escape hatch is opt-in, a typo should not silently disable
     /// submit). The command match is a LOOSE whole-word sniff:
-    /// agy/claude/codex/gemini/kimi/muse/opencode recognized anywhere in the
+    /// agy/claude/codex/grok/kimi/muse/opencode recognized anywhere in the
     /// command as a word, so wrappers like
     /// `my-claude.sh`, `/usr/local/bin/codex-cli`, or `claude --resume` still
     /// resolve, while `claudette` does not. A command that names two agents
@@ -204,7 +199,7 @@ impl SubmitAgent {
                 "agy" => return Some(SubmitAgent::Agy),
                 "claude" => return Some(SubmitAgent::Claude),
                 "codex" => return Some(SubmitAgent::Codex),
-                "gemini" => return Some(SubmitAgent::Gemini),
+                "grok" => return Some(SubmitAgent::Grok),
                 "kimi" => return Some(SubmitAgent::Kimi),
                 "muse" => return Some(SubmitAgent::Muse),
                 "opencode" => return Some(SubmitAgent::OpenCode),
@@ -220,8 +215,8 @@ impl SubmitAgent {
             Some(SubmitAgent::Claude)
         } else if word_match(&c, "codex") {
             Some(SubmitAgent::Codex)
-        } else if word_match(&c, "gemini") {
-            Some(SubmitAgent::Gemini)
+        } else if word_match(&c, "grok") {
+            Some(SubmitAgent::Grok)
         } else if word_match(&c, "kimi") {
             Some(SubmitAgent::Kimi)
         } else if word_match(&c, "muse") {
@@ -236,17 +231,15 @@ impl SubmitAgent {
     /// The built-in submit template for this agent: a string with a single
     /// `{}` placeholder for the normalized submit body. These ARE
     /// the live-probed default bytes; an override (env / config file) replaces
-    /// the whole template. claude appends the modifyOtherKeys Cmd+Enter CSI;
-    /// gemini a bare CR; agy, codex, kimi, muse, and opencode wrap the text in
-    /// bracketed paste then CR. Codex needs the wrap to keep its paste-burst
-    /// coalescing from eating the submit; agy, kimi, muse, and opencode each
-    /// keep their own measured template even where the current bytes agree.
+    /// the whole template. Claude appends the modifyOtherKeys Cmd+Enter CSI.
+    /// Each other agent keeps its own bracketed-paste template so the bytes
+    /// can change independently.
     fn default_template(self) -> &'static str {
         match self {
             SubmitAgent::Agy => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Claude => "{}\x1b[27;9;13~",
             SubmitAgent::Codex => "\x1b[200~{}\x1b[201~\r",
-            SubmitAgent::Gemini => "{}\r",
+            SubmitAgent::Grok => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Kimi => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Muse => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::OpenCode => "\x1b[200~{}\x1b[201~\r",
@@ -264,7 +257,7 @@ impl SubmitAgent {
 }
 
 /// Process-global per-agent chord template overrides, keyed by agent name
-/// ("agy"/"claude"/"codex"/"gemini"/"kimi"/"muse"/"opencode"). The server
+/// ("agy"/"claude"/"codex"/"grok"/"kimi"/"muse"/"opencode"). The server
 /// loads these from `submit.toml` in its chan home once at startup via
 /// `set_chord_overrides`; env `CHAN_SUBMIT_<AGENT>` still takes precedence
 /// at apply time. Default `None` means "no file overrides", which every
@@ -392,71 +385,8 @@ fn submitted_body(text: &str) -> String {
     body
 }
 
-/// The body template and chord of a split agent's bracketed paste. A close
-/// belongs to the body so it cannot arrive only at the next idle gate. With
-/// no close, the entire suffix is still inside the paste, not a submit chord.
-fn split_bracketed_template(submit: &ResolvedSubmit) -> Option<(&str, &str)> {
-    if submit.agent != SubmitAgent::Gemini {
-        return None;
-    }
-    let (before, after) = submit.template.split_once("{}")?;
-    if !opens_bracketed_paste(before) {
-        return None;
-    }
-    let body_end = after
-        .find(BRACKETED_PASTE_END)
-        .map_or(submit.template.len(), |end| {
-            before.len() + 2 + end + BRACKETED_PASTE_END.len()
-        });
-    Some(submit.template.split_at(body_end))
-}
-
-/// The normalized body bytes a submitted message delivers ahead of its
-/// chord. A split agent's bracketing template cleans and frames the body,
-/// including its closing bracket; other templates leave it unframed.
-pub fn submitted_body_bytes(text: &str, submit: &ResolvedSubmit) -> Vec<u8> {
-    let body = submitted_body(text);
-    match split_bracketed_template(submit) {
-        Some((template, _)) => apply_template(&body, template).into_bytes(),
-        None => body.into_bytes(),
-    }
-}
-
-/// The resolved submit chord alone, the template with its text placeholder
-/// removed except that a split agent's bracketed-paste framing belongs to its
-/// body. This is what an agent that rejects a coalesced text+chord write
-/// receives as its own PTY write.
-pub fn submit_chord_bytes(submit: &ResolvedSubmit) -> Vec<u8> {
-    match split_bracketed_template(submit) {
-        Some((_, chord)) => chord.as_bytes().to_vec(),
-        None => template_without_text(&submit.template).into_bytes(),
-    }
-}
-
-/// Whether `text` submitted under `submit` needs its chord delivered as a
-/// SEPARATE PTY write. Gemini 0.51 converts a Return received too soon after
-/// inserted text into Shift+Return, including text delivered as bracketed
-/// paste, so a Gemini body and its bare CR never share a write. Every other
-/// agent takes its template in one write. A message missing either half has
-/// nothing to split. Cheap enough for the enqueue path: it never renders the
-/// template around the payload.
-pub fn splits_submit_chord(text: &str, submit: &ResolvedSubmit) -> bool {
-    submit.agent == SubmitAgent::Gemini && !text.is_empty() && !chord_is_empty(submit)
-}
-
-/// Whether the resolved chord is empty, without allocating an encoded body
-/// or treating a split body's bracketed-paste framing as a chord.
-fn chord_is_empty(submit: &ResolvedSubmit) -> bool {
-    match split_bracketed_template(submit) {
-        Some((_, chord)) => chord.is_empty(),
-        None => submit.template == "{}" || submit.template.is_empty(),
-    }
-}
-
-/// Build the ordered PTY input for one logical message, encoding only after
-/// an optional batch body has been formed. A plan always has at least one
-/// part; two parts mean the chord must land as its own write, which happens
-/// for Gemini and for the proven batched Claude built-in.
+/// Encode one logical message after any notification batching. Batched
+/// Claude input needs a separate chord write within the atomic plan.
 pub fn plan_submitted_input(
     text: String,
     submit: Option<&ResolvedSubmit>,
@@ -471,12 +401,10 @@ pub fn plan_submitted_input(
     let claude_batch = submit.agent == SubmitAgent::Claude
         && batched
         && submit.source == SubmitTemplateSource::BuiltIn;
-    let parts = if text.is_empty() && split_bracketed_template(submit).is_some() {
-        vec![submit_chord_bytes(submit)]
-    } else if claude_batch || splits_submit_chord(&text, submit) {
+    let parts = if claude_batch {
         vec![
-            submitted_body_bytes(&text, submit),
-            submit_chord_bytes(submit),
+            submitted_body(&text).into_bytes(),
+            template_without_text(&submit.template).into_bytes(),
         ]
     } else {
         vec![apply_template(&submitted_body(&text), &submit.template).into_bytes()]
@@ -497,7 +425,7 @@ pub fn plan_submitted_input(
 /// terminal's paste is when the template opens a bracketed paste before it,
 /// so the text cannot end the bracket (`apply_template`); a template WITHOUT
 /// `{}` is treated as a pure suffix appended after the text, so a bare-chord
-/// override like `CHAN_SUBMIT_GEMINI=$'\r'` still works.
+/// override like `CHAN_SUBMIT_GROK=$'\r'` still works.
 ///
 /// Defaults mirror the live-probed bytes. The SPA sends only the agent name;
 /// the server applies this encoding.
@@ -506,27 +434,6 @@ pub fn apply_submit_chord(data: String, submit: Option<SubmitAgent>) -> String {
         return data;
     };
     apply_template(&submitted_body(&data), &agent.template())
-}
-
-/// The ordered PTY writes that deliver `data` to an agent and submit it. Most
-/// agents need ONE write (the chord is part of it, via `apply_submit_chord`),
-/// so a caller can write/enqueue the single element verbatim.
-///
-/// gemini is the exception. gemini 0.51 converts a closely following Return
-/// into Shift+Return, including after bracketed paste. Only a CR delivered as
-/// its OWN later write submits gemini, so for it this returns TWO writes (the
-/// text body, then the submit chord alone) which the caller MUST deliver as
-/// separate events: separate write-queue items, whose drainer idle-gates
-/// between them, or separate PTY writes with a caller-owned conservative gap.
-/// A message missing either half collapses to one write, so the list is never
-/// empty.
-pub fn submit_writes(data: String, submit: Option<SubmitAgent>) -> Vec<String> {
-    let resolved = submit.map(ResolvedSubmit::resolve);
-    plan_submitted_input(data, resolved.as_ref(), false)
-        .parts
-        .into_iter()
-        .map(|part| String::from_utf8(part).expect("submit templates are UTF-8 strings"))
-        .collect()
 }
 
 /// Whether `word` (ASCII) occurs in `haystack` bounded by non-word chars on
@@ -679,45 +586,15 @@ mod tests {
             vec![b"batch\n".to_vec(), b"\x1b[27;9;13~".to_vec()]
         );
 
-        let codex = built_in(SubmitAgent::Codex);
-        assert_eq!(
-            plan_submitted_input("batch\n".into(), Some(&codex), true).parts,
-            vec![b"\x1b[200~batch\n\x1b[201~\r".to_vec()]
-        );
-
-        let kimi = built_in(SubmitAgent::Kimi);
-        assert_eq!(
-            plan_submitted_input("batch\n".into(), Some(&kimi), true).parts,
-            vec![b"\x1b[200~batch\n\x1b[201~\r".to_vec()]
-        );
-
-        let opencode = built_in(SubmitAgent::OpenCode);
-        assert_eq!(
-            plan_submitted_input("batch\n".into(), Some(&opencode), true).parts,
-            vec![b"\x1b[200~batch\n\x1b[201~\r".to_vec()]
-        );
-
-        let agy = built_in(SubmitAgent::Agy);
-        assert_eq!(
-            plan_submitted_input("batch\n".into(), Some(&agy), true).parts,
-            vec![b"\x1b[200~batch\n\x1b[201~\r".to_vec()]
-        );
-
-        let muse = built_in(SubmitAgent::Muse);
-        assert_eq!(
-            plan_submitted_input("batch\n".into(), Some(&muse), true).parts,
-            vec![b"\x1b[200~batch\n\x1b[201~\r".to_vec()]
-        );
-        assert_eq!(
-            plan_submitted_input("poke\n".into(), Some(&muse), false).parts,
-            vec![b"\x1b[200~poke\n\x1b[201~\r".to_vec()]
-        );
-
-        let gemini = built_in(SubmitAgent::Gemini);
-        assert_eq!(
-            plan_submitted_input("poke\n".into(), Some(&gemini), false).parts,
-            vec![b"poke\n".to_vec(), b"\r".to_vec()]
-        );
+        for agent in bracketing_built_ins() {
+            for batched in [false, true] {
+                assert_eq!(
+                    plan_submitted_input("poke\n".into(), Some(&built_in(agent)), batched).parts,
+                    vec![b"\x1b[200~poke\n\x1b[201~\r".to_vec()],
+                    "{agent:?}, batched {batched}"
+                );
+            }
+        }
         assert_eq!(
             plan_submitted_input("raw\n".into(), None, false).parts,
             vec![b"raw\n".to_vec()]
@@ -730,13 +607,13 @@ mod tests {
             SubmitAgent::Agy,
             SubmitAgent::Claude,
             SubmitAgent::Codex,
+            SubmitAgent::Grok,
             SubmitAgent::Kimi,
             SubmitAgent::Muse,
             SubmitAgent::OpenCode,
         ] {
             assert!(built_in(agent).is_batchable(), "{}", agent.name());
         }
-        assert!(!built_in(SubmitAgent::Gemini).is_batchable());
     }
 
     #[test]
@@ -781,38 +658,19 @@ mod tests {
 
     #[test]
     fn an_input_plan_always_has_at_least_one_part() {
-        // A `{}`-only gemini override has no chord bytes; with empty data both
-        // halves are empty, and the message must still occupy one write rather
-        // than vanishing from the queue.
-        let mut file = HashMap::new();
-        file.insert("gemini".to_string(), "{}".to_string());
-        let (template, source) =
-            resolve_template_with_source(SubmitAgent::Gemini, |_| None, Some(&file));
         let resolved = ResolvedSubmit {
-            agent: SubmitAgent::Gemini,
-            template,
-            source,
+            agent: SubmitAgent::Grok,
+            template: "{}".into(),
+            source: SubmitTemplateSource::Override,
         };
-        assert!(!splits_submit_chord("", &resolved));
         assert_eq!(
             plan_submitted_input(String::new(), Some(&resolved), false).parts,
             vec![Vec::<u8>::new()]
         );
-        // A chordless template with a body is one write, not a split pair.
-        assert!(!splits_submit_chord("body\n", &resolved));
         assert_eq!(
             plan_submitted_input("body\n".into(), Some(&resolved), false).parts,
             vec![b"body\n".to_vec()]
         );
-        // The built-in gemini template does split, on both halves being present.
-        let gemini = built_in(SubmitAgent::Gemini);
-        assert!(splits_submit_chord("body", &gemini));
-        assert!(splits_submit_chord("\n\n", &gemini));
-        assert_eq!(
-            plan_submitted_input("\n\n".into(), Some(&gemini), false).parts,
-            vec![b"\n".to_vec(), b"\r".to_vec()]
-        );
-        assert!(!splits_submit_chord("", &gemini));
     }
 
     #[test]
@@ -829,10 +687,9 @@ mod tests {
             apply_submit_chord("poke\n".into(), Some(SubmitAgent::Codex)),
             "\x1b[200~poke\n\x1b[201~\r"
         );
-        // gemini -> a plain CR suffix.
         assert_eq!(
-            apply_submit_chord("poke".into(), Some(SubmitAgent::Gemini)),
-            "poke\n\r"
+            apply_submit_chord("poke".into(), Some(SubmitAgent::Grok)),
+            "\x1b[200~poke\n\x1b[201~\r"
         );
         // kimi -> its own bracketed-paste and CR template.
         assert_eq!(
@@ -875,44 +732,48 @@ mod tests {
     }
 
     #[test]
-    fn submit_writes_is_one_write_except_gemini() {
-        // agy/claude/codex/kimi/muse/opencode/none: one write, identical to
-        // apply_submit_chord.
+    fn grok_matches_whole_words_and_recognized_overrides() {
+        let grok = Some(SubmitAgent::Grok);
+        for cmd in [
+            "grok",
+            "GROK",
+            "/home/user/.local/bin/grok",
+            "/home/user/.grok/bin/grok",
+            "env FOO=1 grok --permission-mode plan",
+        ] {
+            assert_eq!(SubmitAgent::derive(cmd, None), grok, "{cmd}");
+        }
+        for cmd in ["grokking", "grokked", "regrok", "ngroks", "agent", "gemini"] {
+            assert_eq!(SubmitAgent::derive(cmd, None), None, "{cmd}");
+        }
+        for value in ["grok", "GROK", " GroK "] {
+            assert_eq!(SubmitAgent::derive("codex", Some(value)), grok);
+        }
+        assert_eq!(SubmitAgent::derive("bash", Some("gemini")), None);
+        assert_eq!(SubmitAgent::derive("grok", Some("gemini")), grok);
+        assert_eq!(SubmitAgent::from_agent_name("gemini"), None);
+    }
+
+    #[test]
+    fn grok_resolves_its_own_template_and_overrides() {
+        let agent = SubmitAgent::Grok;
+        assert_eq!(serde_json::to_string(&agent).unwrap(), r#""grok""#);
+        assert_eq!(agent.default_template(), "\x1b[200~{}\x1b[201~\r");
+        let file = HashMap::from([("grok".into(), r"file{}\r".into())]);
+        assert_eq!(resolve_template(agent, |_| None, Some(&file)), "file{}\r");
+        let env = |key: &str| (key == "CHAN_SUBMIT_GROK").then(|| r"env{}\n".into());
+        let (template, source) = resolve_template_with_source(agent, env, Some(&file));
+        assert_eq!(template, "env{}\n");
+        assert_eq!(source, SubmitTemplateSource::Override);
+        let submit = ResolvedSubmit {
+            agent,
+            template,
+            source,
+        };
+        assert!(!submit.is_batchable());
         assert_eq!(
-            submit_writes("poke\n".into(), Some(SubmitAgent::Claude)),
-            vec!["poke\n\x1b[27;9;13~".to_string()]
-        );
-        assert_eq!(
-            submit_writes("poke".into(), Some(SubmitAgent::Codex)),
-            vec!["\x1b[200~poke\n\x1b[201~\r".to_string()]
-        );
-        assert_eq!(
-            submit_writes("poke".into(), Some(SubmitAgent::Kimi)),
-            vec!["\x1b[200~poke\n\x1b[201~\r".to_string()]
-        );
-        assert_eq!(
-            submit_writes("poke".into(), Some(SubmitAgent::OpenCode)),
-            vec!["\x1b[200~poke\n\x1b[201~\r".to_string()]
-        );
-        assert_eq!(
-            submit_writes("poke".into(), Some(SubmitAgent::Agy)),
-            vec!["\x1b[200~poke\n\x1b[201~\r".to_string()]
-        );
-        assert_eq!(
-            submit_writes("poke".into(), Some(SubmitAgent::Muse)),
-            vec!["\x1b[200~poke\n\x1b[201~\r".to_string()]
-        );
-        assert_eq!(submit_writes("raw".into(), None), vec!["raw".to_string()]);
-        // gemini: TWO writes - the text body, then the bare submit chord -
-        // so Return is not converted to Shift+Return with the insertion.
-        assert_eq!(
-            submit_writes("poke\n".into(), Some(SubmitAgent::Gemini)),
-            vec!["poke\n".to_string(), "\r".to_string()]
-        );
-        // A text-only gemini body still splits off the chord write.
-        assert_eq!(
-            submit_writes("hi there".into(), Some(SubmitAgent::Gemini)),
-            vec!["hi there\n".to_string(), "\r".to_string()]
+            plan_submitted_input("one\n\ntwo".into(), Some(&submit), false).parts,
+            vec![b"envone\n\ntwo\n\n".to_vec()]
         );
     }
 
@@ -922,22 +783,22 @@ mod tests {
         assert_eq!(d("agy"), Some(SubmitAgent::Agy));
         assert_eq!(d("claude"), Some(SubmitAgent::Claude));
         assert_eq!(d("codex"), Some(SubmitAgent::Codex));
-        assert_eq!(d("gemini"), Some(SubmitAgent::Gemini));
+        assert_eq!(d("grok"), Some(SubmitAgent::Grok));
         assert_eq!(d("kimi").map(SubmitAgent::name), Some("kimi"));
         assert_eq!(d("opencode"), Some(SubmitAgent::OpenCode));
         // past the first token / through a path / a wrapper
         assert_eq!(d("claude --resume"), Some(SubmitAgent::Claude));
         assert_eq!(d("/usr/local/bin/codex-cli"), Some(SubmitAgent::Codex));
         assert_eq!(d("my-claude.sh --flag"), Some(SubmitAgent::Claude));
-        assert_eq!(d("env FOO=1 gemini chat"), Some(SubmitAgent::Gemini));
+        assert_eq!(d("env FOO=1 grok chat"), Some(SubmitAgent::Grok));
         assert_eq!(d("/usr/local/bin/opencode-ai"), Some(SubmitAgent::OpenCode));
         assert_eq!(
-            d("/home/fiorix/.kimi-code/bin/kimi").map(SubmitAgent::name),
+            d("/home/user/.kimi-code/bin/kimi").map(SubmitAgent::name),
             Some("kimi")
         );
         assert_eq!(d("kimi --yolo").map(SubmitAgent::name), Some("kimi"));
         assert_eq!(
-            d("/home/fiorix/.local/bin/agy").map(SubmitAgent::name),
+            d("/home/user/.local/bin/agy").map(SubmitAgent::name),
             Some("agy")
         );
         assert_eq!(d("agy --continue").map(SubmitAgent::name), Some("agy"));
@@ -967,8 +828,8 @@ mod tests {
             Some(SubmitAgent::Claude)
         );
         assert_eq!(
-            SubmitAgent::derive("./run-my-agent.sh", Some("gemini")),
-            Some(SubmitAgent::Gemini)
+            SubmitAgent::derive("./run-my-agent.sh", Some("grok")),
+            Some(SubmitAgent::Grok)
         );
         assert_eq!(
             SubmitAgent::derive("bash", Some("kimi")).map(SubmitAgent::name),
@@ -1039,14 +900,9 @@ mod tests {
     fn template_without_placeholder_is_a_suffix() {
         // A bare-chord override (no `{}`) appends after the text.
         let mut file = HashMap::new();
-        file.insert("gemini".to_string(), "\\r".to_string());
-        let tmpl = resolve_template(SubmitAgent::Gemini, |_| None, Some(&file));
-        // Mimic apply_submit_chord's suffix branch with a normalized body.
-        let out = if tmpl.contains("{}") {
-            tmpl.replacen("{}", "poke\n", 1)
-        } else {
-            format!("poke\n{tmpl}")
-        };
+        file.insert("grok".to_string(), "\\r".to_string());
+        let tmpl = resolve_template(SubmitAgent::Grok, |_| None, Some(&file));
+        let out = apply_template("poke\n", &tmpl);
         assert_eq!(out, "poke\n\r");
     }
 
@@ -1115,8 +971,8 @@ mod tests {
             SubmitAgent::Codex
         );
         assert_eq!(
-            SubmitAgent::from_str("gemini", true).unwrap(),
-            SubmitAgent::Gemini
+            SubmitAgent::from_str("grok", true).unwrap(),
+            SubmitAgent::Grok
         );
         assert_eq!(
             SubmitAgent::from_str("kimi", true).unwrap(),
@@ -1139,7 +995,7 @@ mod tests {
             SubmitAgent::Agy,
             SubmitAgent::Claude,
             SubmitAgent::Codex,
-            SubmitAgent::Gemini,
+            SubmitAgent::Grok,
             SubmitAgent::Kimi,
             SubmitAgent::Muse,
             SubmitAgent::OpenCode,
@@ -1149,10 +1005,6 @@ mod tests {
         assert_eq!(SubmitAgent::from_agent_name("turbo"), None);
     }
 
-    /// Muse has a name of its own and the bracketed encoding agy, codex, kimi
-    /// and opencode take: one write holding the framed body and the CR, never
-    /// split, whatever the body's shape, batched or alone, and a batchable
-    /// built-in. Its template is its own, not gemini's.
     #[test]
     fn muse_is_a_batchable_submit_agent_that_brackets_its_paste() {
         assert_eq!(
@@ -1160,21 +1012,14 @@ mod tests {
             Some("muse")
         );
         let muse = SubmitAgent::from_agent_name("muse").expect("muse is a submit agent");
-        let gemini = SubmitAgent::Gemini;
-        assert_ne!(muse, gemini, "muse is its own agent, not gemini's alias");
         assert_eq!(serde_json::to_string(&muse).unwrap(), r#""muse""#);
         assert_eq!(
             serde_json::from_str::<SubmitAgent>(r#""muse""#).unwrap(),
             muse
         );
         assert_eq!(muse.default_template(), "\x1b[200~{}\x1b[201~\r");
-        assert_ne!(muse.default_template(), gemini.default_template());
         assert!(built_in(muse).is_batchable());
 
-        assert_eq!(
-            submit_writes("poke".into(), Some(muse)),
-            vec!["\x1b[200~poke\n\x1b[201~\r".to_string()]
-        );
         let paste_sized = "paste ".repeat(6 * 1024);
         for body in [
             "poke",
@@ -1194,17 +1039,6 @@ mod tests {
                 "one bracketed write of {} bytes",
                 body.len()
             );
-            assert_eq!(
-                submit_writes(body.into(), Some(muse)),
-                vec![want.clone()],
-                "the ordered writes of {} bytes",
-                body.len()
-            );
-            assert!(
-                !splits_submit_chord(body, &built_in(muse)),
-                "no split of {} bytes",
-                body.len()
-            );
             for batched in [false, true] {
                 assert_eq!(
                     plan_submitted_input(body.into(), Some(&built_in(muse)), batched).parts,
@@ -1216,9 +1050,6 @@ mod tests {
         }
     }
 
-    /// Muse's template is overridden under its own name, by its own variable
-    /// and its own config section. An override is delivered as one write, as
-    /// every non-splitting agent's override is, and is never batchable.
     #[test]
     fn a_muse_override_has_its_own_name_and_is_one_write() {
         let muse = SubmitAgent::from_agent_name("muse").expect("muse is a submit agent");
@@ -1234,7 +1065,6 @@ mod tests {
             source,
         };
         assert!(!overridden.is_batchable(), "an override is never batchable");
-        assert!(!splits_submit_chord("body", &overridden));
         for batched in [false, true] {
             assert_eq!(
                 plan_submitted_input("body".into(), Some(&overridden), batched).parts,
@@ -1246,12 +1076,12 @@ mod tests {
         file.insert("muse".to_string(), "\\r\\r".to_string());
         assert_eq!(resolve_template(muse, |_| None, Some(&file)), "\r\r");
 
-        // Gemini's variable and section are gemini's alone.
-        let gemini_env = |key: &str| (key == "CHAN_SUBMIT_GEMINI").then(|| "{}\\n\\r".to_string());
-        let mut gemini_file = HashMap::new();
-        gemini_file.insert("gemini".to_string(), "\\r\\r".to_string());
+        // Grok's variable and section are grok's alone.
+        let grok_env = |key: &str| (key == "CHAN_SUBMIT_GROK").then(|| "{}\\n\\r".to_string());
+        let mut grok_file = HashMap::new();
+        grok_file.insert("grok".to_string(), "\\r\\r".to_string());
         assert_eq!(
-            resolve_template_with_source(muse, gemini_env, Some(&gemini_file)),
+            resolve_template_with_source(muse, grok_env, Some(&grok_file)),
             (
                 "\x1b[200~{}\x1b[201~\r".to_string(),
                 SubmitTemplateSource::BuiltIn
@@ -1320,17 +1150,18 @@ mod tests {
             .collect()
     }
 
-    fn bracketing_built_ins() -> [SubmitAgent; 5] {
+    fn bracketing_built_ins() -> [SubmitAgent; 6] {
         [
             SubmitAgent::Agy,
             SubmitAgent::Codex,
+            SubmitAgent::Grok,
             SubmitAgent::Kimi,
             SubmitAgent::Muse,
             SubmitAgent::OpenCode,
         ]
     }
 
-    fn split_override(agent: SubmitAgent, template: &str) -> ResolvedSubmit {
+    fn overridden_submit(agent: SubmitAgent, template: &str) -> ResolvedSubmit {
         ResolvedSubmit {
             agent,
             template: template.into(),
@@ -1338,47 +1169,9 @@ mod tests {
         }
     }
 
-    fn assert_bracketing_split_body(agent: SubmitAgent) {
-        let submit = split_override(agent, "\x1b[200~{}\x1b[201~\r");
-        for batched in [false, true] {
-            assert_eq!(
-                plan_submitted_input(HOSTILE.into(), Some(&submit), batched).parts,
-                vec![
-                    format!("\x1b[200~{CLEANED}\n\x1b[201~").into_bytes(),
-                    b"\r".to_vec(),
-                ],
-                "the framed body precedes its separate chord for {}",
-                agent.name()
-            );
-        }
-        let replaced = fixture_replaced_bytes();
-        for byte in 0u8..0x80 {
-            let ch = char::from(byte);
-            let kept = if replaced.contains(&byte) { ' ' } else { ch };
-            assert_eq!(
-                plan_submitted_input(format!("a{ch}z"), Some(&submit), false).parts,
-                vec![
-                    format!("\x1b[200~a{kept}z\n\x1b[201~").into_bytes(),
-                    b"\r".to_vec(),
-                ],
-                "{} byte 0x{byte:02x}",
-                agent.name()
-            );
-        }
-    }
-
-    #[test]
-    fn bracketing_split_gemini_body_is_cleaned_and_framed() {
-        assert_bracketing_split_body(SubmitAgent::Gemini);
-    }
-
-    /// Muse does not split, so a bracketing override sends its cleaned,
-    /// framed body and the CR in one write, as the other non-splitting
-    /// agents' overrides do.
     #[test]
     fn a_bracketing_muse_override_is_one_cleaned_framed_write() {
-        let submit = split_override(SubmitAgent::Muse, "\x1b[200~{}\x1b[201~\r");
-        assert!(!splits_submit_chord(HOSTILE, &submit));
+        let submit = overridden_submit(SubmitAgent::Muse, "\x1b[200~{}\x1b[201~\r");
         for batched in [false, true] {
             assert_eq!(
                 plan_submitted_input(HOSTILE.into(), Some(&submit), batched).parts,
@@ -1395,113 +1188,6 @@ mod tests {
                 "muse byte 0x{byte:02x}"
             );
         }
-    }
-
-    #[test]
-    fn bracketing_split_chord_contains_only_the_suffix() {
-        let agent = SubmitAgent::Gemini;
-        let submit = split_override(agent, "prefix\x1b[200~{}tail\x1b[201~\r\n\x1b[201~");
-        assert_eq!(
-            submit_chord_bytes(&submit),
-            b"\r\n\x1b[201~",
-            "the first close ends the body for {}",
-            agent.name()
-        );
-    }
-
-    #[test]
-    fn bracketing_split_keeps_other_agents_templates_whole() {
-        for agent in [
-            SubmitAgent::Agy,
-            SubmitAgent::Claude,
-            SubmitAgent::Codex,
-            SubmitAgent::Kimi,
-            SubmitAgent::Muse,
-            SubmitAgent::OpenCode,
-        ] {
-            let submit = split_override(agent, "\x1b[200~{}\x1b[201~\r");
-            assert_eq!(
-                submit_chord_bytes(&submit),
-                b"\x1b[200~\x1b[201~\r",
-                "{} keeps its complete template",
-                agent.name()
-            );
-            assert_eq!(
-                plan_submitted_input(String::new(), Some(&submit), false).parts,
-                vec![b"\x1b[200~\x1b[201~\r".to_vec()]
-            );
-        }
-    }
-
-    #[test]
-    fn bracketing_split_keeps_template_bytes_and_unicode_in_the_body() {
-        let agent = SubmitAgent::Gemini;
-        let submit = split_override(
-            agent,
-            "prefix\x1b[200~closed\x1b[201~\x1b[200~{}tail\x1b[201~\r",
-        );
-        let parts = plan_submitted_input("caf\u{e9}\n\n".into(), Some(&submit), false).parts;
-        assert_eq!(
-            parts,
-            vec![
-                "prefix\x1b[200~closed\x1b[201~\x1b[200~caf\u{e9}\ntail\x1b[201~"
-                    .as_bytes()
-                    .to_vec(),
-                b"\r".to_vec(),
-            ]
-        );
-        assert_eq!(
-            parts.concat(),
-            apply_template("caf\u{e9}\n", &submit.template).as_bytes()
-        );
-    }
-
-    #[test]
-    fn bracketing_split_without_a_chord_is_one_framed_write() {
-        let agent = SubmitAgent::Gemini;
-        for template in ["\x1b[200~{}\x1b[201~", "\x1b[200~{}tail"] {
-            let submit = split_override(agent, template);
-            assert!(!splits_submit_chord(HOSTILE, &submit));
-            assert_eq!(
-                plan_submitted_input(HOSTILE.into(), Some(&submit), false).parts,
-                vec![apply_template(&format!("{HOSTILE}\n"), template).into_bytes()]
-            );
-            assert!(submit_chord_bytes(&submit).is_empty());
-        }
-    }
-
-    #[test]
-    fn bracketing_split_empty_body_is_chord_only() {
-        let agent = SubmitAgent::Gemini;
-        let submit = split_override(agent, "\x1b[200~{}\x1b[201~\r");
-        assert_eq!(
-            plan_submitted_input(String::new(), Some(&submit), false).parts,
-            vec![b"\r".to_vec()]
-        );
-    }
-
-    #[test]
-    fn bracketing_split_leaves_unframed_and_builtin_bytes_unchanged() {
-        let agent = SubmitAgent::Gemini;
-        for template in [
-            "{}\r",
-            "\r",
-            "\x1b[200~\x1b[201~{}\r",
-            "\x1b[200~suffix\x1b[201~\r",
-        ] {
-            let submit = split_override(agent, template);
-            assert_eq!(
-                plan_submitted_input(HOSTILE.into(), Some(&submit), false).parts,
-                vec![
-                    format!("{HOSTILE}\n").into_bytes(),
-                    template_without_text(template).into_bytes(),
-                ]
-            );
-        }
-        assert_eq!(
-            plan_submitted_input(HOSTILE.into(), Some(&built_in(agent)), false).parts,
-            vec![format!("{HOSTILE}\n").into_bytes(), b"\r".to_vec()]
-        );
     }
 
     #[test]
@@ -1533,7 +1219,6 @@ mod tests {
                 assert_eq!(parts, vec![want.clone().into_bytes()], "{}", agent.name());
             }
             assert_eq!(apply_submit_chord(HOSTILE.into(), Some(agent)), want);
-            assert_eq!(submit_writes(HOSTILE.into(), Some(agent)), vec![want]);
         }
     }
 
@@ -1580,10 +1265,6 @@ mod tests {
         assert_eq!(
             plan_submitted_input(HOSTILE.into(), Some(&built_in(SubmitAgent::Claude)), false).parts,
             vec![format!("{body}\x1b[27;9;13~").into_bytes()]
-        );
-        assert_eq!(
-            plan_submitted_input(HOSTILE.into(), Some(&built_in(SubmitAgent::Gemini)), false).parts,
-            vec![body.clone().into_bytes(), b"\r".to_vec()]
         );
         assert_eq!(
             plan_submitted_input(HOSTILE.into(), None, false).parts,

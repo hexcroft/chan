@@ -14,15 +14,13 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use portable_pty::{native_pty_system, Child, PtySize};
 use rand::RngCore;
-#[cfg(target_os = "linux")]
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 
@@ -46,6 +44,8 @@ mod redraw;
 mod request_status;
 mod ring;
 pub mod shell_profiles;
+pub mod sidecar;
+pub mod sidecar_proto;
 mod terminal_program;
 mod terminal_program_sampling;
 mod tmux_connection;
@@ -61,19 +61,18 @@ pub use platform::prime_windows_shell;
 #[cfg(unix)]
 pub use platform::user_shell;
 pub use platform::{
-    appimage_host_var, clear_appimage_command_env, hand_appimage_host_env, own_appimage,
-    own_apprun_value, without_apprun_blocks, without_foreign_apprun_blocks, APPRUN_SEARCH_PATHS,
-    CLI_REEXEC_MARKER, GUI_STACK_REEXEC_LIBRARY, GUI_STACK_REEXEC_MARKER, GUI_STACK_REEXEC_MARKERS,
+    appimage_host_var, clear_appimage_command_env, hand_appimage_host_env,
+    openpty_absorbing_transient_refusal, own_appimage, own_apprun_value, without_apprun_blocks,
+    without_foreign_apprun_blocks, APPRUN_SEARCH_PATHS, CLI_REEXEC_MARKER,
+    GUI_STACK_REEXEC_LIBRARY, GUI_STACK_REEXEC_MARKER, GUI_STACK_REEXEC_MARKERS,
 };
 use platform::{
-    clear_appimage_env, command_builder, locale_selects_utf8, mcp_env,
-    openpty_absorbing_transient_refusal, path_inside_root, process_cwd,
-    reject_terminal_spawn_if_fd_pressure, terminal_home_dir,
+    clear_appimage_env, command_builder, locale_selects_utf8, mcp_env, path_inside_root,
+    process_cwd, reject_terminal_spawn_if_fd_pressure, terminal_home_dir,
 };
 #[cfg(test)]
 use platform::{fd_headroom_allows, TERMINAL_SESSION_FD_ESTIMATE};
 use program_status::ProgramStatus;
-#[cfg(target_os = "linux")]
 pub use program_status::StoredProgramStatus;
 pub use program_status::{
     ProgramState, ProgramStatusKind, ProgramStatusRecord, ProgramStatusSnapshot,
@@ -86,6 +85,13 @@ pub use request_status::{ChanRequestStatus, ChanStatusLease};
 use ring::{RingBuffer, ScreenMark};
 #[cfg(target_os = "linux")]
 use ring::{RingFile, TerminalState};
+pub use sidecar::{
+    ParkedSessionMeta, SidecarCommand, SidecarConnection, SidecarControl, SidecarEvent,
+    SidecarExpectedIdentity, SidecarLauncher, SidecarRestoreReport, SidecarSessionImport,
+    SidecarSessionRecord, SidecarSkipKind, SidecarSkippedSession, SidecarSpawnRequest,
+    VtModeTracker,
+};
+use sidecar::{SidecarProcessHandle, SidecarSessionState};
 pub use terminal_program::ProgramReading;
 use terminal_program::{Foreground, TerminalProgram};
 pub use tmux_connection::{TmuxConnectionStatus, TmuxOrigin, TmuxSessionStatus, TmuxWindowStatus};
@@ -179,8 +185,7 @@ const WRITE_QUEUE_BATCH_MAX_BYTES: usize = 64 * 1024;
 /// Gap between the two parts of a batched Claude delivery, its only user.
 /// Claude Code 2.1.215 passed 3/3 busy-queue runs at 64 KiB for 50, 100, 200,
 /// and 400 ms; the smallest passing value also passed 3/3 advisory runs at
-/// 256 KiB. Gemini did not preserve a 64 KiB batch under any tested fixed gap
-/// below the idle threshold, so it takes a queue entry per part instead.
+/// 256 KiB.
 const WRITE_QUEUE_INPUT_GAP: Duration = Duration::from_millis(50);
 /// Live-probe override for `WRITE_QUEUE_INPUT_GAP`, read once per process.
 /// `scripts/e2e/terminal-queue-drain.sh --gap` re-runs the paste matrix
@@ -319,6 +324,34 @@ struct Params {
 impl OpenSequence {
     fn is_open(&self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub(super) fn pending_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Escape => vec![0x1b],
+            Self::Csi => vec![0x1b, b'['],
+            Self::Params(params) => {
+                let mut out = Vec::from(&b"\x1b[?"[..]);
+                let count = usize::from(params.count).min(CSI_MAX_PARAMS);
+                for &val in &params.finished[..count] {
+                    out.extend_from_slice(val.to_string().as_bytes());
+                    out.push(b';');
+                }
+                if params.digits {
+                    out.extend_from_slice(params.value.to_string().as_bytes());
+                }
+                out
+            }
+        }
+    }
+
+    pub(super) fn from_pending_bytes(bytes: &[u8]) -> Self {
+        let mut seq = Self::None;
+        for &b in bytes {
+            seq.step(b, &mut |_| {});
+        }
+        seq
     }
 
     /// Read `byte` as the terminal core reads it here, passing each change
@@ -525,7 +558,6 @@ const DSR_CURSOR_REPORT: &[u8] = b"\x1b[1;1R";
 const DSR_ANSWER_GRACE_MS: i64 = 150;
 /// The replay tail the restart manifest carries per session, which is all an
 /// import without a ring file beside the PTY (a partial store) restores.
-#[cfg(target_os = "linux")]
 const FDSTORE_REPLAY_BYTES: usize = 128 * 1024;
 /// How long a PTY reader that cannot watch its registry's [`ReaderWake`]
 /// waits for output before it looks for a stop request again. It bounds how
@@ -743,6 +775,7 @@ pub struct RegistryConfig {
 struct SessionSpawnConfig {
     config: RegistryConfig,
     library_id: Option<String>,
+    sidecar: Option<(String, Arc<dyn SidecarLauncher>)>,
 }
 
 /// What a tenant's terminals run when an open request names no command.
@@ -916,6 +949,28 @@ pub struct Registry {
     /// `None` on every non-systemd serving path.
     #[cfg(target_os = "linux")]
     fd_parker: Mutex<Option<FdStoreParker>>,
+    /// Optional per-PTY sidecar launcher (non-systemd devserver backends).
+    sidecar_launcher: Mutex<Option<(String, Arc<dyn SidecarLauncher>)>>,
+    /// Permanently set during destructive host shutdown to fence late session
+    /// creates, replacements, and imports until process exit.
+    permanent_shutdown_fenced: AtomicBool,
+    /// Reference-counted temporary drain fences held by standalone
+    /// `POST /api/devserver/terminal-sessions/drain` calls via
+    /// [`DrainFenceGuard`].
+    temporary_drain_fences: AtomicUsize,
+    /// Monotonic counter bumped whenever any drain fence starts so an
+    /// in-flight spawn that began before a temporary drain cannot publish
+    /// after that drain completes and drops its temporary fence.
+    drain_generation: AtomicU64,
+    /// Sidecar process handles removed by `close_all` that have not yet been
+    /// observed retired, retained so repeated drain calls continue reporting
+    /// lingering shims honestly.
+    closing_sidecars: Mutex<Vec<SidecarProcessHandle>>,
+    /// Number of in-flight terminal spawns / replacements currently executing
+    /// outside the `sessions` mutex, so destructive shutdown can wait for them
+    /// to settle before closing all sessions.
+    in_flight_spawns: AtomicUsize,
+    in_flight_notify: (Mutex<()>, std::sync::Condvar),
     /// The stop descriptor every PTY reader this registry starts polls.
     reader_wake: Arc<ReaderWake>,
     /// Per-PTY-life epoch source. Each spawn (create OR restart) takes the next
@@ -923,11 +978,30 @@ pub struct Registry {
     /// cursor was counted in the SAME incarnation: a restart reuses the session
     /// id but resets `seq` to 0, so without the bumped generation a stale client
     /// `since` cursor would desync silently (empty replay, no warning).
-    generation_counter: AtomicU64,
+    generation_counter: Arc<AtomicU64>,
     /// Unit-test seam that pins multiple creators after reservation but before
     /// PTY spawn, proving overlap without scheduler timing assumptions.
     #[cfg(test)]
     spawn_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
+}
+
+struct InFlightSpawnGuard<'a> {
+    registry: &'a Registry,
+}
+
+impl Drop for InFlightSpawnGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .registry
+            .in_flight_spawns
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            let (lock, cv) = &self.registry.in_flight_notify;
+            let _guard = lock.lock().expect("in-flight spawn notify poisoned");
+            cv.notify_all();
+        }
+    }
 }
 
 /// Holds terminal admission while a caller checks live sessions and updates
@@ -1516,7 +1590,6 @@ pub struct TerminalSessionSummary {
     pub agent: Option<SubmitAgent>,
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredPtySize {
     pub rows: u16,
@@ -1525,7 +1598,6 @@ pub struct StoredPtySize {
     pub pixel_height: u16,
 }
 
-#[cfg(target_os = "linux")]
 impl From<PtySize> for StoredPtySize {
     fn from(size: PtySize) -> Self {
         Self {
@@ -1537,7 +1609,6 @@ impl From<PtySize> for StoredPtySize {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl From<StoredPtySize> for PtySize {
     fn from(size: StoredPtySize) -> Self {
         Self {
@@ -1897,6 +1968,10 @@ pub enum SessionEvent {
         id: String,
         depth: usize,
     },
+    /// The session's generation bumped live (for example after a sidecar ring
+    /// lap): attached WebSocket readers should run the live recovery prelude
+    /// without tearing down the session or closing the socket.
+    Resync,
 }
 
 /// A terminal outcome retained independently of the bounded output channel.
@@ -2061,6 +2136,22 @@ impl Drop for ChildEndedOnReturn {
     }
 }
 
+/// Sidecar-specific controller drop guard: only records `ended = true` when
+/// actual child/shim retirement was observed (never claiming success when
+/// `Close` failed to send, returned `None`, or timed out), and never fabricates
+/// a `TerminalExit::Unknown` for an unretired disconnect or warm detach so
+/// `reap_exited()` cannot mistake a live disconnected shell for an exited ghost.
+struct SidecarEndedOnReturn {
+    session: Arc<Session>,
+    confirmed_retired: bool,
+}
+
+impl Drop for SidecarEndedOnReturn {
+    fn drop(&mut self) {
+        self.session.ended.record(self.confirmed_retired);
+    }
+}
+
 /// Where an attach's replay starts.
 #[derive(Debug, Clone, Copy)]
 enum Resume {
@@ -2068,8 +2159,14 @@ enum Resume {
     Since(Option<u64>),
     /// Raw delta after a cursor whose screen the client kept, including
     /// alternate-screen bytes: the live socket's recovery, and a redial
-    /// whose cursor the live generation proves.
-    Live(u64),
+    /// whose cursor the live generation proves. `generation` is compared
+    /// under `Session::output` so any concurrent live overrun bumps trigger
+    /// screen/mode reconciliation even at zero missed displayed bytes.
+    Live { since: u64, generation: u64 },
+    /// Explicit lossy resync (for example after a live sidecar ring overrun):
+    /// forces screen and private-mode reconciliation even when the displayed
+    /// cursor stayed at the ring tail with zero missed displayed bytes.
+    LiveResync(u64),
     /// The whole ring, for a client echoing a generation that is neither the
     /// live one nor the one a lossy restore continues. That is most often an
     /// earlier life of this session, but not always: after a lossy restore
@@ -2078,7 +2175,6 @@ enum Resume {
     OtherLife,
     /// The whole ring, for a client of the process a lossy restore came from
     /// whose cursor is `since`; see [`RingBuffer::snapshot_past`].
-    #[cfg(target_os = "linux")]
     PastLossyRestore { since: u64, restored: u64 },
 }
 
@@ -2176,8 +2272,22 @@ impl AttachHandle {
     /// entry has gone. A live alternate screen keeps its raw delta here; callers
     /// append it without the fresh-attach reset and transfer focus ownership.
     pub fn replay_from(&self, seq: u64) -> Self {
+        self.replay_with_resume(Resume::Live {
+            since: seq,
+            generation: self.generation,
+        })
+    }
+
+    /// Recover after an explicit live loss event (such as a sidecar ring
+    /// overrun), forcing screen and private-mode reconciliation even when no
+    /// displayed bytes were missed in the local ring.
+    pub fn replay_from_resync(&self, seq: u64) -> Self {
+        self.replay_with_resume(Resume::LiveResync(seq))
+    }
+
+    fn replay_with_resume(&self, resume: Resume) -> Self {
         let mut attached = self.session.clone().attach_resuming_with_progress(
-            Resume::Live(seq),
+            resume,
             self.progress.as_ref().map(OutputProgress::flow),
         );
         attached.tmux_connection = self.tmux_connection;
@@ -2303,13 +2413,9 @@ impl AttachHandle {
         }
     }
 
-    /// Enqueue a Rich Prompt message onto this session's `cs terminal write`
-    /// FIFO instead of writing it straight to the PTY, so bubble prompts and
-    /// CLI pokes share ONE queue + one drain. The logical text and resolved
-    /// submit spec stay intact until delivery. The whole message is
-    /// all-or-nothing at the cap. Returns the message depth
-    /// after the push (the message's 1-based position), or `None` when the
-    /// message does not fit.
+    /// Queue a Rich Prompt alongside `cs terminal write` messages. The text
+    /// and resolved submit template stay intact until delivery. Returns the
+    /// 1-based position, or `None` for oversized input or a full queue.
     pub fn enqueue_prompt(
         &self,
         data: String,
@@ -2317,6 +2423,18 @@ impl AttachHandle {
         prompt_id: Option<String>,
     ) -> Option<usize> {
         self.session.enqueue_prompt(data, submit, prompt_id)
+    }
+
+    /// Queue a Rich Prompt for a terminal without bracketed paste. The body
+    /// keeps its original bytes for the size limit and preview. At delivery
+    /// trailing line endings become one Enter, even for an empty prompt.
+    pub fn enqueue_plain_prompt(&self, data: String, prompt_id: Option<String>) -> Option<usize> {
+        self.session.enqueue(
+            data,
+            QueuedSubmit::PlainEnter,
+            QueueSource::RichPrompt,
+            prompt_id,
+        )
     }
 
     /// Subscribe to the retained current status, even after output events lag.
@@ -2513,8 +2631,15 @@ impl Registry {
             blob_reaper: Mutex::new(None),
             #[cfg(target_os = "linux")]
             fd_parker: Mutex::new(None),
+            sidecar_launcher: Mutex::new(None),
+            permanent_shutdown_fenced: AtomicBool::new(false),
+            temporary_drain_fences: AtomicUsize::new(0),
+            drain_generation: AtomicU64::new(0),
+            closing_sidecars: Mutex::new(Vec::new()),
+            in_flight_spawns: AtomicUsize::new(0),
+            in_flight_notify: (Mutex::new(()), std::sync::Condvar::new()),
             reader_wake: Arc::new(ReaderWake::new()),
-            generation_counter: AtomicU64::new(0),
+            generation_counter: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             spawn_barrier: Mutex::new(None),
         }
@@ -3152,6 +3277,7 @@ impl Registry {
         SessionSpawnConfig {
             config,
             library_id: self.library_id.get().cloned(),
+            sidecar: self.sidecar_launcher(),
         }
     }
 
@@ -3184,6 +3310,405 @@ impl Registry {
     #[cfg(target_os = "linux")]
     pub fn install_fd_parker(&self, parker: FdStoreParker) {
         *self.fd_parker.lock().expect("terminal registry poisoned") = Some(parker);
+    }
+
+    /// Install the optional per-PTY sidecar launcher used by non-systemd
+    /// devserver backends. Never set on foreground `devserver run`, standalone
+    /// `chan serve`, or `chan-desktop` local mode.
+    pub fn install_sidecar_launcher(
+        &self,
+        tenant_prefix: String,
+        launcher: Arc<dyn SidecarLauncher>,
+    ) {
+        *self
+            .sidecar_launcher
+            .lock()
+            .expect("terminal registry poisoned") = Some((tenant_prefix, launcher));
+    }
+
+    fn sidecar_launcher(&self) -> Option<(String, Arc<dyn SidecarLauncher>)> {
+        self.sidecar_launcher
+            .lock()
+            .expect("terminal registry poisoned")
+            .clone()
+    }
+
+    /// Whether this registry is currently fenced against new session creates,
+    /// replacements, or imports (either permanently for shutdown or temporarily
+    /// during a standalone drain).
+    pub fn is_drain_fenced(&self) -> bool {
+        self.permanent_shutdown_fenced.load(Ordering::Acquire)
+            || self.temporary_drain_fences.load(Ordering::Acquire) > 0
+    }
+
+    /// Monotonic drain-fence epoch; incremented every time a drain begins so
+    /// spawns that started before a temporary drain cannot publish afterward.
+    fn drain_generation(&self) -> u64 {
+        self.drain_generation.load(Ordering::Acquire)
+    }
+
+    /// Permanently fence session creates, replacements, and imports for
+    /// destructive devserver shutdown. Never cleared once latched.
+    pub fn fence_permanent_shutdown(&self) {
+        self.permanent_shutdown_fenced
+            .store(true, Ordering::Release);
+        self.drain_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Acquire a reference-counted temporary drain fence that automatically
+    /// releases on drop (including async cancellation) and advances
+    /// `drain_generation` so concurrent in-flight spawns cannot publish after
+    /// the drain finishes.
+    pub fn acquire_temporary_drain_fence(self: &Arc<Self>) -> DrainFenceGuard {
+        self.temporary_drain_fences.fetch_add(1, Ordering::AcqRel);
+        self.drain_generation.fetch_add(1, Ordering::AcqRel);
+        DrainFenceGuard {
+            registry: Arc::clone(self),
+        }
+    }
+
+    /// Wait up to `timeout` for any in-flight `create` / `replace` spawns that
+    /// passed admission before fencing to finish registering or aborting.
+    /// Returns `true` when every in-flight spawn settled (`in_flight_spawns == 0`).
+    pub fn wait_in_flight_spawns(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let (lock, cv) = &self.in_flight_notify;
+        let mut guard = lock.lock().expect("in-flight spawn notify poisoned");
+        while self.in_flight_spawns.load(Ordering::Acquire) > 0 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (g, _) = cv
+                .wait_timeout(guard, remaining)
+                .expect("in-flight spawn condvar poisoned");
+            guard = g;
+        }
+        true
+    }
+
+    fn begin_in_flight_spawn(&self) -> InFlightSpawnGuard<'_> {
+        self.in_flight_spawns.fetch_add(1, Ordering::AcqRel);
+        InFlightSpawnGuard { registry: self }
+    }
+
+    /// Publish a newly committed (or newly windowed) sidecar session to the
+    /// durable manifest and push its initial metadata snapshot into the shim.
+    /// Propagates manifest persistence errors so replacement never retires the
+    /// previous winner without a durable commit.
+    fn commit_sidecar_session(&self, session: &Arc<Session>) -> anyhow::Result<()> {
+        if session.window_id().is_none() {
+            return Ok(());
+        }
+        let Some((prefix, launcher)) = self.sidecar_launcher() else {
+            return Ok(());
+        };
+        if let Some(record) =
+            session.sidecar_manifest_record(&prefix, &self.config.workspace_root, false)
+        {
+            session.push_sidecar_meta(&record.meta);
+            launcher.on_session_committed(record)?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot all live windowed sidecar sessions for `sidecar-restart.json`.
+    pub fn sidecar_manifest_sessions_in_root(
+        &self,
+        tenant_prefix: &str,
+        root: &std::path::Path,
+        seal: bool,
+    ) -> Vec<SidecarSessionRecord> {
+        let sessions: Vec<Arc<Session>> = self
+            .sessions
+            .lock()
+            .expect("terminal registry poisoned")
+            .values()
+            .cloned()
+            .collect();
+        sessions
+            .into_iter()
+            .filter(|session| session.window_id().is_some())
+            .filter_map(|session| session.sidecar_manifest_record(tenant_prefix, root, seal))
+            .collect()
+    }
+
+    /// Return whether any live session in this registry still belongs to `window_id`.
+    pub(crate) fn has_live_session_for_window(&self, window_id: &str) -> bool {
+        let sessions = self.sessions.lock().expect("terminal registry poisoned");
+        sessions.values().any(|session| {
+            !session.closed.load(Ordering::Acquire)
+                && session.window_id().as_deref() == Some(window_id)
+        })
+    }
+
+    /// Snapshot live and still-closing sidecar sessions' shim and child process
+    /// identities and retirement flags so destructive and repeated drains can
+    /// verify actual `Exit` plus both child and shim retirement.
+    pub(crate) fn live_sidecar_handles(&self) -> Vec<SidecarProcessHandle> {
+        let mut out: Vec<SidecarProcessHandle> = self
+            .sessions
+            .lock()
+            .expect("terminal registry poisoned")
+            .values()
+            .filter_map(|session| {
+                let sc = session.sidecar.as_ref()?;
+                Some(SidecarProcessHandle {
+                    shim_pid: sc.shim_pid,
+                    shim_creation_time: sc.shim_creation_time,
+                    child_pid: session.child_pid,
+                    child_creation_time: sc.child_creation_time,
+                    retired: sc.retired.clone(),
+                })
+            })
+            .collect();
+        let mut closing = self
+            .closing_sidecars
+            .lock()
+            .expect("closing sidecars poisoned");
+        closing.retain(|handle| !sidecar_handle_confirmed_retired(handle));
+        for handle in closing.iter() {
+            if !out.iter().any(|existing| {
+                existing.shim_pid == handle.shim_pid
+                    && existing.shim_creation_time == handle.shim_creation_time
+            }) {
+                out.push(handle.clone());
+            }
+        }
+        out
+    }
+
+    /// Remove and cleanly detach every live windowed sidecar session in
+    /// parallel for a warm devserver handover, returning their final
+    /// post-detach manifest records.
+    pub fn detach_sidecar_sessions(
+        &self,
+        tenant_prefix: &str,
+        root: &std::path::Path,
+    ) -> Vec<SidecarSessionRecord> {
+        let sidecar_sessions: Vec<Arc<Session>> = {
+            let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| session.is_sidecar() && session.window_id().is_some())
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| sessions.remove(id)).collect()
+        };
+        let records: Vec<SidecarSessionRecord> = if sidecar_sessions.len() <= 1 {
+            sidecar_sessions
+                .iter()
+                .filter_map(|session| session.detach_for_sidecar_restart(tenant_prefix, root))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = sidecar_sessions
+                    .iter()
+                    .map(|session| {
+                        scope.spawn(move || session.detach_for_sidecar_restart(tenant_prefix, root))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok().flatten())
+                    .collect()
+            })
+        };
+        if !sidecar_sessions.is_empty() {
+            self.notify_roster_change();
+        }
+        records
+    }
+
+    /// Track a closing or publication-rejected sidecar session in
+    /// `closing_sidecars` (and retain its manifest record via the launcher)
+    /// BEFORE closing it or releasing an in-flight spawn guard, so concurrent
+    /// and repeated drains always wait for its shim + child to retire.
+    fn record_closing_sidecar(&self, session: &Session) {
+        if let Some(sc) = session.sidecar.as_ref() {
+            if let Some(record) = session.sidecar_manifest_record(
+                &sc.tenant_prefix,
+                &self.config.workspace_root,
+                false,
+            ) {
+                sc.launcher.on_session_closing(record);
+            }
+            let handle = SidecarProcessHandle {
+                shim_pid: sc.shim_pid,
+                shim_creation_time: sc.shim_creation_time,
+                child_pid: session.child_pid,
+                child_creation_time: sc.child_creation_time,
+                retired: sc.retired.clone(),
+            };
+            let mut closing = self
+                .closing_sidecars
+                .lock()
+                .expect("terminal closing sidecars poisoned");
+            closing.retain(|h| !sidecar_handle_confirmed_retired(h));
+            if !closing.iter().any(|existing| {
+                existing.shim_pid == handle.shim_pid
+                    && existing.shim_creation_time == handle.shim_creation_time
+            }) {
+                closing.push(handle);
+            }
+        }
+    }
+
+    /// Adopt live sidecar sessions restored at devserver boot.
+    pub fn restore_sidecar_sessions(
+        &self,
+        imports: Vec<SidecarSessionImport>,
+    ) -> SidecarRestoreReport {
+        let mut report = SidecarRestoreReport::default();
+        let start_drain_gen = self.drain_generation();
+        if self.is_drain_fenced() {
+            for import in imports {
+                report.skip_record(
+                    &import.record,
+                    SidecarSkipKind::Transient,
+                    "registry is draining",
+                );
+            }
+            return report;
+        }
+        let Some((_prefix, launcher)) = self.sidecar_launcher() else {
+            for import in imports {
+                report.skip_record(
+                    &import.record,
+                    SidecarSkipKind::Transient,
+                    "sidecar launcher not installed",
+                );
+            }
+            return report;
+        };
+        for import in imports {
+            let record = import.record.clone();
+            let meta = record.meta.clone();
+            if meta.tenant_prefix.is_empty() || meta.session_id.is_empty() {
+                report.skip_record(
+                    &record,
+                    SidecarSkipKind::Permanent,
+                    "missing tenant prefix or session id",
+                );
+                continue;
+            }
+            let id = meta.session_id.clone();
+            {
+                let sessions = self.sessions.lock().expect("terminal registry poisoned");
+                if sessions.contains_key(&id) {
+                    report.skip_record(&record, SidecarSkipKind::Permanent, "already exists");
+                    continue;
+                }
+                if sessions.len() >= self.config.terminal.session_cap {
+                    report.skip_record(&record, SidecarSkipKind::Transient, "session cap reached");
+                    continue;
+                }
+            }
+            let mut name_reservation = if meta.tab_name.is_some() {
+                let reservation =
+                    self.reserve_metadata(meta.tab_name.clone(), meta.tab_group.clone(), None);
+                if reservation.metadata.name != meta.tab_name {
+                    report.skip_record(
+                        &record,
+                        SidecarSkipKind::Transient,
+                        "live terminal name already exists",
+                    );
+                    continue;
+                }
+                Some(reservation)
+            } else {
+                None
+            };
+            self.generation_counter
+                .fetch_max(meta.generation.saturating_add(1), Ordering::Relaxed);
+            let mut config = self.config.clone();
+            config.terminal.program_status = self.program_status_enabled();
+            config.terminal.tmux = self.tmux_config();
+            let session = match Session::from_sidecar_import(
+                config,
+                import,
+                launcher.clone(),
+                self.last_exit.clone(),
+                self.generation_counter.clone(),
+                || {
+                    let minted = mint_lossy_generation(meta.generation);
+                    self.generation_counter
+                        .fetch_max(minted.saturating_add(1), Ordering::Relaxed);
+                    minted
+                },
+            ) {
+                Ok(session) => session,
+                Err(e) => {
+                    report.skip_record(&record, SidecarSkipKind::Transient, e.to_string());
+                    continue;
+                }
+            };
+            let window_id = session.window_id();
+            let lifecycle = self
+                .window_lifecycle
+                .lock()
+                .expect("terminal window lifecycle poisoned");
+            let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
+            let mut reservations = self
+                .name_reservations
+                .lock()
+                .expect("terminal name reservations poisoned");
+            let window_closed = self.window_closed(&lifecycle, session.window_id().as_deref());
+            let drain_blocked =
+                self.is_drain_fenced() || self.drain_generation() != start_drain_gen;
+            let already_mounted = sessions.contains_key(&id);
+            if window_closed
+                || drain_blocked
+                || sessions.len() >= self.config.terminal.session_cap
+                || already_mounted
+            {
+                let (kind, reason) = if window_closed {
+                    (SidecarSkipKind::Permanent, "window already closed")
+                } else if drain_blocked {
+                    (SidecarSkipKind::Transient, "registry is draining")
+                } else if already_mounted {
+                    (SidecarSkipKind::Permanent, "already exists")
+                } else {
+                    (SidecarSkipKind::Transient, "session cap reached")
+                };
+                report.skip_record(&record, kind, reason);
+                if let Some(reservation) = name_reservation.as_mut() {
+                    reservation.release_locked(&mut reservations);
+                }
+                drop(reservations);
+                drop(sessions);
+                drop(lifecycle);
+                if !window_closed && !drain_blocked && !already_mounted {
+                    // Transient cap skip: detach without killing the live shim
+                    // so a later boot can still adopt it.
+                    let _ = session.detach_for_sidecar_restart(
+                        &meta.tenant_prefix,
+                        &self.config.workspace_root,
+                    );
+                } else {
+                    self.record_closing_sidecar(&session);
+                    session.close(CloseReason::Shutdown);
+                }
+                continue;
+            }
+            sessions.insert(id, session.clone());
+            self.apply_program_status(&session);
+            if let Some(reservation) = name_reservation.as_mut() {
+                reservation.release_locked(&mut reservations);
+            }
+            drop(reservations);
+            drop(sessions);
+            self.window_became_active(&lifecycle, &session);
+            drop(lifecycle);
+            if let Some(window_id) = window_id {
+                self.mark_window_persisted(&window_id);
+            }
+            report.restored += 1;
+        }
+        if report.restored > 0 {
+            self.notify_roster_change();
+        }
+        report
     }
 
     #[cfg(target_os = "linux")]
@@ -3268,7 +3793,7 @@ impl Registry {
                 &window_id,
                 Some(crate::windows::NativeTerminalExit {
                     session: session.id.clone(),
-                    generation: session.generation,
+                    generation: session.generation(),
                 }),
             );
         }
@@ -3296,10 +3821,10 @@ impl Registry {
                     session.window_id().as_deref() == Some(window_id)
                         && !ended.iter().any(|old| Arc::ptr_eq(old, session))
                 })
-                .max_by_key(|session| session.generation)
+                .max_by_key(|session| session.generation())
                 .map(|session| crate::windows::NativeTerminalExit {
                     session: session.id.clone(),
-                    generation: session.generation,
+                    generation: session.generation(),
                 })
         };
         let mut claim = windows.claim_native_terminal(window_id, native_window)?;
@@ -3351,7 +3876,7 @@ impl Registry {
                 })
                 .map(|current| crate::windows::NativeTerminalExit {
                     session: current.id.clone(),
-                    generation: current.generation,
+                    generation: current.generation(),
                 });
             (reaper, active)
         };
@@ -3362,7 +3887,7 @@ impl Registry {
             (reaper.active)(&window_id, Some(active));
             return;
         }
-        reaper.call(&window_id, &session.id, session.generation, source);
+        reaper.call(&window_id, &session.id, session.generation(), source);
     }
 
     fn exited_window_sessions(&self, window_id: &str) -> Vec<Arc<Session>> {
@@ -3632,7 +4157,6 @@ impl Registry {
         // settlement and publication are one uniqueness critical section.
         drop(reservations);
         drop(sessions);
-        #[cfg(target_os = "linux")]
         session.parked_changed();
         self.notify_roster_change();
         Some(settled)
@@ -3785,6 +4309,11 @@ impl Registry {
         mut opts: CreateOptions,
         flow: Option<OutputFlow>,
     ) -> Result<AttachHandle, CreateError> {
+        let _in_flight = self.begin_in_flight_spawn();
+        let start_drain_gen = self.drain_generation();
+        if self.is_drain_fenced() {
+            return Err(CreateError::Closed);
+        }
         // Clear dead-process ghosts before minting: a killed session lingers in
         // the map (its controller thread records `exit` on exit but never
         // reaps the entry), so it would hold its tab name + occupy a
@@ -3845,6 +4374,7 @@ impl Registry {
             opts,
             program,
             self.generation_counter.fetch_add(1, Ordering::Relaxed),
+            self.generation_counter.clone(),
             self.last_exit.clone(),
             self.reader_wake.clone(),
         )
@@ -3862,7 +4392,9 @@ impl Registry {
         // filled the cap (or -- astronomically -- taken the random id) while we
         // spawned. If so, reap the orphan PTY before dropping it (no Drop).
         let window_closed = self.window_closed(&lifecycle, session.window_id().as_deref());
+        let drain_blocked = self.is_drain_fenced() || self.drain_generation() != start_drain_gen;
         if window_closed
+            || drain_blocked
             || sessions.len() >= self.config.terminal.session_cap
             || sessions.contains_key(&id)
         {
@@ -3870,8 +4402,9 @@ impl Registry {
             drop(reservations);
             drop(sessions);
             drop(lifecycle);
+            self.record_closing_sidecar(&session);
             session.close(CloseReason::Shutdown);
-            return Err(if window_closed {
+            return Err(if window_closed || drain_blocked {
                 CreateError::Closed
             } else {
                 CreateError::Capped
@@ -3888,9 +4421,22 @@ impl Registry {
         drop(lifecycle);
         // Park after the insert so the park commit's host snapshot sees the
         // session; a windowed create only reports success once its fd name
-        // is durably in the restart manifest.
+        // or sidecar record is durably in the restart manifest.
         #[cfg(target_os = "linux")]
         self.park_if_windowed(&session);
+        if let Err(err) = self.commit_sidecar_session(&session) {
+            let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
+            if sessions
+                .get(&id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &session))
+            {
+                sessions.remove(&id);
+            }
+            drop(sessions);
+            self.record_closing_sidecar(&session);
+            session.close(CloseReason::Shutdown);
+            return Err(CreateError::Spawn(err));
+        }
         self.notify_roster_change();
         Ok(session.attach_resuming_with_progress(Resume::Since(Some(0)), flow))
     }
@@ -3974,6 +4520,19 @@ impl Registry {
         pane: u32,
         size: PtySize,
     ) -> Result<AttachHandle, CreateError> {
+        self.create_tmux_pane_with_input_for_test(connection, pane, size)
+            .map(|(handle, _)| handle)
+    }
+
+    /// A process-free session and a reader for the next single input write.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn create_tmux_pane_with_input_for_test(
+        &self,
+        connection: u64,
+        pane: u32,
+        size: PtySize,
+    ) -> Result<(AttachHandle, impl Fn() -> Vec<u8>), CreateError> {
         let spec = TmuxPaneSpec {
             pane: TmuxPaneRef {
                 connection: TmuxConnectionId(connection),
@@ -3985,9 +4544,13 @@ impl Registry {
             window_id: Some("stream-window".into()),
             size,
         };
-        let (sink, _commands) = std::sync::mpsc::channel();
-        self.add_tmux_pane(spec, sink)
-            .map(|session| session.attach(None))
+        let (sink, commands) = std::sync::mpsc::channel();
+        let handle = self.add_tmux_pane(spec, sink)?.attach(None);
+        let read = move || match commands.try_recv().expect("pane command").command {
+            PtyCommand::Input(bytes) => bytes,
+            _ => panic!("expected a single input write"),
+        };
+        Ok((handle, read))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -4017,7 +4580,7 @@ impl Registry {
             pane_id: Mutex::new(None),
             side: Mutex::new(None),
             tab_id: Mutex::new(None),
-            generation: 0,
+            generation: AtomicU64::new(0),
             workspace_root: PathBuf::from("/"),
             spawn_opts: CreateOptions {
                 size,
@@ -4082,8 +4645,8 @@ impl Registry {
             closed: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             fdstore_parked: Mutex::new(None),
-            #[cfg(target_os = "linux")]
-            lossy_restore: None,
+            sidecar: None,
+            lossy_restore: Mutex::new(None),
             reader_stop: ReaderStop::default(),
             #[cfg(target_os = "linux")]
             reader_wake: Arc::new(ReaderWake::new()),
@@ -4218,13 +4781,19 @@ impl Registry {
             Some(argv) if opts.command.is_none() => SpawnProgram::Exec(argv),
             _ => SpawnProgram::Shell { announce: false },
         };
+        let _in_flight = self.begin_in_flight_spawn();
+        let start_drain_gen = self.drain_generation();
         let config = self.spawn_config();
+        if self.is_drain_fenced() {
+            return Err(CreateError::Closed);
+        }
         let session = Session::spawn(
             id.to_string(),
             config,
             opts,
             program,
             self.generation_counter.fetch_add(1, Ordering::Relaxed),
+            self.generation_counter.clone(),
             self.last_exit.clone(),
             self.reader_wake.clone(),
         )
@@ -4241,6 +4810,8 @@ impl Registry {
         match sessions.get(id) {
             Some(current)
                 if Arc::ptr_eq(current, &old)
+                    && !self.is_drain_fenced()
+                    && self.drain_generation() == start_drain_gen
                     && !self.window_closed(&lifecycle, session.window_id().as_deref()) =>
             {
                 sessions.insert(id.to_string(), session.clone());
@@ -4253,14 +4824,28 @@ impl Registry {
                 // Restart transaction order: park the NEW incarnation (store +
                 // durable manifest commit) BEFORE the old entry is removed and
                 // its child killed, so no crash instant leaves the terminal
-                // absent from both the store and the manifest. The names never
-                // collide (the child pid differs). `close_for_restart` unparks
-                // the old incarnation on its way to the kill.
+                // absent from both the store and the manifest. If committing
+                // the replacement sidecar fails, roll back to the previous
+                // winner so it is never retired without a durable successor.
                 #[cfg(target_os = "linux")]
                 self.park_if_windowed(&session);
+                if let Err(err) = self.commit_sidecar_session(&session) {
+                    let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
+                    if sessions
+                        .get(id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &session))
+                    {
+                        sessions.insert(id.to_string(), old.clone());
+                    }
+                    drop(sessions);
+                    self.record_closing_sidecar(&session);
+                    session.close(CloseReason::Shutdown);
+                    return Err(CreateError::Spawn(err));
+                }
                 // Signal an in-place restart (not a close) on the old channel so
                 // an attached `/ws` reader re-attaches to the relaunched session
                 // under the same id instead of dropping the tab.
+                self.record_closing_sidecar(&old);
                 old.close_for_restart();
                 self.perform_tmux_work(&old);
                 self.notify_roster_change();
@@ -4275,6 +4860,7 @@ impl Registry {
                 drop(reservations);
                 drop(sessions);
                 drop(lifecycle);
+                self.record_closing_sidecar(&session);
                 session.close(CloseReason::Shutdown);
                 Ok(false)
             }
@@ -4421,7 +5007,10 @@ impl Registry {
             // its view (`continued`), so a change here changes that reading too.
             let resume = |session: &Session| match client_generation {
                 Some(g) if session.generation() == g => match since {
-                    Some(cursor) if cursor > 0 => Resume::Live(cursor),
+                    Some(cursor) if cursor > 0 => Resume::Live {
+                        since: cursor,
+                        generation: g,
+                    },
                     _ => Resume::Since(since),
                 },
                 // Echoed a generation that no longer matches (e.g. a restart it
@@ -4496,7 +5085,7 @@ impl Registry {
                             })
                             .map(|current| crate::windows::NativeTerminalExit {
                                 session: current.id.clone(),
-                                generation: current.generation,
+                                generation: current.generation(),
                             });
                         Some((reaper, survivor))
                     }
@@ -4526,6 +5115,19 @@ impl Registry {
         } else {
             // A windowless session gaining its first window becomes parkable.
             self.park_if_windowed(&session);
+        }
+        if session.is_sidecar() {
+            if previous.is_none() && window_id.is_some() {
+                if let Err(err) = self.commit_sidecar_session(&session) {
+                    tracing::warn!(
+                        session_id = %id,
+                        error = %err,
+                        "failed to persist sidecar manifest after binding terminal window"
+                    );
+                }
+            } else if previous != window_id {
+                session.parked_changed();
+            }
         }
         true
     }
@@ -4573,7 +5175,6 @@ impl Registry {
         // Placement rides the restart manifest; republish so a crash restore
         // does not resurrect an arbitrarily old pane placement (a Hybrid-side
         // move without a reconnect changes it too).
-        #[cfg(target_os = "linux")]
         session.parked_changed();
         true
     }
@@ -4629,7 +5230,7 @@ impl Registry {
                                 current.window_id().as_deref() == Some(&window_id)
                                     && !ended.iter().any(|old| Arc::ptr_eq(old, current))
                             })
-                            .max_by_key(|current| current.generation)
+                            .max_by_key(|current| current.generation())
                             .cloned()
                     });
                 if session.is_some() && reason == CloseReason::Explicit {
@@ -4644,6 +5245,21 @@ impl Registry {
         };
         if let Some(session) = session {
             if kill_pty {
+                if let Some(sc) = session.sidecar.as_ref() {
+                    let handle = SidecarProcessHandle {
+                        shim_pid: sc.shim_pid,
+                        shim_creation_time: sc.shim_creation_time,
+                        child_pid: session.child_pid,
+                        child_creation_time: sc.child_creation_time,
+                        retired: sc.retired.clone(),
+                    };
+                    let mut closing = self
+                        .closing_sidecars
+                        .lock()
+                        .expect("terminal closing sidecars poisoned");
+                    closing.retain(|h| !sidecar_handle_confirmed_retired(h));
+                    closing.push(handle);
+                }
                 session.close(reason);
             } else {
                 session.retire_without_kill(reason);
@@ -5286,6 +5902,31 @@ impl Registry {
             .map(|(_, session)| session)
             .collect();
         let drained = sessions.len();
+        {
+            let mut closing = self
+                .closing_sidecars
+                .lock()
+                .expect("closing sidecars poisoned");
+            closing.retain(|handle| !sidecar_handle_confirmed_retired(handle));
+            for session in &sessions {
+                if let Some(sc) = session.sidecar.as_ref() {
+                    if let Some(record) = session.sidecar_manifest_record(
+                        &sc.tenant_prefix,
+                        &self.config.workspace_root,
+                        false,
+                    ) {
+                        sc.launcher.on_session_closing(record);
+                    }
+                    closing.push(SidecarProcessHandle {
+                        shim_pid: sc.shim_pid,
+                        shim_creation_time: sc.shim_creation_time,
+                        child_pid: session.child_pid,
+                        child_creation_time: sc.child_creation_time,
+                        retired: sc.retired.clone(),
+                    });
+                }
+            }
+        }
         let (controls, panes): (Vec<_>, Vec<_>) = sessions
             .into_iter()
             .partition(|session| !session.is_tmux_pane());
@@ -5362,13 +6003,16 @@ impl Registry {
             .count()
     }
 
-    /// Child pids of every not-yet-closed session, for the drain endpoint's
-    /// bounded child-death wait.
+    /// Child pids of every not-yet-closed direct (non-sidecar) session, for the
+    /// drain endpoint's bounded child-death wait. Sidecar sessions are tracked
+    /// separately via `live_sidecar_handles` using explicit `Exit` acks
+    /// and shim retirement.
     pub fn live_child_pids(&self) -> Vec<u32> {
         let sessions = self.sessions.lock().expect("terminal registry poisoned");
         sessions
             .values()
             .filter(|session| !session.closed.load(Ordering::Relaxed))
+            .filter(|session| !session.is_sidecar())
             .filter_map(|session| session.child_pid)
             .collect()
     }
@@ -5823,25 +6467,23 @@ impl QueueSource {
     }
 }
 
-/// Which portion of a logical message a queue entry delivers. Gemini's submit
-/// chord must arrive as its OWN keypress, and live probing found no fixed
-/// sub-idle gap safe across the required input shapes. A Gemini message
-/// therefore takes a `Body` entry and a `Chord` entry that the drainer
-/// separates with a full idle gate. Everything else is one `Whole` entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MessagePart {
-    Whole,
-    Body,
-    Chord,
+#[derive(Debug, PartialEq, Eq)]
+enum QueuedSubmit {
+    Raw,
+    PlainEnter,
+    Agent(ResolvedSubmit),
 }
 
-impl MessagePart {
-    /// Whether this entry COMPLETES its logical message. Depth counts tails,
-    /// and `PromptDelivered` fires on a tagged tail's drain, so a `Body` drain
-    /// leaves its message pending.
-    fn is_tail(self) -> bool {
-        !matches!(self, Self::Body)
+impl From<Option<ResolvedSubmit>> for QueuedSubmit {
+    fn from(submit: Option<ResolvedSubmit>) -> Self {
+        submit.map_or(Self::Raw, Self::Agent)
     }
+}
+
+fn plain_enter_bytes(mut text: String) -> Vec<u8> {
+    text.truncate(text.trim_end_matches(['\r', '\n']).len());
+    text.push('\r');
+    text.into_bytes()
 }
 
 /// One entry of the per-session FIFO. Submit bytes stay unresolved until
@@ -5849,23 +6491,11 @@ impl MessagePart {
 /// framed once without embedded submit chords.
 #[derive(Debug)]
 struct QueuedMessage {
-    /// Logical message text. Empty on a `Chord` entry, which carries no text.
     data: String,
-    submit: Option<ResolvedSubmit>,
+    submit: QueuedSubmit,
     source: QueueSource,
-    /// Rich Prompt message id, on EVERY entry of the message so recall is a
-    /// pure retain-filter. `None` for `cs terminal write` pokes.
+    /// Rich Prompt message id, absent for control-socket writes.
     prompt_id: Option<String>,
-    part: MessagePart,
-}
-
-/// Message depth of a queue: the count of TAIL entries. A split Gemini message
-/// contributes exactly one tail, so this counts messages, not entries.
-fn msg_depth(queue: &VecDeque<QueuedMessage>) -> usize {
-    queue
-        .iter()
-        .filter(|message| message.part.is_tail())
-        .count()
 }
 
 /// The write-queue gate a session starts with: an empty FIFO, no recorded
@@ -5880,48 +6510,23 @@ fn fresh_queue_state() -> (Mutex<VecDeque<QueuedMessage>>, AtomicI64, AtomicBool
     )
 }
 
-/// The entries one logical message occupies, in order. A Gemini body and its
-/// bare CR are separate entries; everything else is one.
-fn message_parts(data: &str, submit: Option<&ResolvedSubmit>) -> &'static [MessagePart] {
-    match submit {
-        Some(submit) if chan_shell::splits_submit_chord(data, submit) => {
-            &[MessagePart::Body, MessagePart::Chord]
-        }
-        _ => &[MessagePart::Whole],
-    }
-}
-
-/// Append one logical message as its ordered entries, all-or-nothing at the
-/// byte and entry caps. A partial push could deliver a body whose submit chord
-/// was silently dropped. `None` leaves the queue untouched.
+/// Reject oversized messages and full queues without changing the FIFO.
 fn push_message(
     queue: &mut VecDeque<QueuedMessage>,
     data: String,
-    submit: Option<ResolvedSubmit>,
+    submit: QueuedSubmit,
     source: QueueSource,
     prompt_id: Option<String>,
 ) -> Option<()> {
-    if data.len() > MAX_TERMINAL_WRITE_BYTES {
+    if data.len() > MAX_TERMINAL_WRITE_BYTES || queue.len() >= WRITE_QUEUE_CAP {
         return None;
     }
-    let parts = message_parts(&data, submit.as_ref());
-    if queue.len() + parts.len() > WRITE_QUEUE_CAP {
-        return None;
-    }
-    let mut text = Some(data);
-    for part in parts {
-        queue.push_back(QueuedMessage {
-            // A chord entry carries no text; the body entry owns it.
-            data: match part {
-                MessagePart::Chord => String::new(),
-                _ => text.take().unwrap_or_default(),
-            },
-            submit: submit.clone(),
-            source,
-            prompt_id: prompt_id.clone(),
-            part: *part,
-        });
-    }
+    queue.push_back(QueuedMessage {
+        data,
+        submit,
+        source,
+        prompt_id,
+    });
     Some(())
 }
 
@@ -5930,8 +6535,6 @@ enum BatchStopReason {
     End,
     RichPrompt,
     NoSubmit,
-    SplitWrite,
-    UnbatchableAgent,
     Override,
     DifferentSubmit,
     ByteCeiling,
@@ -5943,8 +6546,6 @@ impl BatchStopReason {
             Self::End => "end",
             Self::RichPrompt => "rich_prompt",
             Self::NoSubmit => "no_submit",
-            Self::SplitWrite => "split_write",
-            Self::UnbatchableAgent => "unbatchable_agent",
             Self::Override => "override",
             Self::DifferentSubmit => "different_submit",
             Self::ByteCeiling => "byte_ceiling",
@@ -5962,18 +6563,13 @@ fn batch_boundary(message: &QueuedMessage) -> Option<BatchStopReason> {
     if message.source != QueueSource::CsWrite {
         return Some(BatchStopReason::RichPrompt);
     }
-    if message.part != MessagePart::Whole {
-        return Some(BatchStopReason::SplitWrite);
-    }
-    let Some(submit) = message.submit.as_ref() else {
+    let QueuedSubmit::Agent(submit) = &message.submit else {
         return Some(BatchStopReason::NoSubmit);
     };
     if submit.source == chan_shell::SubmitTemplateSource::Override {
         return Some(BatchStopReason::Override);
     }
-    if !submit.is_batchable() {
-        return Some(BatchStopReason::UnbatchableAgent);
-    }
+    debug_assert!(submit.is_batchable());
     None
 }
 
@@ -5995,7 +6591,6 @@ fn select_batch_prefix(queue: &VecDeque<QueuedMessage>, max_bytes: usize) -> Bat
         return BatchSelection { count: 1, stop };
     }
 
-    let head_submit = head.submit.as_ref().expect("batchable head has submit");
     let mut content = framed_content_len(head);
     let mut count = 1;
     let mut stop = BatchStopReason::End;
@@ -6004,7 +6599,7 @@ fn select_batch_prefix(queue: &VecDeque<QueuedMessage>, max_bytes: usize) -> Bat
             stop = reason;
             break;
         }
-        if message.submit.as_ref() != Some(head_submit) {
+        if message.submit != head.submit {
             stop = BatchStopReason::DifferentSubmit;
             break;
         }
@@ -6114,6 +6709,9 @@ struct SessionOutput {
     program_dirty: bool,
     program_ended: bool,
     replies: program_status_query::ReplySlots,
+    /// Raw sidecar PTY cursor committed atomically alongside `ring`, `status`,
+    /// and VT modes under the `self.output` lock.
+    pty_seq_committed: u64,
 }
 
 impl SessionOutput {
@@ -6128,6 +6726,7 @@ impl SessionOutput {
             program_dirty: true,
             program_ended: false,
             replies: program_status_query::ReplySlots::default(),
+            pty_seq_committed: 0,
         }
     }
 }
@@ -6166,12 +6765,11 @@ struct Session {
     /// ring/`seq` reset, so a client compares it before trusting a `since` cursor.
     /// A restore that may end behind the previous process bumps it too, and
     /// keeps the old one in [`Session::lossy_restore`].
-    generation: u64,
+    generation: AtomicU64,
     /// Set when this session was restored from a source that may end behind
     /// the process that parked it, so that process's client cursors past the
     /// restored `seq` name bytes this process never had.
-    #[cfg(target_os = "linux")]
-    lossy_restore: Option<LossyRestore>,
+    lossy_restore: Mutex<Option<LossyRestore>>,
     workspace_root: PathBuf,
     spawn_opts: CreateOptions,
     /// The argv an exec session runs, kept beside `spawn_opts` (whose
@@ -6289,6 +6887,8 @@ struct Session {
     /// snapshot); never invoke the parker while holding this lock.
     #[cfg(target_os = "linux")]
     fdstore_parked: Mutex<Option<ParkedFd>>,
+    /// Sidecar handle when this PTY runs inside a detached `chan __pty-shim`.
+    sidecar: Option<SidecarSessionState>,
     /// Tracks reader completion for exit, and on Linux for a restart seal.
     reader_stop: ReaderStop,
     /// The registry's stop descriptor, which this session's reader polls.
@@ -6313,23 +6913,27 @@ impl Session {
             .clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         id: String,
         spawn_config: SessionSpawnConfig,
         opts: CreateOptions,
         program: SpawnProgram,
         generation: u64,
+        generation_counter: Arc<AtomicU64>,
         registry_last_exit: Arc<Mutex<Option<TerminalExit>>>,
         // Only a Linux reader polls the registry's stop descriptor.
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] reader_wake: Arc<ReaderWake>,
     ) -> anyhow::Result<Arc<Self>> {
-        let SessionSpawnConfig { config, library_id } = spawn_config;
+        let SessionSpawnConfig {
+            config,
+            library_id,
+            sidecar,
+        } = spawn_config;
         #[cfg(test)]
         if opts.env.contains_key("CHAN_TEST_FAIL_TERMINAL_SPAWN") {
             anyhow::bail!("injected terminal spawn failure");
         }
-        let pty_system = native_pty_system();
-        let pair = openpty_absorbing_transient_refusal(&*pty_system, opts.size)?;
         // Resolve the shell for this spawn: the profile the caller asked for,
         // else the configured default, else `None` -- which keeps the built-in
         // resolution, so a client that never names a profile gets the default
@@ -6510,6 +7114,190 @@ impl Session {
         chan_env.set("CHAN_WORKSPACE_NAME", workspace_name);
         chan_env.apply(&mut cmd);
 
+        if let Some((tenant_prefix, launcher)) = sidecar {
+            let argv: Vec<String> = cmd
+                .get_argv()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let mut env: BTreeMap<String, String> = cmd
+                .iter_full_env_as_str()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            // Never leak devserver secrets into user PTYs unless the caller
+            // explicitly placed them in per-session `opts.env`.
+            for secret in ["CHAN_TUNNEL_TOKEN", "CHAN_DEVSERVER_TOKEN"] {
+                if !opts.env.contains_key(secret) {
+                    env.remove(secret);
+                }
+            }
+            let initial_meta = ParkedSessionMeta {
+                tenant_prefix: tenant_prefix.clone(),
+                session_id: id.clone(),
+                tab_name: spawn_name.clone(),
+                tab_group: Some(spawn_group.clone()),
+                spawn_name: spawn_name.clone(),
+                spawn_group: Some(spawn_group.clone()),
+                window_id: window_id.clone(),
+                pane_id: None,
+                side: None,
+                tab_id: None,
+                cwd: Some(cwd.clone()),
+                command: opts.command.clone(),
+                env: opts.env.clone(),
+                profile: opts.profile.clone(),
+                mcp_env: opts.mcp_env,
+                child_pid: None,
+                size: opts.size.into(),
+                pty_seq: 0,
+                ring_seq: 0,
+                generation,
+                alt_screen: false,
+                private_modes: Vec::new(),
+                program_status: None,
+                displayed_replay_b64: String::new(),
+                sealed: false,
+            };
+            let initial_meta_json = serde_json::to_string(&initial_meta).unwrap_or_default();
+            let conn = launcher.spawn_and_attach(SidecarSpawnRequest {
+                tenant_id: tenant_prefix.clone(),
+                session_id: id.clone(),
+                argv,
+                cwd: cwd.clone(),
+                env,
+                size: opts.size,
+                ring_bytes: config.terminal.ring_bytes,
+                initial_meta_json,
+            })?;
+            let (command_tx, command_rx) = std::sync::mpsc::channel::<PtyCommand>();
+            let (output_tx, _) = broadcast::channel::<SessionEvent>(BROADCAST_CAP);
+            let (write_queue, last_deliver_at, awaiting_gen) = fresh_queue_state();
+            let sidecar_cmd_tx = conn.cmd_tx;
+            let sidecar_ctrl_tx = conn.ctrl_tx.clone();
+            let sidecar_event_rx = conn.event_rx;
+            let sidecar_state = SidecarSessionState {
+                tenant_prefix,
+                incarnation: conn.incarnation,
+                endpoint: conn.endpoint,
+                shim_pid: conn.shim_pid,
+                shim_creation_time: conn.shim_creation_time,
+                child_creation_time: conn.child_creation_time,
+                committed_at_ms: now_unix_millis().max(0) as u64,
+                pty_seq: AtomicU64::new(conn.initial_pty_seq),
+                cached_fg_pgrp: AtomicU32::new(conn.initial_fg_pgrp.unwrap_or(0)),
+                cached_echo: AtomicBool::new(conn.initial_echo.unwrap_or(false)),
+                detached: AtomicBool::new(false),
+                retired: conn.retired,
+                ctrl_tx: conn.ctrl_tx,
+                launcher,
+                reader_stopped: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            };
+            let session = Arc::new(Self {
+                id,
+                live_metadata: Mutex::new(LiveTerminalMetadata {
+                    name: spawn_name.clone(),
+                    group: spawn_group.clone(),
+                }),
+                spawn_name,
+                spawn_group: Some(spawn_group),
+                window_id: Mutex::new(window_id),
+                pane_id: Mutex::new(None),
+                side: Mutex::new(None),
+                tab_id: Mutex::new(None),
+                generation: AtomicU64::new(generation),
+                workspace_root: config.workspace_root.clone(),
+                #[cfg(unix)]
+                master_fd: None,
+                spawn_opts: CreateOptions {
+                    size: opts.size,
+                    tab_name: None,
+                    tab_group: None,
+                    window_id: None,
+                    mcp_env: opts.mcp_env,
+                    cwd: Some(cwd),
+                    command: opts.command,
+                    env: opts.env,
+                    profile: opts.profile,
+                },
+                exec_argv,
+                tmux_pane: None,
+                tmux_name: Mutex::new(None),
+                tmux_control_window: Mutex::new(None),
+                child_pid: conn.child_pid,
+                #[cfg(target_os = "linux")]
+                child_start_time: None,
+                command_tx: CommandSink::Pty(command_tx),
+                output_tx,
+                lifecycle_tx: watch::channel(None).0,
+                pacing: Pacing::new(config.terminal.ring_bytes, 0),
+                output: Mutex::new(SessionOutput::new(
+                    RingBuffer::new(config.terminal.ring_bytes),
+                    config.terminal.program_status,
+                )),
+                program_refresh: OnceLock::new(),
+                last_activity: AtomicI64::new(now_unix_secs() as i64),
+                last_output_at: AtomicI64::new(now_unix_millis()),
+                visible_scan: Mutex::new(VisibleScan::default()),
+                tmux: Mutex::new(tmux_gate::TmuxGate::new(
+                    config.terminal.tmux.clone(),
+                    config.terminal.scrollback_mb,
+                )),
+                #[cfg(unix)]
+                tmux_foreground_group: std::sync::atomic::AtomicU32::new(0),
+                tmux_work: Mutex::new(VecDeque::new()),
+                #[cfg(test)]
+                tmux_foreground: Mutex::new(None),
+                write_queue,
+                last_deliver_at,
+                awaiting_gen,
+                attach_count: AtomicUsize::new(0),
+                detached_at: AtomicI64::new(now_unix_secs() as i64),
+                winsize: Mutex::new(conn.size),
+                requested_size: Mutex::new(RequestedSize {
+                    size: conn.size,
+                    client_sized: false,
+                }),
+                focus_epoch: AtomicU64::new(0),
+                bytes_since_focus: AtomicU64::new(0),
+                in_alt_screen: AtomicBool::new(false),
+                output_tail: Mutex::new(OpenSequence::None),
+                private_modes: Mutex::new(BTreeSet::new()),
+                dsr_query_at: AtomicI64::new(0),
+                reply_forwarded_at: AtomicI64::new(0),
+                dsr_tail: Mutex::new(Vec::new()),
+                broadcast: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                #[cfg(target_os = "linux")]
+                fdstore_parked: Mutex::new(None),
+                sidecar: Some(sidecar_state),
+                lossy_restore: Mutex::new(None),
+                reader_stop: ReaderStop::default(),
+                #[cfg(target_os = "linux")]
+                reader_wake,
+                exit: Mutex::new(None),
+                ended: ChildEnded::default(),
+            });
+            session.seed_program();
+            if announce {
+                if let Some(command) = session.spawn_opts.command.as_deref() {
+                    session.record_output(format!("{command}\r\n").as_bytes());
+                }
+            }
+            Self::spawn_sidecar_loops(
+                session.clone(),
+                sidecar_event_rx,
+                command_rx,
+                sidecar_cmd_tx,
+                sidecar_ctrl_tx,
+                generation_counter,
+                registry_last_exit,
+                true,
+            )?;
+            return Ok(session);
+        }
+
+        let pty_system = native_pty_system();
+        let pair = openpty_absorbing_transient_refusal(&*pty_system, opts.size)?;
         let mut child = pair.slave.spawn_command(cmd)?;
         let child_pid = child.process_id();
         // The owning child has not reached a controller that can reap it.
@@ -6539,7 +7327,7 @@ impl Session {
             pane_id: Mutex::new(None),
             side: Mutex::new(None),
             tab_id: Mutex::new(None),
-            generation,
+            generation: AtomicU64::new(generation),
             workspace_root: config.workspace_root.clone(),
             #[cfg(unix)]
             master_fd,
@@ -6608,8 +7396,8 @@ impl Session {
             closed: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             fdstore_parked: Mutex::new(None),
-            #[cfg(target_os = "linux")]
-            lossy_restore: None,
+            sidecar: None,
+            lossy_restore: Mutex::new(None),
             reader_stop: ReaderStop::default(),
             #[cfg(target_os = "linux")]
             reader_wake,
@@ -6733,6 +7521,7 @@ impl Session {
                                     terminate_child(child.as_mut());
                                     return;
                                 }
+                                PtyCommand::SidecarReaderEnded { .. } => {}
                             }
                         }
 
@@ -6781,13 +7570,972 @@ impl Session {
     /// the file can be exact.
     #[cfg(target_os = "linux")]
     fn fdstore_manifest_committed(&self, generation: u64) {
-        if self.lossy_restore.is_some() && generation == self.generation {
+        let is_lossy = self
+            .lossy_restore
+            .lock()
+            .expect("terminal lossy restore poisoned")
+            .is_some();
+        if is_lossy && generation == self.generation() {
             self.output
                 .lock()
                 .expect("terminal ring poisoned")
                 .ring
                 .clear_stop_mark();
         }
+    }
+
+    fn is_sidecar(&self) -> bool {
+        self.sidecar.is_some()
+    }
+
+    fn sidecar_manifest_record(
+        &self,
+        tenant_prefix: &str,
+        root: &std::path::Path,
+        seal: bool,
+    ) -> Option<SidecarSessionRecord> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.sidecar_manifest_record_inner(tenant_prefix, root, seal)
+    }
+
+    /// Snapshot the sidecar's raw cursor, displayed ring cursor/tail, program
+    /// status, generation, and VT modes under ONE serialized `self.output` lock
+    /// boundary so a checkpoint can never pair a later `pty_seq` with an
+    /// earlier displayed ring tail.
+    fn sidecar_manifest_record_inner(
+        &self,
+        tenant_prefix: &str,
+        root: &std::path::Path,
+        seal: bool,
+    ) -> Option<SidecarSessionRecord> {
+        let sc = self.sidecar.as_ref()?;
+        let size = *self.winsize.lock().expect("terminal winsize poisoned");
+        let live_metadata = self.live_metadata();
+        let (pty_seq, ring_seq, replay, program_status, generation, alt_screen, private_modes) = {
+            let mut output = self.output.lock().expect("terminal output poisoned");
+            if seal {
+                output.status.seal();
+            }
+            let status = output.status.stored();
+            let ring_seq = output.ring.end_seq();
+            let chunks = output.ring.snapshot_since(None).0;
+            let pty_seq = output.pty_seq_committed;
+            let generation = self.generation.load(Ordering::Acquire);
+            let alt_screen = self.in_alt_screen.load(Ordering::Acquire);
+            let private_modes: Vec<u16> = self
+                .private_modes
+                .lock()
+                .expect("terminal private modes poisoned")
+                .iter()
+                .copied()
+                .collect();
+            let replay_all = chunks.concat();
+            let replay = if replay_all.len() <= FDSTORE_REPLAY_BYTES {
+                replay_all
+            } else {
+                replay_all[replay_all.len() - FDSTORE_REPLAY_BYTES..].to_vec()
+            };
+            (
+                pty_seq,
+                ring_seq,
+                replay,
+                status,
+                generation,
+                alt_screen,
+                private_modes,
+            )
+        };
+        let cwd = self
+            .child_pid
+            .and_then(process_cwd)
+            .filter(|cwd| path_inside_root(cwd, root))
+            .or_else(|| self.spawn_opts.cwd.clone());
+        let displayed_replay_b64 = if replay.is_empty() {
+            String::new()
+        } else {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&replay)
+        };
+        let meta = ParkedSessionMeta {
+            tenant_prefix: tenant_prefix.to_string(),
+            session_id: self.id.clone(),
+            tab_name: live_metadata.name,
+            tab_group: Some(live_metadata.group),
+            spawn_name: self.spawn_name.clone(),
+            spawn_group: self.spawn_group.clone(),
+            window_id: self.window_id(),
+            pane_id: self.pane_id(),
+            side: self.side(),
+            tab_id: self.tab_id(),
+            cwd,
+            command: self.spawn_opts.command.clone(),
+            env: self.spawn_opts.env.clone(),
+            profile: self.spawn_opts.profile.clone(),
+            mcp_env: self.spawn_opts.mcp_env,
+            child_pid: self.child_pid,
+            size: size.into(),
+            pty_seq,
+            ring_seq,
+            generation,
+            alt_screen,
+            private_modes,
+            program_status: Some(program_status),
+            displayed_replay_b64,
+            sealed: seal,
+        };
+        Some(SidecarSessionRecord {
+            incarnation: sc.incarnation.clone(),
+            endpoint: sc.endpoint.clone(),
+            shim_pid: sc.shim_pid,
+            shim_creation_time: sc.shim_creation_time,
+            child_creation_time: sc.child_creation_time,
+            committed_at_ms: sc.committed_at_ms,
+            meta,
+        })
+    }
+
+    fn push_sidecar_meta(&self, meta: &ParkedSessionMeta) {
+        let Some(sc) = self.sidecar.as_ref() else {
+            return;
+        };
+        // Keep shim metadata compact (omit displayed replay tail so Hello stays
+        // well below MAX_META_JSON_BYTES).
+        let mut compact = meta.clone();
+        compact.displayed_replay_b64.clear();
+        if let Ok(json) = serde_json::to_string(&compact) {
+            if json.len() <= sidecar_proto::MAX_META_JSON_BYTES {
+                let _ = sc.ctrl_tx.send(SidecarControl::UpdateMeta(json));
+            }
+        }
+    }
+
+    fn detach_for_sidecar_restart(
+        &self,
+        tenant_prefix: &str,
+        root: &std::path::Path,
+    ) -> Option<SidecarSessionRecord> {
+        let sc = self.sidecar.as_ref()?;
+        if let Some(pre) = self.sidecar_manifest_record(tenant_prefix, root, false) {
+            self.push_sidecar_meta(&pre.meta);
+        }
+        // Release any pacing wait so `chan-sidecar-reader` can finish draining
+        // events already received prior to DetachAck.
+        self.pacing.bypass();
+        sc.detached.store(true, Ordering::Release);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let detach_acked = sc.ctrl_tx.send(SidecarControl::Detach(ack_tx)).is_ok()
+            && matches!(ack_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+
+        // Reader-side detach barrier: wait bounded for `chan-sidecar-reader`
+        // to apply every buffered Output chunk received before DetachAck, THEN
+        // snapshot the sealed manifest record at one atomic output boundary.
+        let reader_drained = {
+            let (lock, cv) = &*sc.reader_stopped;
+            let mut stopped = lock.lock().expect("reader stopped mutex poisoned");
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while !*stopped {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (g, _) = cv
+                    .wait_timeout(stopped, remaining)
+                    .expect("reader stopped condvar poisoned");
+                stopped = g;
+            }
+            *stopped
+        };
+
+        let sealed = detach_acked && reader_drained;
+        let record = self.sidecar_manifest_record_inner(tenant_prefix, root, sealed);
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.pacing.bypass();
+            self.output
+                .lock()
+                .expect("terminal output poisoned")
+                .end_program();
+            self.broadcast(SessionEvent::Closed(CloseReason::Parked));
+        }
+        record
+    }
+
+    fn from_sidecar_import(
+        config: RegistryConfig,
+        import: SidecarSessionImport,
+        launcher: Arc<dyn SidecarLauncher>,
+        registry_last_exit: Arc<Mutex<Option<TerminalExit>>>,
+        generation_counter: Arc<AtomicU64>,
+        mut next_generation: impl FnMut() -> u64,
+    ) -> anyhow::Result<Arc<Self>> {
+        use base64::Engine as _;
+        let SidecarSessionImport {
+            record,
+            connection,
+            hello,
+            sealed_manifest,
+        } = import;
+        let meta = record.meta;
+        let displayed_replay = if meta.displayed_replay_b64.is_empty() {
+            Vec::new()
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(&meta.displayed_replay_b64)
+                .unwrap_or_default()
+        };
+        let ring = RingBuffer::new_with_replay(
+            config.terminal.ring_bytes,
+            meta.ring_seq,
+            &displayed_replay,
+            meta.alt_screen,
+        );
+        let fully_sealed = sealed_manifest && meta.sealed;
+        let open_sequence = if fully_sealed {
+            ring.open_sequence()
+        } else {
+            OpenSequence::None
+        };
+        let mut output = SessionOutput::new(ring, config.terminal.program_status);
+        output.pty_seq_committed = meta.pty_seq;
+        if fully_sealed && config.terminal.program_status {
+            if let Some(stored) = meta.program_status {
+                output.status = ProgramStatus::restored(stored);
+            }
+        }
+        let size = PtySize {
+            rows: hello.body.rows.max(1),
+            cols: hello.body.cols.max(1),
+            pixel_width: hello.body.px_w,
+            pixel_height: hello.body.px_h,
+        };
+        let cwd = meta
+            .cwd
+            .clone()
+            .unwrap_or_else(|| config.workspace_root.clone());
+        let (command_tx, command_rx) = std::sync::mpsc::channel::<PtyCommand>();
+        let (output_tx, _) = broadcast::channel::<SessionEvent>(BROADCAST_CAP);
+        let (write_queue, last_deliver_at, awaiting_gen) = fresh_queue_state();
+        let sidecar_cmd_tx = connection.cmd_tx;
+        let sidecar_ctrl_tx = connection.ctrl_tx.clone();
+        let mut sidecar_event_rx = connection.event_rx;
+        let sidecar_state = SidecarSessionState {
+            tenant_prefix: meta.tenant_prefix.clone(),
+            incarnation: connection.incarnation,
+            endpoint: connection.endpoint,
+            shim_pid: connection.shim_pid,
+            shim_creation_time: connection.shim_creation_time,
+            child_creation_time: connection.child_creation_time,
+            committed_at_ms: record.committed_at_ms,
+            pty_seq: AtomicU64::new(meta.pty_seq),
+            cached_fg_pgrp: AtomicU32::new(hello.body.fg_pgrp.unwrap_or(0)),
+            cached_echo: AtomicBool::new(hello.body.echo.unwrap_or(false)),
+            detached: AtomicBool::new(false),
+            retired: connection.retired,
+            ctrl_tx: connection.ctrl_tx,
+            launcher,
+            reader_stopped: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        };
+        let initial_modes: BTreeSet<u16> = meta
+            .private_modes
+            .iter()
+            .copied()
+            .filter(|mode| TRACKED_PRIVATE_MODES.contains(mode))
+            .collect();
+        let session = Arc::new(Self {
+            id: meta.session_id.clone(),
+            live_metadata: Mutex::new(LiveTerminalMetadata {
+                name: meta.tab_name.clone(),
+                group: meta
+                    .tab_group
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_TERMINAL_GROUP.to_string()),
+            }),
+            spawn_name: meta.spawn_name.clone(),
+            spawn_group: meta.spawn_group.clone(),
+            window_id: Mutex::new(meta.window_id.clone()),
+            pane_id: Mutex::new(meta.pane_id.clone()),
+            side: Mutex::new(meta.side),
+            tab_id: Mutex::new(meta.tab_id.clone()),
+            generation: AtomicU64::new(meta.generation),
+            workspace_root: config.workspace_root.clone(),
+            spawn_opts: CreateOptions {
+                size,
+                tab_name: None,
+                tab_group: None,
+                window_id: None,
+                mcp_env: meta.mcp_env,
+                cwd: Some(cwd),
+                command: meta.command.clone(),
+                env: meta.env.clone(),
+                profile: meta.profile.clone(),
+            },
+            exec_argv: None,
+            tmux_pane: None,
+            tmux_name: Mutex::new(None),
+            tmux_control_window: Mutex::new(None),
+            child_pid: hello.body.child_pid.or(meta.child_pid),
+            #[cfg(target_os = "linux")]
+            child_start_time: None,
+            #[cfg(unix)]
+            master_fd: None,
+            command_tx: CommandSink::Pty(command_tx),
+            output_tx,
+            lifecycle_tx: watch::channel(None).0,
+            pacing: Pacing::new(config.terminal.ring_bytes, output.ring.end_seq()),
+            output: Mutex::new(output),
+            program_refresh: OnceLock::new(),
+            last_activity: AtomicI64::new(now_unix_secs() as i64),
+            last_output_at: AtomicI64::new(now_unix_millis()),
+            visible_scan: Mutex::new(VisibleScan::default()),
+            tmux: Mutex::new(tmux_gate::TmuxGate::new(
+                config.terminal.tmux.clone(),
+                config.terminal.scrollback_mb,
+            )),
+            #[cfg(unix)]
+            tmux_foreground_group: std::sync::atomic::AtomicU32::new(0),
+            tmux_work: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            tmux_foreground: Mutex::new(None),
+            write_queue,
+            last_deliver_at,
+            awaiting_gen,
+            attach_count: AtomicUsize::new(0),
+            detached_at: AtomicI64::new(now_unix_secs() as i64),
+            winsize: Mutex::new(size),
+            requested_size: Mutex::new(RequestedSize {
+                size,
+                client_sized: true,
+            }),
+            focus_epoch: AtomicU64::new(0),
+            bytes_since_focus: AtomicU64::new(0),
+            in_alt_screen: AtomicBool::new(meta.alt_screen),
+            output_tail: Mutex::new(open_sequence),
+            private_modes: Mutex::new(initial_modes),
+            dsr_query_at: AtomicI64::new(0),
+            reply_forwarded_at: AtomicI64::new(0),
+            dsr_tail: Mutex::new(Vec::new()),
+            broadcast: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            fdstore_parked: Mutex::new(None),
+            sidecar: Some(sidecar_state),
+            lossy_restore: Mutex::new(None),
+            reader_stop: ReaderStop::default(),
+            #[cfg(target_os = "linux")]
+            reader_wake: Arc::new(ReaderWake::new()),
+            exit: Mutex::new(None),
+            ended: ChildEnded::default(),
+        });
+        session.seed_program();
+
+        // Drain the bounded initial Replay stream up to ReplayEnd before
+        // publishing the restored session so the first WebSocket attach sees
+        // downtime output, accurate VT modes, and any bumped lossy generation.
+        let mut replay_done = false;
+        let replay_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !replay_done {
+            let ev = match sidecar_event_rx.try_recv() {
+                Ok(ev) => ev,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= replay_deadline {
+                        anyhow::bail!("timed out waiting for sidecar ReplayEnd");
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    anyhow::bail!("sidecar channel closed before ReplayEnd");
+                }
+            };
+            match ev {
+                SidecarEvent::ReplayChunk {
+                    pty_seq_start,
+                    bytes,
+                } => {
+                    let end_seq = pty_seq_start.saturating_add(bytes.len() as u64);
+                    session.record_output_with_sidecar_seq(&bytes, Some(end_seq), true);
+                }
+                SidecarEvent::ReplayEnd {
+                    pty_seq_end,
+                    lossy,
+                    alt_screen,
+                    private_modes,
+                    vt_tail,
+                } => {
+                    let behind = lossy || !fully_sealed;
+                    {
+                        let mut output = session.output.lock().expect("terminal output poisoned");
+                        output.pty_seq_committed = pty_seq_end;
+                        if let Some(sc) = session.sidecar.as_ref() {
+                            sc.pty_seq.store(pty_seq_end, Ordering::Release);
+                        }
+                        if behind {
+                            let minted = next_generation();
+                            let restored_seq = output.ring.end_seq();
+                            session.generation.store(minted, Ordering::Release);
+                            *session
+                                .lossy_restore
+                                .lock()
+                                .expect("terminal lossy restore poisoned") = Some(LossyRestore {
+                                generation: meta.generation,
+                                seq: restored_seq,
+                            });
+                            session.in_alt_screen.store(alt_screen, Ordering::Release);
+                            *session
+                                .private_modes
+                                .lock()
+                                .expect("terminal private modes poisoned") = private_modes
+                                .into_iter()
+                                .filter(|mode| TRACKED_PRIVATE_MODES.contains(mode))
+                                .collect();
+                            *session
+                                .output_tail
+                                .lock()
+                                .expect("terminal output tail poisoned") =
+                                OpenSequence::from_pending_bytes(&vt_tail);
+                        }
+                    }
+                    if behind {
+                        let _ = sidecar_cmd_tx.try_send(SidecarCommand::Redraw);
+                    }
+                    replay_done = true;
+                }
+                SidecarEvent::PtyMeta { fg_pgrp, echo } => {
+                    session.apply_sidecar_pty_meta(fg_pgrp, echo);
+                }
+                SidecarEvent::Exit(exit) => {
+                    session.record_sidecar_exit(exit, &registry_last_exit);
+                    replay_done = true;
+                }
+                SidecarEvent::Disconnected(reason) => {
+                    anyhow::bail!("sidecar disconnected during replay: {reason}");
+                }
+                _ => {}
+            }
+        }
+
+        Self::spawn_sidecar_loops(
+            session.clone(),
+            sidecar_event_rx,
+            command_rx,
+            sidecar_cmd_tx,
+            sidecar_ctrl_tx,
+            generation_counter,
+            registry_last_exit,
+            false,
+        )?;
+        Ok(session)
+    }
+
+    fn apply_sidecar_pty_meta(&self, fg_pgrp: Option<u32>, echo: Option<bool>) {
+        if let Some(sc) = self.sidecar.as_ref() {
+            if let Some(group) = fg_pgrp {
+                let prev = sc.cached_fg_pgrp.swap(group, Ordering::Relaxed);
+                if prev != group {
+                    self.request_program_refresh();
+                }
+            } else {
+                let prev = sc.cached_fg_pgrp.swap(0, Ordering::Relaxed);
+                if prev != 0 {
+                    self.request_program_refresh();
+                }
+            }
+            if let Some(echo) = echo {
+                sc.cached_echo.store(echo, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_sidecar_exit(
+        &self,
+        exit: sidecar_proto::ShimExit,
+        registry_last_exit: &Arc<Mutex<Option<TerminalExit>>>,
+    ) {
+        let terminal_exit = if let Some(signal) = exit.signal_name {
+            TerminalExit::Signal { signal }
+        } else if let Some(signal) = exit.signal {
+            TerminalExit::Signal {
+                signal: signal.to_string(),
+            }
+        } else if let Some(code) = exit.code {
+            TerminalExit::Code { code: code as u32 }
+        } else {
+            TerminalExit::Unknown
+        };
+        self.record_terminal_exit(terminal_exit, registry_last_exit);
+    }
+
+    /// Wait boundedly until both the shim process and child process (when
+    /// tracked by PID) are confirmed exited by the OS. Returns `true` only
+    /// when process retirement is confirmed so `on_session_closed` never
+    /// erases a still-running shim from the manifest.
+    fn wait_sidecar_process_retired(&self, timeout: Duration) -> bool {
+        let Some(sc) = self.sidecar.as_ref() else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let shim_gone = if sc.shim_pid == 0 {
+                true
+            } else {
+                chan_workspace::daemon_lock::process_exit_confirmed(
+                    sc.shim_pid,
+                    sc.shim_creation_time,
+                )
+            };
+            let child_gone = self.child_pid.is_none_or(|pid| {
+                chan_workspace::daemon_lock::process_exit_confirmed(pid, sc.child_creation_time)
+            });
+            if shim_gone && child_gone {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn apply_sidecar_live_loss(
+        &self,
+        pty_seq_end: u64,
+        alt_screen: Option<bool>,
+        private_modes: Option<Vec<u16>>,
+        vt_tail: Option<&[u8]>,
+        generation_counter: &AtomicU64,
+    ) {
+        {
+            let mut output = self.output.lock().expect("terminal output poisoned");
+            output.pty_seq_committed = pty_seq_end;
+            if let Some(sc) = self.sidecar.as_ref() {
+                sc.pty_seq.store(pty_seq_end, Ordering::Release);
+            }
+            let old_gen = self.generation.load(Ordering::Acquire);
+            let minted = mint_lossy_generation(old_gen);
+            generation_counter.fetch_max(minted.saturating_add(1), Ordering::Relaxed);
+            let restored_seq = output.ring.end_seq();
+            self.generation.store(minted, Ordering::Release);
+            *self
+                .lossy_restore
+                .lock()
+                .expect("terminal lossy restore poisoned") = Some(LossyRestore {
+                generation: old_gen,
+                seq: restored_seq,
+            });
+            if let Some(alt) = alt_screen {
+                self.in_alt_screen.store(alt, Ordering::Release);
+            }
+            if let Some(modes) = private_modes {
+                *self
+                    .private_modes
+                    .lock()
+                    .expect("terminal private modes poisoned") = modes
+                    .into_iter()
+                    .filter(|mode| TRACKED_PRIVATE_MODES.contains(mode))
+                    .collect();
+            }
+            if let Some(tail) = vt_tail {
+                *self
+                    .output_tail
+                    .lock()
+                    .expect("terminal output tail poisoned") =
+                    OpenSequence::from_pending_bytes(tail);
+            }
+        }
+        if let Some(sc) = self.sidecar.as_ref() {
+            sc.launcher.on_session_metadata_changed(&sc.incarnation);
+        }
+        self.broadcast(SessionEvent::Resync);
+        self.command_tx.send(PtyCommand::Redraw);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_sidecar_loops(
+        session: Arc<Self>,
+        mut event_rx: tokio::sync::mpsc::Receiver<SidecarEvent>,
+        command_rx: std::sync::mpsc::Receiver<PtyCommand>,
+        cmd_tx: tokio::sync::mpsc::Sender<SidecarCommand>,
+        ctrl_tx: tokio::sync::mpsc::UnboundedSender<SidecarControl>,
+        generation_counter: Arc<AtomicU64>,
+        registry_last_exit: Arc<Mutex<Option<TerminalExit>>>,
+        fresh_spawn: bool,
+    ) -> anyhow::Result<()> {
+        {
+            let session = session.clone();
+            let registry_last_exit = registry_last_exit.clone();
+            let generation_counter = generation_counter.clone();
+            std::thread::Builder::new()
+                .name("chan-sidecar-reader".into())
+                .spawn(move || {
+                    struct SignalReaderStopped {
+                        session: Arc<Session>,
+                        retired: bool,
+                    }
+                    impl Drop for SignalReaderStopped {
+                        fn drop(&mut self) {
+                            if let Some(sc) = self.session.sidecar.as_ref() {
+                                let (lock, cv) = &*sc.reader_stopped;
+                                *lock.lock().expect("reader stopped mutex poisoned") = true;
+                                cv.notify_all();
+                            }
+                            // Terminate `chan-sidecar-controller` cleanly on
+                            // reader exit/EOF so no ghost controller holds
+                            // `Arc<Session>` or its own command sender.
+                            self.session
+                                .command_tx
+                                .send(PtyCommand::SidecarReaderEnded {
+                                    retired: self.retired,
+                                });
+                        }
+                    }
+                    let mut stopped_guard = SignalReaderStopped {
+                        session: session.clone(),
+                        retired: false,
+                    };
+                    let on_wait = || {
+                        #[cfg(any(test, feature = "test-util"))]
+                        fire_attach_seam(&session.id, AttachSeam::ReaderWaitingForProgress);
+                    };
+
+                    let mut saw_terminal = false;
+                    while let Some(event) = event_rx.blocking_recv() {
+                        match event {
+                            SidecarEvent::ReplayChunk {
+                                pty_seq_start,
+                                bytes,
+                            } => {
+                                // On a fresh spawn, initial ReplayChunk bytes are brand-new
+                                // live output (not historical replay), so run full tmux
+                                // negotiation and fresh status-query handling.
+                                let end_seq = pty_seq_start.saturating_add(bytes.len() as u64);
+                                session.record_output_with_sidecar_seq(
+                                    &bytes,
+                                    Some(end_seq),
+                                    !fresh_spawn,
+                                );
+                            }
+                            SidecarEvent::ReplayEnd {
+                                pty_seq_end,
+                                lossy,
+                                alt_screen,
+                                private_modes,
+                                vt_tail,
+                            } => {
+                                if lossy {
+                                    session.apply_sidecar_live_loss(
+                                        pty_seq_end,
+                                        Some(alt_screen),
+                                        Some(private_modes),
+                                        Some(&vt_tail),
+                                        &generation_counter,
+                                    );
+                                } else {
+                                    let mut output =
+                                        session.output.lock().expect("terminal output poisoned");
+                                    output.pty_seq_committed = pty_seq_end;
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        sc.pty_seq.store(pty_seq_end, Ordering::Release);
+                                    }
+                                }
+                            }
+                            SidecarEvent::Output {
+                                pty_seq_start,
+                                bytes,
+                            } => {
+                                let expected = session
+                                    .sidecar
+                                    .as_ref()
+                                    .map(|sc| sc.pty_seq.load(Ordering::Acquire))
+                                    .unwrap_or(pty_seq_start);
+                                if pty_seq_start != expected {
+                                    session.apply_sidecar_live_loss(
+                                        pty_seq_start,
+                                        None,
+                                        None,
+                                        None,
+                                        &generation_counter,
+                                    );
+                                }
+                                if bytes.is_empty() {
+                                    session.record_output_with_sidecar_seq(
+                                        &[],
+                                        Some(pty_seq_start),
+                                        false,
+                                    );
+                                } else {
+                                    // Publish each credited slice before
+                                    // querying credit again so `pacing` debits
+                                    // every byte once rather than reusing the
+                                    // same credit across loop iterations.
+                                    let mut offset = 0usize;
+                                    while offset < bytes.len() {
+                                        let remaining = bytes.len() - offset;
+                                        let taken = session.pacing.credit(remaining, on_wait);
+                                        let slice_len = if taken == 0 { remaining } else { taken };
+                                        let end = offset + slice_len;
+                                        let seq_end = pty_seq_start.saturating_add(end as u64);
+                                        session.record_output_with_sidecar_seq(
+                                            &bytes[offset..end],
+                                            Some(seq_end),
+                                            false,
+                                        );
+                                        offset = end;
+                                    }
+                                }
+                            }
+                            SidecarEvent::Lapped {
+                                pty_seq_end,
+                                alt_screen,
+                                private_modes,
+                                vt_tail,
+                            } => {
+                                session.apply_sidecar_live_loss(
+                                    pty_seq_end,
+                                    Some(alt_screen),
+                                    Some(private_modes),
+                                    Some(&vt_tail),
+                                    &generation_counter,
+                                );
+                            }
+                            SidecarEvent::PtyMeta { fg_pgrp, echo } => {
+                                session.apply_sidecar_pty_meta(fg_pgrp, echo);
+                            }
+                            SidecarEvent::ResizeApplied(size) => {
+                                *session.winsize.lock().expect("terminal winsize poisoned") = size;
+                                session.broadcast(SessionEvent::Resize(size));
+                            }
+                            SidecarEvent::ResizeError(message) => {
+                                session.broadcast(SessionEvent::Error(format!(
+                                    "terminal resize failed: {message}"
+                                )));
+                            }
+                            SidecarEvent::InputRejected(message) => {
+                                session.broadcast(SessionEvent::Error(format!(
+                                    "terminal input rejected: {message}"
+                                )));
+                            }
+                            SidecarEvent::Exit(exit) => {
+                                saw_terminal = true;
+                                session.record_sidecar_exit(exit, &registry_last_exit);
+                                let retired_confirmed =
+                                    session.wait_sidecar_process_retired(Duration::from_millis(500));
+                                stopped_guard.retired = retired_confirmed;
+                                if retired_confirmed {
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        sc.launcher.on_session_closed(&sc.incarnation);
+                                    }
+                                }
+                                break;
+                            }
+                            SidecarEvent::Disconnected(reason) => {
+                                saw_terminal = true;
+                                let expected = session
+                                    .sidecar
+                                    .as_ref()
+                                    .is_some_and(|sc| sc.detached.load(Ordering::Acquire))
+                                    || session.closed.load(Ordering::Acquire);
+                                if !expected {
+                                    // Do NOT send `Close` or record an exit for a
+                                    // live unretired shim on an unexpected
+                                    // transport drop so neither the disconnect nor
+                                    // a later `reap_exited()` kills a healthy
+                                    // shell. Only mark it exited/closed when both
+                                    // shim and child processes are confirmed gone.
+                                    let retired_confirmed =
+                                        session.sidecar.as_ref().is_some_and(|sc| {
+                                            sc.shim_pid != 0
+                                                && chan_workspace::daemon_lock::process_exit_confirmed(
+                                                    sc.shim_pid,
+                                                    sc.shim_creation_time,
+                                                )
+                                                && session.child_pid.is_none_or(|pid| {
+                                                    chan_workspace::daemon_lock::process_exit_confirmed(
+                                                        pid,
+                                                        sc.child_creation_time,
+                                                    )
+                                                })
+                                        });
+                                    session.broadcast(SessionEvent::Error(format!(
+                                        "terminal sidecar disconnected: {reason}"
+                                    )));
+                                    if retired_confirmed {
+                                        stopped_guard.retired = true;
+                                        if let Some(sc) = session.sidecar.as_ref() {
+                                            sc.launcher.on_session_closed(&sc.incarnation);
+                                        }
+                                        session.record_terminal_exit(
+                                            TerminalExit::Unknown,
+                                            &registry_last_exit,
+                                        );
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if !saw_terminal {
+                        let expected = session
+                            .sidecar
+                            .as_ref()
+                            .is_some_and(|sc| sc.detached.load(Ordering::Acquire))
+                            || session.closed.load(Ordering::Acquire);
+                        if !expected {
+                            let retired_confirmed =
+                                session.sidecar.as_ref().is_some_and(|sc| {
+                                    sc.shim_pid != 0
+                                        && chan_workspace::daemon_lock::process_exit_confirmed(
+                                            sc.shim_pid,
+                                            sc.shim_creation_time,
+                                        )
+                                        && session.child_pid.is_none_or(|pid| {
+                                            chan_workspace::daemon_lock::process_exit_confirmed(
+                                                pid,
+                                                sc.child_creation_time,
+                                            )
+                                        })
+                                });
+                            if retired_confirmed {
+                                stopped_guard.retired = true;
+                                if let Some(sc) = session.sidecar.as_ref() {
+                                    sc.launcher.on_session_closed(&sc.incarnation);
+                                }
+                                session.record_terminal_exit(
+                                    TerminalExit::Unknown,
+                                    &registry_last_exit,
+                                );
+                            }
+                        }
+                    }
+                })?;
+        }
+        {
+            let session = session.clone();
+            std::thread::Builder::new()
+                .name("chan-sidecar-controller".into())
+                .spawn(move || {
+                    let mut ended_guard = SidecarEndedOnReturn {
+                        session: session.clone(),
+                        confirmed_retired: false,
+                    };
+                    while let Ok(cmd) = command_rx.recv() {
+                        match cmd {
+                            PtyCommand::ProgramStatusReply(reply) => {
+                                let _ = cmd_tx.blocking_send(SidecarCommand::ProgramStatusReply(
+                                    reply.query_bytes().to_vec(),
+                                ));
+                            }
+                            PtyCommand::Input(data) => {
+                                let _ = cmd_tx.blocking_send(SidecarCommand::Input(data));
+                            }
+                            PtyCommand::InputSequence { parts, gap } => {
+                                // Hand the sequence straight to the sidecar
+                                // client pump so oversized sequences chunk
+                                // with shared rejection tracking and can abort
+                                // trailing parts/Enter immediately on backlog
+                                // refusal or priority Close/Detach.
+                                let _ = cmd_tx
+                                    .blocking_send(SidecarCommand::InputSequence { parts, gap });
+                            }
+                            PtyCommand::Resize(size) => {
+                                let _ = cmd_tx.blocking_send(SidecarCommand::Resize(size));
+                            }
+                            PtyCommand::Redraw => {
+                                let _ = cmd_tx.blocking_send(SidecarCommand::Redraw);
+                            }
+                            PtyCommand::SidecarReaderEnded { retired } => {
+                                // Drop `command_rx` BEFORE checking `session.closed`
+                                // so any concurrent `close()`/`close_for_restart()`
+                                // either observes `try_send(Kill) == false` and
+                                // invokes `close_orphaned_endpoint` itself, OR had
+                                // already published `closed == true` before sending
+                                // `Kill` and is handled right here.
+                                drop(command_rx);
+                                let mut retired_confirmed = retired
+                                    || session.sidecar.as_ref().is_some_and(|sc| {
+                                        sc.shim_pid != 0
+                                            && chan_workspace::daemon_lock::process_exit_confirmed(
+                                                sc.shim_pid,
+                                                sc.shim_creation_time,
+                                            )
+                                            && session.child_pid.is_none_or(|pid| {
+                                                chan_workspace::daemon_lock::process_exit_confirmed(
+                                                    pid,
+                                                    sc.child_creation_time,
+                                                )
+                                            })
+                                    });
+                                if !retired_confirmed && session.closed.load(Ordering::Acquire) {
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        if !sc.detached.load(Ordering::Acquire) {
+                                            sc.launcher.close_orphaned_endpoint(
+                                                &sc.endpoint,
+                                                &sc.incarnation,
+                                            );
+                                            retired_confirmed = session
+                                                .wait_sidecar_process_retired(
+                                                    Duration::from_millis(500),
+                                                );
+                                        }
+                                    }
+                                }
+                                ended_guard.confirmed_retired = retired_confirmed;
+                                if retired_confirmed {
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        sc.launcher.on_session_closed(&sc.incarnation);
+                                    }
+                                }
+                                return;
+                            }
+                            PtyCommand::Kill => {
+                                let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+                                // Send Close over the priority control channel so it
+                                // never waits behind queued data-plane Input frames.
+                                let mut got_exit = false;
+                                if ctrl_tx
+                                    .send(SidecarControl::Close {
+                                        grace_ms: 2_000,
+                                        done: done_tx,
+                                    })
+                                    .is_ok()
+                                {
+                                    if let Ok(Some(exit)) =
+                                        done_rx.recv_timeout(Duration::from_secs(4))
+                                    {
+                                        got_exit = true;
+                                        session.record_sidecar_exit(exit, &registry_last_exit);
+                                    }
+                                }
+                                if !got_exit {
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        if !sc.detached.load(Ordering::Acquire) {
+                                            sc.launcher.close_orphaned_endpoint(
+                                                &sc.endpoint,
+                                                &sc.incarnation,
+                                            );
+                                        }
+                                    }
+                                }
+                                let retired_confirmed = session
+                                    .wait_sidecar_process_retired(Duration::from_millis(500))
+                                    && (got_exit
+                                        || session
+                                            .sidecar
+                                            .as_ref()
+                                            .is_none_or(|sc| sc.shim_pid != 0));
+                                ended_guard.confirmed_retired = retired_confirmed;
+                                if retired_confirmed {
+                                    if let Some(sc) = session.sidecar.as_ref() {
+                                        sc.launcher.on_session_closed(&sc.incarnation);
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                })?;
+        }
+        Ok(())
     }
 
     /// An entry for callers that have only this session's configured root. That root is compared as given; a root spelled through a symlink uses the spawn cwd.
@@ -6858,7 +8606,7 @@ impl Session {
             child_pid: self.child_pid,
             size: size.into(),
             seq,
-            generation: self.generation,
+            generation: self.generation(),
             alt_screen: self.in_alt_screen.load(Ordering::Relaxed),
             private_modes,
             program_status: Some(program_status),
@@ -6983,7 +8731,7 @@ impl Session {
             pane_id: Mutex::new(meta.pane_id.clone()),
             side: Mutex::new(meta.side),
             tab_id: Mutex::new(meta.tab_id.clone()),
-            generation,
+            generation: AtomicU64::new(generation),
             workspace_root: config.workspace_root.clone(),
             spawn_opts: CreateOptions {
                 size,
@@ -7051,8 +8799,8 @@ impl Session {
             closed: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             fdstore_parked: Mutex::new(None),
-            #[cfg(target_os = "linux")]
-            lossy_restore,
+            sidecar: None,
+            lossy_restore: Mutex::new(lossy_restore),
             reader_stop: ReaderStop::default(),
             #[cfg(target_os = "linux")]
             reader_wake,
@@ -7171,6 +8919,7 @@ impl Session {
                                 session.ended.record(ended);
                                 return;
                             }
+                            PtyCommand::SidecarReaderEnded { .. } => {}
                         }
                     }
                 })?;
@@ -7406,6 +9155,7 @@ impl Session {
             lifecycle_rx,
             progress,
             alt_screen,
+            generation,
             replay,
             missed_bytes,
             seq,
@@ -7421,49 +9171,69 @@ impl Session {
             output.program_dirty = !output.program_ended;
             let ring = &output.ring;
             let alt_screen = self.in_alt_screen.load(Ordering::Relaxed);
-            let (replay, missed_bytes) = if alt_screen && !matches!(resume, Resume::Live(_)) {
-                (Vec::new(), 0)
-            } else {
-                match resume {
-                    Resume::Since(since) => ring.snapshot_since(since),
-                    Resume::Live(since) => ring.snapshot_since(Some(since)),
-                    Resume::OtherLife => ring.snapshot_since(None),
-                    #[cfg(target_os = "linux")]
-                    Resume::PastLossyRestore { since, restored } => {
-                        ring.snapshot_past(since, restored)
+            let generation = self.generation();
+            let (replay, missed_bytes) =
+                if alt_screen && !matches!(resume, Resume::Live { .. } | Resume::LiveResync(_)) {
+                    (Vec::new(), 0)
+                } else {
+                    match resume {
+                        Resume::Since(since) => ring.snapshot_since(since),
+                        Resume::Live { since, .. } | Resume::LiveResync(since) => {
+                            ring.snapshot_since(Some(since))
+                        }
+                        Resume::OtherLife => ring.snapshot_since(None),
+                        Resume::PastLossyRestore { since, restored } => {
+                            ring.snapshot_past(since, restored)
+                        }
                     }
-                }
-            };
+                };
             // A client cursor the replay misses bytes for names a screen
             // that parsed bytes this replay does not hold: a live view's,
             // a cursor the ring has moved past, or a lossy-restore client's
-            // cursor ahead of what the restore kept. A fresh view, dialed
-            // at 0, has no such screen.
+            // cursor ahead of what the restore kept. Explicit `LiveResync`
+            // OR a live view whose generation lags the locked session
+            // generation (for example after `Lagged` / released pacing
+            // following a sidecar ring overrun) reconciles even at zero
+            // missed displayed bytes so skipped alt-screen / DECSET toggles
+            // reset. A fresh view, dialed at 0, has no such screen.
             // The session-frame `reconciles` in
             // `web/packages/workspace-app/src/terminal/attachReplay.ts` mirrors
             // this classification, including a live socket's recovery. Change
             // both predicates together when the resume rules change.
-            let reconciles = missed_bytes > 0
-                && match resume {
-                    Resume::Live(_) => true,
-                    Resume::Since(Some(since)) => since > 0,
-                    #[cfg(target_os = "linux")]
-                    Resume::PastLossyRestore { .. } => true,
-                    _ => false,
-                };
+            let generation_changed = match resume {
+                Resume::Live {
+                    generation: viewer_gen,
+                    ..
+                } => viewer_gen != generation,
+                _ => false,
+            };
+            let reconciles = matches!(resume, Resume::LiveResync(_))
+                || generation_changed
+                || (missed_bytes > 0
+                    && match resume {
+                        Resume::Live { .. } => true,
+                        Resume::Since(Some(since)) => since > 0,
+                        Resume::PastLossyRestore { .. } => true,
+                        _ => false,
+                    });
             let mode_reassert = if reconciles {
                 self.private_mode_recovery_prelude(alt_screen)
-            } else if matches!(resume, Resume::Live(_)) {
+            } else if matches!(resume, Resume::Live { .. } | Resume::LiveResync(_)) {
                 Vec::new()
             } else {
                 self.private_mode_prelude()
             };
             // A reconciling attach misses bytes, so its replay starts at the
-            // ring's first byte; an empty ring starts where it ends.
+            // ring's first byte; an empty replay (an empty ring or a live
+            // resync already at the displayed tail) starts where the session is.
             let replay_screen = if reconciles {
-                match ring.start_screen() {
-                    Some(mark) => replay_start_screen(mark, &replay),
-                    None => Some(alt_screen),
+                if replay.is_empty() {
+                    Some(alt_screen)
+                } else {
+                    match ring.start_screen() {
+                        Some(mark) => replay_start_screen(mark, &replay),
+                        None => Some(alt_screen),
+                    }
                 }
                 .map(TerminalScreen::of)
             } else {
@@ -7485,6 +9255,7 @@ impl Session {
                 lifecycle_rx,
                 progress,
                 alt_screen,
+                generation,
                 replay,
                 missed_bytes,
                 ring.end_seq(),
@@ -7499,14 +9270,12 @@ impl Session {
         self.request_program_refresh();
         #[cfg(any(test, feature = "test-util"))]
         fire_attach_seam(&self.id, AttachSeam::AttachAfterRingLock);
-        let generation = self.generation;
         let ((initial_tmux_consent, tmux_consent_rx), tmux_connection) = {
             let mut gate = self.tmux.lock().expect("terminal tmux gate poisoned");
             (gate.subscribe(), gate.control_id())
         };
         let replaces_view = match resume {
             Resume::OtherLife => true,
-            #[cfg(target_os = "linux")]
             Resume::PastLossyRestore { .. } => !replay.is_empty(),
             _ => false,
         };
@@ -7532,7 +9301,7 @@ impl Session {
             exit,
             mode_reassert,
             replay_screen,
-            continues_view: matches!(resume, Resume::Live(_)),
+            continues_view: matches!(resume, Resume::Live { .. } | Resume::LiveResync(_)),
             replaces_view,
         }
     }
@@ -7619,45 +9388,33 @@ impl Session {
                 .lock()
                 .expect("terminal write queue poisoned");
             let (messages, stop) = pop_batch(&mut q, WRITE_QUEUE_BATCH_MAX_BYTES);
-            let depth = msg_depth(&q);
+            let depth = q.len();
             (!messages.is_empty()).then_some((messages, depth, stop))
         };
         if let Some((mut messages, depth, stop)) = next {
             let count = messages.len();
             let batched = count > 1;
-            let source = messages[0].source.as_str();
-            let submit = messages[0].submit.clone();
-            let part = messages[0].part;
-            let agent = submit
-                .as_ref()
-                .map(|resolved| resolved.agent.name())
-                .unwrap_or("none");
-            let prompt_id = (!batched).then(|| messages[0].prompt_id.clone()).flatten();
             let text = if batched {
                 let refs: Vec<&QueuedMessage> = messages.iter().collect();
                 format_notification_batch(&refs)
             } else {
-                messages.pop().expect("non-empty selected batch").data
+                std::mem::take(&mut messages[0].data)
             };
-            let plan = match part {
-                // A batch is always whole `cs terminal write` messages: a split
-                // entry is a FIFO boundary, so `part` here is the singleton's.
-                MessagePart::Whole => plan_submitted_input(text, submit.as_ref(), batched),
-                MessagePart::Body => PtyInputPlan {
-                    parts: vec![chan_shell::submitted_body_bytes(
-                        &text,
-                        submit
-                            .as_ref()
-                            .expect("a body entry carries its submit spec"),
-                    )],
-                },
-                MessagePart::Chord => PtyInputPlan {
-                    parts: vec![chan_shell::submit_chord_bytes(
-                        submit
-                            .as_ref()
-                            .expect("a chord entry carries its submit spec"),
-                    )],
-                },
+            let head = &mut messages[0];
+            let source = head.source.as_str();
+            let prompt_id = head.prompt_id.take();
+            let (agent, plan) = match &head.submit {
+                QueuedSubmit::Raw => ("none", plan_submitted_input(text, None, false)),
+                QueuedSubmit::PlainEnter => (
+                    "plain",
+                    PtyInputPlan {
+                        parts: vec![plain_enter_bytes(text)],
+                    },
+                ),
+                QueuedSubmit::Agent(submit) => (
+                    submit.agent.name(),
+                    plan_submitted_input(text, Some(submit), batched),
+                ),
             };
             let bytes = plan.parts.iter().map(Vec::len).sum::<usize>();
             tracing::trace!(
@@ -7675,15 +9432,10 @@ impl Session {
             self.send_input_plan(plan.parts);
             self.last_deliver_at.store(now_ms, Ordering::Relaxed);
             self.awaiting_gen.store(true, Ordering::Relaxed);
-            // Only a TAIL drain completes a message; a split body leaves its
-            // message pending until the chord lands one idle gate later, so it
-            // emits nothing (the message depth did not change).
-            if part.is_tail() {
-                if let Some(id) = prompt_id {
-                    self.broadcast(SessionEvent::PromptDelivered { id, depth });
-                }
-                self.broadcast(SessionEvent::QueueDepth(depth));
+            if let Some(id) = prompt_id {
+                self.broadcast(SessionEvent::PromptDelivered { id, depth });
             }
+            self.broadcast(SessionEvent::QueueDepth(depth));
         }
     }
 
@@ -7700,34 +9452,26 @@ impl Session {
         )
     }
 
-    /// Push one `cs terminal write` message, all-or-nothing at the byte and
-    /// entry caps (a partial push could deliver a body whose chord was silently
-    /// dropped).
-    /// Returns the message depth after the push: the poke's 1-based position
-    /// among the PENDING MESSAGES, the same number the SPA badge and
-    /// `cs terminal list --json` show. A Gemini poke occupies two entries and
-    /// still reports position 1 on an empty queue.
+    /// The returned 1-based position matches the SPA badge and terminal list.
     fn enqueue_cs_write(&self, data: String, submit: Option<ResolvedSubmit>) -> Option<usize> {
-        self.enqueue(data, submit, QueueSource::CsWrite, None)
+        self.enqueue(data, submit.into(), QueueSource::CsWrite, None)
     }
 
-    /// Push a Rich Prompt as one logical message, all-or-nothing at the byte
-    /// and entry caps. Returns the message depth after the push, its 1-based
-    /// queue position.
+    /// A Rich Prompt always takes its own turn, even without a prompt id.
     fn enqueue_prompt(
         &self,
         data: String,
         submit: Option<ResolvedSubmit>,
         prompt_id: Option<String>,
     ) -> Option<usize> {
-        self.enqueue(data, submit, QueueSource::RichPrompt, prompt_id)
+        self.enqueue(data, submit.into(), QueueSource::RichPrompt, prompt_id)
     }
 
     /// Push one message from `source` and announce the new depth.
     fn enqueue(
         &self,
         data: String,
-        submit: Option<ResolvedSubmit>,
+        submit: QueuedSubmit,
         source: QueueSource,
         prompt_id: Option<String>,
     ) -> Option<usize> {
@@ -7737,7 +9481,7 @@ impl Session {
                 .lock()
                 .expect("terminal write queue poisoned");
             push_message(&mut q, data, submit, source, prompt_id)?;
-            msg_depth(&q)
+            q.len()
         };
         // Outside the QUEUE guard. The enqueue_write_matching caller does
         // hold the REGISTRY guard here, which is fine: broadcast::send is
@@ -7747,11 +9491,8 @@ impl Session {
         Some(depth)
     }
 
-    /// Recall a still-queued Rich Prompt message: drop EVERY entry sharing
-    /// `prompt_id` (a split body plus its chord) atomically under the queue
-    /// lock, so the all-or-nothing invariant and the tail count stay
-    /// consistent. Returns whether anything was removed; on a removal, re-emit
-    /// `QueueDepth` so every attached socket re-syncs its badge.
+    /// Remove queued messages with this Rich Prompt id and re-emit the
+    /// queue depth if any were removed.
     ///
     /// The in-flight entry is `pop_front`'ed before delivery
     /// (`try_drain_batch`), so it is NOT in `write_queue`: the retain-filter can
@@ -7767,7 +9508,7 @@ impl Session {
                 .expect("terminal write queue poisoned");
             let before = q.len();
             q.retain(|message| message.prompt_id.as_deref() != Some(prompt_id));
-            (q.len() != before, msg_depth(&q))
+            (q.len() != before, q.len())
         };
         if removed {
             self.broadcast(SessionEvent::QueueDepth(depth));
@@ -7775,28 +9516,21 @@ impl Session {
         removed
     }
 
-    /// The `prompt_id`s of the tail-bearing entries still queued, in FIFO
-    /// order -- one id per Rich Prompt message. `cs terminal write` pokes carry
-    /// no `prompt_id` and are skipped, so membership is exact (a restored
-    /// pending id is in the list iff still queued).
+    /// Pending Rich Prompt ids in FIFO order. Control-socket writes have no id.
     fn queued_prompt_ids(&self) -> Vec<String> {
         self.write_queue
             .lock()
             .expect("terminal write queue poisoned")
             .iter()
-            .filter(|message| message.part.is_tail())
             .filter_map(|message| message.prompt_id.clone())
             .collect()
     }
 
-    /// Current logical MESSAGE depth of the write queue (tail count).
     fn queue_depth(&self) -> usize {
-        msg_depth(
-            &self
-                .write_queue
-                .lock()
-                .expect("terminal write queue poisoned"),
-        )
+        self.write_queue
+            .lock()
+            .expect("terminal write queue poisoned")
+            .len()
     }
 
     /// The full replay ring, flattened, for `cs terminal scrollback`.
@@ -7940,9 +9674,8 @@ impl Session {
             pane_id: Mutex::new(None),
             side: Mutex::new(None),
             tab_id: Mutex::new(None),
-            generation,
-            #[cfg(target_os = "linux")]
-            lossy_restore: None,
+            generation: AtomicU64::new(generation),
+            lossy_restore: Mutex::new(None),
             workspace_root: config.workspace_root.clone(),
             spawn_opts,
             exec_argv: None,
@@ -8003,6 +9736,7 @@ impl Session {
             closed: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             fdstore_parked: Mutex::new(None),
+            sidecar: None,
             reader_stop: ReaderStop::default(),
             #[cfg(target_os = "linux")]
             reader_wake: Arc::new(ReaderWake::new()),
@@ -8059,13 +9793,29 @@ impl Session {
         // parked) must keep its store entry through process exit, so a late
         // close() on it returns above without unparking.
         self.unpark_fdstore();
+        if let Some(sc) = self.sidecar.as_ref() {
+            if let Some(record) =
+                self.sidecar_manifest_record_inner(&sc.tenant_prefix, &self.workspace_root, false)
+            {
+                sc.launcher.on_session_closing(record);
+            }
+        }
         self.broadcast(SessionEvent::Closed(reason));
         true
     }
 
     fn close(&self, reason: CloseReason) {
-        if self.finish_close(reason) {
-            self.command_tx.send(PtyCommand::Kill);
+        if self.finish_close(reason) && !self.command_tx.try_send(PtyCommand::Kill) {
+            // Controller thread already exited (for example after an
+            // unexpected sidecar disconnect): close the live shim
+            // incarnation directly so explicit close / shutdown never
+            // leaks it.
+            if let Some(sc) = self.sidecar.as_ref() {
+                if !sc.detached.load(Ordering::Acquire) {
+                    sc.launcher
+                        .close_orphaned_endpoint(&sc.endpoint, &sc.incarnation);
+                }
+            }
         }
     }
 
@@ -8388,17 +10138,29 @@ impl Session {
             .is_some()
     }
 
-    /// Republish parked metadata after a manifest-relevant change.
-    #[cfg(target_os = "linux")]
+    /// Republish parked metadata after a manifest-relevant change (tab rename,
+    /// group move, or Hybrid-side layout change) to both the restart manifest
+    /// and the live sidecar shim's compact Hello metadata.
     fn parked_changed(&self) {
-        let parker = self
-            .fdstore_parked
-            .lock()
-            .expect("terminal fdstore parked poisoned")
-            .as_ref()
-            .map(|parked| parked.parker.clone());
-        if let Some(parker) = parker {
-            parker.changed();
+        #[cfg(target_os = "linux")]
+        {
+            let parker = self
+                .fdstore_parked
+                .lock()
+                .expect("terminal fdstore parked poisoned")
+                .as_ref()
+                .map(|parked| parked.parker.clone());
+            if let Some(parker) = parker {
+                parker.changed();
+            }
+        }
+        if let Some(sc) = self.sidecar.as_ref() {
+            if let Some(rec) =
+                self.sidecar_manifest_record(&sc.tenant_prefix, &self.workspace_root, false)
+            {
+                self.push_sidecar_meta(&rec.meta);
+            }
+            sc.launcher.on_session_metadata_changed(&sc.incarnation);
         }
     }
 
@@ -8442,8 +10204,22 @@ impl Session {
         // The replacement incarnation is already parked under its own name
         // (the pid differs), so removing this one's entry cannot touch it.
         self.unpark_fdstore();
+        if let Some(sc) = self.sidecar.as_ref() {
+            if let Some(record) =
+                self.sidecar_manifest_record_inner(&sc.tenant_prefix, &self.workspace_root, false)
+            {
+                sc.launcher.on_session_closing(record);
+            }
+        }
         self.broadcast(SessionEvent::Restarted);
-        self.command_tx.send(PtyCommand::Kill);
+        if !self.command_tx.try_send(PtyCommand::Kill) {
+            if let Some(sc) = self.sidecar.as_ref() {
+                if !sc.detached.load(Ordering::Acquire) {
+                    sc.launcher
+                        .close_orphaned_endpoint(&sc.endpoint, &sc.incarnation);
+                }
+            }
+        }
     }
 
     /// The window (`?w=` label) this session currently belongs to.
@@ -8471,7 +10247,7 @@ impl Session {
     /// This session incarnation's epoch. Stable for the PTY's life; a restart
     /// mints a new session under the same id with a higher value.
     fn generation(&self) -> u64 {
-        self.generation
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Where a client echoing `generation`, which is not this session's,
@@ -8480,12 +10256,12 @@ impl Session {
     /// restored `seq`. Any other generation replays the ring as
     /// [`Resume::OtherLife`]: an earlier life's, or one from before a lossy
     /// restore and a further restore.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn resume_other_generation(&self, generation: u64, since: Option<u64>) -> Resume {
-        #[cfg(target_os = "linux")]
-        if let Some(lossy) = self
+        if let Some(lossy) = (*self
             .lossy_restore
-            .filter(|lossy| lossy.generation == generation)
+            .lock()
+            .expect("terminal lossy restore poisoned"))
+        .filter(|lossy| lossy.generation == generation)
         {
             return match since {
                 Some(since) => Resume::PastLossyRestore {
@@ -8652,6 +10428,10 @@ impl Session {
 
     /// The foreground group includes the shell at its prompt.
     fn raw_foreground_group(&self) -> Option<u32> {
+        if let Some(sc) = self.sidecar.as_ref() {
+            let group = sc.cached_fg_pgrp.load(Ordering::Relaxed);
+            return (group > 0).then_some(group);
+        }
         #[cfg(unix)]
         {
             foreground_group_of(self.master_fd.as_ref()?.as_fd())
@@ -8714,7 +10494,28 @@ impl Session {
     /// mode the bytes go on to the ring as they are; inside it they are the
     /// protocol, which never draws.
     fn record_output(&self, bytes: &[u8]) {
+        self.record_output_with_sidecar_seq(bytes, None, false);
+    }
+
+    /// Output path shared by direct PTYs and sidecar live/replay chunks. Runs
+    /// the tmux gate on both live and replayed chunks, and commits
+    /// `new_pty_seq` atomically under `self.output` lock (including filtered-only
+    /// tmux chunks where `fed.passthrough` is empty) so checkpoints can never
+    /// advance the raw cursor ahead of processed output.
+    fn record_output_with_sidecar_seq(
+        &self,
+        bytes: &[u8],
+        new_pty_seq: Option<u64>,
+        is_replay: bool,
+    ) {
         if bytes.is_empty() {
+            if let Some(seq) = new_pty_seq {
+                let mut output = self.output.lock().expect("terminal output poisoned");
+                output.pty_seq_committed = seq;
+                if let Some(sc) = self.sidecar.as_ref() {
+                    sc.pty_seq.store(seq, Ordering::Release);
+                }
+            }
             return;
         }
         let mut gate = self.tmux.lock().expect("terminal tmux gate poisoned");
@@ -8722,9 +10523,27 @@ impl Session {
         let fed = gate.feed(bytes, std::time::Instant::now(), || {
             self.foreground_for_tmux()
         });
-        self.perform_tmux_actions(gate, ended.into_iter().chain(fed.actions));
+        // Suppress tmux PTY write-back actions during historical replay so
+        // stale `tmux -CC` bytes in a crash ring cannot inject commands into a
+        // live shell.
+        let actions = ended
+            .into_iter()
+            .chain(fed.actions)
+            .filter(|action| !(is_replay && matches!(action, tmux_gate::Action::Write(_))));
+        self.perform_tmux_actions(gate, actions);
         if !fed.passthrough.is_empty() {
-            self.record_plain_output(&fed.passthrough);
+            self.record_plain_output_inner(
+                &fed.passthrough,
+                || self.program_foreground(),
+                is_replay,
+                new_pty_seq,
+            );
+        } else if let Some(seq) = new_pty_seq {
+            let mut output = self.output.lock().expect("terminal output poisoned");
+            output.pty_seq_committed = seq;
+            if let Some(sc) = self.sidecar.as_ref() {
+                sc.pty_seq.store(seq, Ordering::Release);
+            }
         }
     }
 
@@ -8738,6 +10557,16 @@ impl Session {
         &self,
         bytes: &[u8],
         foreground: impl FnOnce() -> Foreground,
+    ) {
+        self.record_plain_output_inner(bytes, foreground, false, None);
+    }
+
+    fn record_plain_output_inner(
+        &self,
+        bytes: &[u8],
+        foreground: impl FnOnce() -> Foreground,
+        is_replay: bool,
+        new_pty_seq: Option<u64>,
     ) {
         self.last_activity
             .store(now_unix_secs() as i64, Ordering::Relaxed);
@@ -8754,7 +10583,10 @@ impl Session {
             self.last_output_at
                 .store(now_unix_millis(), Ordering::Relaxed);
         }
-        self.note_dsr_query(bytes);
+        // When a sidecar owns the PTY, the shim is the sole ConPTY DSR owner.
+        if !is_replay && self.sidecar.is_none() {
+            self.note_dsr_query(bytes);
+        }
         // Push and broadcast under one ring lock, the lock `attach` subscribes
         // and snapshots under, so an attaching client gets this chunk once: in
         // its replay if it attaches after the push, on its receiver if before.
@@ -8780,8 +10612,10 @@ impl Session {
             focused,
             || self.foreground_program_group(),
             |end| {
-                if let Some(reply) = replies.reserve(end) {
-                    self.command_tx.send(PtyCommand::ProgramStatusReply(reply));
+                if !is_replay {
+                    if let Some(reply) = replies.reserve(end) {
+                        self.command_tx.send(PtyCommand::ProgramStatusReply(reply));
+                    }
                 }
             },
         );
@@ -8799,6 +10633,12 @@ impl Session {
         {
             let _ = state_changed;
             ring.push(bytes, screen);
+        }
+        if let Some(seq) = new_pty_seq {
+            output.pty_seq_committed = seq;
+            if let Some(sc) = self.sidecar.as_ref() {
+                sc.pty_seq.store(seq, Ordering::Release);
+            }
         }
         // The tab activity dot trips on the same visible text, for the same
         // reason.
@@ -9109,6 +10949,12 @@ impl Session {
                 .master_fd
                 .as_ref()
                 .and_then(|master| foreground_group_of(master.as_fd()))
+                .or_else(|| {
+                    self.sidecar
+                        .as_ref()
+                        .map(|sc| sc.cached_fg_pgrp.load(Ordering::Relaxed))
+                        .filter(|&group| group != 0)
+                })
             else {
                 return tmux_gate::Foreground::default();
             };
@@ -9350,6 +11196,31 @@ fn foreground_group_of(fd: BorrowedFd<'_>) -> Option<u32> {
     u32::try_from(group).ok()
 }
 
+/// Read the foreground process group of a Unix PTY master safely via `nix`
+/// (handles macOS's `0` group before a shell takes control).
+#[cfg(unix)]
+pub fn pty_foreground_pgrp(fd: BorrowedFd<'_>) -> Option<u32> {
+    foreground_group_of(fd)
+}
+
+/// Whether the PTY master behind `fd` currently echoes control queries
+/// (`ECHO && !ECHOCTL`), used by `__pty-shim` to gate `ProgramStatusReply`.
+#[cfg(unix)]
+pub fn pty_echoes_query(fd: BorrowedFd<'_>) -> bool {
+    rustix::termios::tcgetattr(fd)
+        .is_ok_and(|termios| program_status_query::echoes_query_flags(termios.local_modes))
+}
+
+/// Duplicate a Unix PTY master descriptor into an owned handle without
+/// reopening `/proc/self/fd` (which would allocate a new PTY).
+#[cfg(unix)]
+pub fn dup_pty_master(master: &dyn portable_pty::MasterPty) -> io::Result<OwnedFd> {
+    let raw = master
+        .as_raw_fd()
+        .ok_or_else(|| io::Error::other("PTY master has no raw fd"))?;
+    clone_master_fd(raw)
+}
+
 #[cfg(unix)]
 pub(crate) fn clone_master_fd(raw_fd: RawFd) -> io::Result<OwnedFd> {
     // PTY masters must be duplicated, not reopened through /proc/self/fd:
@@ -9381,7 +11252,6 @@ struct RestoreSource<'a> {
 /// floor is the wall clock in microseconds, since such processes run one
 /// after another, and each mint in a process is past the last. It stays
 /// under 2^53, which the SPA holds exactly as a number, until the year 2255.
-#[cfg(target_os = "linux")]
 fn mint_lossy_generation(previous: u64) -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let clock = std::time::SystemTime::now()
@@ -9413,7 +11283,6 @@ struct RestoredRing {
 /// the generation that process's clients hold, and the `seq` the restore
 /// ended at. Their cursors agree with this process's numbering only up to
 /// that `seq`.
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LossyRestore {
     generation: u64,
@@ -9658,6 +11527,38 @@ enum PtyCommand {
     Resize(PtySize),
     Redraw,
     Kill,
+    SidecarReaderEnded { retired: bool },
+}
+
+/// Reference-counted RAII guard for a temporary drain fence on a [`Registry`].
+/// Dropping the guard decrements `temporary_drain_fences`, ensuring async
+/// cancellations and overlapping standalone drains never strand or prematurely
+/// drop the fence.
+pub struct DrainFenceGuard {
+    registry: Arc<Registry>,
+}
+
+impl Drop for DrainFenceGuard {
+    fn drop(&mut self) {
+        self.registry
+            .temporary_drain_fences
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn sidecar_handle_confirmed_retired(handle: &SidecarProcessHandle) -> bool {
+    let exit_seen = handle.retired.load(Ordering::Acquire);
+    let child_gone = handle.child_pid.is_none_or(|pid| {
+        chan_workspace::daemon_lock::process_exit_confirmed(pid, handle.child_creation_time)
+    });
+    if handle.shim_pid == 0 {
+        return exit_seen && child_gone;
+    }
+    let shim_gone = chan_workspace::daemon_lock::process_exit_confirmed(
+        handle.shim_pid,
+        handle.shim_creation_time,
+    );
+    shim_gone && child_gone
 }
 
 /// Monotonic incarnation assigned to each materialized tmux pane mirror within
@@ -10011,7 +11912,7 @@ mod tests {
             SubmitAgent::Agy => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Claude => "{}\x1b[27;9;13~",
             SubmitAgent::Codex => "\x1b[200~{}\x1b[201~\r",
-            SubmitAgent::Gemini => "{}\r",
+            SubmitAgent::Grok => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Kimi => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::Muse => "\x1b[200~{}\x1b[201~\r",
             SubmitAgent::OpenCode => "\x1b[200~{}\x1b[201~\r",
@@ -10030,10 +11931,9 @@ mod tests {
     ) -> QueuedMessage {
         QueuedMessage {
             data: data.to_string(),
-            submit,
+            submit: submit.into(),
             source,
             prompt_id: None,
-            part: MessagePart::Whole,
         }
     }
 
@@ -10213,7 +12113,7 @@ mod tests {
             pane_id: Mutex::new(None),
             side: Mutex::new(None),
             tab_id: Mutex::new(None),
-            generation: 0,
+            generation: AtomicU64::new(0),
             workspace_root: PathBuf::from("/"),
             spawn_opts: CreateOptions {
                 size: test_size(),
@@ -10283,8 +12183,8 @@ mod tests {
             closed: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             fdstore_parked: Mutex::new(None),
-            #[cfg(target_os = "linux")]
-            lossy_restore: None,
+            sidecar: None,
+            lossy_restore: Mutex::new(None),
             reader_stop: ReaderStop::default(),
             #[cfg(target_os = "linux")]
             reader_wake: Arc::new(ReaderWake::new()),
@@ -10373,7 +12273,9 @@ mod tests {
         for agent in [
             SubmitAgent::Agy,
             SubmitAgent::Codex,
+            SubmitAgent::Grok,
             SubmitAgent::Kimi,
+            SubmitAgent::Muse,
             SubmitAgent::OpenCode,
         ] {
             let registry = Registry::new(test_config(1024, 4, 10));
@@ -10502,7 +12404,7 @@ mod tests {
             "s-kimi",
             Some("@@Kimi"),
             None,
-            Some("/home/fiorix/.kimi-code/bin/kimi"),
+            Some("/home/user/.kimi-code/bin/kimi"),
             &[],
         );
         register_session(&registry, &kimi);
@@ -10538,7 +12440,7 @@ mod tests {
             "s-agy",
             Some("@@Agy"),
             None,
-            Some("/home/fiorix/.local/bin/agy"),
+            Some("/home/user/.local/bin/agy"),
             &[],
         );
         register_session(&registry, &agy);
@@ -11086,6 +12988,21 @@ mod tests {
             52,
             "the open sequence's size, which its doc and the crate's design notes state"
         );
+    }
+
+    #[test]
+    fn open_sequence_round_trips_split_decset_bytes() {
+        let mut open = OpenSequence::None;
+        let mut seen = Vec::new();
+        scan_private_modes(&mut open, b"hello\x1b[?20", |c| seen.push(c));
+        assert!(seen.is_empty());
+        let tail = open.pending_bytes();
+        assert_eq!(tail, b"\x1b[?20");
+
+        let mut restored = OpenSequence::from_pending_bytes(&tail);
+        scan_private_modes(&mut restored, b"04hworld", |c| seen.push(c));
+        assert_eq!(seen, vec![ModeChange::Mode(2004, true)]);
+        assert!(restored.pending_bytes().is_empty());
     }
 
     /// The start of a switch to the normal screen of 24 parameters,
@@ -11651,11 +13568,11 @@ mod tests {
             ),
             (
                 queued_message(
-                    "gemini",
-                    Some(built_in_submit(SubmitAgent::Gemini)),
+                    "grok",
+                    Some(built_in_submit(SubmitAgent::Grok)),
                     QueueSource::CsWrite,
                 ),
-                BatchStopReason::UnbatchableAgent,
+                BatchStopReason::DifferentSubmit,
             ),
             (
                 queued_message(
@@ -11674,19 +13591,6 @@ mod tests {
                 BatchStopReason::DifferentSubmit,
             ),
         ];
-        let gemini = built_in_submit(SubmitAgent::Gemini);
-        for part in [MessagePart::Body, MessagePart::Chord] {
-            cases.push((
-                QueuedMessage {
-                    data: "gemini".to_string(),
-                    submit: Some(gemini.clone()),
-                    source: QueueSource::CsWrite,
-                    prompt_id: None,
-                    part,
-                },
-                BatchStopReason::SplitWrite,
-            ));
-        }
         let mut override_submit = codex.clone();
         override_submit.source = SubmitTemplateSource::Override;
         cases.push((
@@ -11802,8 +13706,7 @@ mod tests {
         assert!(events.try_recv().is_err(), "no intermediate badge churn");
     }
 
-    /// Five submitted Muse messages queue as five whole entries and select as
-    /// one batch, which pops whole and leaves nothing behind.
+    /// A single batch consumes all five submitted Muse messages.
     #[test]
     fn a_muse_run_of_submitted_messages_selects_as_one_batch() {
         let session = test_session_with_ring(1024);
@@ -11812,12 +13715,7 @@ mod tests {
             session.enqueue_cs_write(format!("message {index}"), Some(muse.clone()));
         }
         let mut queue = session.write_queue.lock().expect("queue");
-        assert_eq!(
-            queue.iter().map(|entry| entry.part).collect::<Vec<_>>(),
-            vec![MessagePart::Whole; 5],
-            "a muse message is one whole entry"
-        );
-        assert_eq!(msg_depth(&queue), 5);
+        assert_eq!(queue.len(), 5);
         assert_eq!(
             select_batch_prefix(&queue, WRITE_QUEUE_BATCH_MAX_BYTES),
             BatchSelection {
@@ -11874,11 +13772,11 @@ mod tests {
             ),
             (
                 queued_message(
-                    "gemini",
-                    Some(built_in_submit(SubmitAgent::Gemini)),
+                    "grok",
+                    Some(built_in_submit(SubmitAgent::Grok)),
                     QueueSource::CsWrite,
                 ),
-                BatchStopReason::UnbatchableAgent,
+                BatchStopReason::DifferentSubmit,
             ),
         ];
         for (boundary, expected) in cases {
@@ -12138,38 +14036,22 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_prompt_is_all_or_nothing_at_cap() {
-        // A Gemini message has separate body and submit-chord entries. Near the
-        // cap it must not split: queuing only the body would type the prompt
-        // without submitting it. Rejection leaves the queue untouched.
+    fn submitted_prompt_uses_the_last_slot_and_full_queue_refuses_more() {
         let session = test_session_with_ring(1024);
         for _ in 1..WRITE_QUEUE_CAP {
             session.enqueue_cs_write("x".into(), None);
         }
+        let grok = built_in_submit(SubmitAgent::Grok);
         assert_eq!(
-            session.enqueue_prompt(
-                "hi there".into(),
-                Some(built_in_submit(SubmitAgent::Gemini)),
-                Some("msg-1".into())
-            ),
-            None,
-            "2-write message must not split into the last slot"
-        );
-        assert_eq!(
-            session.write_queue.lock().expect("queue").len(),
-            WRITE_QUEUE_CAP - 1,
-            "rejected message leaves the queue unchanged"
-        );
-        // A single-write message still fits the remaining slot.
-        assert_eq!(
-            session.enqueue_prompt(
-                "poke".into(),
-                Some(built_in_submit(SubmitAgent::Claude)),
-                Some("msg-2".into())
-            ),
+            session.enqueue_prompt("last".into(), Some(grok.clone()), Some("m1".into())),
             Some(WRITE_QUEUE_CAP),
-            "1-write message fits; return is the message depth"
         );
+        assert_eq!(
+            session.enqueue_prompt("extra".into(), Some(grok), Some("m2".into())),
+            None,
+        );
+        assert_eq!(session.queue_depth(), WRITE_QUEUE_CAP);
+        assert_eq!(session.queued_prompt_ids(), ["m1"]);
     }
 
     #[test]
@@ -12204,69 +14086,18 @@ mod tests {
     }
 
     #[test]
-    fn queue_depth_counts_messages_not_writes() {
-        let session = test_session_with_ring(1024);
-        assert_eq!(
-            session.enqueue_prompt(
-                "hi there".into(),
-                Some(built_in_submit(SubmitAgent::Gemini)),
-                Some("gem-1".into())
-            ),
-            Some(1),
-            "first message -> depth/position 1"
-        );
-        assert_eq!(
-            session.write_queue.lock().expect("queue").len(),
-            2,
-            "a gemini message occupies two idle-gated entries"
-        );
-        assert_eq!(session.queue_depth(), 1, "but ONE message");
-        // A CLI poke behind it reports position 2: the number the SPA badge
-        // shows, not the raw entry count (3).
-        assert_eq!(session.enqueue_cs_write("poke".into(), None), Some(2));
-        assert_eq!(session.write_queue.lock().expect("queue").len(), 3);
-        assert_eq!(session.queue_depth(), 2);
-    }
-
-    #[test]
-    fn a_gemini_cs_write_is_one_position_even_though_it_takes_two_entries() {
-        // The position `cs terminal write` prints counts MESSAGES: a lone
-        // gemini poke on an empty queue is at position 1, not at the position
-        // its bare-CR entry would give it.
-        let session = test_session_with_ring(1024);
-        assert_eq!(
-            session.enqueue_cs_write("poke".into(), Some(built_in_submit(SubmitAgent::Gemini))),
-            Some(1),
-            "one message ahead of nothing is at position 1"
-        );
-        assert_eq!(
-            session.write_queue.lock().expect("queue").len(),
-            2,
-            "body + bare CR"
-        );
-        assert_eq!(
-            session.enqueue_cs_write("next".into(), Some(built_in_submit(SubmitAgent::Gemini))),
-            Some(2),
-            "the second message is at position 2, not 3"
-        );
-    }
-
-    #[test]
     fn cancel_prompt_removes_logical_message_atomically_and_reemits_depth() {
         let session = test_session_with_ring(1024);
-        // m1 has one write-cost unit; m2 is a Gemini logical message with two;
-        // a CLI poke (no id) follows them.
         session.enqueue_prompt("first".into(), None, Some("m1".into()));
         session.enqueue_prompt(
             "second".into(),
-            Some(built_in_submit(SubmitAgent::Gemini)),
+            Some(built_in_submit(SubmitAgent::Grok)),
             Some("m2".into()),
         );
         session.enqueue_cs_write("poke".into(), None);
         assert_eq!(session.queue_depth(), 3, "two prompts + one poke");
 
         let mut rx = session.output_tx.subscribe();
-        // Cancel the Gemini logical message and both of its write-cost units.
         assert!(session.cancel_prompt("m2"), "m2 was still queued");
         match rx.try_recv() {
             Ok(SessionEvent::QueueDepth(depth)) => assert_eq!(depth, 2, "depth re-emitted"),
@@ -12275,7 +14106,7 @@ mod tests {
         assert_eq!(session.queue_depth(), 2);
         // m2 is gone; m1 + the poke remain, ordering preserved.
         let q = session.write_queue.lock().expect("queue");
-        assert_eq!(q.len(), 2, "m1 + poke remain, Gemini's two entries gone");
+        assert_eq!(q.len(), 2);
         assert_eq!(q[0].prompt_id.as_deref(), Some("m1"));
         assert_eq!(q[1].prompt_id, None, "the CLI poke stays, in order");
     }
@@ -12396,7 +14227,7 @@ mod tests {
         session.enqueue_cs_write("poke".into(), None); // no prompt_id -> not listed
         session.enqueue_prompt(
             "b".into(),
-            Some(built_in_submit(SubmitAgent::Gemini)),
+            Some(built_in_submit(SubmitAgent::Grok)),
             Some("m2".into()),
         );
         assert_eq!(
@@ -12407,6 +14238,71 @@ mod tests {
         // Membership tracks cancellation: after recalling m1, only m2 remains.
         assert!(session.cancel_prompt("m1"));
         assert_eq!(session.queued_prompt_ids(), vec!["m2".to_string()]);
+    }
+
+    #[test]
+    fn plain_prompt_submits_one_enter_in_one_write_and_reports_delivery() {
+        for (body, expected) in [
+            ("PROMPT292", "PROMPT292\r"),
+            ("/abs/img.png", "/abs/img.png\r"),
+            ("text\r\n\n\r", "text\r"),
+            ("a\nb", "a\nb\r"),
+            ("", "\r"),
+        ] {
+            let (session, commands) = test_session_with_commands(1024);
+            let handle = session.clone().attach(None);
+            assert_eq!(
+                handle.enqueue_plain_prompt(body.into(), Some("p".into())),
+                Some(1)
+            );
+            assert_eq!(handle.queued_message_previews()[0].text, body);
+            let mut events = session.output_tx.subscribe();
+            drain_now(&session);
+            assert_eq!(delivered_input(&commands), expected.as_bytes());
+            assert!(commands.try_recv().is_err());
+            assert!(matches!(
+                events.try_recv(),
+                Ok(SessionEvent::PromptDelivered { id, depth: 0 }) if id == "p"
+            ));
+            assert!(matches!(events.try_recv(), Ok(SessionEvent::QueueDepth(0))));
+        }
+    }
+
+    #[test]
+    fn plain_prompt_counts_only_the_original_bytes_at_enqueue() {
+        let (session, commands) = test_session_with_commands(1024);
+        let handle = session.clone().attach(None);
+        let body = "x".repeat(4096);
+        assert_eq!(handle.enqueue_plain_prompt(format!("{body}\n"), None), None);
+        assert_eq!(handle.enqueue_plain_prompt(body.clone(), None), Some(1));
+        let previews = handle.queued_message_previews();
+        assert_eq!(previews[0].text, body);
+        assert_eq!(previews[0].source, "rich_prompt");
+        drain_now(&session);
+        assert_eq!(delivered_input(&commands), format!("{body}\r").as_bytes());
+    }
+
+    #[test]
+    fn plain_prompt_separates_compatible_cs_writes() {
+        let (session, commands) = test_session_with_commands(1024);
+        let handle = session.clone().attach(None);
+        let submit = built_in_submit(SubmitAgent::Grok);
+        session.enqueue_cs_write("first".into(), Some(submit.clone()));
+        handle.enqueue_plain_prompt("second".into(), None);
+        session.enqueue_cs_write("third".into(), Some(submit));
+
+        let mut now = now_unix_millis() + WRITE_QUEUE_QUIET_MS + 1;
+        for expected in [
+            "\x1b[200~first\n\x1b[201~\r",
+            "second\r",
+            "\x1b[200~third\n\x1b[201~\r",
+        ] {
+            session.try_drain_batch(now);
+            assert_eq!(delivered_input(&commands), expected.as_bytes());
+            assert!(commands.try_recv().is_err());
+            now += WRITE_QUEUE_GEN_START_CAP_MS;
+        }
+        assert_eq!(handle.queue_depth(), 0);
     }
 
     #[test]
@@ -12439,107 +14335,36 @@ mod tests {
     }
 
     #[test]
-    fn gemini_drains_as_two_separately_gated_entries() {
-        // No tested fixed gap below the idle threshold preserved a 64 KiB
-        // Gemini batch, so body and CR stay two queue entries separated by the
-        // normal idle gate. Only the chord completes the logical message.
+    fn grok_drains_a_full_size_batch_in_one_write_and_one_depth_event() {
         let (session, commands) = test_session_with_commands(1024);
-        session.enqueue_prompt(
-            "hi there".into(),
-            Some(built_in_submit(SubmitAgent::Gemini)),
-            Some("msg-1".into()),
-        );
-        assert_eq!(session.queue_depth(), 1, "two entries, ONE message");
-        assert_eq!(
-            session.write_queue.lock().expect("queue").len(),
-            2,
-            "body and chord occupy separate entries"
-        );
-
-        let mut rx = session.output_tx.subscribe();
-        let base = now_unix_millis();
-        session.last_output_at.store(base, Ordering::Relaxed);
-
-        // First idle opportunity: the body alone, no events (the message is
-        // still pending) and no multi-part sequence.
-        let t1 = base + WRITE_QUEUE_QUIET_MS + 10;
-        session.try_drain_batch(t1);
-        let PtyCommand::Input(data) = commands.try_recv().expect("the body write") else {
-            panic!("a split body must be one input, not a sequence");
+        let grok = built_in_submit(SubmitAgent::Grok);
+        let count = 16;
+        let budget = WRITE_QUEUE_BATCH_MAX_BYTES - batch_framing_overhead(count);
+        for index in 0..count {
+            let bytes = budget / count + usize::from(index < budget % count);
+            let text = format!("{index:0>bytes$}");
+            assert_eq!(
+                session.enqueue_cs_write(text, Some(grok.clone())),
+                Some(index + 1)
+            );
+        }
+        let mut events = session.output_tx.subscribe();
+        session.try_drain_batch(now_unix_millis() + WRITE_QUEUE_QUIET_MS + 1);
+        let PtyCommand::Input(data) = commands.try_recv().expect("one controller command") else {
+            panic!("expected one bracketed paste");
         };
-        assert_eq!(data, b"hi there\n");
-        assert!(
-            matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
-            "a body drain completes no message"
-        );
-        assert_eq!(session.queue_depth(), 1, "the message is still pending");
-
-        // The CR waits for the next idle opportunity, a full generation-start
-        // wait and quiet window later, not a fixed inter-part gap.
-        session.try_drain_batch(t1 + 10);
-        assert!(
-            matches!(
-                commands.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ),
-            "the chord holds until the next idle opportunity"
-        );
-        let echo_at = t1 + 20;
-        session.last_output_at.store(echo_at, Ordering::Relaxed);
-        session.try_drain_batch(echo_at + WRITE_QUEUE_QUIET_MS + 10);
-        let PtyCommand::Input(data) = commands.try_recv().expect("the chord write") else {
-            panic!("a split chord must be one input, not a sequence");
-        };
-        assert_eq!(data, b"\r");
+        let input = String::from_utf8(data).unwrap();
+        let body = input
+            .strip_prefix("\x1b[200~")
+            .unwrap()
+            .strip_suffix("\x1b[201~\r")
+            .unwrap();
+        assert_eq!(body.len(), WRITE_QUEUE_BATCH_MAX_BYTES);
+        assert!(body.ends_with("--- end notification 16/16 ---\n"));
+        assert!(commands.try_recv().is_err());
         assert_eq!(session.queue_depth(), 0);
-        match rx.try_recv() {
-            Ok(SessionEvent::PromptDelivered { id, depth }) => {
-                assert_eq!(id, "msg-1");
-                assert_eq!(depth, 0);
-            }
-            other => panic!("expected PromptDelivered on the chord drain, got {other:?}"),
-        }
-        match rx.try_recv() {
-            Ok(SessionEvent::QueueDepth(depth)) => assert_eq!(depth, 0),
-            other => panic!("expected QueueDepth after PromptDelivered, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn gemini_cs_writes_never_batch_and_keep_fifo_order() {
-        // Two consecutive Gemini pokes are four entries drained one at a time:
-        // the batcher must not fold a body, a chord, or a following poke into
-        // one framed prompt.
-        let (session, commands) = test_session_with_commands(1024);
-        let gemini = built_in_submit(SubmitAgent::Gemini);
-        session.enqueue_cs_write("first".into(), Some(gemini.clone()));
-        session.enqueue_cs_write("second".into(), Some(gemini));
-        assert_eq!(session.queue_depth(), 2);
-
-        let mut now = now_unix_millis();
-        let mut writes = Vec::new();
-        for _ in 0..4 {
-            // The agent echoes the previous entry, which clears the
-            // generation-start wait, then goes quiet again.
-            now += 1;
-            session.last_output_at.store(now, Ordering::Relaxed);
-            now += WRITE_QUEUE_QUIET_MS + 10;
-            session.try_drain_batch(now);
-            let PtyCommand::Input(data) = commands.try_recv().expect("one write per drain") else {
-                panic!("gemini entries must never batch into a sequence");
-            };
-            writes.push(data);
-        }
-        assert_eq!(
-            writes,
-            vec![
-                b"first\n".to_vec(),
-                b"\r".to_vec(),
-                b"second\n".to_vec(),
-                b"\r".to_vec()
-            ]
-        );
-        assert_eq!(session.queue_depth(), 0);
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::QueueDepth(0))));
+        assert!(events.try_recv().is_err());
     }
 
     /// The entries `bodies` occupy as `cs terminal write` messages under
@@ -12610,45 +14435,21 @@ mod tests {
     }
 
     #[test]
-    fn bracketing_split_queue_delivers_framed_body_then_bare_chord() {
+    fn bracketing_override_queues_one_cleaned_write() {
         let hostile = "one\x1b[201~\x03\x7f\nline\tlast";
-        let override_for = |agent| ResolvedSubmit {
-            agent,
-            template: "\x1b[200~{}\x1b[201~\r".into(),
-            source: chan_shell::SubmitTemplateSource::Override,
-        };
-        let (entries, depth, writes) =
-            queued_entries_depth_and_writes(override_for(SubmitAgent::Gemini), &[hostile]);
-        assert_eq!((entries, depth), (2, 1));
-        assert_eq!(
-            writes,
-            vec![
-                b"\x1b[200~one [201~  \nline\tlast\n\x1b[201~".to_vec(),
-                b"\r".to_vec(),
-            ],
-            "gemini's queued body and chord use the resolved framing"
-        );
-        // Muse does not split: its bracketing override is one entry and one
-        // cleaned, framed write with the CR.
-        let (entries, depth, writes) =
-            queued_entries_depth_and_writes(override_for(SubmitAgent::Muse), &[hostile]);
-        assert_eq!((entries, depth), (1, 1));
-        assert_eq!(
-            writes,
-            vec![b"\x1b[200~one [201~  \nline\tlast\n\x1b[201~\r".to_vec()]
-        );
-    }
-
-    #[test]
-    fn bracketing_split_queue_keeps_builtin_body_and_chord_bytes() {
-        let hostile = "one\x1b[201~\x03\x7f\nline\tlast";
-        let (entries, depth, writes) =
-            queued_entries_depth_and_writes(built_in_submit(SubmitAgent::Gemini), &[hostile]);
-        assert_eq!((entries, depth), (2, 1));
-        assert_eq!(
-            writes,
-            vec![format!("{hostile}\n").into_bytes(), b"\r".to_vec()]
-        );
+        for agent in [SubmitAgent::Grok, SubmitAgent::Muse] {
+            let submit = ResolvedSubmit {
+                agent,
+                template: "\x1b[200~{}\x1b[201~\r".into(),
+                source: chan_shell::SubmitTemplateSource::Override,
+            };
+            let (entries, depth, writes) = queued_entries_depth_and_writes(submit, &[hostile]);
+            assert_eq!((entries, depth), (1, 1));
+            assert_eq!(
+                writes,
+                vec![b"\x1b[200~one [201~  \nline\tlast\n\x1b[201~\r".to_vec()]
+            );
+        }
     }
 
     #[test]
@@ -12703,7 +14504,7 @@ mod tests {
         assert_eq!(
             session.enqueue_prompt(
                 "hi".into(),
-                Some(built_in_submit(SubmitAgent::Gemini)),
+                Some(built_in_submit(SubmitAgent::Grok)),
                 Some("m".into())
             ),
             Some(2)
@@ -14155,7 +15956,7 @@ mod tests {
             let handle = registry.create(opts_with_window(&row.window_id)).unwrap();
             let id = handle.id().to_owned();
             let session = registry.sessions.lock().unwrap().get(&id).unwrap().clone();
-            let generation = session.generation;
+            let generation = session.generation();
             *session.exit.lock().unwrap() = Some(TerminalExit::Code { code: 0 });
             if attached {
                 assert!(registry.remove_incarnation(&handle));
@@ -14322,7 +16123,7 @@ mod tests {
             &window,
             Some(NativeTerminalExit {
                 session: old.id.clone(),
-                generation: old.generation,
+                generation: old.generation(),
             }),
         );
         insert_session(
@@ -20930,6 +22731,1041 @@ mod tests {
                 Some(TerminalScreen::Alternate),
                 "an empty ring starts on the screen the session is on"
             );
+        }
+    }
+
+    mod sidecar_lifecycle_tests {
+        use super::*;
+        use std::time::Instant;
+
+        use crate::terminal_sessions::sidecar::{
+            ParkedSessionMeta, SidecarCommand, SidecarConnection, SidecarControl, SidecarEvent,
+            SidecarExpectedIdentity, SidecarLauncher, SidecarSessionImport, SidecarSessionRecord,
+            SidecarSpawnRequest,
+        };
+        use crate::terminal_sessions::sidecar_proto::{
+            HelloBody, HelloFrame, HelloPrefix, ShimExit,
+        };
+
+        const SIDECAR_TEST_RING_BYTES: usize = 64 * 1024;
+
+        fn sidecar_opts(window_id: Option<&str>) -> CreateOptions {
+            CreateOptions {
+                size: default_pty_size(),
+                tab_name: None,
+                tab_group: None,
+                window_id: window_id.map(str::to_string),
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                env: BTreeMap::new(),
+                profile: None,
+            }
+        }
+
+        fn default_pty_size() -> PtySize {
+            PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            }
+        }
+
+        fn sample_parked_meta(
+            session_id: &str,
+            tab_name: Option<&str>,
+            generation: u64,
+            sealed: bool,
+            child_pid: Option<u32>,
+        ) -> ParkedSessionMeta {
+            ParkedSessionMeta {
+                tenant_prefix: "/api/ws".into(),
+                session_id: session_id.into(),
+                tab_name: tab_name.map(str::to_string),
+                tab_group: None,
+                spawn_name: None,
+                spawn_group: None,
+                window_id: Some("w1".into()),
+                pane_id: None,
+                side: None,
+                tab_id: None,
+                cwd: None,
+                command: None,
+                env: BTreeMap::new(),
+                profile: None,
+                mcp_env: false,
+                child_pid,
+                size: default_pty_size().into(),
+                pty_seq: 0,
+                ring_seq: 0,
+                generation,
+                alt_screen: false,
+                private_modes: vec![],
+                program_status: None,
+                displayed_replay_b64: String::new(),
+                sealed,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn sample_import(
+            lib_id: &str,
+            incarnation: &str,
+            meta: ParkedSessionMeta,
+            shim_pid: u32,
+            shim_ct: u64,
+            pty_seq_tail: u64,
+            sealed_manifest: bool,
+            cmd_tx: tokio::sync::mpsc::Sender<SidecarCommand>,
+            ctrl_tx: tokio::sync::mpsc::UnboundedSender<SidecarControl>,
+            event_rx: tokio::sync::mpsc::Receiver<SidecarEvent>,
+        ) -> SidecarSessionImport {
+            let sid = meta.session_id.clone();
+            let child_pid = meta.child_pid;
+            SidecarSessionImport {
+                record: SidecarSessionRecord {
+                    incarnation: incarnation.into(),
+                    endpoint: format!("/tmp/mock-{incarnation}.sock"),
+                    shim_pid,
+                    shim_creation_time: shim_ct,
+                    child_creation_time: shim_ct,
+                    committed_at_ms: 1,
+                    meta,
+                },
+                connection: SidecarConnection {
+                    incarnation: incarnation.into(),
+                    endpoint: format!("/tmp/mock-{incarnation}.sock"),
+                    shim_pid,
+                    shim_creation_time: shim_ct,
+                    child_pid,
+                    child_creation_time: shim_ct,
+                    size: default_pty_size(),
+                    initial_pty_seq: 0,
+                    initial_fg_pgrp: None,
+                    initial_echo: None,
+                    cmd_tx,
+                    ctrl_tx,
+                    event_rx,
+                    retired: Arc::new(AtomicBool::new(false)),
+                },
+                hello: HelloFrame {
+                    prefix: HelloPrefix {
+                        version: 1,
+                        library_id: lib_id.into(),
+                        tenant_id: "/api/ws".into(),
+                        session_id: sid,
+                        incarnation: incarnation.into(),
+                        shim_pid,
+                        shim_creation_time: shim_ct,
+                    },
+                    body: HelloBody {
+                        child_pid,
+                        child_creation_time: shim_ct,
+                        rows: 24,
+                        cols: 80,
+                        px_w: 0,
+                        px_h: 0,
+                        exited: None,
+                        pty_seq_head: 0,
+                        pty_seq_tail,
+                        fg_pgrp: None,
+                        echo: None,
+                        alt_screen: false,
+                        private_modes: vec![],
+                        vt_tail: vec![],
+                        meta_json: String::new(),
+                    },
+                },
+                sealed_manifest,
+            }
+        }
+
+        #[derive(Debug)]
+        struct NoopLauncher(&'static str);
+
+        impl SidecarLauncher for NoopLauncher {
+            fn library_id(&self) -> &str {
+                self.0
+            }
+            fn controller_epoch(&self) -> u64 {
+                1
+            }
+            fn spawn_and_attach(
+                &self,
+                _req: SidecarSpawnRequest,
+            ) -> anyhow::Result<SidecarConnection> {
+                anyhow::bail!("unused")
+            }
+            fn attach_existing(
+                &self,
+                _endpoint: &str,
+                _expected: &SidecarExpectedIdentity,
+                _since_pty_seq: u64,
+            ) -> anyhow::Result<(SidecarConnection, HelloFrame)> {
+                anyhow::bail!("unused")
+            }
+            fn on_session_committed(&self, _record: SidecarSessionRecord) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn on_session_metadata_changed(&self, _incarnation: &str) {}
+            fn on_session_closed(&self, _incarnation: &str) {}
+            fn close_orphaned_endpoint(&self, _endpoint: &str, _incarnation: &str) {}
+        }
+
+        #[test]
+        fn replay_from_resync_reconciles_modes_at_zero_missed_bytes() {
+            let registry = Arc::new(Registry::new(test_config(SIDECAR_TEST_RING_BYTES, 8, 600)));
+            registry
+                .install_sidecar_launcher("/api/ws".into(), Arc::new(NoopLauncher("lib-resync")));
+            let id = "live-resync-zero-missed";
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+            let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+            event_tx
+                .blocking_send(SidecarEvent::ReplayChunk {
+                    pty_seq_start: 0,
+                    bytes: b"hello\r\n".to_vec(),
+                })
+                .unwrap();
+            event_tx
+                .blocking_send(SidecarEvent::ReplayEnd {
+                    pty_seq_end: 7,
+                    lossy: false,
+                    alt_screen: false,
+                    private_modes: vec![],
+                    vt_tail: vec![],
+                })
+                .unwrap();
+
+            let import = sample_import(
+                "lib-resync",
+                "inc-resync-1",
+                sample_parked_meta(id, None, 5, true, None),
+                0,
+                0,
+                7,
+                true,
+                cmd_tx,
+                ctrl_tx,
+                event_rx,
+            );
+            let report = registry.restore_sidecar_sessions(vec![import]);
+            assert_eq!(report.restored, 1);
+
+            let viewer = registry.attach(id, None).unwrap();
+            let tail = viewer.seq;
+            assert!(!viewer.alt_screen);
+
+            // Simulate a live sidecar overrun that switched into alternate
+            // screen + bracketed paste without advancing the displayed ring.
+            let session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .expect("session");
+            session.apply_sidecar_live_loss(
+                100,
+                Some(true),
+                Some(vec![2004]),
+                Some(b""),
+                &registry.generation_counter,
+            );
+
+            let resynced = viewer.replay_from_resync(tail);
+            assert_eq!(resynced.missed_bytes, 0);
+            assert!(resynced.continues_view);
+            assert!(resynced.alt_screen);
+            assert_eq!(resynced.replay_screen, Some(TerminalScreen::Alternate));
+            assert!(
+                String::from_utf8_lossy(&resynced.mode_reassert).contains("\x1b[?2004h"),
+                "live resync must reconcile DECSET 2004 even at zero missed bytes: {:?}",
+                String::from_utf8_lossy(&resynced.mode_reassert)
+            );
+            drop(event_tx);
+        }
+
+        #[test]
+        fn drain_generation_and_counted_fence_guards_stay_consistent() {
+            let registry = Arc::new(Registry::new(test_config(SIDECAR_TEST_RING_BYTES, 8, 600)));
+            assert!(!registry.is_drain_fenced());
+            let initial_gen = registry.drain_generation.load(Ordering::Acquire);
+
+            let g1 = registry.acquire_temporary_drain_fence();
+            assert!(registry.is_drain_fenced());
+            let gen_after_g1 = registry.drain_generation.load(Ordering::Acquire);
+            assert!(gen_after_g1 > initial_gen);
+
+            let g2 = registry.acquire_temporary_drain_fence();
+            assert!(registry.is_drain_fenced());
+            drop(g1);
+            assert!(
+                registry.is_drain_fenced(),
+                "nested drain guard must keep fence active until all guards drop"
+            );
+            drop(g2);
+            assert!(!registry.is_drain_fenced());
+            assert!(
+                registry.drain_generation.load(Ordering::Acquire) > gen_after_g1,
+                "generation must remain bumped after temporary fence lifts"
+            );
+
+            registry.fence_permanent_shutdown();
+            assert!(registry.is_drain_fenced());
+        }
+
+        #[test]
+        fn sidecar_close_timeout_and_mixed_seal_state_behave_conservatively() {
+            #[derive(Debug)]
+            struct MockLauncher {
+                closing: Mutex<Vec<String>>,
+                closed: Mutex<Vec<String>>,
+            }
+
+            impl SidecarLauncher for MockLauncher {
+                fn library_id(&self) -> &str {
+                    "lib-mock"
+                }
+                fn controller_epoch(&self) -> u64 {
+                    1
+                }
+                fn spawn_and_attach(
+                    &self,
+                    _req: SidecarSpawnRequest,
+                ) -> anyhow::Result<SidecarConnection> {
+                    anyhow::bail!("unused")
+                }
+                fn attach_existing(
+                    &self,
+                    _endpoint: &str,
+                    _expected: &SidecarExpectedIdentity,
+                    _since_pty_seq: u64,
+                ) -> anyhow::Result<(SidecarConnection, HelloFrame)> {
+                    anyhow::bail!("unused")
+                }
+                fn on_session_committed(
+                    &self,
+                    _record: SidecarSessionRecord,
+                ) -> anyhow::Result<()> {
+                    Ok(())
+                }
+                fn on_session_metadata_changed(&self, _incarnation: &str) {}
+                fn on_session_closing(&self, record: SidecarSessionRecord) {
+                    self.closing.lock().unwrap().push(record.incarnation);
+                }
+                fn on_session_closed(&self, incarnation: &str) {
+                    self.closed.lock().unwrap().push(incarnation.to_string());
+                }
+                fn close_orphaned_endpoint(&self, _endpoint: &str, _incarnation: &str) {}
+            }
+
+            let launcher = Arc::new(MockLauncher {
+                closing: Mutex::new(Vec::new()),
+                closed: Mutex::new(Vec::new()),
+            });
+            let registry = Arc::new(Registry::new(test_config(SIDECAR_TEST_RING_BYTES, 8, 600)));
+            registry.install_sidecar_launcher("/api/ws".into(), launcher.clone());
+
+            let my_pid = std::process::id();
+            let my_ct = chan_workspace::daemon_lock::process_creation_time(my_pid).unwrap_or(0);
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+            let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+
+            // Answer ReplayEnd, then intentionally drop Close `done` with None
+            // so the close does NOT confirm retirement.
+            event_tx
+                .blocking_send(SidecarEvent::ReplayEnd {
+                    pty_seq_end: 0,
+                    lossy: false,
+                    alt_screen: false,
+                    private_modes: vec![],
+                    vt_tail: vec![],
+                })
+                .unwrap();
+            let _ctrl_responder = std::thread::spawn(move || {
+                while let Some(ctrl) = ctrl_rx.blocking_recv() {
+                    if let SidecarControl::Close { done, .. } = ctrl {
+                        let _ = done.send(None);
+                    }
+                }
+            });
+
+            let import = sample_import(
+                "lib-mock",
+                "inc-unsealed-1",
+                // Manifest is sealed, but this individual row is NOT sealed.
+                sample_parked_meta("s-mixed", Some("mixed-tab"), 7, false, Some(my_pid)),
+                my_pid,
+                my_ct,
+                0,
+                true,
+                cmd_tx,
+                ctrl_tx,
+                event_rx,
+            );
+
+            let report = registry.restore_sidecar_sessions(vec![import]);
+            assert_eq!(report.restored, 1);
+
+            // Mixed sealed manifest + unsealed row must NOT keep generation 7 as lossless.
+            let session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get("s-mixed")
+                .cloned()
+                .expect("restored session");
+            assert!(
+                session.generation() > 7,
+                "unsealed row inside sealed manifest must bump generation (got {})",
+                session.generation()
+            );
+
+            // Close with unconfirmed Close response must record ended=false,
+            // fire on_session_closing (not on_session_closed), and retain the
+            // lingering shim handle across a subsequent drain check.
+            let closed_list =
+                registry.close_matching_and_wait(Some("mixed-tab"), None, Duration::from_secs(2));
+            assert_eq!(closed_list.len(), 1);
+            assert!(
+                !closed_list[0].ended,
+                "unconfirmed sidecar close must not report ended=true"
+            );
+            assert_eq!(
+                launcher.closing.lock().unwrap().as_slice(),
+                &["inc-unsealed-1".to_string()]
+            );
+            assert!(
+                launcher.closed.lock().unwrap().is_empty(),
+                "on_session_closed must not fire before retirement is confirmed"
+            );
+            let lingering = registry.live_sidecar_handles();
+            assert!(
+                lingering.iter().any(|h| h.shim_pid == my_pid),
+                "lingering sidecar handle must stay tracked for repeated drains"
+            );
+            drop(event_tx);
+        }
+
+        #[test]
+        fn sidecar_reader_pacing_debits_credit_per_slice() {
+            // Tiny 512-byte ring so pacing budget fills quickly when a viewer stops reading.
+            let registry = Arc::new(Registry::new(test_config(512, 8, 600)));
+            registry.install_sidecar_launcher("/api/ws".into(), Arc::new(NoopLauncher("lib-pace")));
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+            let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+            event_tx
+                .blocking_send(SidecarEvent::ReplayEnd {
+                    pty_seq_end: 0,
+                    lossy: false,
+                    alt_screen: false,
+                    private_modes: vec![],
+                    vt_tail: vec![],
+                })
+                .unwrap();
+
+            let import = sample_import(
+                "lib-pace",
+                "inc-pace-1",
+                sample_parked_meta("s-pace", None, 1, true, None),
+                0,
+                0,
+                0,
+                true,
+                cmd_tx,
+                ctrl_tx,
+                event_rx,
+            );
+            assert_eq!(registry.restore_sidecar_sessions(vec![import]).restored, 1);
+
+            let session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get("s-pace")
+                .cloned()
+                .unwrap();
+            // Attach an acknowledged viewer and leave its acked cursor at 0 so
+            // the 512-byte ring (256-byte pacing window) fills and pauses after
+            // the credited prefix (never spending the same credit repeatedly
+            // across the entire 2048-byte chunk).
+            let viewer = registry
+                .attach_for_ws("s-pace", None, Some(OutputFlow::Acknowledged))
+                .unwrap();
+            let _ = viewer.seq;
+            event_tx
+                .blocking_send(SidecarEvent::Output {
+                    pty_seq_start: 0,
+                    bytes: vec![b'P'; 2048],
+                })
+                .unwrap();
+
+            // Wait briefly for the credited prefix (256 bytes) to publish and pause.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while session.output.lock().unwrap().ring.end_seq() == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            let published_while_stalled = session.output.lock().unwrap().ring.end_seq();
+            assert_eq!(
+                published_while_stalled, 256,
+                "pacing must pause after the exact 256-byte window is debited, got {published_while_stalled}"
+            );
+
+            // Ack 1 byte so exactly 1 byte of credit opens: the reader must
+            // publish exactly 1 more byte (257), never spending that 1-byte
+            // credit repeatedly across the rest of the chunk.
+            let progress = viewer
+                .output_progress()
+                .expect("acknowledged flow progress");
+            progress.sent_output(256);
+            progress.acknowledge(1);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while session.output.lock().unwrap().ring.end_seq() == 256 && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            assert_eq!(
+                session.output.lock().unwrap().ring.end_seq(),
+                257,
+                "1 byte of pacing credit must publish exactly 1 byte"
+            );
+
+            // Releasing the viewer lifts pacing so the remainder drains cleanly.
+            drop(progress);
+            drop(viewer);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while session.output.lock().unwrap().ring.end_seq() < 2048 && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(session.output.lock().unwrap().ring.end_seq(), 2048);
+            drop(event_tx);
+        }
+
+        #[test]
+        fn sidecar_in_process_launcher_commits_atomic_seq_replacement_and_suppresses_replay_tmux_writes(
+        ) {
+            #[derive(Debug)]
+            struct RecordingLauncher {
+                next_inc: AtomicU64,
+                committed: Mutex<Vec<String>>,
+                spawned_events: Mutex<Vec<tokio::sync::mpsc::Sender<SidecarEvent>>>,
+                spawned_cmds: Mutex<Vec<tokio::sync::mpsc::Receiver<SidecarCommand>>>,
+            }
+
+            impl SidecarLauncher for RecordingLauncher {
+                fn library_id(&self) -> &str {
+                    "lib-rec"
+                }
+                fn controller_epoch(&self) -> u64 {
+                    1
+                }
+                fn spawn_and_attach(
+                    &self,
+                    _req: SidecarSpawnRequest,
+                ) -> anyhow::Result<SidecarConnection> {
+                    let n = self.next_inc.fetch_add(1, Ordering::SeqCst) + 1;
+                    let inc = format!("inc-{n:016x}");
+                    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(32);
+                    let (ctrl_tx, mut ctrl_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+                    let (event_tx, event_rx) = tokio::sync::mpsc::channel(32);
+                    let _ = event_tx.blocking_send(SidecarEvent::ReplayEnd {
+                        pty_seq_end: 0,
+                        lossy: false,
+                        alt_screen: false,
+                        private_modes: vec![],
+                        vt_tail: vec![],
+                    });
+                    std::thread::spawn(move || {
+                        while let Some(ctrl) = ctrl_rx.blocking_recv() {
+                            if let SidecarControl::Close { done, .. } = ctrl {
+                                let _ = done.send(Some(ShimExit {
+                                    code: Some(0),
+                                    signal: None,
+                                    signal_name: None,
+                                }));
+                                break;
+                            }
+                        }
+                    });
+                    self.spawned_events.lock().unwrap().push(event_tx);
+                    self.spawned_cmds.lock().unwrap().push(cmd_rx);
+                    Ok(SidecarConnection {
+                        incarnation: inc.clone(),
+                        endpoint: format!("/tmp/mock-{inc}.sock"),
+                        shim_pid: 0,
+                        shim_creation_time: 0,
+                        child_pid: None,
+                        child_creation_time: 0,
+                        size: default_pty_size(),
+                        initial_pty_seq: 0,
+                        initial_fg_pgrp: None,
+                        initial_echo: None,
+                        cmd_tx,
+                        ctrl_tx,
+                        event_rx,
+                        retired: Arc::new(AtomicBool::new(false)),
+                    })
+                }
+                fn attach_existing(
+                    &self,
+                    _endpoint: &str,
+                    _expected: &SidecarExpectedIdentity,
+                    _since_pty_seq: u64,
+                ) -> anyhow::Result<(SidecarConnection, HelloFrame)> {
+                    anyhow::bail!("unused")
+                }
+                fn on_session_committed(&self, record: SidecarSessionRecord) -> anyhow::Result<()> {
+                    self.committed.lock().unwrap().push(record.incarnation);
+                    Ok(())
+                }
+                fn on_session_metadata_changed(&self, _incarnation: &str) {}
+                fn on_session_closed(&self, _incarnation: &str) {}
+                fn close_orphaned_endpoint(&self, _endpoint: &str, _incarnation: &str) {}
+            }
+
+            let launcher = Arc::new(RecordingLauncher {
+                next_inc: AtomicU64::new(0),
+                committed: Mutex::new(Vec::new()),
+                spawned_events: Mutex::new(Vec::new()),
+                spawned_cmds: Mutex::new(Vec::new()),
+            });
+            let registry = Arc::new(Registry::new(test_config(SIDECAR_TEST_RING_BYTES, 8, 600)));
+            registry.install_sidecar_launcher("/api/ws".into(), launcher.clone());
+
+            // 1. Fresh sidecar spawn commits its incarnation before returning.
+            let attach = registry
+                .get_or_create_for_ws(
+                    None,
+                    None,
+                    sidecar_opts(Some("w1")),
+                    TerminalPlacement::default(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let sid = attach.id.clone();
+            assert_eq!(launcher.committed.lock().unwrap().len(), 1);
+            drop(attach);
+
+            let session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&sid)
+                .cloned()
+                .unwrap();
+
+            // 2. Atomic raw-cursor commit under output lock + replay tmux write
+            //    suppression (`is_replay = true` must NOT inject Input writes).
+            session.record_output_with_sidecar_seq(
+                b"\x1bP1000p%begin 1 1 0\r\n%end 1 1 0\r\n",
+                Some(42),
+                true,
+            );
+            assert_eq!(session.output.lock().unwrap().pty_seq_committed, 42);
+            let mut cmd_rx = launcher.spawned_cmds.lock().unwrap().pop().unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "historical replay must suppress tmux PTY write-back commands"
+            );
+
+            // 3. Same-session replacement durably commits the second incarnation.
+            assert!(
+                registry.restart(&sid, RestartOverrides::default()).unwrap(),
+                "restart should replace live session"
+            );
+            assert_eq!(
+                launcher.committed.lock().unwrap().len(),
+                2,
+                "same-session replacement must commit the new incarnation"
+            );
+            launcher.spawned_events.lock().unwrap().clear();
+        }
+
+        #[test]
+        fn warm_detach_does_not_broadcast_exit_and_live_replay_reconciles_on_gen_bump() {
+            let registry = Arc::new(Registry::new(test_config(SIDECAR_TEST_RING_BYTES, 8, 600)));
+            type SpawnedChannels = (
+                tokio::sync::mpsc::Sender<SidecarEvent>,
+                tokio::sync::mpsc::Receiver<SidecarCommand>,
+                tokio::sync::mpsc::UnboundedReceiver<SidecarControl>,
+            );
+            let orphan_closed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let closed_callbacks = Arc::new(Mutex::new(Vec::<String>::new()));
+            let spawned_senders = Arc::new(Mutex::new(Vec::<SpawnedChannels>::new()));
+
+            #[derive(Debug)]
+            struct TrackingLauncher {
+                orphan_closed: Arc<Mutex<Vec<(String, String)>>>,
+                closed_callbacks: Arc<Mutex<Vec<String>>>,
+                spawned_senders: Arc<Mutex<Vec<SpawnedChannels>>>,
+                spawn_seq: AtomicU64,
+            }
+            impl SidecarLauncher for TrackingLauncher {
+                fn library_id(&self) -> &str {
+                    "lib-detach"
+                }
+                fn controller_epoch(&self) -> u64 {
+                    1
+                }
+                fn spawn_and_attach(
+                    &self,
+                    req: SidecarSpawnRequest,
+                ) -> anyhow::Result<SidecarConnection> {
+                    let n = self.spawn_seq.fetch_add(1, Ordering::SeqCst);
+                    let inc = format!("inc-spawn-{n}");
+                    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+                    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (event_tx, event_rx) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+                    self.spawned_senders
+                        .lock()
+                        .unwrap()
+                        .push((event_tx, cmd_rx, ctrl_rx));
+                    Ok(SidecarConnection {
+                        incarnation: inc.clone(),
+                        endpoint: format!("/tmp/mock-{inc}.sock"),
+                        shim_pid: std::process::id(),
+                        shim_creation_time: 0,
+                        child_pid: Some(std::process::id()),
+                        child_creation_time: 0,
+                        size: req.size,
+                        initial_pty_seq: 0,
+                        initial_fg_pgrp: None,
+                        initial_echo: None,
+                        cmd_tx,
+                        ctrl_tx,
+                        event_rx,
+                        retired: Arc::new(AtomicBool::new(false)),
+                    })
+                }
+                fn attach_existing(
+                    &self,
+                    _endpoint: &str,
+                    _expected: &SidecarExpectedIdentity,
+                    _since_pty_seq: u64,
+                ) -> anyhow::Result<(SidecarConnection, sidecar_proto::HelloFrame)>
+                {
+                    anyhow::bail!("unused")
+                }
+                fn on_session_committed(
+                    &self,
+                    _record: SidecarSessionRecord,
+                ) -> anyhow::Result<()> {
+                    Ok(())
+                }
+                fn on_session_metadata_changed(&self, _incarnation: &str) {}
+                fn on_session_closed(&self, incarnation: &str) {
+                    self.closed_callbacks
+                        .lock()
+                        .unwrap()
+                        .push(incarnation.to_string());
+                }
+                fn close_orphaned_endpoint(&self, endpoint: &str, incarnation: &str) {
+                    self.orphan_closed
+                        .lock()
+                        .unwrap()
+                        .push((endpoint.to_string(), incarnation.to_string()));
+                }
+            }
+
+            registry.install_sidecar_launcher(
+                "/api/ws".into(),
+                Arc::new(TrackingLauncher {
+                    orphan_closed: orphan_closed.clone(),
+                    closed_callbacks: closed_callbacks.clone(),
+                    spawned_senders: spawned_senders.clone(),
+                    spawn_seq: AtomicU64::new(1),
+                }),
+            );
+
+            // 1. Warm detach must NOT broadcast SessionEvent::Exit(Unknown) to
+            //    an attached subscriber when the controller thread unwinds.
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+            let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+            event_tx
+                .try_send(SidecarEvent::ReplayEnd {
+                    pty_seq_end: 0,
+                    lossy: false,
+                    alt_screen: false,
+                    private_modes: vec![],
+                    vt_tail: vec![],
+                })
+                .unwrap();
+
+            let meta = sample_parked_meta("sid-warm-detach", Some("tab-warm"), 3, true, None);
+            let rep = registry.restore_sidecar_sessions(vec![sample_import(
+                "lib-detach",
+                "inc-warm-detach",
+                meta.clone(),
+                std::process::id(),
+                0,
+                0,
+                true,
+                cmd_tx,
+                ctrl_tx,
+                event_rx,
+            )]);
+            assert_eq!(rep.restored, 1);
+
+            // Live recovery via replay_from (as after broadcast Lagged) must
+            // reconcile screen and private modes when generation bumped even
+            // at zero missed displayed bytes.
+            let mut viewer = registry.attach("sid-warm-detach", Some(0)).unwrap();
+            let session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get("sid-warm-detach")
+                .cloned()
+                .unwrap();
+            let tail = session.output.lock().unwrap().ring.end_seq();
+            session.apply_sidecar_live_loss(
+                128,
+                Some(true),
+                Some(vec![2004]),
+                Some(&[]),
+                &registry.generation_counter,
+            );
+            let recovered = viewer.replay_from(tail);
+            assert_eq!(recovered.missed_bytes, 0);
+            assert_eq!(recovered.replay_screen, Some(TerminalScreen::Alternate));
+            assert!(
+                recovered
+                    .mode_reassert
+                    .windows(8)
+                    .any(|w| w == b"\x1b[?2004h"),
+                "mode_reassert should reassert DECSET 2004: {:?}",
+                String::from_utf8_lossy(&recovered.mode_reassert)
+            );
+
+            // Transient live tab-name collision during restore must be typed
+            // `Transient` so callers do not delete recoverable standalone windows.
+            let (dup_cmd_tx, _dup_cmd_rx) = tokio::sync::mpsc::channel::<SidecarCommand>(4);
+            let (dup_ctrl_tx, _dup_ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_dup_event_tx, dup_event_rx) = tokio::sync::mpsc::channel::<SidecarEvent>(4);
+            let mut dup_meta = meta.clone();
+            dup_meta.session_id = "sid-different-id".into();
+            let dup_report = registry.restore_sidecar_sessions(vec![sample_import(
+                "lib-detach",
+                "inc-different",
+                dup_meta,
+                0,
+                0,
+                0,
+                true,
+                dup_cmd_tx,
+                dup_ctrl_tx,
+                dup_event_rx,
+            )]);
+            assert_eq!(dup_report.skipped_sessions.len(), 1);
+            assert_eq!(
+                dup_report.skipped_sessions[0].kind,
+                SidecarSkipKind::Transient
+            );
+
+            // Detach and close the reader stream; verify subscriber gets
+            // Closed(Parked) and NEVER receives SessionEvent::Exit(_).
+            let ack_thread = std::thread::spawn(move || {
+                while let Some(ctrl) = ctrl_rx.blocking_recv() {
+                    if let SidecarControl::Detach(ack) = ctrl {
+                        let _ = ack.send(true);
+                        break;
+                    }
+                }
+                drop(event_tx);
+            });
+            let detached = registry.detach_sidecar_sessions("/api/ws", std::path::Path::new("/"));
+            assert_eq!(detached.len(), 1);
+            ack_thread.join().unwrap();
+            assert_eq!(
+                session.ended.wait(Duration::from_secs(2)),
+                Some(false),
+                "warm-detached controller must unwind without claiming retired"
+            );
+            assert!(
+                session.recorded_exit().is_none(),
+                "warm detach must not record TerminalExit::Unknown"
+            );
+            let mut saw_parked_close = false;
+            while let Ok(ev) = viewer.rx.try_recv() {
+                assert!(
+                    !matches!(ev, SessionEvent::Exit(_)),
+                    "warm detach must never broadcast SessionEvent::Exit: {ev:?}"
+                );
+                if matches!(ev, SessionEvent::Closed(CloseReason::Parked)) {
+                    saw_parked_close = true;
+                }
+            }
+            assert!(saw_parked_close);
+
+            // 2. Unexpected disconnect on a live unretired sidecar must NOT
+            //    mark the session exited or let `reap_exited()` / subsequent
+            //    tab creation kill it; explicit close must then invoke
+            //    `close_orphaned_endpoint`.
+            let (cmd_tx2, _cmd_rx2) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+            let (ctrl_tx2, _ctrl_rx2) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+            let (event_tx2, event_rx2) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+            event_tx2
+                .try_send(SidecarEvent::ReplayEnd {
+                    pty_seq_end: 0,
+                    lossy: false,
+                    alt_screen: false,
+                    private_modes: vec![],
+                    vt_tail: vec![],
+                })
+                .unwrap();
+            let mut meta2 = meta.clone();
+            meta2.session_id = "sid-disc-close".into();
+            meta2.tab_name = Some("tab-disc".into());
+            let rep2 = registry.restore_sidecar_sessions(vec![sample_import(
+                "lib-detach",
+                "inc-disc-close",
+                meta2,
+                std::process::id(),
+                0,
+                0,
+                true,
+                cmd_tx2,
+                ctrl_tx2,
+                event_rx2,
+            )]);
+            assert_eq!(rep2.restored, 1);
+            let disc_session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get("sid-disc-close")
+                .cloned()
+                .unwrap();
+            event_tx2
+                .try_send(SidecarEvent::Disconnected("transport drop".into()))
+                .unwrap();
+            drop(event_tx2);
+            assert_eq!(
+                disc_session.ended.wait(Duration::from_secs(2)),
+                Some(false),
+                "controller must stop deterministically after unexpected disconnect"
+            );
+            assert!(
+                disc_session.recorded_exit().is_none(),
+                "live unretired disconnect must not fabricate TerminalExit"
+            );
+            assert_eq!(
+                registry.reap_exited(),
+                0,
+                "reap_exited must preserve live unretired disconnected sidecar"
+            );
+            let sibling = registry
+                .create(CreateOptions {
+                    size: test_size(),
+                    tab_name: Some("tab-sibling".into()),
+                    tab_group: None,
+                    window_id: Some("w-other".into()),
+                    mcp_env: false,
+                    cwd: None,
+                    command: None,
+                    env: Default::default(),
+                    profile: None,
+                })
+                .expect("creating another tab after disconnect must succeed");
+            assert!(
+                orphan_closed.lock().unwrap().is_empty(),
+                "reap_exited + creating another tab must not orphan-close live shim"
+            );
+            assert!(
+                registry
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .contains_key("sid-disc-close"),
+                "live disconnected sidecar row must survive reap_exited and tab creation"
+            );
+            assert!(registry.close("sid-disc-close", CloseReason::Explicit));
+            assert_eq!(
+                *orphan_closed.lock().unwrap(),
+                vec![(
+                    "/tmp/mock-inc-disc-close.sock".to_string(),
+                    "inc-disc-close".to_string()
+                )],
+                "explicit close after unexpected disconnect must close live shim"
+            );
+
+            // 3. `close_for_restart` on a disconnected sidecar must keep
+            //    tracking retirement (no premature `on_session_closed`) and
+            //    fall back to `close_orphaned_endpoint`.
+            let (cmd_tx3, _cmd_rx3) = tokio::sync::mpsc::channel::<SidecarCommand>(16);
+            let (ctrl_tx3, _ctrl_rx3) = tokio::sync::mpsc::unbounded_channel::<SidecarControl>();
+            let (event_tx3, event_rx3) = tokio::sync::mpsc::channel::<SidecarEvent>(16);
+            event_tx3
+                .try_send(SidecarEvent::ReplayEnd {
+                    pty_seq_end: 0,
+                    lossy: false,
+                    alt_screen: false,
+                    private_modes: vec![],
+                    vt_tail: vec![],
+                })
+                .unwrap();
+            let mut meta3 = meta;
+            meta3.session_id = "sid-disc-restart".into();
+            meta3.tab_name = Some("tab-disc-restart".into());
+            let rep3 = registry.restore_sidecar_sessions(vec![sample_import(
+                "lib-detach",
+                "inc-disc-restart",
+                meta3,
+                std::process::id(),
+                0,
+                0,
+                true,
+                cmd_tx3,
+                ctrl_tx3,
+                event_rx3,
+            )]);
+            assert_eq!(rep3.restored, 1);
+            let restart_session = registry
+                .sessions
+                .lock()
+                .unwrap()
+                .get("sid-disc-restart")
+                .cloned()
+                .unwrap();
+            event_tx3
+                .try_send(SidecarEvent::Disconnected("transport drop".into()))
+                .unwrap();
+            drop(event_tx3);
+            assert_eq!(
+                restart_session.ended.wait(Duration::from_secs(2)),
+                Some(false)
+            );
+            assert!(registry
+                .restart("sid-disc-restart", RestartOverrides::default())
+                .expect("restart on disconnected sidecar should spawn replacement"));
+            assert!(
+                !closed_callbacks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|inc| inc == "inc-disc-restart"),
+                "close_for_restart must not call on_session_closed before retirement"
+            );
+            assert!(
+                orphan_closed.lock().unwrap().iter().any(|(ep, inc)| {
+                    ep == "/tmp/mock-inc-disc-restart.sock" && inc == "inc-disc-restart"
+                }),
+                "close_for_restart after dead controller must invoke close_orphaned_endpoint"
+            );
+
+            drop(sibling);
+            drop(spawned_senders);
         }
     }
 }

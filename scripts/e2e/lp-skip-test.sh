@@ -54,7 +54,7 @@ if [ -z "$PORT" ]; then
     exit 2
 fi
 export LP_API_BASE="http://127.0.0.1:$PORT"
-export PPA="ppa:fiorix/chan"
+export PPA="ppa:hexcroft/chan"
 
 # ---------------------------------------------------------------
 # 1. lp-accepted.sh exit codes
@@ -156,7 +156,7 @@ else
 fi
 # The forced retries carry -f from attempt 2 on (dput's local
 # already-uploaded marker must not block a real retry).
-if [ "$(grep -c -- '-f ppa:fiorix/chan.*alwaysfail' "$DPUT_LOG")" = "$((DPUT_ATTEMPTS - 1))" ]; then
+if [ "$(grep -c -- '-f ppa:hexcroft/chan.*alwaysfail' "$DPUT_LOG")" = "$((DPUT_ATTEMPTS - 1))" ]; then
     pass "upload: retries force past dput's local upload log"
 else
     fail "upload: expected $((DPUT_ATTEMPTS - 1)) forced retries: $(cat "$DPUT_LOG")"

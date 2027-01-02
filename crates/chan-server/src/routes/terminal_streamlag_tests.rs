@@ -1256,8 +1256,8 @@ async fn assert_control_recovery(tmux: bool) {
     assert_eq!(
         details["messages"],
         json!([
-            {"text":"second", "source":"rich_prompt", "prompt_id":"p2", "awaiting_submit":false},
-            {"text":"third", "source":"rich_prompt", "prompt_id":"p3", "awaiting_submit":false}
+            {"text":"second", "source":"rich_prompt", "prompt_id":"p2"},
+            {"text":"third", "source":"rich_prompt", "prompt_id":"p3"}
         ]),
         "an existing details subscriber receives the current queue after recovery"
     );

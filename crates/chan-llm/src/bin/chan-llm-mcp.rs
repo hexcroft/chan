@@ -52,11 +52,22 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let lib = match args.config {
-        Some(path) => Library::open_at(path),
-        None => Library::open(),
+    let config = args
+        .config
+        .unwrap_or_else(chan_workspace::paths::global_config_path);
+    let Some(home) = config.parent() else {
+        eprintln!("chan-llm-mcp: --config must name a file");
+        return ExitCode::from(2);
     };
-    let lib = match lib {
+    let _writer = match chan_workspace::home_writer_guard::HomeWriterGuard::acquire_shared_in(home)
+    {
+        Ok(writer) => writer,
+        Err(e) => {
+            eprintln!("chan-llm-mcp: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let lib = match Library::open_at(config) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("chan-llm-mcp: open library: {e}");

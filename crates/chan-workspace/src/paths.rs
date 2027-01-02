@@ -1737,9 +1737,9 @@ mod tests {
 
     #[test]
     fn metadata_key_keeps_example_readable_prefix() {
-        let p = PathBuf::from("/home/hacker/dev/github.com/fiorix/chan");
+        let p = PathBuf::from("/home/hacker/dev/github.com/hexcroft/chan");
         let key = metadata_key_for_root(&p);
-        assert!(key.starts_with("-home-hacker-dev-github.com-fiorix-chan-"));
+        assert!(key.starts_with("-home-hacker-dev-github.com-hexcroft-chan-"));
         assert_eq!(key.rsplit_once('-').unwrap().1.len(), 8);
     }
 

@@ -10,7 +10,7 @@ import {
   updaterAssets,
 } from "./release-assets.mjs";
 import { versionFromTag } from "./release-version.mjs";
-import { releaseRepo } from "./repo.mjs";
+import { githubRepo, releaseRepo } from "./repo.mjs";
 
 const repo = releaseRepo();
 const apiBase = `https://api.github.com/repos/${repo}`;
@@ -139,9 +139,7 @@ the release source of truth. --release-json reads the release object from a
 file instead of the API and checks only the required-name manifest offline
 (the VERSION/SHA256SUMS/signature byte checks are skipped); pair it with
 --skip-asset-url-heads to make no network calls. The release is read from
-GITHUB_REPOSITORY (set by GitHub Actions), else from fiorix/chan, the local
-fallback in scripts/repo.mjs, which GitHub redirects once the repository has
-moved.
+GITHUB_REPOSITORY (set by GitHub Actions) or ${githubRepo} when unset.
 `);
 }
 

@@ -180,6 +180,8 @@ pub(crate) enum Branch {
     NoFiles,
     /// A link of the graph, opened in the asking window.
     GraphLink,
+    /// A VNC target URI (`vnc://` or `vnc+unix://`), opened in the asking window.
+    VncUri,
     /// A target outside the workspace, handed to the host.
     HostOpen,
 }
@@ -213,6 +215,10 @@ pub(crate) enum ExternalKind {
     Standalone,
     /// The filesystem outside any workspace's authority.
     Filesystem,
+    /// The same NonOwner callers can already run a shell via the PTY.
+    /// The bridge excludes local chan sockets and requires the server's
+    /// RFB greeting before sending any client data.
+    Vnc,
 }
 
 /// One typed operation on a tenant's workspace. Each is named by at least
@@ -444,7 +450,7 @@ pub(crate) async fn unclassified_route() -> axum::response::Response {
 }
 
 use Authority::{AppOwner, Local, NonOwner, Public};
-use ExternalKind::{Extension, Pty, Standalone};
+use ExternalKind::{Extension, Pty, Standalone, Vnc};
 use RouteEffect::{Control, External, Gated, HostAdmin, Mixed, Read, Static};
 use Verb::{Any, Connect, Delete, Get, Options, Patch, Post, Put, Trace};
 
@@ -488,6 +494,7 @@ const ATTACHMENT_ARMS: &[Arm] = &[
 const OPEN_ARMS: &[Arm] = &[
     Arm(Branch::Workspace, ArmEffect::Gated(OpId::OpenPath)),
     Arm(Branch::GraphLink, ArmEffect::Control),
+    Arm(Branch::VncUri, ArmEffect::Control),
     Arm(Branch::HostOpen, ArmEffect::Forward),
 ];
 
@@ -718,6 +725,7 @@ pub(crate) static WORKSPACE_TENANT: RouteTable = &[
     ),
     (Get, "/api/health", NonOwner, Read),
     (Get, "/api/terminal/ws", NonOwner, External(Pty)),
+    (Get, "/api/vnc/ws", NonOwner, External(Vnc)),
     (Get, "/api/doc/ws", NonOwner, Gated(OpId::DocSocket)),
     (Post, "/api/doc/sync", NonOwner, Gated(OpId::DocSync)),
     (Get, "/api/scene/ws", NonOwner, Gated(OpId::SceneSocket)),
@@ -860,6 +868,7 @@ pub(crate) static WORKSPACE_TENANT: RouteTable = &[
 /// included.
 pub(crate) static TERMINAL_TENANT: RouteTable = &[
     (Get, "/api/terminal/ws", NonOwner, External(Pty)),
+    (Get, "/api/vnc/ws", NonOwner, External(Vnc)),
     (Get, "/api/terminal/next-name", NonOwner, External(Pty)),
     (Get, "/api/terminal/shells", NonOwner, External(Pty)),
     (Get, "/api/terminals/roster", NonOwner, External(Pty)),
@@ -1368,6 +1377,7 @@ pub(crate) static DEVSERVER: RouteTable = &[
         Local,
         HostAdmin,
     ),
+    (Post, "/api/devserver/shutdown", Local, HostAdmin),
     // `host_dispatch`: routes a request to the mounted tenant that owns its
     // prefix, or to the launcher root, each of which has its own table.
     (Any, FALLBACK, Public, HostAdmin),
@@ -2520,6 +2530,7 @@ mod tests {
             RouteEffect::Mixed(&[
                 Arm(Branch::Workspace, ArmEffect::Gated(OpId::OpenPath)),
                 Arm(Branch::GraphLink, ArmEffect::Control),
+                Arm(Branch::VncUri, ArmEffect::Control),
                 Arm(Branch::HostOpen, ArmEffect::Forward),
             ]),
             Post,
@@ -2622,6 +2633,11 @@ mod tests {
             ],
         );
         fixture.rows(pty, Delete, &["/api/terminals/{session}"]);
+        fixture.rows(
+            RouteEffect::External(ExternalKind::Vnc),
+            Get,
+            &["/api/vnc/ws"],
+        );
         // The extension proxy answers every verb on both of its paths.
         for verb in [Get, Post, Put, Patch, Delete, Options, Trace, Connect] {
             fixture.rows(
@@ -2716,6 +2732,11 @@ mod tests {
         );
         fixture.rows(pty, Delete, &["/api/terminals/{session}"]);
         fixture.rows(
+            RouteEffect::External(ExternalKind::Vnc),
+            Get,
+            &["/api/vnc/ws"],
+        );
+        fixture.rows(
             RouteEffect::Read,
             Get,
             &[
@@ -2768,9 +2789,9 @@ mod tests {
         assert_eq!(
             WORKSPACE_TENANT.len(),
             if cfg!(feature = "embeddings") {
-                111
+                112
             } else {
-                105
+                106
             }
         );
     }
@@ -2784,7 +2805,7 @@ mod tests {
             0,
             "a terminal tenant holds no ticket"
         );
-        assert_eq!(TERMINAL_TENANT.len(), 41);
+        assert_eq!(TERMINAL_TENANT.len(), 42);
     }
 
     /// Each operation is of the class this list gives it, a list written
@@ -2898,11 +2919,11 @@ mod tests {
     fn host_tables_state_no_workspace_effect() {
         assert_eq!(LAUNCHER.len(), 56);
         assert_eq!(PHONE_LAUNCHER.len(), 54);
-        assert_eq!(DEVSERVER.len(), 9);
+        assert_eq!(DEVSERVER.len(), 10);
         for (name, table, host_admin, read, fallback) in [
             ("launcher", LAUNCHER, 54, 1, RouteEffect::Static),
             ("phone launcher", PHONE_LAUNCHER, 52, 1, RouteEffect::Static),
-            ("devserver", DEVSERVER, 7, 2, RouteEffect::HostAdmin),
+            ("devserver", DEVSERVER, 8, 2, RouteEffect::HostAdmin),
         ] {
             assert_eq!(
                 count(table, |e| e == RouteEffect::HostAdmin),

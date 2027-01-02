@@ -7,6 +7,7 @@
 // the real widget through the shared fixture, over the stand-in socket; the
 // window's drafts capability is stubbed so a test can take it away.
 
+import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -73,6 +74,7 @@ import {
   menuRow,
   mountTerminal,
   openBodyMenu,
+  output,
   receive,
   resetTerminals,
   seatTerminals,
@@ -82,8 +84,11 @@ import {
   TerminalSocket,
 } from "../__tests__/terminalTab";
 import { draftPath } from "../__tests__/drafts";
+import { ghosttyMode, openedGhostty } from "../__tests__/ghosttyTab";
+import { installEditorDom, press } from "../__tests__/wysiwyg";
 
 installTerminalDom();
+installEditorDom();
 
 beforeEach(() => {
   caps.drafts = true;
@@ -122,6 +127,34 @@ describe("the prompt sink", () => {
       { type: "prompt", data: "run it", agent: "claude", id: "m-1" },
       { type: "prompt", data: "plain" },
     ]);
+  });
+
+  test("a mounted Rich Prompt follows the terminal's live bracketed paste mode", async () => {
+    const { tab, target, socket } = await attached({ richPromptDraftPath: draftPath("rp") });
+    const term = await openedGhostty(target);
+    showRichPromptForTab(tab.id);
+    const content = await vi.waitFor(() => {
+      const el = target.querySelector<HTMLElement>(".rich-prompt .cm-content");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const view = EditorView.findFromDOM(content)!;
+    const prompts = () => sentFrames(socket).filter(f => f.type === "prompt");
+    for (const [mode, enabled, data] of [
+      ["", false, "before"],
+      ["\x1b[?2004h", true, "during"],
+      ["\x1b[?2004l", false, "after"],
+    ] as const) {
+      if (mode) await output(socket, mode);
+      await vi.waitFor(() => expect(ghosttyMode(term, 2004)).toBe(enabled));
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: data } });
+      press(content, "Enter", { ctrlKey: true });
+      const frame = prompts().at(-1)!;
+      expect(frame).toMatchObject({ data, id: expect.any(String) });
+      await receive(socket, { type: "prompt-delivered", id: frame.id, depth: 0 });
+      await vi.waitFor(() => expect(tab.pendingPrompt).toBeUndefined());
+    }
+    expect(prompts().map(f => f.agent)).toEqual(["plain", "codex", "plain"]);
   });
 
   // The team dialog's bootstrap spawns the lead, opens its terminal and sends

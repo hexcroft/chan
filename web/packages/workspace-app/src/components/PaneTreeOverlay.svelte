@@ -28,6 +28,7 @@
   import FileText from "@lucide/svelte/icons/file-text";
   import Folder from "@lucide/svelte/icons/folder";
   import KeyRound from "@lucide/svelte/icons/key-round";
+  import Monitor from "@lucide/svelte/icons/monitor";
   import Network from "@lucide/svelte/icons/network";
   import Pause from "@lucide/svelte/icons/pause";
   import Search from "@lucide/svelte/icons/search";
@@ -335,6 +336,8 @@
     <Folder size={14} strokeWidth={1.75} aria-hidden="true" />
   {:else if tab.kind === "dashboard"}
     <ChartNoAxesColumn size={14} strokeWidth={1.75} aria-hidden="true" />
+  {:else if tab.kind === "vnc"}
+    <Monitor size={14} strokeWidth={1.75} aria-hidden="true" />
   {:else}
     <Blocks size={14} strokeWidth={1.75} aria-hidden="true" />
   {/if}

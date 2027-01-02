@@ -127,7 +127,7 @@ describe("the dialog", () => {
     const agents = named.slice(0, named.indexOf("CHAN_AGENT"));
 
     expect(named).toEqual([
-      "agy", "claude", "codex", "gemini", "kimi", "muse", "opencode",
+      "agy", "claude", "codex", "grok", "kimi", "muse", "opencode",
       "CHAN_AGENT", "none", "shell",
     ]);
     expect(agents.map((name) => agentForCommand(name)), "each name is a command read as that agent").toEqual(agents);

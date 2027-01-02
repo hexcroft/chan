@@ -47,4 +47,5 @@ export const EXCLUDED_CATEGORIES: Partial<Record<CommandCategory, string>> = {
   Apps: "persists no preference",
   Tabs: "persists no preference",
   Panes: "persists only pane_widths, which is drag-owned and stays unsurfaced",
+  VNC: "persists no preference; per-tab scale, view-only, and key-bar options live on each VNC tab",
 };

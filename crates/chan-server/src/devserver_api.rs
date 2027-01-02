@@ -134,6 +134,23 @@ pub struct DrainedTerminals {
     pub lingering: Vec<u32>,
 }
 
+/// Optional body of `POST /api/devserver/shutdown`. Only a zero-byte body
+/// defaults to `preserve_sessions: false` (destructive stop); any nonempty
+/// JSON body must explicitly specify `preserve_sessions` so `{}` or unknown
+/// fields never silently trigger a destructive stop.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShutdownRequest {
+    pub preserve_sessions: bool,
+}
+
+/// Response of `POST /api/devserver/shutdown`: the running devserver accepted
+/// the local graceful shutdown request and triggered its shutdown signal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShutdownAccepted {
+    pub shutting_down: bool,
+}
+
 /// Body of `POST /api/devserver/workspaces`: mount the workspace rooted at
 /// `path`. The call is idempotent, so an already-mounted root returns its
 /// existing prefix with 200 rather than an error.
@@ -364,6 +381,39 @@ mod tests {
                 "active_terminals": 3,
             })
         );
+    }
+
+    #[test]
+    fn shutdown_accepted_wire() {
+        let accepted = ShutdownAccepted {
+            shutting_down: true,
+        };
+        let v = serde_json::to_value(&accepted).unwrap();
+        assert_eq!(v, json!({ "shutting_down": true }));
+        assert_eq!(accepted, serde_json::from_value(v).unwrap());
+
+        assert!(
+            serde_json::from_value::<ShutdownRequest>(json!({})).is_err(),
+            "empty JSON object must not silently default to destructive shutdown"
+        );
+        let cold_req = ShutdownRequest {
+            preserve_sessions: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&cold_req).unwrap(),
+            json!({ "preserve_sessions": false })
+        );
+        assert_eq!(
+            cold_req,
+            serde_json::from_value(json!({ "preserve_sessions": false })).unwrap()
+        );
+
+        let warm_req = ShutdownRequest {
+            preserve_sessions: true,
+        };
+        let wv = serde_json::to_value(&warm_req).unwrap();
+        assert_eq!(wv, json!({ "preserve_sessions": true }));
+        assert_eq!(warm_req, serde_json::from_value(wv).unwrap());
     }
 
     #[test]

@@ -956,6 +956,14 @@ async fn run_upgrade_inner(opts: UpgradeOptions) -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(windows)]
+    if let Some(message) = windows_cli_upgrade_devserver_refusal(
+        crate::self_managed_devserver_pid(),
+        &crate::self_managed_live_shim_scan(),
+    ) {
+        bail!(message);
+    }
+
     let exe_path = env::current_exe().context("resolving current executable")?;
     let exe_path = exe_path.canonicalize().unwrap_or(exe_path);
     let binary_dir = exe_path
@@ -1088,7 +1096,10 @@ async fn run_upgrade_inner(opts: UpgradeOptions) -> Result<()> {
 
     drop(archive_guard);
 
-    let _ = write_state(&state_path(), &post_upgrade_state(&target_version));
+    let home = chan_workspace::paths::config_dir();
+    chan_workspace::home_writer_guard::HomeWriterGuard::with_compatible_home_in(&home, || {
+        let _ = write_state(&home.join(STATE_FILE), &post_upgrade_state(&target_version));
+    });
 
     println!("chan: {participle} to {target_version}");
     Ok(())
@@ -1622,6 +1633,53 @@ fn confirm(prompt: &str, default_yes: bool) -> Result<bool> {
     Ok(matches!(answer.as_str(), "y" | "yes"))
 }
 
+#[cfg(any(windows, test))]
+fn windows_cli_upgrade_devserver_refusal(
+    daemon_pid: Option<u32>,
+    live_shims: &crate::LiveSidecarScan,
+) -> Option<String> {
+    let live_shim_pids = &live_shims.pids;
+    if let Some(pid) = daemon_pid {
+        if live_shim_pids.is_empty() {
+            return Some(format!(
+                "a self-managed devserver (pid {pid}) is running and holds chan.exe; \
+                 stop it with `chan devserver stop`, then retry `chan upgrade`"
+            ));
+        }
+        let shims = live_shim_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "a self-managed devserver (pid {pid}) and {} live terminal sidecar(s) \
+             (pid {shims}) are running and hold chan.exe; stop them with \
+             `chan devserver stop`, then retry `chan upgrade`",
+            live_shim_pids.len()
+        ));
+    }
+    if !live_shim_pids.is_empty() {
+        let shims = live_shim_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "{} live devserver terminal sidecar(s) (pid {shims}) are running and hold \
+             chan.exe; stop them with `chan devserver stop`, then retry `chan upgrade`",
+            live_shim_pids.len()
+        ));
+    }
+    if let Some(reason) = live_shims.incomplete_reason.as_deref() {
+        return Some(format!(
+            "could not verify whether detached devserver terminal sidecars are still \
+             holding chan.exe ({reason}); stop any running devserver with `chan \
+             devserver stop`, then retry `chan upgrade`"
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1635,19 +1693,19 @@ mod tests {
     {
       "target":"x86_64-unknown-linux-musl",
       "asset":"chan-x86_64-unknown-linux-musl.tar.gz",
-      "url":"https://github.com/fiorix/chan/releases/download/v0.97.0/chan-x86_64-unknown-linux-musl.tar.gz",
+      "url":"https://github.com/hexcroft/chan/releases/download/v0.97.0/chan-x86_64-unknown-linux-musl.tar.gz",
       "sha256":"DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF"
     },
     {
       "target":"aarch64-apple-darwin",
       "asset":"chan-aarch64-apple-darwin.tar.gz",
-      "url":"https://github.com/fiorix/chan/releases/download/v0.97.0/chan-aarch64-apple-darwin.tar.gz",
+      "url":"https://github.com/hexcroft/chan/releases/download/v0.97.0/chan-aarch64-apple-darwin.tar.gz",
       "sha256":"cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe"
     },
     {
       "target":"x86_64-pc-windows-msvc",
       "asset":"chan-x86_64-pc-windows-msvc.zip",
-      "url":"https://github.com/fiorix/chan/releases/download/v0.97.0/chan-x86_64-pc-windows-msvc.zip",
+      "url":"https://github.com/hexcroft/chan/releases/download/v0.97.0/chan-x86_64-pc-windows-msvc.zip",
       "sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     }
   ]
@@ -1792,7 +1850,7 @@ mod tests {
             CliTargetAsset {
                 target: "x86_64-unknown-linux-musl".into(),
                 asset: "chan-x86_64-unknown-linux-musl.tar.gz".into(),
-                url: "https://github.com/fiorix/chan/releases/download/v0.97.0/chan-x86_64-unknown-linux-musl.tar.gz".into(),
+                url: "https://github.com/hexcroft/chan/releases/download/v0.97.0/chan-x86_64-unknown-linux-musl.tar.gz".into(),
                 sha256: "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF".into(),
             }
         );
@@ -2525,5 +2583,50 @@ mod program_status_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn windows_cli_upgrade_refuses_when_devserver_or_live_shims_run() {
+        let empty = crate::LiveSidecarScan::default();
+        assert_eq!(windows_cli_upgrade_devserver_refusal(None, &empty), None);
+
+        let daemon_only = windows_cli_upgrade_devserver_refusal(Some(4242), &empty)
+            .expect("live daemon must refuse");
+        assert!(daemon_only.contains("4242"), "{daemon_only}");
+        assert!(daemon_only.contains("chan devserver stop"), "{daemon_only}");
+
+        let shims_scan = crate::LiveSidecarScan {
+            pids: vec![7001, 7002],
+            incomplete_reason: None,
+        };
+        let shims_only = windows_cli_upgrade_devserver_refusal(None, &shims_scan)
+            .expect("live shims alone must refuse");
+        assert!(shims_only.contains("7001, 7002"), "{shims_only}");
+        assert!(shims_only.contains("chan devserver stop"), "{shims_only}");
+
+        let one_shim = crate::LiveSidecarScan {
+            pids: vec![7001],
+            incomplete_reason: None,
+        };
+        let both = windows_cli_upgrade_devserver_refusal(Some(4242), &one_shim)
+            .expect("live daemon + shims must refuse");
+        assert!(both.contains("4242"), "{both}");
+        assert!(both.contains("7001"), "{both}");
+        assert!(both.contains("chan devserver stop"), "{both}");
+
+        let incomplete = crate::LiveSidecarScan {
+            pids: Vec::new(),
+            incomplete_reason: Some("timed out waiting for Hello".into()),
+        };
+        let unverifiable = windows_cli_upgrade_devserver_refusal(None, &incomplete)
+            .expect("incomplete live-shim scan must refuse");
+        assert!(
+            unverifiable.contains("timed out waiting for Hello"),
+            "{unverifiable}"
+        );
+        assert!(
+            unverifiable.contains("chan devserver stop"),
+            "{unverifiable}"
+        );
     }
 }

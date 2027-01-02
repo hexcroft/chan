@@ -8,9 +8,11 @@ Which facade a window gets is decided by the tenant it was built with, never by 
 
 Drafts share one path-parameterized primitive layer (`chan_workspace::drafts` plus the trash). Registered workspaces keep drafts under their metadata-key sidecar and serve their content through a draft-only `RootedFs` facade with a lifetime id; the standalone window keeps its library-rooted `Drafts/` through `chan_workspace::DraftStore`. `DraftStore` never resolves promotion targets; it takes targets resolved by `Workspace` or `MiniWorkspace`, so path guards stay in the facades rather than growing a third copy. A `.Drafts/` inside the user root is ordinary user content.
 
+Before opening writable stores, every chan-home writer acquires `chan_workspace::HomeWriterGuard`, which takes a shared non-blocking lock on `devserver/instance.lock` (flock on Unix) and refuses writes if `devserver/writer-version.json` exists but is unreadable, malformed or incompatible.
+
 ## Single binary, no runtime deps
 
-No Node.js, no Python, no native daemons at runtime. Both frontend bundles (the workspace app from `web/dist` and the launcher from `web-launcher/dist`) embed via rust-embed: debug builds read them from disk per request, release builds bake them in. The Linux CLI tarball is statically linked (musl); distro packages link glibc and systemd. New dependencies must hold this line.
+chan needs no Node.js, Python or separate native daemon at runtime. The VNC client uses chan-server's built-in WebSocket bridge. Both frontend bundles (the workspace app from `web/dist` and the launcher from `web-launcher/dist`) embed via rust-embed. Debug builds read them from disk per request. Release builds bake them in. The Linux CLI tarball is statically linked (musl). Distro packages link glibc and systemd. New dependencies must preserve these constraints.
 
 ## Local-first by default, opt-in tunnel
 
@@ -26,4 +28,4 @@ One watcher sits outside the core on purpose. A workspace tenant derives its per
 
 ## MCP server only, no in-app agent
 
-There is no in-app agent overlay and no chan-server `/api/llm/*` or `/api/assistant/*` HTTP surface. External agents connect through the in-process MCP server exposed by `mcp_bridge.rs` over a Unix-domain socket (a named pipe on Windows). The `CHAN_MCP_*` discovery vars are injected by chan-library at terminal spawn and are off by default (a stray descriptor makes codex fail to start; it wants file-based config); opt in per server (the `terminal.mcp_env` config key), per attach (`?mcp_env=on`), or per team member (`--mcp-env on`). chan does not write CLI-owned env namespaces or external agent config files; tools translate the `CHAN_` descriptor into their own MCP config shape. Do not reintroduce in-app agent UI or chan-server-side chat APIs without an explicit decision from the maintainer.
+External agents connect through the in-process MCP server in `crates/chan-server/src/mcp_bridge.rs` over a Unix-domain socket or a Windows named pipe. chan-library leaves [MCP discovery](orchestration/mcp-discovery.md) off by default because codex expects file-based config and a stray `CHAN_MCP_*` descriptor prevents startup. Tools translate chan's descriptor into their own config. chan never writes CLI-owned environment variables or external agent config files. An in-app agent UI or server-side chat API (including `/api/llm/*` and `/api/assistant/*`) requires an explicit maintainer decision.

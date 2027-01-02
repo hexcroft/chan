@@ -87,8 +87,8 @@ command = "codex"</code></pre>
         <tr><td><code>mcp_env</code></td><td><code>true</code> gives members the <a href="#mcp">MCP variables</a>. Off by default.</td></tr>
         <tr><td><code>[[members]]</code></td><td>One to nine, exactly one with <code>is_lead = true</code>.</td></tr>
         <tr><td><code>handle</code></td><td>The member's tab name and <code>$CHAN_TAB_NAME</code>.</td></tr>
-        <tr><td><code>command</code></td><td>What the terminal runs. The agent is read from it: <code>agy</code>, <code>claude</code>, <code>codex</code>, <code>gemini</code>, <code>kimi</code>, <code>muse</code>, or <code>opencode</code>. Anything else is a plain shell member, which <code>cs terminal team</code> sends no first prompt.</td></tr>
-        <tr><td><code>env</code></td><td>Extra environment, such as <code>{ CHAN_AGENT = "gemini" }</code> for a wrapper script whose name says nothing. <code>none</code> or <code>shell</code> forces a shell member.</td></tr>
+        <tr><td><code>command</code></td><td>What the terminal runs. chan looks for a whole word matching <code>agy</code>, <code>claude</code>, <code>codex</code>, <code>grok</code>, <code>kimi</code>, <code>muse</code>, or <code>opencode</code>. If neither the command nor the environment identifies an agent, the member starts as a plain shell and receives no first prompt.</td></tr>
+        <tr><td><code>env</code></td><td>Extra environment, such as <code>{ CHAN_AGENT = "grok" }</code> for a wrapper script whose name says nothing. <code>none</code> or <code>shell</code> forces a shell member.</td></tr>
         <tr><td><code>position</code></td><td><code>{ row = 0, col = 1 }</code>, the member's cell in a pane grid of at most nine panes. Without positions the team stacks as tabs.</td></tr>
       </tbody>
     </table>

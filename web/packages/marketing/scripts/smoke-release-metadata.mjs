@@ -216,7 +216,7 @@ async function main() {
     for (const { name } of freebsdAssets) {
       withFreebsd.assets.push({
         name,
-        url: `https://github.com/fiorix/chan/releases/download/v0.15.4/${name}`,
+        url: `https://github.com/hexcroft/chan/releases/download/v0.15.4/${name}`,
         sha256: createHash("sha256").update(name).digest("hex"),
       });
     }
@@ -255,7 +255,7 @@ async function main() {
     for (const name of windowsNames) {
       const asset = {
         name,
-        url: `https://github.com/fiorix/chan/releases/download/v0.15.4/${name}`,
+        url: `https://github.com/hexcroft/chan/releases/download/v0.15.4/${name}`,
         sha256: createHash("sha256").update(name).digest("hex"),
       };
       // The NSIS installer doubles as the Windows updater payload.

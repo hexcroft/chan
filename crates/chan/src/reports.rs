@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::cli::ReportsAction;
-use crate::registry::{library, missing_workspace_path};
+use crate::registry::{missing_workspace_path, writer_library};
 
 /// Dispatch the `chan workspace reports {enable,disable}`
 /// subcommands. Parallels `cmd_index_set_semantic`'s shape: open
@@ -47,7 +47,7 @@ fn confirm_reports_disable(root: &Path, input: &mut impl std::io::BufRead) -> Re
 }
 
 fn cmd_reports_set(path: Option<PathBuf>, enabled: bool, skip_confirm: bool) -> Result<()> {
-    let lib = library()?;
+    let (_writer, lib) = writer_library()?;
     let root = path.ok_or_else(|| {
         let (cmd, hint) = if enabled {
             ("reports enable", "chan workspace reports enable --path .")

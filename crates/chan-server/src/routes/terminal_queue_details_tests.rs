@@ -96,7 +96,7 @@ async fn queue_details_subscribes_snapshots_updates_and_stops_on_close() {
     let snapshot = until(&mut client, "queue-details").await.pop().unwrap();
     assert_eq!(
         snapshot["messages"],
-        json!([{"text": "first", "source": "rich_prompt", "prompt_id": "p1", "awaiting_submit": false}])
+        json!([{"text": "first", "source": "rich_prompt", "prompt_id": "p1"}])
     );
     terminal.enqueue_prompt("second".into(), None, Some("p2".into()));
     let snapshot = until(&mut client, "queue-details").await.pop().unwrap();

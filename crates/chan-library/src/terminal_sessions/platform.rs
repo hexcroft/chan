@@ -28,7 +28,7 @@ const OPENPTY_RETRY_FLOOR: Duration = Duration::from_millis(10);
 /// process fd pressure. A bounded retry separates the two honestly: churn is
 /// absorbed within a beat, exhaustion keeps failing and still surfaces as
 /// the spawn error.
-pub(super) fn openpty_absorbing_transient_refusal(
+pub fn openpty_absorbing_transient_refusal(
     pty_system: &dyn PtySystem,
     size: PtySize,
 ) -> anyhow::Result<PtyPair> {

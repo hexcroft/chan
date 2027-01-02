@@ -130,8 +130,8 @@ static SPINE: &[Section] = &[
     },
     Section {
         slug: "cs-open",
-        aliases: &["edit"],
-        title: "Open a file, directory, or graph link in the window",
+        aliases: &["edit", "vnc"],
+        title: "Open a file, directory, graph link, or VNC target in the window",
         root: Root::Cs,
         path: &["open"],
     },
@@ -902,30 +902,14 @@ mod tests {
     }
 
     #[test]
-    fn dumped_terminal_help_names_kimi_and_agy_as_submit_agents() {
-        let list = render_topic("cs-terminal-list").expect("terminal list help");
-        let team = render_topic("cs-terminal-team").expect("terminal team help");
-        let write = render_topic("cs-terminal-write").expect("terminal write help");
-        for (name, help) in [("list", list), ("team", team), ("write", write)] {
-            assert!(help.contains("kimi"), "{name} help omits kimi");
-            assert!(help.contains("agy"), "{name} help omits agy");
+    fn dumped_terminal_help_names_supported_submit_agents() {
+        for topic in ["cs-terminal-list", "cs-terminal-team", "cs-terminal-write"] {
+            let help = render_topic(topic).expect("terminal help topic");
+            for agent in ["agy", "claude", "codex", "grok", "kimi", "muse", "opencode"] {
+                assert!(help.contains(agent), "{topic} omits {agent}");
+            }
+            assert!(!help.contains("gemini"), "{topic} lists gemini");
         }
-    }
-
-    #[test]
-    fn dumped_terminal_help_names_muse_as_a_submit_agent() {
-        let omitting: Vec<&str> = ["cs-terminal-list", "cs-terminal-team", "cs-terminal-write"]
-            .into_iter()
-            .filter(|topic| {
-                !render_topic(topic)
-                    .expect("terminal help topic")
-                    .contains("muse")
-            })
-            .collect();
-        assert!(
-            omitting.is_empty(),
-            "help topics omitting muse: {omitting:?}"
-        );
     }
 
     /// Column budget for hand-wrapped help text. Leaves room inside an

@@ -30,6 +30,7 @@ import {
   type SerLeaf,
   type SerTab,
   type TerminalTab,
+  type VncTab,
 } from "./tabs.svelte";
 import { resetLayout as harnessResetLayout } from "../__tests__/tabs";
 
@@ -215,6 +216,18 @@ function loadedExtensionTab(): ExtensionTab {
   } satisfies Required<ExtensionTab>;
 }
 
+function loadedVncTab(): VncTab {
+  return {
+    kind: "vnc",
+    id: "vnc-loaded",
+    title: "127.0.0.1:5901",
+    target: { kind: "tcp", host: "127.0.0.1", port: 5901 },
+    scaleMode: "actual",
+    viewOnly: true,
+    keyBarOpen: false,
+  } satisfies Required<VncTab>;
+}
+
 /// One fixture per tab kind, so a move is exercised on every branch of the
 /// per-kind copy block and not only on the two kinds a pane usually holds.
 const EVERY_KIND: Array<{ kind: string; make: () => Tab }> = [
@@ -224,6 +237,7 @@ const EVERY_KIND: Array<{ kind: string; make: () => Tab }> = [
   { kind: "browser", make: loadedBrowserTab },
   { kind: "dashboard", make: loadedDashboardTab },
   { kind: "extension", make: loadedExtensionTab },
+  { kind: "vnc", make: loadedVncTab },
 ];
 
 /// A second tab so a reorder has somewhere to go. Its kind does not matter to

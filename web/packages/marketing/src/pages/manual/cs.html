@@ -6,7 +6,7 @@
 <section class="manual-block" id="can-do">
   <h2><a class="heading-anchor" href="#can-do">What you can do</a></h2>
   <ul class="can-do">
-    <li>Open files, terminals and panes from a script.</li>
+    <li>Open files, terminals, VNC tabs and panes from a script.</li>
     <li>Type into other terminals by name or group, and read their output.</li>
     <li>Show a program's progress, or that it needs you, on its tab.</li>
     <li>Read terminals and panes as Markdown or JSON.</li>
@@ -23,7 +23,7 @@
         <tr><th>Command</th><th>What it does</th><th>More</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>cs open [PATH]</code></td><td>Opens a text file in the editor, a directory in the file browser (the current one by default), any other file selected in the file browser, or a <code>chan://graph</code> link. A background reopen leaves an open file's caret in place; background media opens a Files tab with the item selected and no fullscreen viewer. <code>--focus</code> opens the media viewer.</td><td><a href="/manual/editor/#open-edit">Editor</a></td></tr>
+        <tr><td><code>cs open [PATH]</code></td><td>Opens a text file in the editor, a directory in the file browser (the current one by default), any other file selected in the file browser, a <code>chan://graph</code> link, or a <code>vnc://</code> / <code>vnc+unix://</code> target in a new VNC tab. A background reopen leaves an open file's caret in place; background media opens a Files tab with the item selected and no fullscreen viewer. <code>--focus</code> opens the media viewer.</td><td><a href="/manual/editor/#open-edit">Editor</a>, <a href="/manual/vnc/">VNC</a></td></tr>
         <tr><td><code>cs graph [PATH]</code></td><td>Opens the workspace graph, focused on a path.</td><td><a href="/manual/graph/#open-graph">Graph</a></td></tr>
         <tr><td><code>cs dashboard</code></td><td>Opens a Dashboard tab.</td><td><a href="/manual/dashboard/#dashboard">Dashboard</a></td></tr>
         <tr><td><code>cs search QUERY</code></td><td>Searches, browses and traverses the workspace.</td><td><a href="/manual/search/#terminal-search">Search</a></td></tr>
@@ -50,7 +50,7 @@
         <tr><th>Needs</th><th>Commands</th></tr>
       </thead>
       <tbody>
-        <tr><td>Any chan terminal</td><td><code>terminal</code> (but <code>team</code>), <code>pane</code>, <code>dashboard</code>, <code>copy</code>, <code>paste</code>, <code>upload</code>, <code>download</code>, <code>window list</code> and <code>rm</code>, <code>session list</code>, <code>info</code>, <code>self</code> and <code>detach</code></td></tr>
+        <tr><td>Any chan terminal</td><td><code>terminal</code> (but <code>team</code>), <code>pane</code>, <code>dashboard</code>, <code>open</code> of a <code>vnc://</code> or <code>vnc+unix://</code> target, <code>copy</code>, <code>paste</code>, <code>upload</code>, <code>download</code>, <code>window list</code> and <code>rm</code>, <code>session list</code>, <code>info</code>, <code>self</code> and <code>detach</code></td></tr>
         <tr><td>A workspace, or a standalone terminal whose machine serves files</td><td><code>open</code> of a path, <code>terminal new PATH</code></td></tr>
         <tr><td>A workspace</td><td><code>graph</code>, <code>search</code>, <code>export</code>, <code>terminal team</code>, <code>session handover</code> and <code>takeover</code>, <code>open</code> of a <code>chan://graph</code> link</td></tr>
         <tr><td>The desktop's local terminal or workspace, except a <code>chan-term</code> window started with a command, <code>--hold</code>, <code>--app-id</code> or <code>--title</code></td><td><code>window new</code>, <code>open</code> and <code>hide</code></td></tr>
@@ -147,10 +147,10 @@ esac</code></pre>
       <li>Matching nothing is an error: <em>no live terminal session matched</em>.</li>
       <li>Names need not be unique. <code>write</code>, <code>restart</code> and <code>close</code> reach every terminal with the name.</li>
       <li><code>write</code> refuses more than 4096 bytes rather than cutting it. Put long text in a file and send its path.</li>
-      <li>Each terminal queues up to 100 entries. A restart drops what is still queued.</li>
-      <li>Messages submitted to a busy <code>agy</code>, <code>claude</code>, <code>codex</code>, <code>kimi</code>, <code>muse</code> or <code>opencode</code> terminal reach it together, oldest first, as one turn. <code>gemini</code> takes them one per turn, and each costs two queue entries.</li>
-      <li><code>--submit</code> sends the submit key of the agent you name: <code>agy</code>, <code>claude</code>, <code>codex</code>, <code>gemini</code>, <code>kimi</code>, <code>muse</code> or <code>opencode</code>. One agent per command, so write to a group of mixed agents one terminal at a time. <code>cs terminal list</code> shows each terminal's agent.</li>
-      <li>Submit templates can be overridden on the server with <code>CHAN_SUBMIT_&lt;AGENT&gt;</code> or <code>submit.toml</code>. A template that brackets the prompt replaces the control characters a terminal paste filters with spaces, while preserving tabs and line feeds. Gemini receives that framed body before a separate submit key when the template has one; every other agent receives the body and its submit key together.</li>
+      <li>Each terminal queues up to 100 messages. A restart drops what is still queued.</li>
+      <li>Consecutive writes submitted with the same agent's built-in template reach a busy terminal together in one turn, oldest first, up to 64 KiB per batch. Writes without <code>--submit</code> and Rich Prompt messages drain individually.</li>
+      <li><code>--submit</code> sends the submit key of the agent you name (<code>agy</code>, <code>claude</code>, <code>codex</code>, <code>grok</code>, <code>kimi</code>, <code>muse</code> or <code>opencode</code>). One agent per command, so write to a group of mixed agents one terminal at a time. <code>cs terminal list</code> shows each terminal's agent.</li>
+      <li>Submit templates can be overridden on the server with <code>CHAN_SUBMIT_&lt;AGENT&gt;</code> or <code>submit.toml</code>. An override disables batching for that agent. A template that brackets the prompt replaces the control characters a terminal paste filters with spaces, while preserving tabs and line feeds.</li>
       <li><code>restart</code> and <code>close</code> ask no confirmation. <code>close</code> hangs up the terminal's program, kills it if it still runs shortly after, and fails if it outlives a 5-second wait.</li>
       <li>A process that ignores the hangup or left the terminal, such as a <code>nohup</code> job, keeps running after <code>close</code>.</li>
       <li><code>scrollback</code> keeps a bounded tail of the output. Send it to a file or a pager, not to a live terminal, which would replay its escape sequences.</li>

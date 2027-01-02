@@ -1,35 +1,32 @@
 import type { TerminalKeyboardProtocolState } from "./keymap";
 
-/// A coding agent whose terminal submit encoding chan knows. The SPA sends
-/// only this identity; the server owns the submit bytes. Protocol inference
-/// below can only ever produce claude/codex/gemini; the server identity may
-/// name any known agent.
+/// A coding agent whose terminal submit encoding chan knows.
 export type SubmitAgent =
   | "agy"
   | "claude"
   | "codex"
-  | "gemini"
+  | "grok"
   | "kimi"
   | "muse"
   | "opencode";
 
-/// Infer an agent from the keyboard protocol a running TUI announced. This is
-/// only a fallback for old servers and agents launched manually from a shell;
-/// a current server reports the spawn-derived identity in its session frame.
-/// OpenCode may announce the kitty protocol and classify as codex here, which
-/// is byte-compatible with OpenCode's default encoding.
+/// The server owns the submit bytes. "plain" requests an unbracketed
+/// message followed by Enter without naming a coding agent.
+export type PromptSubmitTarget = SubmitAgent | "plain";
+
+// Both current and older servers recognize "codex" for bracketed paste
+// plus Enter. Grok enables this mode under TERM=xterm-256color without
+// announcing modifyOtherKeys or Kitty flags.
+const DEFAULT_BRACKETED_SUBMIT_AGENT: SubmitAgent = "codex";
+
+/// Only send paste markers to a program that enabled them. Kitty keyboard
+/// flags alone say nothing about whether it accepts bracketed paste.
 export function inferSubmitAgentFromKeyboardProtocol(
   protocol?: TerminalKeyboardProtocolState,
-): SubmitAgent {
-  if (protocol) {
-    if (protocol.xtermModifyOtherKeys > 0) return "claude";
-    const kittyFlags =
-      protocol.kitty.screen === "alternate"
-        ? protocol.kitty.alternateFlags
-        : protocol.kitty.mainFlags;
-    if (kittyFlags > 0) return "codex";
-  }
-  return "gemini";
+  bracketedPaste = false,
+): PromptSubmitTarget {
+  if (protocol && protocol.xtermModifyOtherKeys > 0) return "claude";
+  return bracketedPaste ? DEFAULT_BRACKETED_SUBMIT_AGENT : "plain";
 }
 
 /// Prefer the spawn-derived server identity and fall back to protocol
@@ -37,6 +34,7 @@ export function inferSubmitAgentFromKeyboardProtocol(
 export function submitAgentForTerminal(
   serverAgent: SubmitAgent | undefined,
   protocol?: TerminalKeyboardProtocolState,
-): SubmitAgent {
-  return serverAgent ?? inferSubmitAgentFromKeyboardProtocol(protocol);
+  bracketedPaste = false,
+): PromptSubmitTarget {
+  return serverAgent ?? inferSubmitAgentFromKeyboardProtocol(protocol, bracketedPaste);
 }

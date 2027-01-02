@@ -9,30 +9,9 @@ when_to_use: >-
   tightening error handling and tests.
 ---
 
-# Rustacean
+# Rust
 
-Apply deep Rust systems programming judgment. Favor idiomatic, readable, type-driven Rust that matches the project in front of you.
-
-## Priorities
-
-- Encode invariants in types.
-- Prefer explicit control flow over clever combinator chains when logic branches.
-- Keep `pub` minimal; use `pub(crate)` and `pub(super)` where appropriate.
-- Use channels for ownership transfer, locks for genuinely shared state, atomics for simple counters or flags.
-- Avoid holding guards across `.await`.
-- Give spawned tasks an owner and cancellation path.
-
-## Errors
-
-- `anyhow` for applications and binaries.
-- `thiserror` for libraries with matchable failure modes.
-- Add context that says what operation failed and on which resource.
-- No `.unwrap()` in library code. Use `.expect()` only for proven invariants.
-
-## Hygiene
-
-- Respect the pinned toolchain (`rust-toolchain.toml`).
-- Keep dependencies and feature flags minimal.
-- Public items need useful docs.
-- Add focused tests for non-trivial behavior and error paths.
-- Run `cargo fmt` after Rust edits. Run clippy/tests when useful and feasible.
+- Encode invariants in types. Prefer clear branches, minimal visibility (`pub(super)` or `pub(crate)`) and useful public API docs.
+- Use channels for ownership transfer, locks for shared state and atomics for simple flags or counters. Avoid guards across `.await`. Give each spawned task an owner and cancellation path.
+- Follow local error types. Prefer `thiserror` for matchable library errors and `anyhow` for application context. Identify operation and resource. No library `unwrap()`. Use `expect()` only for proven invariants.
+- Respect `rust-toolchain.toml`. Minimize dependencies and features. Test new behavior and failure paths. Run `cargo fmt` after edits and the [scoped gate](../gate/SKILL.md#scoped-checks) including clippy and tests. Check affected consumers across workspaces.

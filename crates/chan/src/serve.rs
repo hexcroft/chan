@@ -9,7 +9,9 @@ use chan_workspace::SearchAggression;
 use crate::cli::{DevserverSelector, ServeCliArgs};
 use crate::desktop::{desktop_handoff_would_engage, maybe_handoff_to_desktop};
 use crate::parentage::{chan_control_socket, detect_parentage, Parentage};
-use crate::registry::{ensure_workspace_registered, library, missing_workspace_path, same_path};
+use crate::registry::{
+    ensure_workspace_registered, missing_workspace_path, same_path, writer_library,
+};
 use crate::remote::cmd_workspace_serve_remote;
 use crate::{update, Personality, DEFAULT_PORT};
 
@@ -495,7 +497,8 @@ async fn cmd_serve(args: ServeArgs, personality: Personality) -> Result<()> {
         flags,
         verbose,
     } = args;
-    let lib = library()?;
+    let (writer, lib) = writer_library()?;
+    let writer = std::sync::Arc::new(writer);
     // `chan serve {path}` requires an explicit workspace root; with no path it
     // is a clear error. An explicit path auto-registers, so `chan serve
     // /some/dir` works without a prior `chan workspace add`.
@@ -763,7 +766,11 @@ async fn cmd_serve(args: ServeArgs, personality: Personality) -> Result<()> {
     // CHAN_UPDATE_CHECK=0 and the standard *_PROXY env vars
     // (reqwest reads them automatically).
     update::maybe_print_banner();
-    tokio::spawn(update::run_probe());
+    let probe_writer = writer.clone();
+    tokio::spawn(async move {
+        let _writer = probe_writer;
+        update::run_probe().await;
+    });
 
     // Loud warning: the auth model assumes loopback. No TLS, only a
     // bearer token. Binding off-loopback exposes the workspace in the

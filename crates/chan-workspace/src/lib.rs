@@ -69,6 +69,7 @@ mod file_identity;
 pub mod fs_ops;
 pub mod graph;
 pub mod graph_normalize;
+pub mod home_writer_guard;
 pub mod index;
 pub mod journal_frames;
 pub mod library;

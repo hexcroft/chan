@@ -3259,6 +3259,10 @@ impl ConnectionAdmission {
 
 /// Coalesced desktop updater lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 pub(crate) enum UpgradeState {
     #[default]
     Idle,
@@ -3275,7 +3279,7 @@ pub(crate) enum UpgradeState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShutdownTargetAction {
     Exit(i32),
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     Restart,
     #[cfg_attr(not(windows), allow(dead_code))]
     InstallUpdate,
@@ -4759,6 +4763,10 @@ pub(crate) struct ClosePreflightState {
     pub(crate) destroy_barriers: DestroyBarrierHub,
     pub(crate) webview2: Arc<WebView2FlushTracker>,
     pub(crate) shutdown_admission_sealed: AtomicBool,
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", windows)),
+        allow(dead_code)
+    )]
     pub(crate) upgrade_state: Mutex<UpgradeState>,
     unprevented_closes: Mutex<HashSet<String>>,
     kept_inert_surfaces: Mutex<HashMap<String, KeptInertSurface>>,

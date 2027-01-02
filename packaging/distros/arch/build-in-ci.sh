@@ -6,10 +6,10 @@
 # Usage: build-in-ci.sh <image>
 #
 # Reads RELEASE_TAG (GA vX.Y.Z), AUR_PKGREL, PKGBASE, and optionally
-# AUR_LOCAL_SOURCE, AUR_CARGO_JOBS and GITHUB_REPOSITORY from the environment;
-# the last names the repository the recipe sources (default fiorix/chan, which
-# GitHub redirects to hexcroft/chan once the repository has moved). The source must
-# live under the repo so its read-only /src bind reaches the current commit.
+# AUR_LOCAL_SOURCE, AUR_CARGO_JOBS and GITHUB_REPOSITORY from the environment.
+# GITHUB_REPOSITORY names the repository the recipe sources (default
+# hexcroft/chan). A local source must live under the repo so the read-only
+# /src bind reaches it.
 #
 # PKGBASE=chan-desktop-bin runs two containers. The first builds chan-desktop
 # on the Arch Linux Archive snapshot ARCH_SNAPSHOT names (YYYY/MM/DD, by
@@ -33,7 +33,7 @@ pkgbase="${PKGBASE:?PKGBASE must be set}"
 cargo_jobs="${AUR_CARGO_JOBS-2}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 local_source="${AUR_LOCAL_SOURCE:-}"
-github_repo="${GITHUB_REPOSITORY:-fiorix/chan}"
+github_repo="${GITHUB_REPOSITORY:-hexcroft/chan}"
 
 case "$pkgbase" in
     chan|chan-desktop|chan-desktop-bin) ;;
