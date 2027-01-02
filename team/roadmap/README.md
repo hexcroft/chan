@@ -112,6 +112,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [plugpin]: done/the-appimage-bundling-downloads-linuxdeploy-plugin-appimage-from-a-floating-release.md
 [aurkill]: done/the-aur-desktop-recipes-build-is-killed-on-githubs-runners.md
 [ipadkeys]: done/ipad-hardware-keyboard-shortcuts-do-not-work.md
+[offlinetabs]: v0.142.0/cs-cannot-create-or-manage-tabs-on-an-offline-window.md
 
 ### v0.141.0
 
@@ -121,6 +122,14 @@ Opened on 2026-12-31 per the owner's 2026-12-16 scope decision moving program re
 | --- | --- | --- |
 | [program resume through OSC 7577][resume7577] | not started | design |
 | [drawings on the envelope][drawepoch] | parked | after documents |
+
+### v0.142.0
+
+Opened on 2027-01-02 for offline window tab management ([offlinetabs]).
+
+| Item | State | Next |
+| --- | --- | --- |
+| [offline window tab management][offlinetabs] | design ready | build |
 
 ## Completed
 
