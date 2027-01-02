@@ -982,7 +982,6 @@ async fn stop_daemon_with_mode(
     let started = Instant::now();
     let initial_deadline = started + timeout;
     let mut attempt = StopAttempt::Pending;
-    let mut drained_via_api = false;
     let mut replaced_during_stop = false;
     let target_sidecar_epoch = record_path
         .parent()
@@ -1010,33 +1009,21 @@ async fn stop_daemon_with_mode(
                         "chan devserver: stopping the running daemon (pid {}).",
                         record.pid
                     );
-                    if matches!(mode, StopMode::Destructive) {
-                        if let Some(addr) = recorded_daemon_addr(&record) {
-                            if request_daemon_drain(addr).await {
-                                drained_via_api = true;
-                            }
-                            // Revalidate lock and daemon identity immediately
-                            // after the bounded drain wait (up to 10s) so a
-                            // replacement daemon taking the same address never
-                            // receives the previous daemon's shutdown request.
-                            if !daemon_lock_held(lock_path) {
-                                clear_stale_record(lock_path, record_path);
-                                break Some(record.pid);
-                            }
-                            if replaced_by_other_daemon(record_path, &record)
-                                || !live_record(lock_path, &record)
-                            {
-                                replaced_during_stop = true;
-                                break Some(record.pid);
-                            }
-                        }
-                    }
-                    let graceful_ok = match recorded_daemon_addr(&record) {
+                    // Send shutdown FIRST (never pre-draining hosted terminals
+                    // before signaling shutdown) so invoking `chan devserver
+                    // stop` from inside a hosted terminal actually shuts down
+                    // the daemon before the server drains and closes the
+                    // caller's own PTY. Server-side shutdown drains mounted
+                    // and pending sidecar sessions, and the post-exit sweep
+                    // below verifies zero shims linger after the daemon exits.
+                    let shutdown_outcome = match recorded_daemon_addr(&record) {
                         Some(addr) => {
                             request_daemon_shutdown(record.pid, addr, mode.preserve_sessions())
                                 .await
                         }
-                        None => false,
+                        None => crate::devserver::management::ShutdownRequestOutcome::Failed(
+                            "daemon address unavailable".into(),
+                        ),
                     };
                     // Re-check lock and identity right after awaiting HTTP:
                     // the target may have exited or been replaced while the
@@ -1049,42 +1036,72 @@ async fn stop_daemon_with_mode(
                         replaced_during_stop = true;
                         break Some(record.pid);
                     }
-                    if graceful_ok {
-                        let escalate_at = (Instant::now() + graceful_timeout).min(initial_deadline);
-                        attempt = StopAttempt::Graceful {
-                            record,
-                            escalate_at,
-                        };
-                        continue;
+                    match shutdown_outcome {
+                        crate::devserver::management::ShutdownRequestOutcome::Accepted => {
+                            let escalate_at =
+                                (Instant::now() + graceful_timeout).min(initial_deadline);
+                            attempt = StopAttempt::Graceful {
+                                record,
+                                escalate_at,
+                            };
+                            continue;
+                        }
+                        crate::devserver::management::ShutdownRequestOutcome::LegacyUnsupported => {
+                            // One-release upgrade compatibility (`v0.140.0`
+                            // has no `/api/devserver/shutdown` route and no
+                            // live sidecar shims): fall back cleanly to
+                            // ordinary terminate signal even without `--force`.
+                            if !live_record(lock_path, &record) {
+                                replaced_during_stop = true;
+                                break Some(record.pid);
+                            }
+                            eprintln!(
+                                "chan devserver: daemon (pid {}) predates graceful shutdown \
+                                 endpoint; sending terminate signal.",
+                                record.pid
+                            );
+                            signal_daemon_for_mode(record.pid, StopMode::Destructive);
+                            let signal_deadline =
+                                initial_deadline.max(Instant::now() + signal_grace);
+                            attempt = StopAttempt::Signalled {
+                                record,
+                                deadline: signal_deadline,
+                            };
+                        }
+                        crate::devserver::management::ShutdownRequestOutcome::Failed(_) => {
+                            // On warm restart without `--force`, never silently
+                            // fall back to an OS signal if the daemon did not
+                            // acknowledge `preserve_sessions: true`.
+                            if matches!(mode, StopMode::WarmRestart { force: false }) {
+                                anyhow::bail!(
+                                    "chan devserver: could not confirm warm shutdown with the running \
+                                     daemon (pid {}); live terminal sessions were left untouched. \
+                                     Retry with --force for a crash-grade takeover or --kill-sessions \
+                                     to close terminals.",
+                                    record.pid
+                                );
+                            }
+                            // Re-corroborate the original record before falling
+                            // back to an OS signal so a recycled PID is never
+                            // signalled.
+                            if !live_record(lock_path, &record) {
+                                replaced_during_stop = true;
+                                break Some(record.pid);
+                            }
+                            // On `--force` warm takeover after an unacknowledged
+                            // warm POST, Unix sends SIGKILL (matching Windows
+                            // TerminateProcess) rather than SIGTERM, which
+                            // would run destructive `drain_terminal_sessions`
+                            // and kill live shims.
+                            signal_daemon_for_mode(record.pid, mode);
+                            let signal_deadline =
+                                initial_deadline.max(Instant::now() + signal_grace);
+                            attempt = StopAttempt::Signalled {
+                                record,
+                                deadline: signal_deadline,
+                            };
+                        }
                     }
-                    // On warm restart without `--force`, never silently fall
-                    // back to an OS signal if the daemon did not acknowledge
-                    // `preserve_sessions: true`.
-                    if matches!(mode, StopMode::WarmRestart { force: false }) {
-                        anyhow::bail!(
-                            "chan devserver: could not confirm warm shutdown with the running \
-                             daemon (pid {}); live terminal sessions were left untouched. \
-                             Retry with --force for a crash-grade takeover or --kill-sessions \
-                             to close terminals.",
-                            record.pid
-                        );
-                    }
-                    // Re-corroborate the original record before falling back to
-                    // an OS signal so a recycled PID is never signalled.
-                    if !live_record(lock_path, &record) {
-                        replaced_during_stop = true;
-                        break Some(record.pid);
-                    }
-                    // On `--force` warm takeover after an unacknowledged warm
-                    // POST, Unix sends SIGKILL (matching Windows
-                    // TerminateProcess) rather than SIGTERM, which would run
-                    // destructive `drain_terminal_sessions` and kill live shims.
-                    signal_daemon_for_mode(record.pid, mode);
-                    let signal_deadline = initial_deadline.max(Instant::now() + signal_grace);
-                    attempt = StopAttempt::Signalled {
-                        record,
-                        deadline: signal_deadline,
-                    };
                 }
             }
             StopAttempt::Graceful {
@@ -1105,11 +1122,23 @@ async fn stop_daemon_with_mode(
                     {
                         break Some(record.pid);
                     }
-                    // On warm restart escalation, send SIGKILL on Unix
-                    // (TerminateProcess on Windows) so a wedged daemon dies
-                    // crash-grade without running destructive session drain.
-                    // On destructive stop, send SIGTERM (TerminateProcess on
-                    // Windows).
+                    // On warm restart without `--force`, refuse to escalate an
+                    // acknowledged slow warm drain into `SIGKILL` (matching
+                    // `launchd` and CLI help).
+                    if matches!(mode, StopMode::WarmRestart { force: false }) {
+                        anyhow::bail!(
+                            "chan devserver: daemon (pid {}) acknowledged warm shutdown but did \
+                             not exit within {}s; retry with --force for a crash-grade takeover \
+                             or --kill-sessions to close terminals.",
+                            record.pid,
+                            started.elapsed().as_secs()
+                        );
+                    }
+                    // On `--force` warm restart escalation, send SIGKILL on
+                    // Unix (TerminateProcess on Windows) so a wedged daemon
+                    // dies crash-grade without running destructive session
+                    // drain. On destructive stop, send SIGTERM
+                    // (TerminateProcess on Windows).
                     eprintln!(
                         "chan devserver: daemon (pid {}) did not exit after graceful shutdown request; sending terminate signal.",
                         record.pid
@@ -1162,71 +1191,74 @@ async fn stop_daemon_with_mode(
         .await;
     };
 
-    // On destructive stop / `--kill-sessions`, if the daemon was absent or
-    // could not confirm terminal drain via HTTP (and was not replaced by a
-    // newer daemon during stop), sweep any orphaned live sidecars belonging to
-    // this CHAN_HOME (serialized on existing sidecar-owner.lock without
-    // creating it).
+    // On destructive stop / `--kill-sessions`, once the daemon has exited (and
+    // was not replaced by a newer daemon during stop), sweep any orphaned or
+    // lingering live sidecars belonging to this CHAN_HOME (serialized on
+    // existing sidecar-owner.lock without creating it). When server-side
+    // shutdown drain already closed every session and removed the manifest,
+    // this sweep finds zero shims and returns immediately.
     if matches!(mode, StopMode::Destructive)
-        && !drained_via_api
         && !replaced_during_stop
         && !daemon_lock_held(lock_path)
     {
         if let Some(chan_home) = record_path.parent().and_then(Path::parent) {
-            sweep_orphaned_sidecars_best_effort(chan_home, target_sidecar_epoch).await;
+            sweep_orphaned_sidecars_or_bail(chan_home, target_sidecar_epoch).await?;
         }
     }
     Ok(stopped_pid)
 }
 
-async fn sweep_orphaned_sidecars_best_effort(chan_home: &Path, expected_epoch: Option<u64>) {
+async fn sweep_orphaned_sidecars_or_bail(
+    chan_home: &Path,
+    expected_epoch: Option<u64>,
+) -> Result<()> {
     #[cfg(test)]
     {
         let _ = (chan_home, expected_epoch);
+        Ok(())
     }
     #[cfg(not(test))]
-    match chan_server::sweep_orphaned_sidecars_for_stop(chan_home, None, expected_epoch).await {
-        Ok(0) => {}
-        Ok(closed) => eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s)."),
-        Err(err) => tracing::warn!(%err, "skipping sidecar fallback sweep"),
-    }
-}
-
-async fn request_daemon_drain(addr: SocketAddr) -> bool {
-    #[cfg(test)]
     {
-        if let Some(res) = lifecycle_tests::drain(addr) {
-            return res;
+        let closed = chan_server::sweep_orphaned_sidecars_for_stop(chan_home, None, expected_epoch)
+            .await
+            .context("chan devserver: could not confirm all orphaned sidecar terminals stopped")?;
+        if closed > 0 {
+            eprintln!("chan devserver: closed {closed} orphaned sidecar terminal(s).");
         }
-        true
-    }
-    #[cfg(not(test))]
-    match crate::devserver::management::drain_devserver_terminals_exact(addr).await {
-        Ok(()) => true,
-        Err(reason) => {
-            tracing::debug!(%addr, %reason, "exact terminal drain before stop did not confirm");
-            false
-        }
+        Ok(())
     }
 }
 
-async fn request_daemon_shutdown(pid: u32, addr: SocketAddr, preserve_sessions: bool) -> bool {
+async fn request_daemon_shutdown(
+    pid: u32,
+    addr: SocketAddr,
+    preserve_sessions: bool,
+) -> crate::devserver::management::ShutdownRequestOutcome {
     #[cfg(test)]
-    if let Some(accepted) = lifecycle_tests::graceful_shutdown(pid, addr) {
+    if let Some(outcome) = lifecycle_tests::graceful_shutdown_outcome(pid, addr) {
         let _ = preserve_sessions;
-        return accepted;
+        return outcome;
     }
-    match crate::devserver::management::request_devserver_shutdown(addr, preserve_sessions).await {
-        Ok(()) => {
+    let outcome =
+        crate::devserver::management::request_devserver_shutdown(addr, preserve_sessions).await;
+    match &outcome {
+        crate::devserver::management::ShutdownRequestOutcome::Accepted => {
             tracing::debug!(
                 pid,
                 %addr,
                 preserve_sessions,
                 "devserver accepted graceful shutdown request"
             );
-            true
         }
-        Err(reason) => {
+        crate::devserver::management::ShutdownRequestOutcome::LegacyUnsupported => {
+            tracing::debug!(
+                pid,
+                %addr,
+                preserve_sessions,
+                "legacy devserver answered 404/405 on shutdown endpoint"
+            );
+        }
+        crate::devserver::management::ShutdownRequestOutcome::Failed(reason) => {
             tracing::debug!(
                 pid,
                 %addr,
@@ -1234,9 +1266,9 @@ async fn request_daemon_shutdown(pid: u32, addr: SocketAddr, preserve_sessions: 
                 %reason,
                 "graceful devserver shutdown request failed"
             );
-            false
         }
     }
+    outcome
 }
 
 fn signal_daemon_for_mode(pid: u32, mode: StopMode) {

@@ -320,6 +320,16 @@ pub struct TerminalDrainOutcome {
     pub dead: usize,
     /// Child pids still running at the deadline.
     pub lingering: Vec<u32>,
+    /// Number of registries that still had in-flight spawns unsettled when the
+    /// bounded drain wait expired.
+    pub in_flight_incomplete: usize,
+}
+
+/// Scoped RAII guard holding temporary drain fences across every mounted
+/// workspace registry during a standalone drain (including pending sidecar
+/// restore cleanup). Automatically releases all fences on drop/cancellation.
+pub struct HostDrainFence {
+    _guards: Vec<crate::terminal_sessions::DrainFenceGuard>,
 }
 
 /// Whether `pid` still has a process-table entry. Drain completion requires the
@@ -3798,6 +3808,25 @@ impl WorkspaceHost {
         self.drain_terminal_sessions_inner(alive, wait, false).await
     }
 
+    /// Acquire scoped temporary drain fences across every currently mounted
+    /// workspace registry so a standalone drain holds its fence across both
+    /// mounted session teardown and pending sidecar restore cleanup.
+    pub fn begin_standalone_drain_fence(&self) -> HostDrainFence {
+        let guards = match self.workspaces.read() {
+            Ok(workspaces) => workspaces
+                .values()
+                .map(|runtime| {
+                    runtime
+                        .artifacts
+                        .terminal_sessions
+                        .acquire_temporary_drain_fence()
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        HostDrainFence { _guards: guards }
+    }
+
     async fn drain_terminal_sessions_inner(
         &self,
         alive: impl Fn(u32) -> bool,
@@ -3807,9 +3836,10 @@ impl WorkspaceHost {
         if permanent_shutdown {
             self.shutdown_draining.store(true, Ordering::Release);
         }
-        // Snapshot mounted registries and fence them before waiting for any
-        // in-flight spawns/replacements that started before the fence.
-        let initial_registries = {
+        // Snapshot mounted registries and fence them via RAII guards (or
+        // permanent shutdown latch) before waiting for any in-flight spawns /
+        // replacements that started before the fence.
+        let (initial_registries, mut _temp_guards) = {
             let Ok(workspaces) = self.workspaces.read() else {
                 return TerminalDrainOutcome::default();
             };
@@ -3817,32 +3847,44 @@ impl WorkspaceHost {
                 .values()
                 .map(|runtime| runtime.artifacts.terminal_sessions.clone())
                 .collect();
+            let mut guards = Vec::new();
             for registry in &registries {
-                registry.fence_drain();
+                if permanent_shutdown {
+                    registry.fence_permanent_shutdown();
+                } else {
+                    guards.push(registry.acquire_temporary_drain_fence());
+                }
             }
-            registries
+            (registries, guards)
         };
+        // Wait up to 12s (exceeding the 10s shim readiness timeout) for any
+        // in-flight spawns to finish or abort before snapshotting.
+        let mut in_flight_incomplete = 0usize;
         for registry in &initial_registries {
-            registry.wait_in_flight_spawns(Duration::from_secs(2));
+            if !registry.wait_in_flight_spawns(Duration::from_secs(12)) {
+                in_flight_incomplete += 1;
+            }
         }
 
         // Re-snapshot after waiting so any tenant that mounted right before
         // `shutdown_draining` is also fenced and drained.
         let (registries, mut pids, mut sidecars) = {
             let Ok(workspaces) = self.workspaces.read() else {
-                if !permanent_shutdown {
-                    for registry in &initial_registries {
-                        registry.unfence_drain();
-                    }
-                }
-                return TerminalDrainOutcome::default();
+                return TerminalDrainOutcome {
+                    in_flight_incomplete,
+                    ..TerminalDrainOutcome::default()
+                };
             };
             let registries: Vec<_> = workspaces
                 .values()
                 .map(|runtime| runtime.artifacts.terminal_sessions.clone())
                 .collect();
             for registry in &registries {
-                registry.fence_drain();
+                if permanent_shutdown {
+                    registry.fence_permanent_shutdown();
+                } else {
+                    _temp_guards.push(registry.acquire_temporary_drain_fence());
+                }
             }
             let pids: Vec<u32> = registries
                 .iter()
@@ -3863,28 +3905,12 @@ impl WorkspaceHost {
         loop {
             pids.retain(|pid| alive(*pid));
             sidecars.retain(|handle| {
-                let exit_seen = handle.retired.load(Ordering::Acquire);
-                let shim_gone = chan_workspace::daemon_lock::process_exit_confirmed(
-                    handle.shim_pid,
-                    handle.shim_creation_time,
-                );
-                let child_gone = handle.child_pid.is_none_or(|pid| {
-                    chan_workspace::daemon_lock::process_exit_confirmed(
-                        pid,
-                        handle.child_creation_time,
-                    )
-                });
-                !(exit_seen && shim_gone && child_gone)
+                !crate::terminal_sessions::sidecar_handle_confirmed_retired(handle)
             });
             if (pids.is_empty() && sidecars.is_empty()) || std::time::Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        if !permanent_shutdown {
-            for registry in &registries {
-                registry.unfence_drain();
-            }
         }
         let mut lingering = pids;
         lingering.extend(sidecars.into_iter().map(|handle| handle.shim_pid));
@@ -3892,6 +3918,7 @@ impl WorkspaceHost {
             closed,
             dead: total.saturating_sub(lingering.len()),
             lingering,
+            in_flight_incomplete,
         }
     }
 
@@ -6826,7 +6853,7 @@ impl WorkspaceHost {
                 .install_sidecar_launcher(prefix.to_string(), launcher.clone());
         }
         if self.shutdown_draining.load(Ordering::Acquire) {
-            artifacts.terminal_sessions.fence_drain();
+            artifacts.terminal_sessions.fence_permanent_shutdown();
         }
     }
 

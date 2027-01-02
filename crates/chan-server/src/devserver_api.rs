@@ -135,12 +135,12 @@ pub struct DrainedTerminals {
 }
 
 /// Optional body of `POST /api/devserver/shutdown`. Only a zero-byte body
-/// defaults to `preserve_sessions: false` (destructive stop); unknown fields
-/// are rejected so a misspelled key never silently triggers a destructive stop.
+/// defaults to `preserve_sessions: false` (destructive stop); any nonempty
+/// JSON body must explicitly specify `preserve_sessions` so `{}` or unknown
+/// fields never silently trigger a destructive stop.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ShutdownRequest {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_sessions: bool,
 }
 
@@ -392,9 +392,21 @@ mod tests {
         assert_eq!(v, json!({ "shutting_down": true }));
         assert_eq!(accepted, serde_json::from_value(v).unwrap());
 
-        let default_req: ShutdownRequest = serde_json::from_value(json!({})).unwrap();
-        assert!(!default_req.preserve_sessions);
-        assert_eq!(serde_json::to_value(&default_req).unwrap(), json!({}));
+        assert!(
+            serde_json::from_value::<ShutdownRequest>(json!({})).is_err(),
+            "empty JSON object must not silently default to destructive shutdown"
+        );
+        let cold_req = ShutdownRequest {
+            preserve_sessions: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&cold_req).unwrap(),
+            json!({ "preserve_sessions": false })
+        );
+        assert_eq!(
+            cold_req,
+            serde_json::from_value(json!({ "preserve_sessions": false })).unwrap()
+        );
 
         let warm_req = ShutdownRequest {
             preserve_sessions: true,

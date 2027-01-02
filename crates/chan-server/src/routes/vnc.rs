@@ -751,15 +751,18 @@ mod tests {
         let uid = rustix::process::getuid().as_raw();
         for dir in [
             chan_shell::control_socket_fallback_dir_at(&system_tmp),
+            chan_shell::control_socket_fallback_dir_at(&temp),
             system_tmp.join(format!("chan-desktop-{uid}")),
             system_tmp.join(format!("chan-devserver-{uid}")),
             temp.join(format!("chan-desktop-{uid}")),
             temp.join(format!("chan-devserver-{uid}")),
         ] {
-            let path = dir.join("any.sock");
-            let _listener = bind(&path);
-            let err = checked_socket_path_in(&path, None, &temp, &system_tmp).unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{path:?}");
+            for name in ["any.sock", "chan-pty-1.sock"] {
+                let path = dir.join(name);
+                let _listener = bind(&path);
+                let err = checked_socket_path_in(&path, None, &temp, &system_tmp).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{path:?}");
+            }
         }
     }
 

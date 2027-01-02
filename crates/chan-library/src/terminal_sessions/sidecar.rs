@@ -132,6 +132,7 @@ pub enum SidecarEvent {
     },
     ResizeApplied(PtySize),
     ResizeError(String),
+    InputRejected(String),
     Exit(ShimExit),
     Disconnected(String),
 }
@@ -229,6 +230,10 @@ pub trait SidecarLauncher: Send + Sync + std::fmt::Debug + 'static {
     /// a durable winner exists before the caller retires the previous session.
     fn on_session_committed(&self, record: SidecarSessionRecord) -> anyhow::Result<()>;
     fn on_session_metadata_changed(&self, incarnation: &str);
+    /// Retain `record` in the manifest while a closing/draining session awaits
+    /// confirmed `Exit` and process retirement so a background manifest rewrite
+    /// cannot erase lingering sidecars before teardown completes.
+    fn on_session_closing(&self, _record: SidecarSessionRecord) {}
     fn on_session_closed(&self, incarnation: &str);
     /// Best-effort incarnation-pinned close for an unexpectedly disconnected
     /// live shim so its child shell is not left orphaned.
@@ -334,6 +339,16 @@ impl VtModeTracker {
 
     pub fn pending_bytes(&self) -> Vec<u8> {
         self.open.pending_bytes()
+    }
+
+    pub fn reset_to(&mut self, alt_screen: bool, private_modes: &[u16], vt_tail: &[u8]) {
+        self.alt_screen = alt_screen;
+        self.private_modes = private_modes
+            .iter()
+            .copied()
+            .filter(|mode| TRACKED_PRIVATE_MODES.contains(mode))
+            .collect();
+        self.open = OpenSequence::from_pending_bytes(vt_tail);
     }
 }
 
