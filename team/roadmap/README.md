@@ -113,6 +113,7 @@ The Active table keeps to the 80-column table rule in [`.agents/writing-rules.md
 [aurkill]: done/the-aur-desktop-recipes-build-is-killed-on-githubs-runners.md
 [ipadkeys]: done/ipad-hardware-keyboard-shortcuts-do-not-work.md
 [offlinetabs]: v0.142.0/cs-cannot-create-or-manage-tabs-on-an-offline-window.md
+[extpanefocus]: v0.142.0/clicking-inside-an-extension-tab-does-not-focus-its-pane.md
 
 ### v0.141.0
 
@@ -125,11 +126,12 @@ Opened on 2026-12-31 per the owner's 2026-12-16 scope decision moving program re
 
 ### v0.142.0
 
-Opened on 2027-01-02 for offline window tab management ([offlinetabs]).
+Opened on 2027-01-02 for offline window tab management ([offlinetabs]) and extension pane focus ([extpanefocus]).
 
 | Item | State | Next |
 | --- | --- | --- |
 | [offline window tab management][offlinetabs] | design ready | build |
+| [extension click does not focus pane][extpanefocus] | not started | measure |
 
 ## Completed
 
