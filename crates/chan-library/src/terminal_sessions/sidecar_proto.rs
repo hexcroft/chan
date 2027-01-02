@@ -1098,8 +1098,8 @@ mod tests {
     async fn frame_reader_rejects_oversize_payload_before_allocating() {
         let oversize = (MAX_FRAME_BYTES as u32) + 1;
         let mut raw = Vec::new();
-        raw.extend_from_slice(&oversize.to_le_bytes());
         raw.push(TAG_INPUT);
+        raw.extend_from_slice(&oversize.to_le_bytes());
         let mut cursor = std::io::Cursor::new(raw);
         let mut reader = FrameReader::new();
         let err = reader.read_raw(&mut cursor).await.unwrap_err();

@@ -939,10 +939,11 @@ enum StopMode {
     /// escalates to crash-grade kill (`SIGKILL` / `TerminateProcess`) so the
     /// replacement devserver can adopt live sidecars.
     WarmRestart { force: bool },
-    /// Destructive stop or `--kill-sessions` restart: drains terminals via
-    /// exact address, requests destructive shutdown, escalates if needed, and
-    /// sweeps orphaned sidecars if drain could not confirm or the daemon was
-    /// absent/wedged.
+    /// Destructive stop or `--kill-sessions` restart: requests destructive
+    /// shutdown first (so a hosted-terminal caller lets server-side drain
+    /// complete instead of killing itself before shutdown), escalates if
+    /// needed, and sweeps orphaned sidecars if the daemon was absent or
+    /// could not confirm teardown.
     Destructive,
 }
 

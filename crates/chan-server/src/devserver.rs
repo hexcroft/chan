@@ -1355,6 +1355,10 @@ struct DevserverState {
     /// sidecar PTYs cleanly; once latched `true`, a follow-up signal cannot
     /// downgrade warm handover into destructive teardown.
     preserve_sessions_on_shutdown: AtomicBool,
+    /// Shared handle to the active `SidecarParker` (when sidecar mode is
+    /// enabled), so HTTP `POST /api/devserver/terminal-sessions/drain` can
+    /// also drain retained unresolved and still-closing sidecar records.
+    sidecar_parker_shared: Option<Arc<sidecar::ParkerShared>>,
 }
 
 /// Makes startup tracking cancellation-safe for request-owned mount futures.
@@ -3070,6 +3074,14 @@ impl DevserverState {
         }
     }
 
+    async fn drain_retained_sidecar_records(&self) -> (usize, usize) {
+        if let Some(shared) = &self.sidecar_parker_shared {
+            shared.drain_retained_and_closing().await
+        } else {
+            (0, 0)
+        }
+    }
+
     /// The start's wait before READY: for the startup restore to end and
     /// for every mount registered during startup to settle, or for one
     /// mount bound from the restore's beginning, whichever is first. A root
@@ -3626,6 +3638,7 @@ async fn run_devserver_body(
         shutting_down: AtomicBool::new(false),
         shutdown_tx: signal_tx.clone(),
         preserve_sessions_on_shutdown: AtomicBool::new(false),
+        sidecar_parker_shared: sidecar_parker.as_ref().map(|p| p.shared_handle()),
     });
 
     // Mount the per-library SHARED terminal tenant before serving, so
@@ -3860,13 +3873,16 @@ async fn run_devserver_body(
             parker.begin_destructive_shutdown();
             let outcome = state.host.drain_terminal_sessions_for_shutdown().await;
             let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
-            let total_closed = outcome.closed + pending_closed;
-            let total_lingering =
-                outcome.lingering.len() + pending_unconfirmed + outcome.in_flight_incomplete;
+            let (retained_closed, retained_unconfirmed) = parker.drain_retained_and_closing().await;
+            let total_closed = outcome.closed + pending_closed + retained_closed;
+            let total_lingering = outcome.lingering.len()
+                + pending_unconfirmed
+                + retained_unconfirmed
+                + outcome.in_flight_incomplete;
             if total_closed > 0 || total_lingering > 0 {
                 eprintln!(
                     "chan devserver: pty sidecar: closed {total_closed} terminal(s) ({} dead, {total_lingering} lingering)",
-                    outcome.dead + pending_closed,
+                    outcome.dead + pending_closed + retained_closed,
                 );
             }
             let drain_complete = total_lingering == 0;
@@ -4964,9 +4980,10 @@ async fn handle_terminal_sessions_drain(State(state): State<Arc<DevserverState>>
         let _fence = state.host.begin_standalone_drain_fence();
         let mut outcome = state.host.drain_terminal_sessions().await;
         let (pending_closed, pending_unconfirmed) = state.drain_pending_sidecar_restore().await;
-        outcome.closed += pending_closed;
-        outcome.dead += pending_closed;
-        for _ in 0..(pending_unconfirmed + outcome.in_flight_incomplete) {
+        let (retained_closed, retained_unconfirmed) = state.drain_retained_sidecar_records().await;
+        outcome.closed += pending_closed + retained_closed;
+        outcome.dead += pending_closed + retained_closed;
+        for _ in 0..(pending_unconfirmed + retained_unconfirmed + outcome.in_flight_incomplete) {
             outcome.lingering.push(0);
         }
         crate::devserver_api::DrainedTerminals {
@@ -12752,6 +12769,7 @@ mod tests {
                 shutting_down: AtomicBool::new(false),
                 shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
                 preserve_sessions_on_shutdown: AtomicBool::new(false),
+                sidecar_parker_shared: None,
             });
             complete_test_startup(&state).await;
 
@@ -12979,6 +12997,7 @@ mod tests {
             shutting_down: AtomicBool::new(false),
             shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
             preserve_sessions_on_shutdown: AtomicBool::new(false),
+            sidecar_parker_shared: None,
         })
     }
 
@@ -24725,6 +24744,7 @@ mod tests {
             shutting_down: AtomicBool::new(false),
             shutdown_tx: Arc::new(tokio::sync::watch::channel(false).0),
             preserve_sessions_on_shutdown: AtomicBool::new(false),
+            sidecar_parker_shared: None,
         });
         complete_test_startup(&state).await;
 

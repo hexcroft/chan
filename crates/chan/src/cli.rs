@@ -467,8 +467,11 @@ pub(super) enum DevserverAction {
     ///
     /// Rewrites the unit / agent / pidfile first, so it picks up the
     /// current binary; an explicit --bind/--port rebinds, while omitting
-    /// both preserves the running service's address. Starts the service
-    /// if it is not already running.
+    /// both preserves the running service's address. Preserves live
+    /// terminal sessions across restart by default (via systemd fdstore
+    /// on Linux or per-PTY sidecars under --service=chan and launchd);
+    /// pass --kill-sessions to close terminals instead. Starts the
+    /// service if it is not already running.
     #[command(verbatim_doc_comment)]
     Restart {
         #[command(flatten)]
@@ -661,9 +664,11 @@ pub(super) struct DevserverServeArgs {
     /// verb.
     #[arg(long, value_enum, num_args = 0..=1, default_value = "auto", default_missing_value = "auto", verbatim_doc_comment)]
     pub(super) service: ServiceKind,
-    /// Take over a wedged `--service=chan` daemon, or make a
+    /// Take over a wedged `--service=chan` or `--service=launchd` daemon
+    /// via a crash-grade bounce (preserving live sidecars), or make a
     /// `--service=systemd restart` destructive instead of preserving live
-    /// PTYs. Applies to `--service=chan` and `restart`.
+    /// PTYs. Applies to `--service=chan`, `--service=launchd`, and
+    /// `restart`.
     #[arg(long, verbatim_doc_comment)]
     pub(super) force: bool,
     /// Tunnel endpoint URL. Required with --tunnel-token unless

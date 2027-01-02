@@ -24,7 +24,8 @@ use chan_library::terminal_sessions::sidecar_proto::{
 };
 use chan_library::terminal_sessions::{
     ParkedSessionMeta, SidecarConnection, SidecarExpectedIdentity, SidecarLauncher,
-    SidecarSessionImport, SidecarSessionRecord, SidecarSkippedSession, SidecarSpawnRequest,
+    SidecarSessionImport, SidecarSessionRecord, SidecarSkipKind, SidecarSkippedSession,
+    SidecarSpawnRequest,
 };
 use chan_workspace::daemon_lock::current_boot_id;
 use chan_workspace::home_writer_guard::HomeWriterGuard;
@@ -34,7 +35,7 @@ use super::DevserverState;
 use crate::pty_shim::{
     allocate_incarnation_endpoint, connect_and_attach_blocking, default_runtime_dir,
     enumerate_live_endpoints, probe_and_close_endpoint, probe_endpoint_hello, spawn_shim_process,
-    HelloProbe,
+    try_enumerate_live_endpoints, HelloProbe,
 };
 use crate::WorkspaceHost;
 
@@ -273,7 +274,13 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 // SidecarParker & SidecarLauncher implementation
 // ---------------------------------------------------------------------------
 
-struct ParkerShared {
+#[derive(Default)]
+struct CleanupTasksState {
+    closed: bool,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+pub(crate) struct ParkerShared {
     host: Arc<WorkspaceHost>,
     library_id: String,
     controller_epoch: u64,
@@ -294,12 +301,12 @@ struct ParkerShared {
     retained_unresolved: Mutex<Vec<SidecarSessionRecord>>,
     /// Durable per-session committed incarnation markers (`"{prefix}\0{sid}" -> incarnation`).
     committed_incarnations: Mutex<BTreeMap<String, String>>,
-    /// Closed to new cleanup tasks once `drain_cleanup_tasks` begins so no
-    /// task can be admitted after or outlive `SidecarOwnerLock` release.
-    cleanup_closed: AtomicBool,
-    /// Background failed-spawn cleanup tasks tracked so `SidecarParker` awaits
-    /// or aborts+joins them before releasing `SidecarOwnerLock`.
-    cleanup_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Admission flag + active handles held under one mutex so `spawn_cleanup`
+    /// cannot spawn after `drain_cleanup_tasks` closes admission.
+    cleanup_tasks: Mutex<CleanupTasksState>,
+    /// Serializes destructive draining of retained unresolved and closing
+    /// sidecar records across standalone HTTP drain and shutdown drain.
+    drain_lock: tokio::sync::Mutex<()>,
     /// Immediate rewrite requested (on confirmed session close) vs debounced
     /// metadata rewrite.
     urgent: AtomicBool,
@@ -377,6 +384,7 @@ impl ParkerShared {
         &self,
         phase: &MutexGuard<'_, ParkerPhase>,
         entries: Vec<SidecarSessionRecord>,
+        extra_committed: Option<(String, String)>,
     ) -> Result<()> {
         if entries.is_empty() {
             let _ = std::fs::remove_file(&self.manifest_path);
@@ -387,6 +395,9 @@ impl ParkerShared {
             .lock()
             .expect("sidecar committed map poisoned")
             .clone();
+        if let Some((key, inc)) = extra_committed {
+            committed.insert(key, inc);
+        }
         for rec in &entries {
             committed
                 .entry(committed_session_key(
@@ -416,14 +427,15 @@ impl ParkerShared {
             return Ok(());
         }
         let entries = self.snapshot_live_records(false);
-        self.write_entries_locked(&phase, entries)
+        self.write_entries_locked(&phase, entries, None)
     }
 
     /// Persist a committed session record synchronously whether the parker is
     /// already `Active` or still `Disabled` (the pre-activation window after
     /// `READY` at the bound), merging into any inherited manifest rows while
     /// `Disabled` so a pre-activation replacement never retires an old winner
-    /// without durable commit evidence on disk.
+    /// without durable commit evidence on disk. In-memory `committed_incarnations`
+    /// is updated ONLY after the atomic manifest write succeeds.
     fn write_committed_record(&self, record: SidecarSessionRecord) -> Result<()> {
         if self.sealing.load(Ordering::SeqCst) {
             return Ok(());
@@ -432,18 +444,47 @@ impl ParkerShared {
         if self.sealing.load(Ordering::SeqCst) || *phase == ParkerPhase::Sealed {
             return Ok(());
         }
+        let winner_key = committed_session_key(&record.meta.tenant_prefix, &record.meta.session_id);
+        let winner_inc = record.incarnation.clone();
         match *phase {
             ParkerPhase::Active => {
                 let entries = self.snapshot_live_records(false);
-                self.write_entries_locked(&phase, entries)
+                self.write_entries_locked(
+                    &phase,
+                    entries,
+                    Some((winner_key.clone(), winner_inc.clone())),
+                )?;
             }
             ParkerPhase::Disabled => {
-                let mut entries: Vec<SidecarSessionRecord> = std::fs::read(&self.manifest_path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<SidecarRestartManifest>(&bytes).ok())
-                    .filter(|m| m.version == MANIFEST_VERSION && m.library_id == self.library_id)
-                    .map(|m| m.sessions)
-                    .unwrap_or_default();
+                let mut entries: Vec<SidecarSessionRecord> = match std::fs::read(
+                    &self.manifest_path,
+                ) {
+                    Ok(bytes) => {
+                        let manifest: SidecarRestartManifest = serde_json::from_slice(&bytes)
+                            .with_context(|| {
+                                format!(
+                                    "parsing existing sidecar manifest {} before pre-activation commit",
+                                    self.manifest_path.display()
+                                )
+                            })?;
+                        if manifest.version == MANIFEST_VERSION
+                            && manifest.library_id == self.library_id
+                        {
+                            manifest.sessions
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "reading existing sidecar manifest {} before pre-activation commit",
+                                self.manifest_path.display()
+                            )
+                        });
+                    }
+                };
                 let key = (
                     record.meta.tenant_prefix.clone(),
                     record.meta.session_id.clone(),
@@ -456,51 +497,194 @@ impl ParkerShared {
                         && existing.incarnation != record.incarnation
                 });
                 entries.push(record);
-                self.write_entries_locked(&phase, entries)
+                self.write_entries_locked(
+                    &phase,
+                    entries,
+                    Some((winner_key.clone(), winner_inc.clone())),
+                )?;
             }
-            ParkerPhase::Sealed => Ok(()),
+            ParkerPhase::Sealed => return Ok(()),
         }
+        self.committed_incarnations
+            .lock()
+            .expect("sidecar committed map poisoned")
+            .insert(winner_key, winner_inc);
+        Ok(())
     }
 
-    fn track_cleanup(&self, handle: tokio::task::JoinHandle<()>) {
-        let mut tasks = self
+    /// Reserve cleanup admission under the task-list mutex BEFORE spawning so
+    /// no cleanup future can start after `drain_cleanup_tasks` closes admission
+    /// or outlive `SidecarOwnerLock` release.
+    fn spawn_cleanup<F>(&self, rt: &tokio::runtime::Handle, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut guard = self
             .cleanup_tasks
             .lock()
             .expect("sidecar cleanup tasks poisoned");
-        if self.cleanup_closed.load(Ordering::Acquire) {
-            handle.abort();
+        if guard.closed {
             return;
         }
-        tasks.retain(|h| !h.is_finished());
-        tasks.push(handle);
+        guard.tasks.retain(|h| !h.is_finished());
+        guard.tasks.push(rt.spawn(fut));
     }
 
     async fn drain_cleanup_tasks(&self) {
-        // Close admission BEFORE draining so no late caller can push another
-        // task while we wait, and abort+join any task that exceeds the budget
-        // so no stale Close can ever outlive `SidecarOwnerLock` release.
-        self.cleanup_closed.store(true, Ordering::SeqCst);
-        loop {
-            let tasks = {
-                let mut guard = self
-                    .cleanup_tasks
-                    .lock()
-                    .expect("sidecar cleanup tasks poisoned");
-                std::mem::take(&mut *guard)
-            };
-            if tasks.is_empty() {
-                break;
+        // Atomically close admission and take every admitted handle under one
+        // lock, then await or abort+join every handle before releasing
+        // `SidecarOwnerLock`.
+        let tasks = {
+            let mut guard = self
+                .cleanup_tasks
+                .lock()
+                .expect("sidecar cleanup tasks poisoned");
+            guard.closed = true;
+            std::mem::take(&mut guard.tasks)
+        };
+        for mut task in tasks {
+            if tokio::time::timeout(Duration::from_secs(3), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
             }
-            for mut task in tasks {
-                if tokio::time::timeout(Duration::from_secs(3), &mut task)
-                    .await
-                    .is_err()
+        }
+    }
+
+    /// Probe and close any retained unresolved or still-closing sidecar records
+    /// under a serialized drain lock, verifying process retirement before
+    /// removing each record. Returns `(closed, unconfirmed)`.
+    pub(crate) async fn drain_retained_and_closing(&self) -> (usize, usize) {
+        let _drain_guard = self.drain_lock.lock().await;
+        let targets: Vec<SidecarSessionRecord> = {
+            let closed = self
+                .closed_incarnations
+                .lock()
+                .expect("sidecar closed set poisoned")
+                .clone();
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            {
+                let unresolved = self
+                    .retained_unresolved
+                    .lock()
+                    .expect("sidecar unresolved vec poisoned");
+                for rec in unresolved.iter() {
+                    if !closed.contains(&rec.incarnation) && seen.insert(rec.incarnation.clone()) {
+                        out.push(rec.clone());
+                    }
+                }
+            }
+            {
+                let closing = self
+                    .closing_records
+                    .lock()
+                    .expect("sidecar closing map poisoned");
+                for (inc, rec) in closing.iter() {
+                    if !closed.contains(inc) && seen.insert(inc.clone()) {
+                        out.push(rec.clone());
+                    }
+                }
+            }
+            out
+        };
+        if targets.is_empty() {
+            return (0, 0);
+        }
+
+        let mut closed_count = 0usize;
+        let mut unconfirmed = 0usize;
+        let mut confirmed_incarnations: Vec<String> = Vec::new();
+        for rec in targets {
+            let already_dead = rec.shim_pid != 0
+                && wait_process_retired(
+                    rec.shim_pid,
+                    rec.shim_creation_time,
+                    rec.meta.child_pid,
+                    rec.child_creation_time,
+                    Duration::ZERO,
+                )
+                .await;
+            if already_dead {
+                confirmed_incarnations.push(rec.incarnation);
+                continue;
+            }
+            match probe_and_close_endpoint(
+                &rec.endpoint,
+                &self.library_id,
+                Some(&rec.incarnation),
+                CLOSE_GRACE_MS,
+            )
+            .await
+            {
+                Ok(Some(_))
+                    if rec.shim_pid == 0
+                        || wait_process_retired(
+                            rec.shim_pid,
+                            rec.shim_creation_time,
+                            rec.meta.child_pid,
+                            rec.child_creation_time,
+                            Duration::from_millis(500),
+                        )
+                        .await =>
                 {
-                    task.abort();
-                    let _ = task.await;
+                    closed_count += 1;
+                    confirmed_incarnations.push(rec.incarnation);
+                }
+                Err(err)
+                    if is_definitive_dead_endpoint_error(&err)
+                        && (rec.shim_pid == 0
+                            || wait_process_retired(
+                                rec.shim_pid,
+                                rec.shim_creation_time,
+                                rec.meta.child_pid,
+                                rec.child_creation_time,
+                                Duration::from_millis(500),
+                            )
+                            .await) =>
+                {
+                    confirmed_incarnations.push(rec.incarnation);
+                }
+                _ => {
+                    unconfirmed += 1;
                 }
             }
         }
+
+        if !confirmed_incarnations.is_empty() {
+            let confirmed_set: HashSet<&str> =
+                confirmed_incarnations.iter().map(String::as_str).collect();
+            {
+                let mut unresolved = self
+                    .retained_unresolved
+                    .lock()
+                    .expect("sidecar unresolved vec poisoned");
+                unresolved.retain(|r| !confirmed_set.contains(r.incarnation.as_str()));
+            }
+            {
+                let mut closing = self
+                    .closing_records
+                    .lock()
+                    .expect("sidecar closing map poisoned");
+                closing.retain(|inc, _| !confirmed_set.contains(inc.as_str()));
+            }
+            {
+                let mut closed = self
+                    .closed_incarnations
+                    .lock()
+                    .expect("sidecar closed set poisoned");
+                for inc in confirmed_incarnations {
+                    closed.insert(inc);
+                }
+            }
+            if !self.sealing.load(Ordering::SeqCst) {
+                let _ = self.write_if_active();
+            }
+        }
+
+        (closed_count, unconfirmed)
     }
 }
 
@@ -582,16 +766,16 @@ impl SidecarLauncher for ParkerLauncher {
             }
             Err(err) => {
                 // Tracked cleanup of the newly spawned shim if attach failed so
-                // it finishes before `SidecarOwnerLock` is released.
-                let rt = self.rt_handle.clone();
-                let ep = endpoint.clone();
-                let lib = self.library_id.clone();
-                let inc = incarnation.clone();
-                let handle = rt.spawn(async move {
-                    let _ = probe_and_close_endpoint(&ep, &lib, Some(&inc), CLOSE_GRACE_MS).await;
-                });
+                // admission is reserved before spawning and finishes before
+                // `SidecarOwnerLock` is released.
                 if let Some(shared) = self.shared.upgrade() {
-                    shared.track_cleanup(handle);
+                    let ep = endpoint.clone();
+                    let lib = self.library_id.clone();
+                    let inc = incarnation.clone();
+                    shared.spawn_cleanup(&self.rt_handle, async move {
+                        let _ =
+                            probe_and_close_endpoint(&ep, &lib, Some(&inc), CLOSE_GRACE_MS).await;
+                    });
                 }
                 Err(err)
             }
@@ -617,16 +801,6 @@ impl SidecarLauncher for ParkerLauncher {
         let Some(shared) = self.shared.upgrade() else {
             return Ok(());
         };
-        {
-            shared
-                .committed_incarnations
-                .lock()
-                .expect("sidecar committed map poisoned")
-                .insert(
-                    committed_session_key(&record.meta.tenant_prefix, &record.meta.session_id),
-                    record.incarnation.clone(),
-                );
-        }
         shared.write_committed_record(record)
     }
 
@@ -670,15 +844,13 @@ impl SidecarLauncher for ParkerLauncher {
     }
 
     fn close_orphaned_endpoint(&self, endpoint: &str, incarnation: &str) {
-        let rt = self.rt_handle.clone();
-        let ep = endpoint.to_string();
-        let lib = self.library_id.clone();
-        let inc = incarnation.to_string();
-        let handle = rt.spawn(async move {
-            let _ = probe_and_close_endpoint(&ep, &lib, Some(&inc), CLOSE_GRACE_MS).await;
-        });
         if let Some(shared) = self.shared.upgrade() {
-            shared.track_cleanup(handle);
+            let ep = endpoint.to_string();
+            let lib = self.library_id.clone();
+            let inc = incarnation.to_string();
+            shared.spawn_cleanup(&self.rt_handle, async move {
+                let _ = probe_and_close_endpoint(&ep, &lib, Some(&inc), CLOSE_GRACE_MS).await;
+            });
         }
     }
 }
@@ -736,8 +908,8 @@ impl SidecarParker {
             closing_records: Mutex::new(HashMap::new()),
             retained_unresolved: Mutex::new(Vec::new()),
             committed_incarnations: Mutex::new(BTreeMap::new()),
-            cleanup_closed: AtomicBool::new(false),
-            cleanup_tasks: Mutex::new(Vec::new()),
+            cleanup_tasks: Mutex::new(CleanupTasksState::default()),
+            drain_lock: tokio::sync::Mutex::new(()),
             urgent: AtomicBool::new(false),
             dirty: tokio::sync::Notify::new(),
         });
@@ -788,6 +960,10 @@ impl SidecarParker {
         ))
     }
 
+    pub(crate) fn shared_handle(&self) -> Arc<ParkerShared> {
+        self.shared.clone()
+    }
+
     /// Disabled -> Active after [`StartupRestore::apply`]: writes the full
     /// live sidecar set (adopted + boot-time spawns) to `sidecar-restart.json`.
     pub(crate) fn activate(&self) {
@@ -805,8 +981,10 @@ impl SidecarParker {
     /// Warm restart handover: detach every live sidecar session (sending
     /// `UpdateMeta` + `Detach` and waiting bounded for `DetachAck`) to capture
     /// exact post-detach `pty_seq`, `ring_seq`, `generation`, and
-    /// `displayed_replay_b64`, then write the sealed `sidecar-restart.json` so
-    /// tenant teardown leaves all preserved shims alive with zero cursor skew.
+    /// `displayed_replay_b64`, merge any still-closing or retained unresolved
+    /// records (marked `meta.sealed = false`), and write the sealed
+    /// `sidecar-restart.json` so tenant teardown leaves all preserved shims
+    /// alive with zero cursor skew.
     pub(crate) fn seal_flush_detach(&self) -> usize {
         self.shared.sealing.store(true, Ordering::SeqCst);
         let detached = self.shared.host.detach_sidecar_terminal_sessions();
@@ -821,11 +999,43 @@ impl SidecarParker {
                     .lock()
                     .expect("sidecar closed set poisoned")
                     .clone();
-                let entries: Vec<SidecarSessionRecord> = detached
+                let mut entries: Vec<SidecarSessionRecord> = detached
                     .into_iter()
                     .filter(|rec| !closed.contains(&rec.incarnation))
                     .collect();
-                if let Err(err) = self.shared.write_entries_locked(&phase, entries) {
+                let mut seen: HashSet<String> =
+                    entries.iter().map(|r| r.incarnation.clone()).collect();
+                {
+                    let closing = self
+                        .shared
+                        .closing_records
+                        .lock()
+                        .expect("sidecar closing map poisoned");
+                    for (inc, rec) in closing.iter() {
+                        if !closed.contains(inc) && seen.insert(inc.clone()) {
+                            let mut unsealed = rec.clone();
+                            unsealed.meta.sealed = false;
+                            entries.push(unsealed);
+                        }
+                    }
+                }
+                {
+                    let unresolved = self
+                        .shared
+                        .retained_unresolved
+                        .lock()
+                        .expect("sidecar unresolved vec poisoned");
+                    for rec in unresolved.iter() {
+                        if !closed.contains(&rec.incarnation)
+                            && seen.insert(rec.incarnation.clone())
+                        {
+                            let mut unsealed = rec.clone();
+                            unsealed.meta.sealed = false;
+                            entries.push(unsealed);
+                        }
+                    }
+                }
+                if let Err(err) = self.shared.write_entries_locked(&phase, entries, None) {
                     tracing::warn!(%err, "final sidecar manifest flush failed; crash-grade restore");
                 }
             } else {
@@ -834,6 +1044,10 @@ impl SidecarParker {
             }
         }
         count
+    }
+
+    pub(crate) async fn drain_retained_and_closing(&self) -> (usize, usize) {
+        self.shared.drain_retained_and_closing().await
     }
 
     /// Stop background writer, finish any outstanding cleanup closes, and
@@ -969,6 +1183,7 @@ impl StartupRestore {
                     ));
                     skipped_sessions.push(SidecarSkippedSession::from_record(
                         rec,
+                        SidecarSkipKind::Permanent,
                         "sidecar manifest library id mismatch",
                     ));
                 }
@@ -980,6 +1195,7 @@ impl StartupRestore {
                     ));
                     skipped_sessions.push(SidecarSkippedSession::from_record(
                         rec,
+                        SidecarSkipKind::Permanent,
                         "sidecar manifest predates host reboot",
                     ));
                 }
@@ -999,14 +1215,19 @@ impl StartupRestore {
                 }
                 for rec in manifest.sessions {
                     if !is_valid_sidecar_endpoint_for_runtime_dir(&rec.endpoint, &runtime_dir) {
+                        // Do not probe or unlink an out-of-dir endpoint, but
+                        // keep the record and its standalone window unresolved
+                        // rather than deleting the window on a runtime-dir
+                        // change (for example a changed XDG_RUNTIME_DIR).
+                        retained_unresolved = true;
                         skipped.push(format!(
                             "session {}: refusing manifest endpoint outside sidecar runtime directory: {}",
                             rec.meta.session_id, rec.endpoint
                         ));
-                        skipped_sessions.push(SidecarSkippedSession::from_record(
-                            &rec,
-                            "manifest endpoint outside sidecar runtime directory",
-                        ));
+                        if let Some(win) = rec.meta.window_id.clone() {
+                            unresolved_windows.insert(win);
+                        }
+                        unresolved_records.push(rec);
                         continue;
                     }
                     manifest_by_endpoint.insert(rec.endpoint.clone(), (rec, manifest.sealed));
@@ -1066,6 +1287,7 @@ impl StartupRestore {
                             ));
                             skipped_sessions.push(SidecarSkippedSession::from_record(
                                 &rec,
+                                SidecarSkipKind::Permanent,
                                 "endpoint belongs to another library",
                             ));
                         }
@@ -1084,6 +1306,7 @@ impl StartupRestore {
                             ));
                             skipped_sessions.push(SidecarSkippedSession::from_record(
                                 &rec,
+                                SidecarSkipKind::Permanent,
                                 "sidecar Hello identity mismatch",
                             ));
                             endpoints_to_close
@@ -1191,7 +1414,11 @@ impl StartupRestore {
                         let reason = format!("sidecar unreachable at {endpoint}: {err}");
                         skipped.push(format!("session {}: {reason}", rec.meta.session_id));
                         if confirmed_dead {
-                            skipped_sessions.push(SidecarSkippedSession::from_record(&rec, reason));
+                            skipped_sessions.push(SidecarSkippedSession::from_record(
+                                &rec,
+                                SidecarSkipKind::Permanent,
+                                reason,
+                            ));
                         } else {
                             // Transient probe error (for example timeout): keep
                             // record and standalone window unresolved instead
@@ -1398,6 +1625,7 @@ impl StartupRestore {
                     self.skipped_sessions
                         .push(SidecarSkippedSession::from_record(
                             &item.record,
+                            SidecarSkipKind::Permanent,
                             "sidecar library id mismatch",
                         ));
                 }
@@ -1510,21 +1738,18 @@ impl StartupRestore {
         self.restored += report.restored;
         self.skipped.extend(report.skipped);
         for skipped in report.skipped_sessions {
-            // Distinguish permanent skips (missing window/tenant or cap/dup)
-            // from transient skips (draining/replay error): preserve transient
-            // records and windows so a subsequent boot can still recover them.
-            let permanent = skipped.reason.contains("window already closed")
-                || skipped.reason.contains("no longer exists")
-                || skipped.reason.contains("already exists");
-            if permanent {
-                self.skipped_sessions.push(skipped);
-            } else {
-                self.retained_unresolved = true;
-                if let Some(win) = skipped.window_id.clone() {
-                    self.unresolved_windows.insert(win);
+            match skipped.kind {
+                SidecarSkipKind::Permanent => {
+                    self.skipped_sessions.push(skipped);
                 }
-                if let Some(rec) = records_by_incarnation.get(&skipped.incarnation).cloned() {
-                    self.unresolved_records.push(rec);
+                SidecarSkipKind::Transient => {
+                    self.retained_unresolved = true;
+                    if let Some(win) = skipped.window_id.clone() {
+                        self.unresolved_windows.insert(win);
+                    }
+                    if let Some(rec) = records_by_incarnation.get(&skipped.incarnation).cloned() {
+                        self.unresolved_records.push(rec);
+                    }
                 }
             }
         }
@@ -1782,29 +2007,60 @@ pub async fn sweep_orphaned_sidecars_for_stop(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_runtime_dir);
 
-    let manifest_endpoints: HashSet<String> = std::fs::read(&manifest_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<SidecarRestartManifest>(&bytes).ok())
-        .filter(|m| m.library_id == library_id)
-        .map(|m| {
-            m.sessions
-                .into_iter()
-                .map(|s| s.endpoint)
-                .filter(|ep| is_valid_sidecar_endpoint_for_runtime_dir(ep, &runtime_dir))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut endpoints: Vec<String> = manifest_endpoints.iter().cloned().collect();
-    endpoints.extend(enumerate_live_endpoints(&runtime_dir));
+    let mut unconfirmed: Vec<String> = Vec::new();
+    let mut manifest_records: HashMap<String, SidecarSessionRecord> = HashMap::new();
+    match std::fs::read(&manifest_path) {
+        Ok(bytes) => match serde_json::from_slice::<SidecarRestartManifest>(&bytes) {
+            Ok(m) if m.library_id == library_id => {
+                for rec in m.sessions {
+                    if is_valid_sidecar_endpoint_for_runtime_dir(&rec.endpoint, &runtime_dir) {
+                        manifest_records.insert(rec.endpoint.clone(), rec);
+                    } else if rec.shim_pid != 0
+                        && !wait_process_retired(
+                            rec.shim_pid,
+                            rec.shim_creation_time,
+                            rec.meta.child_pid,
+                            rec.child_creation_time,
+                            Duration::ZERO,
+                        )
+                        .await
+                    {
+                        unconfirmed.push(format!(
+                            "{} (outside runtime dir; shim pid {} still running)",
+                            rec.endpoint, rec.shim_pid
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                unconfirmed.push(format!(
+                    "could not parse {}: {err}",
+                    manifest_path.display()
+                ));
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            unconfirmed.push(format!("could not read {}: {err}", manifest_path.display()));
+        }
+    }
+    let mut endpoints: Vec<String> = manifest_records.keys().cloned().collect();
+    match try_enumerate_live_endpoints(&runtime_dir) {
+        Ok(live_eps) => endpoints.extend(live_eps),
+        Err(err) => {
+            unconfirmed.push(format!("endpoint enumeration failed: {err}"));
+        }
+    }
     endpoints.sort();
     endpoints.dedup();
 
     let mut closed = 0usize;
-    let mut unconfirmed: Vec<String> = Vec::new();
     for endpoint in endpoints {
         if read_controller_epoch_strict(&state_path)? != epoch_before {
             bail!("a new devserver took sidecar ownership during stop sweep");
         }
+        let manifest_rec = manifest_records.get(&endpoint);
         let target_ids = match probe_endpoint_hello(&endpoint).await {
             Ok(HelloProbe::Compatible(hello)) if hello.prefix.library_id == library_id => Some((
                 hello.prefix.shim_pid,
@@ -1812,15 +2068,34 @@ pub async fn sweep_orphaned_sidecars_for_stop(
                 hello.body.child_pid,
                 hello.body.child_creation_time,
             )),
-            Ok(HelloProbe::VersionSkew(prefix)) if prefix.library_id == library_id => {
-                Some((prefix.shim_pid, prefix.shim_creation_time, None, 0))
-            }
+            Ok(HelloProbe::VersionSkew(prefix)) if prefix.library_id == library_id => Some((
+                prefix.shim_pid,
+                prefix.shim_creation_time,
+                manifest_rec.and_then(|r| r.meta.child_pid),
+                manifest_rec.map_or(0, |r| r.child_creation_time),
+            )),
             Ok(_) => None,
             Err(err) => {
-                if manifest_endpoints.contains(&endpoint)
-                    && !is_definitive_dead_endpoint_error(&err)
-                {
-                    unconfirmed.push(format!("{endpoint} (probe failed: {err})"));
+                if let Some(rec) = manifest_rec {
+                    if is_definitive_dead_endpoint_error(&err) {
+                        if rec.shim_pid != 0
+                            && !wait_process_retired(
+                                rec.shim_pid,
+                                rec.shim_creation_time,
+                                rec.meta.child_pid,
+                                rec.child_creation_time,
+                                Duration::from_millis(500),
+                            )
+                            .await
+                        {
+                            unconfirmed.push(format!(
+                                "{endpoint} (endpoint absent but shim pid {} still running)",
+                                rec.shim_pid
+                            ));
+                        }
+                    } else {
+                        unconfirmed.push(format!("{endpoint} (probe failed: {err})"));
+                    }
                 }
                 None
             }
@@ -1852,8 +2127,21 @@ pub async fn sweep_orphaned_sidecars_for_stop(
                 ));
             }
             Err(err) if is_definitive_dead_endpoint_error(&err) => {
-                // Already exited between probe and close.
-                closed += 1;
+                if wait_process_retired(
+                    shim_pid,
+                    shim_ctime,
+                    child_pid,
+                    child_ctime,
+                    Duration::from_millis(500),
+                )
+                .await
+                {
+                    closed += 1;
+                } else {
+                    unconfirmed.push(format!(
+                        "{endpoint} (endpoint vanished but shim pid {shim_pid} still running)"
+                    ));
+                }
             }
             Err(err) => {
                 unconfirmed.push(format!("{endpoint} (shim pid {shim_pid}: {err})"));
@@ -1977,10 +2265,19 @@ fn scan_live_sidecar_shims_in(
     let runtime_dir = runtime_dir_override
         .map(Path::to_path_buf)
         .unwrap_or_else(default_runtime_dir);
-    let extra_endpoints: Vec<String> = enumerate_live_endpoints(&runtime_dir)
-        .into_iter()
-        .filter(|ep| !seen_endpoints.contains(ep))
-        .collect();
+    let extra_endpoints: Vec<String> = match try_enumerate_live_endpoints(&runtime_dir) {
+        Ok(eps) => eps
+            .into_iter()
+            .filter(|ep| !seen_endpoints.contains(ep))
+            .collect(),
+        Err(err) => {
+            if incomplete_reason.is_none() {
+                incomplete_reason =
+                    Some(format!("could not enumerate live sidecar endpoints: {err}"));
+            }
+            Vec::new()
+        }
+    };
     if !extra_endpoints.is_empty() {
         let expected_lib = library_id;
         let attempts = probe_attempts.max(1);
@@ -2606,8 +2903,8 @@ mod tests {
             closing_records: Mutex::new(HashMap::new()),
             retained_unresolved: Mutex::new(Vec::new()),
             committed_incarnations: Mutex::new(BTreeMap::new()),
-            cleanup_closed: AtomicBool::new(false),
-            cleanup_tasks: Mutex::new(Vec::new()),
+            cleanup_tasks: Mutex::new(CleanupTasksState::default()),
+            drain_lock: tokio::sync::Mutex::new(()),
             urgent: AtomicBool::new(false),
             dirty: tokio::sync::Notify::new(),
         });
@@ -2652,6 +2949,7 @@ mod tests {
     async fn drain_cleanup_tasks_aborts_timed_out_task_and_refuses_late_admission() {
         let tmp = tempfile::tempdir().unwrap();
         let (_host, shared) = test_host_and_shared(tmp.path());
+        let rt = tokio::runtime::Handle::current();
 
         struct DropFlag(Arc<AtomicBool>);
         impl Drop for DropFlag {
@@ -2662,11 +2960,11 @@ mod tests {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
-        let slow = tokio::spawn(async move {
+        shared.spawn_cleanup(&rt, async move {
             let _guard = DropFlag(flag);
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
-        shared.track_cleanup(slow);
+        tokio::task::yield_now().await;
 
         let started = Instant::now();
         shared.drain_cleanup_tasks().await;
@@ -2679,20 +2977,99 @@ mod tests {
             "timed-out cleanup task must be aborted and joined before returning"
         );
 
-        // Late admission after close must abort immediately instead of running detached.
-        let late_dropped = Arc::new(AtomicBool::new(false));
-        let late_flag = late_dropped.clone();
-        let late = tokio::spawn(async move {
-            let _guard = DropFlag(late_flag);
-            tokio::time::sleep(Duration::from_secs(30)).await;
+        // Late admission after close must never even spawn onto the runtime.
+        let late_started = Arc::new(AtomicBool::new(false));
+        let flag2 = late_started.clone();
+        shared.spawn_cleanup(&rt, async move {
+            flag2.store(true, Ordering::SeqCst);
         });
-        // Yield once so `late` enters its body and arms `DropFlag` before admission.
-        tokio::task::yield_now().await;
-        shared.track_cleanup(late);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
-            late_dropped.load(Ordering::SeqCst),
-            "late cleanup task admitted after drain must be aborted immediately"
+            !late_started.load(Ordering::SeqCst),
+            "late cleanup task admitted after drain must never start"
+        );
+    }
+
+    #[test]
+    fn disabled_commit_propagates_corrupt_manifest_without_polluting_winners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_host, shared) = test_host_and_shared(tmp.path());
+        std::fs::create_dir_all(shared.manifest_path.parent().unwrap()).unwrap();
+        std::fs::write(&shared.manifest_path, b"{not valid json").unwrap();
+
+        let cand = sample_candidate("s-bad", "0000000000000055", true, true, 10, 1);
+        let err = shared
+            .write_committed_record(cand.record)
+            .expect_err("corrupt existing manifest must fail pre-activation commit");
+        assert!(err
+            .to_string()
+            .contains("parsing existing sidecar manifest"));
+        assert!(
+            shared.committed_incarnations.lock().unwrap().is_empty(),
+            "failed manifest write must not mutate in-memory committed_incarnations"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_seal_preserves_unresolved_and_closing_rows_unsealed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_host, shared) = test_host_and_shared(tmp.path());
+        *shared.phase.lock().unwrap() = ParkerPhase::Active;
+
+        let mut unres = sample_candidate("s-unres", "0000000000000061", true, true, 10, 1);
+        unres.record.meta.sealed = true;
+        shared.retain_unresolved(vec![unres.record.clone()]);
+
+        let mut closing = sample_candidate("s-close", "0000000000000062", true, true, 11, 1);
+        closing.record.meta.sealed = true;
+        shared
+            .closing_records
+            .lock()
+            .unwrap()
+            .insert(closing.record.incarnation.clone(), closing.record.clone());
+
+        let retired = sample_candidate("s-done", "0000000000000063", true, true, 12, 1);
+        shared
+            .closing_records
+            .lock()
+            .unwrap()
+            .insert(retired.record.incarnation.clone(), retired.record.clone());
+        shared
+            .closed_incarnations
+            .lock()
+            .unwrap()
+            .insert(retired.record.incarnation.clone());
+
+        let parker = SidecarParker {
+            shared: shared.clone(),
+            launcher: Arc::new(ParkerLauncher {
+                library_id: "lib-test".into(),
+                controller_epoch: 1,
+                exe: PathBuf::from("chan"),
+                runtime_dir: tmp.path().to_path_buf(),
+                rt_handle: tokio::runtime::Handle::current(),
+                shared: Arc::downgrade(&shared),
+            }),
+            writer: tokio::spawn(async {}),
+            owner_lock: None,
+        };
+        let _ = parker.seal_flush_detach();
+        parker.writer.abort();
+
+        let bytes = std::fs::read(&shared.manifest_path).expect("sealed manifest written");
+        let manifest: SidecarRestartManifest = serde_json::from_slice(&bytes).unwrap();
+        assert!(manifest.sealed);
+        let by_inc: HashMap<&str, &SidecarSessionRecord> = manifest
+            .sessions
+            .iter()
+            .map(|r| (r.incarnation.as_str(), r))
+            .collect();
+        assert!(by_inc.contains_key("0000000000000061"));
+        assert!(by_inc.contains_key("0000000000000062"));
+        assert!(!by_inc.contains_key("0000000000000063"));
+        assert!(
+            !by_inc["0000000000000061"].meta.sealed && !by_inc["0000000000000062"].meta.sealed,
+            "undetached unresolved/closing records must be marked meta.sealed = false"
         );
     }
 

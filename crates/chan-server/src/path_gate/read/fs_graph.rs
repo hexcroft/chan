@@ -788,7 +788,7 @@ struct FsGraphWalker {
 enum ChildOutcome {
     /// A real entry was emitted; carries its rel path + metadata so the
     /// caller decides whether to descend into it.
-    Emitted { rel: String, meta: Metadata },
+    Emitted { rel: String, meta: Box<Metadata> },
     /// A missing / unreadable entry was emitted as a ghost; never
     /// descended.
     Ghost,
@@ -1035,7 +1035,7 @@ impl FsGraphWalker {
         self.push_edge(parent_rel.to_owned(), child_rel.clone(), "contains");
         Some(ChildOutcome::Emitted {
             rel: child_rel,
-            meta: child_meta,
+            meta: Box::new(child_meta),
         })
     }
 

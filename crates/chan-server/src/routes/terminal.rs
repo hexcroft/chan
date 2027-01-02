@@ -1404,6 +1404,7 @@ async fn terminal_ws(
         // it was sent, so the replay never stacks on a stopped page's queue.
         if restarting || ((recover || progress.needs_replay()) && progress.drained()) {
             let next = if restarting {
+                force_resync = false;
                 let Some(next) =
                     state
                         .terminal_sessions
