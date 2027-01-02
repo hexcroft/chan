@@ -323,6 +323,20 @@ impl std::fmt::Debug for ParkerShared {
     }
 }
 
+/// Result of draining retained unresolved and still-closing sidecar records.
+#[derive(Debug, Default)]
+pub(crate) struct RetainedDrainOutcome {
+    /// Sessions closed from retained unresolved / pending restore records (not
+    /// previously counted in `host.drain_terminal_sessions()`).
+    pub unresolved_closed: usize,
+    /// Retained / pending / closing targets whose retirement could not be
+    /// verified within the bounded wait.
+    pub unconfirmed: usize,
+    /// Shim and child PIDs confirmed retired by this pass so callers can
+    /// reconcile them out of `host.drain_terminal_sessions().lingering`.
+    pub confirmed_dead_pids: HashSet<u32>,
+}
+
 impl ParkerShared {
     fn snapshot_live_records(&self, seal: bool) -> Vec<SidecarSessionRecord> {
         let closed = self
@@ -555,10 +569,10 @@ impl ParkerShared {
 
     /// Probe and close any retained unresolved or still-closing sidecar records
     /// under a serialized drain lock, verifying process retirement before
-    /// removing each record. Returns `(closed, unconfirmed)`.
-    pub(crate) async fn drain_retained_and_closing(&self) -> (usize, usize) {
+    /// removing each record.
+    pub(crate) async fn drain_retained_and_closing(&self) -> RetainedDrainOutcome {
         let _drain_guard = self.drain_lock.lock().await;
-        let targets: Vec<SidecarSessionRecord> = {
+        let targets: Vec<(SidecarSessionRecord, bool)> = {
             let closed = self
                 .closed_incarnations
                 .lock()
@@ -573,7 +587,7 @@ impl ParkerShared {
                     .expect("sidecar unresolved vec poisoned");
                 for rec in unresolved.iter() {
                     if !closed.contains(&rec.incarnation) && seen.insert(rec.incarnation.clone()) {
-                        out.push(rec.clone());
+                        out.push((rec.clone(), true));
                     }
                 }
             }
@@ -584,20 +598,29 @@ impl ParkerShared {
                     .expect("sidecar closing map poisoned");
                 for (inc, rec) in closing.iter() {
                     if !closed.contains(inc) && seen.insert(inc.clone()) {
-                        out.push(rec.clone());
+                        out.push((rec.clone(), false));
                     }
                 }
             }
             out
         };
         if targets.is_empty() {
-            return (0, 0);
+            return RetainedDrainOutcome::default();
         }
 
-        let mut closed_count = 0usize;
-        let mut unconfirmed = 0usize;
+        let mut outcome = RetainedDrainOutcome::default();
         let mut confirmed_incarnations: Vec<String> = Vec::new();
-        for rec in targets {
+        let record_dead_pids = |out: &mut RetainedDrainOutcome, rec: &SidecarSessionRecord| {
+            if rec.shim_pid != 0 {
+                out.confirmed_dead_pids.insert(rec.shim_pid);
+            }
+            if let Some(cpid) = rec.meta.child_pid {
+                if cpid != 0 {
+                    out.confirmed_dead_pids.insert(cpid);
+                }
+            }
+        };
+        for (rec, from_unresolved) in targets {
             let already_dead = rec.shim_pid != 0
                 && wait_process_retired(
                     rec.shim_pid,
@@ -608,6 +631,7 @@ impl ParkerShared {
                 )
                 .await;
             if already_dead {
+                record_dead_pids(&mut outcome, &rec);
                 confirmed_incarnations.push(rec.incarnation);
                 continue;
             }
@@ -630,7 +654,10 @@ impl ParkerShared {
                         )
                         .await =>
                 {
-                    closed_count += 1;
+                    if from_unresolved {
+                        outcome.unresolved_closed += 1;
+                    }
+                    record_dead_pids(&mut outcome, &rec);
                     confirmed_incarnations.push(rec.incarnation);
                 }
                 Err(err)
@@ -645,10 +672,11 @@ impl ParkerShared {
                             )
                             .await) =>
                 {
+                    record_dead_pids(&mut outcome, &rec);
                     confirmed_incarnations.push(rec.incarnation);
                 }
                 _ => {
-                    unconfirmed += 1;
+                    outcome.unconfirmed += 1;
                 }
             }
         }
@@ -684,7 +712,7 @@ impl ParkerShared {
             }
         }
 
-        (closed_count, unconfirmed)
+        outcome
     }
 }
 
@@ -1046,10 +1074,6 @@ impl SidecarParker {
         count
     }
 
-    pub(crate) async fn drain_retained_and_closing(&self) -> (usize, usize) {
-        self.shared.drain_retained_and_closing().await
-    }
-
     /// Stop background writer, finish any outstanding cleanup closes, and
     /// release `SidecarOwnerLock` so a replacement devserver can take
     /// ownership cleanly.
@@ -1224,6 +1248,13 @@ impl StartupRestore {
                             "session {}: refusing manifest endpoint outside sidecar runtime directory: {}",
                             rec.meta.session_id, rec.endpoint
                         ));
+                        let key = (rec.meta.tenant_prefix.clone(), rec.meta.session_id.clone());
+                        if committed_incarnations
+                            .get(&committed_session_key(&key.0, &key.1))
+                            .is_some_and(|inc| inc == &rec.incarnation)
+                        {
+                            unresolved_winner_keys.insert(key);
+                        }
                         if let Some(win) = rec.meta.window_id.clone() {
                             unresolved_windows.insert(win);
                         }
@@ -1496,69 +1527,45 @@ impl StartupRestore {
             .collect()
     }
 
-    /// Close every still-pending (not yet adopted), unresolved, and duplicate
-    /// live shim during a destructive shutdown or `--kill-sessions` drain so
-    /// unmounted tenants do not survive stop. Verifies both `Exit` and process
-    /// retirement before counting confirmed. Returns `(closed, unconfirmed)`.
-    pub(crate) async fn close_all_pending(mut self) -> (usize, usize) {
-        let mut closed = 0usize;
-        let mut unconfirmed = 0usize;
-        let pending = std::mem::take(&mut self.pending);
-        for item in pending {
-            let shim_pid = item.hello.prefix.shim_pid;
-            let shim_ctime = item.hello.prefix.shim_creation_time;
-            let child_pid = item.hello.body.child_pid;
-            let child_ctime = item.hello.body.child_creation_time;
-            match probe_and_close_endpoint(
-                &item.record.endpoint,
-                &self.library_id,
-                Some(&item.hello.prefix.incarnation),
-                CLOSE_GRACE_MS,
-            )
-            .await
-            {
-                Ok(Some(_))
-                    if wait_process_retired(
-                        shim_pid,
-                        shim_ctime,
-                        child_pid,
-                        child_ctime,
-                        Duration::from_millis(500),
-                    )
-                    .await =>
-                {
-                    closed += 1;
+    /// Transfer every still-pending and unresolved record into
+    /// `ParkerShared::retained_unresolved` BEFORE awaiting any `Close`, close
+    /// extra non-record endpoints, and run one serialized
+    /// `drain_retained_and_closing()` pass so unconfirmed records remain
+    /// retained across early HTTP drain, warm seal, or subsequent shutdown.
+    pub(crate) async fn close_all_pending(mut self) -> RetainedDrainOutcome {
+        {
+            let closed = self
+                .shared
+                .closed_incarnations
+                .lock()
+                .expect("sidecar closed set poisoned")
+                .clone();
+            let mut retained = self
+                .shared
+                .retained_unresolved
+                .lock()
+                .expect("sidecar unresolved vec poisoned");
+            let mut seen: HashSet<String> =
+                retained.iter().map(|r| r.incarnation.clone()).collect();
+            for item in std::mem::take(&mut self.pending) {
+                let mut rec = item.record;
+                rec.shim_pid = item.hello.prefix.shim_pid;
+                rec.shim_creation_time = item.hello.prefix.shim_creation_time;
+                rec.meta.child_pid = item.hello.body.child_pid;
+                rec.child_creation_time = item.hello.body.child_creation_time;
+                if !closed.contains(&rec.incarnation) && seen.insert(rec.incarnation.clone()) {
+                    retained.push(rec);
                 }
-                _ => unconfirmed += 1,
+            }
+            for rec in std::mem::take(&mut self.unresolved_records) {
+                if !closed.contains(&rec.incarnation) && seen.insert(rec.incarnation.clone()) {
+                    retained.push(rec);
+                }
             }
         }
-        let unresolved = std::mem::take(&mut self.unresolved_records);
-        for rec in unresolved {
-            match probe_and_close_endpoint(
-                &rec.endpoint,
-                &self.library_id,
-                Some(&rec.incarnation),
-                CLOSE_GRACE_MS,
-            )
-            .await
-            {
-                Ok(Some(_))
-                    if rec.shim_pid == 0
-                        || wait_process_retired(
-                            rec.shim_pid,
-                            rec.shim_creation_time,
-                            rec.meta.child_pid,
-                            rec.child_creation_time,
-                            Duration::from_millis(500),
-                        )
-                        .await =>
-                {
-                    closed += 1;
-                }
-                Err(err) if is_definitive_dead_endpoint_error(&err) => {}
-                _ => unconfirmed += 1,
-            }
-        }
+
+        let mut extra_closed = 0usize;
+        let mut extra_unconfirmed = 0usize;
         let extra = std::mem::take(&mut self.endpoints_to_close);
         for (endpoint, inc) in extra {
             match probe_and_close_endpoint(
@@ -1569,12 +1576,16 @@ impl StartupRestore {
             )
             .await
             {
-                Ok(Some(_)) => closed += 1,
+                Ok(Some(_)) => extra_closed += 1,
                 Err(err) if is_definitive_dead_endpoint_error(&err) => {}
-                _ => unconfirmed += 1,
+                _ => extra_unconfirmed += 1,
             }
         }
-        (closed, unconfirmed)
+
+        let mut out = self.shared.drain_retained_and_closing().await;
+        out.unresolved_closed += extra_closed;
+        out.unconfirmed += extra_unconfirmed;
+        out
     }
 
     /// Restore pending sidecar sessions belonging to `prefix` right after that

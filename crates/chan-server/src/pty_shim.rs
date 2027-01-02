@@ -272,7 +272,13 @@ pub(crate) fn try_enumerate_live_endpoints(runtime_dir: &Path) -> Result<Vec<Str
                     });
                 }
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry.with_context(|| {
+                    format!(
+                        "reading sidecar runtime directory entry in {}",
+                        dir.display()
+                    )
+                })?;
                 let name = entry.file_name();
                 let Some(name_str) = name.to_str() else {
                     continue;
@@ -295,7 +301,8 @@ pub(crate) fn try_enumerate_live_endpoints(runtime_dir: &Path) -> Result<Vec<Str
         let entries = std::fs::read_dir(r"\\.\pipe\")
             .context(r"enumerating Windows named pipes under \\.\pipe\")?;
         let mut out = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.context(r"reading Windows named pipe entry under \\.\pipe\")?;
             let name = entry.file_name();
             if let Some(name_str) = name.to_str() {
                 if name_str.starts_with(&prefix) {
@@ -760,7 +767,9 @@ async fn setup_shim_runtime(spec: SpawnSpec) -> Result<(ShimReady, ShimRuntime)>
         pixel_height: spec.px_h,
     };
     let pty_system = native_pty_system();
-    let pair = pty_system.openpty(size).context("opening sidecar PTY")?;
+    let pair =
+        chan_library::terminal_sessions::openpty_absorbing_transient_refusal(&*pty_system, size)
+            .context("opening sidecar PTY")?;
 
     // Empty argv represents the user's default login shell (`CommandBuilder::new_default_prog()`),
     // matching direct PTY spawns when no explicit profile/command is configured.
