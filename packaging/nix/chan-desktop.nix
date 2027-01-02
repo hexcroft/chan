@@ -33,12 +33,12 @@ rustPlatform.buildRustPackage (finalAttrs: {
   pname = "chan-desktop";
   inherit version src;
 
-  cargoHash = "sha256-H5oMPC+IJ/A3OmKy0osG3AWKr3Qm7aPqPA7YCTG6wr0=";
+  cargoHash = "sha256-t+uA6Njs9vhOCtxdeVZIoE/OS0IxVnilAy4T485OyJw=";
 
   npmDeps = fetchNpmDeps {
     name = "${finalAttrs.pname}-${finalAttrs.version}-npm-deps";
     src = "${finalAttrs.src}/web";
-    hash = "sha256-TZv7YfX/SczxJR31e/UzcngcGDv0fFBhb3ajN0k5uWQ=";
+    hash = "sha256-yhB2vR++y7D2lYrYLs2WQztSsrYdvwlUFPhMB3hqVng=";
   };
   npmRoot = "web";
 
